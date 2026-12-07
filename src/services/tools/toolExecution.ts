@@ -35,7 +35,12 @@ import {
   isCodeEditingTool,
 } from '../../hooks/toolPermission/permissionLogging.js'
 import type { CanUseToolFn } from '../../hooks/useCanUseTool.js'
-import { findToolByName, type Tool, type ToolUseContext } from '../../Tool.js'
+import {
+  createUntilHooksEndStack,
+  findToolByName,
+  type Tool,
+  type ToolUseContext,
+} from '../../Tool.js'
 import { getAllBaseTools } from '../../tools.js'
 import type { AssistantMessage, StopHookInfo } from '../../types/message.js'
 import {
@@ -122,11 +127,13 @@ import {
 } from './execution/postCallResult.js'
 import { tryRunRemoteToolUse } from './execution/remoteExecution.js'
 import {
+  formatHostDisconnectedToolHint,
   formatUnavailableBuiltInToolHint,
   formatUnavailableMcpOrResourceToolHint,
   getMcpServerBaseUrlFromToolName,
   getMcpServerType,
   suggestMistypedHostConnectorTool,
+  wasToolSeenInConversationMessages,
 } from './execution/resultFormatting.js'
 import {
   getNextImagePasteId,
@@ -240,6 +247,10 @@ export async function* runToolUse(
       return
     }
     const sanitizedToolName = sanitizeToolNameForAnalytics(toolName)
+    const wasSeenEarlier = wasToolSeenInConversationMessages(
+      toolName,
+      toolUseContext.messages,
+    )
     const mistypedHint =
       formatUnavailableBuiltInToolHint(toolName) ||
       suggestMistypedHostConnectorTool(
@@ -252,7 +263,15 @@ export async function* runToolUse(
         toolName,
         toolUseContext.options.mcpClients,
         toolUseContext.agentId,
-      )
+      ) ||
+      formatHostDisconnectedToolHint(toolName, {
+        wasSeenEarlier,
+        hostDisconnected:
+          toolUseContext.options.isNonInteractiveSession &&
+          toolName === 'AskUserQuestion',
+        canAnswerAskUserQuestion:
+          !toolUseContext.options.isNonInteractiveSession,
+      })
     logForDebugging(`Unknown tool ${toolName}: ${toolUse.id}`)
     logEvent('tengu_tool_use_error', {
       error:
@@ -1188,6 +1207,11 @@ async function checkPermissionsAndCallTool(
       })
 
   let innerDenialHeldPersonsWords = false
+  // Official 2.1.335 #84 (`chunk-872997pb.js@3693395`): keep a per-tool-call
+  // cleanup stack alive across `tool.call` AND its awaited `PostToolUse` hooks,
+  // disposing temporary artifacts (e.g. Read's PDF page image `outputDir`) in
+  // `finally` once hooks finish.
+  const untilHooksEnd = createUntilHooksEndStack()
 
   try {
     if (toolCallCapture) {
@@ -1265,6 +1289,7 @@ async function checkPermissionsAndCallTool(
           {
             ...callCtx,
             toolUseId: toolUseID,
+            untilHooksEnd,
             userModified: permissionDecision.userModified ?? false,
             autoModeClassified: isAutoModeClassifiedAllow ? true : undefined,
             autoModeScriptCheckDeferred: isAutoModeScriptCheckDeferred
@@ -1398,7 +1423,7 @@ async function checkPermissionsAndCallTool(
       durationMs,
     })
 
-    return finalizeToolCallSuccess({
+    return await finalizeToolCallSuccess({
       tool,
       toolUseID,
       processedInput,
@@ -1419,7 +1444,7 @@ async function checkPermissionsAndCallTool(
       toolCallCapture,
     })
   } catch (error) {
-    return handleToolCallError({
+    return await handleToolCallError({
       error,
       tool,
       toolUseID,
@@ -1440,6 +1465,7 @@ async function checkPermissionsAndCallTool(
       stopReason,
     })
   } finally {
+    untilHooksEnd.dispose()
     stopToolHeartbeat()
     stopSessionActivity('tool_exec', sessionActivityAgentId)
     // Clean up decision info after logging
@@ -1475,6 +1501,7 @@ export {
   checkMcpToolNotLoaded,
   classifyNotLoadedMcpToolFamily,
   classifyToolError,
+  formatHostDisconnectedToolHint,
   formatUnavailableBuiltInToolHint,
   formatUnavailableMcpOrResourceToolHint,
   GET_TASK_UNAVAILABLE_HINT,
@@ -1482,6 +1509,7 @@ export {
   resolveGitCommitCwd,
   resolveGitCommitIdForTelemetry,
   suggestMistypedHostConnectorTool,
+  wasToolSeenInConversationMessages,
 } from './execution/resultFormatting.js'
 export {
   HOOK_TIMING_DISPLAY_THRESHOLD_MS,

@@ -176,14 +176,21 @@ export async function runInteractiveSetupScreens(params: {
   const mcpApprovalSkipWarning = setupScreens.mcpApprovalSkipWarning;
   logForDebugging(`[STARTUP] showSetupScreens() completed in ${Date.now() - setupScreensStart}ms`);
 
-  // Official 2.1.326 #323: prompt trust confirmation for any untrusted
-  // `--add-dir` folders before starting the interactive session.
+  // Official 2.1.326 #323 & 2.1.336 #216: prompt trust confirmation for any
+  // untrusted `--add-dir` folders before starting the interactive session.
+  // Answering No leaves out that directory and continues starting the session
+  // (`Started without --add-dir ...`); pressing Esc exits cleanly.
   if (addDir.length > 0) {
-    const [{ folderToTrustBeforeAdding }, { AddedFolderTrustPrompt }] = await Promise.all([
-      import('../../commands/add-dir/validation.js'),
-      import('../../commands/add-dir/add-dir.js'),
-    ]);
+    const [{ folderToTrustBeforeAdding }, { AddedFolderTrustPrompt }, { setStartupLeftOutAddDirs }] = await Promise.all(
+      [
+        import('../../commands/add-dir/validation.js'),
+        import('../../commands/add-dir/add-dir.js'),
+        import('../../bootstrap/state/sessionLifecycle.js'),
+      ],
+    );
     const seenTrustedPaths = new Set<string>();
+    const keptAddDirs: string[] = [];
+    const leftOutAddDirs: string[] = [];
     for (let i = 0; i < addDir.length; i++) {
       const rawDir = addDir[i]!;
       const resolvedDir =
@@ -191,12 +198,18 @@ export async function runInteractiveSetupScreens(params: {
         (worktreeEnabled && !isAbsolute(rawDir) ? resolve(preSetupCwd, rawDir) : rawDir);
       const untrusted = folderToTrustBeforeAdding(resolvedDir);
       if (!untrusted || seenTrustedPaths.has(untrusted.path)) {
+        keptAddDirs.push(rawDir);
         continue;
       }
-      const accepted = await showSetupDialog<boolean>(root, done => (
-        <AddedFolderTrustPrompt folder={untrusted} onAnswer={done} />
+      const outcome = await showSetupDialog<'trust' | 'leave-out' | 'exit'>(root, done => (
+        <AddedFolderTrustPrompt
+          folder={untrusted}
+          atStartup
+          onAnswer={trusted => done(trusted ? 'trust' : 'exit')}
+          onLeaveOut={() => done('leave-out')}
+        />
       ));
-      if (!accepted) {
+      if (outcome === 'exit') {
         await gracefulShutdown(1, 'other', {
           finalMessage: `To go on without it, start again with the same flags but without --add-dir ${rawDir}. Add --resume to pick up an earlier conversation.`,
         });
@@ -212,7 +225,20 @@ export async function runInteractiveSetupScreens(params: {
           inputPrompt,
         };
       }
+      if (outcome === 'leave-out') {
+        leftOutAddDirs.push(rawDir);
+        logForDebugging(`[STARTUP] Started without --add-dir ${rawDir} (use /add-dir to add a directory)`);
+        continue;
+      }
       seenTrustedPaths.add(untrusted.path);
+      keptAddDirs.push(rawDir);
+    }
+    if (leftOutAddDirs.length > 0) {
+      addDir.splice(0, addDir.length, ...keptAddDirs);
+      setStartupLeftOutAddDirs(leftOutAddDirs);
+      process.stderr.write(
+        chalk.yellow(`Started without --add-dir ${leftOutAddDirs.join(', ')} (use /add-dir to add a directory).\n`),
+      );
     }
   }
 

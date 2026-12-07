@@ -143,6 +143,8 @@ export type GatewayLoginRelaunchInput = {
   /** Product-cut: remote managed-settings failure arms removed; keep undefined. */
   failure?: undefined
   accountSwitched: boolean
+  /** Official 2.1.337 (#331): true when signing in to an Enterprise Admin Console Bedrock proxy. */
+  isEnterpriseBedrockProxy?: boolean
   /** densable he(o) — defaults to empty permission ctx. */
   toolPermissionContext?: RelaunchPermissionCtx
   /** densable _t() — background session cannot restart itself. */
@@ -151,6 +153,31 @@ export type GatewayLoginRelaunchInput = {
   spawn?: boolean
   /** official o.getProactivityLevel() — leftover AppState.proactivityLevel. */
   proactivityLevel?: unknown
+}
+
+/**
+ * Official 2.1.337 (#331 `chunk-7yx14br9.js@8069,12917`):
+ * Determine whether post-`/login` must relaunch into the conversation because
+ * login switched into an Enterprise Admin Console Amazon Bedrock proxy or
+ * diverged managed policy.
+ */
+export function shouldRelaunchAfterEnterpriseBedrockProxyLogin(opts: {
+  providerBefore?: string
+  providerAfter?: string
+  isEnterpriseBedrockProxy?: boolean
+  policyDiverged?: boolean
+}): boolean {
+  if (opts.isEnterpriseBedrockProxy === true) {
+    return true
+  }
+  if (
+    opts.providerAfter === 'bedrock' &&
+    opts.providerBefore !== undefined &&
+    opts.providerBefore !== 'bedrock'
+  ) {
+    return true
+  }
+  return opts.policyDiverged ?? hasPolicyDiverged()
 }
 
 export type GatewayLoginRelaunchResult =

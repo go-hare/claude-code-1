@@ -26,9 +26,11 @@ import {
 import { useMainLoopModel } from '../hooks/useMainLoopModel.js';
 import { type ReadonlySettings, useSettings } from '../hooks/useSettings.js';
 import { Ansi, Box, Text } from '@anthropic/ink';
+import { isAutoCompactEnabled } from '../services/compact/autoCompact.js';
 import { getRawUtilization } from '../services/claudeAiLimits.js';
 import type { Message } from '../types/message.js';
 import type { StatusLineCommandInput } from '../types/statusLine.js';
+import { resolveAutoCompactWindow, resolvePerModelSettingsAutoCompactWindow } from '../utils/autoCompactWindow.js';
 import { getAPIProvider } from '../utils/model/providers.js';
 import { promptCacheCommandFields } from '../commands/cost/promptCacheStatus.js';
 import { statusLineRateLimits } from './statusLineRateLimits.js';
@@ -202,6 +204,29 @@ export type StatusLinePrStatus = {
   kind?: string;
 };
 
+/**
+ * Official 2.1.337 (#177) `aoi(e, o, s = o)` (`chunk-872997pb.js`):
+ * Compute status-line `used_percentage` and `remaining_percentage` against the
+ * auto-compact window (`effectiveWindow`) when auto-compact is enabled, while
+ * keeping `context_window_size` as the model's full window so scripts reading
+ * `total_input_tokens / context_window_size` still see the full window.
+ */
+export function buildStatusLineContextWindow(
+  currentUsage: ReturnType<typeof getCurrentUsage>,
+  contextWindowSize: number,
+  effectiveWindow = contextWindowSize,
+): StatusLineCommandInput['context_window'] {
+  const percentages = calculateContextPercentages(currentUsage, effectiveWindow);
+  return {
+    total_input_tokens: getTotalInputTokens(),
+    total_output_tokens: getTotalOutputTokens(),
+    context_window_size: contextWindowSize,
+    current_usage: currentUsage,
+    used_percentage: percentages.used,
+    remaining_percentage: percentages.remaining,
+  };
+}
+
 export function buildStatusLineCommandInput(
   permissionMode: PermissionMode,
   exceeds200kTokens: boolean,
@@ -238,7 +263,10 @@ export function buildStatusLineCommandInput(
 
   const currentUsage = getCurrentUsage(messages);
   const contextWindowSize = getContextWindowForModel(runtimeModel, getSdkBetas());
-  const contextPercentages = calculateContextPercentages(currentUsage, contextWindowSize);
+  const effectiveWindow = isAutoCompactEnabled()
+    ? resolveAutoCompactWindow(runtimeModel, resolvePerModelSettingsAutoCompactWindow(runtimeModel, settings)).window
+    : contextWindowSize;
+  const contextWindow = buildStatusLineContextWindow(currentUsage, contextWindowSize, effectiveWindow);
 
   const sessionId = getSessionId();
   const sessionName = getCurrentSessionTitle(sessionId);
@@ -275,14 +303,7 @@ export function buildStatusLineCommandInput(
       total_lines_added: getTotalLinesAdded(),
       total_lines_removed: getTotalLinesRemoved(),
     },
-    context_window: {
-      total_input_tokens: getTotalInputTokens(),
-      total_output_tokens: getTotalOutputTokens(),
-      context_window_size: contextWindowSize,
-      current_usage: currentUsage,
-      used_percentage: contextPercentages.used,
-      remaining_percentage: contextPercentages.remaining,
-    },
+    context_window: contextWindow,
     exceeds_200k_tokens: exceeds200kTokens,
     ...promptCacheCommandFields(),
     fast_mode: Boolean(fastMode),

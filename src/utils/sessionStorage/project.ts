@@ -436,6 +436,45 @@ export function setRemoteIngressUrlForTesting(url: string): void {
   getProject().setRemoteIngressUrl(url)
 }
 
+/**
+ * Official 2.1.336 (#161, `chunk-872997pb.js@608194`):
+ * Fail-open kill-switch (`tengu_frugal_lantern`): defaults to `true` when
+ * feature flags / telemetry are disabled so Anthropic API sessions persist
+ * their last messages across crashes/kills.
+ */
+export const EARLY_CHECKPOINT_WHERE_NEEDED_KILL_SWITCH = 'tengu_frugal_lantern'
+
+export function isEarlyCheckpointWhereNeededEnabled(
+  killSwitchValue = false,
+): boolean {
+  return !killSwitchValue
+}
+
+/**
+ * Official 2.1.337 (#352, `chunk-vhg2t003.js` `BN`):
+ * Only treat a session as an ephemeral child session when
+ * `CLAUDE_CODE_CHILD_SESSION` is set, OR `CLAUDECODE` is set AND either
+ * `CLAUDE_CODE_SKIP_PROMPT_HISTORY` is set or stdin/stdout are non-TTY.
+ * Interactive TTY sessions started inside a terminal opened by another
+ * Claude Code session keep their conversations at exit.
+ */
+export function isEphemeralChildSession(
+  env: NodeJS.ProcessEnv = process.env,
+  tty: { stdinIsTTY?: boolean; stdoutIsTTY?: boolean } = {
+    stdinIsTTY: process.stdin.isTTY,
+    stdoutIsTTY: process.stdout.isTTY,
+  },
+): boolean {
+  const truthy = (v: string | undefined): boolean =>
+    v !== undefined && v !== '' && v !== '0' && v.toLowerCase() !== 'false'
+  if (truthy(env.CLAUDE_CODE_CHILD_SESSION)) return true
+  if (!truthy(env.CLAUDECODE)) return false
+  return (
+    truthy(env.CLAUDE_CODE_SKIP_PROMPT_HISTORY) ||
+    (!tty.stdinIsTTY && !tty.stdoutIsTTY)
+  )
+}
+
 class Project implements SessionProjectHandle {
   // Minimal cache for current session only (not all sessions)
   currentSessionTag: string | undefined
@@ -488,6 +527,12 @@ class Project implements SessionProjectHandle {
   scanUncertaintyHoldSids: Set<string> | undefined
 
   sessionFile: string | null = null
+  /**
+   * Official 2.1.335 (#67, `chunk-872997pb.js@602161`):
+   * True until the first real user/assistant row arrives so `/exit` in a brand
+   * new session does not materialize an empty transcript file for `--continue`.
+   */
+  awaitingFirstUserRow = true
   /**
    * densable `currentSessionRelocatedCwd` — last cwd stamped by tNt after a
    * successful (or same-path) transcript rehome. Used to skip redundant
@@ -1503,18 +1548,31 @@ class Project implements SessionProjectHandle {
   private shouldSkipPersistence(): boolean {
     // densable 2.1.283 wZt/Gsn @ 186828148 — same four causes as
     // getPersistenceSuppressCause. cleanupPeriodDays is retention only.
-    return getPersistenceSuppressCause() !== null
+    const cause = getPersistenceSuppressCause()
+    if (cause === null) return false
+    // Official 2.1.337 (#352): interactive TTY opened by another Claude Code
+    // session inherits CLAUDECODE=1; do NOT drop its conversation on exit.
+    if (cause === 'nested_marker' && !isEphemeralChildSession()) {
+      return false
+    }
+    return true
   }
 
   /**
    * Create the session file, write cached startup metadata, and flush
    * buffered entries. Called on the first user/assistant message.
    */
-  private async materializeSessionFile(): Promise<void> {
+  private async materializeSessionFile(options?: {
+    forConversationRow?: boolean
+  }): Promise<void> {
     // Guard here too — reAppendSessionMetadata writes via appendEntryToFile
     // (not appendEntry) so it would bypass the per-entry persistence check
     // and create a metadata-only file despite --no-session-persistence.
     if (this.shouldSkipPersistence()) return
+    // Official 2.1.335 (#67): do not materialize an empty file while still
+    // awaiting the first user/assistant row (e.g. `/exit` in a brand-new session).
+    if (this.awaitingFirstUserRow && !options?.forConversationRow) return
+    this.awaitingFirstUserRow = false
     this.ensureCurrentSessionFile()
     // mode/agentSetting are cache-only pre-materialization; write them now.
     this.reAppendSessionMetadata()
@@ -1539,11 +1597,14 @@ class Project implements SessionProjectHandle {
 
       // First user/assistant message materializes the session file.
       // Hook progress/attachment messages alone stay buffered.
-      if (
-        this.sessionFile === null &&
-        messages.some(m => m.type === 'user' || m.type === 'assistant')
-      ) {
-        await this.materializeSessionFile()
+      const hasConversationRow = messages.some(
+        m => m.type === 'user' || m.type === 'assistant',
+      )
+      if (hasConversationRow) {
+        this.awaitingFirstUserRow = false
+      }
+      if (this.sessionFile === null && hasConversationRow) {
+        await this.materializeSessionFile({ forConversationRow: true })
       }
 
       // Get current git branch once for this message chain

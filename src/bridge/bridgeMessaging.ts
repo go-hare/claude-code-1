@@ -617,12 +617,16 @@ export type ServerControlRequestHandlers = {
     ctx: {
       signal: AbortSignal
       onProgress?: (progress: Record<string, unknown>) => void
+      /** Official 2.1.336 (#163): synthesize fallback CacheSafeParams right after --resume or /clear. */
+      buildFallbackParams?: () => Promise<Record<string, unknown> | undefined>
     },
   ) => Promise<{
     response: string | null
     synthetic?: boolean
     [key: string]: unknown
   }>
+  /** Official 2.1.336 (#163): passed into `onSideQuestion` so `/btw` works before any turn completes. */
+  buildFallbackParams?: () => Promise<Record<string, unknown> | undefined>
   sideQuestionDeadlineMs?: number
   cancellableRequests?: Map<string, AbortController>
   /** Official 2.1.333 #225: deduplicate replayed interrupt requests after reconnect so Stop never applies twice. */
@@ -782,6 +786,7 @@ export function handleServerControlRequest(
     getPendingPrompts,
     getInitializeCommands,
     onSideQuestion,
+    buildFallbackParams,
     sideQuestionDeadlineMs,
     cancellableRequests,
     seenInterruptRequestIds,
@@ -1189,6 +1194,7 @@ export function handleServerControlRequest(
           },
           {
             signal: abort.signal,
+            buildFallbackParams,
             onProgress: progress => {
               void transport.write({
                 type: 'system',

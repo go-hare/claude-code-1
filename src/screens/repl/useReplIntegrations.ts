@@ -99,6 +99,56 @@ const FALLBACK_PIPE_IPC: PipeIpcState = {
  * hooks, activity tracking, voice input, swarm inbox & mailbox bridge, UDS
  * pipes, scheduled tasks, proactive ticks, and teammate/task navigation.
  */
+/**
+ * Official 2.1.337 (#367) `chunk-25reb4b9.js` + `chunk-872997pb.js`:
+ * Coordinate VS Code terminal IDE bridge reconnect after a window reload and
+ * reset the editor diagnostics baseline on reconnect AND after `/clear`.
+ */
+export function createIdeReconnectAndDiagnosticsCoordinator(opts: {
+  resetDiagnosticsBaseline: () => void
+  reconnectIdeBridge: () => Promise<boolean> | boolean
+}): {
+  onIdeConnectionStateChange: (connected: boolean, serverKey?: string) => void
+  onConversationCleared: () => void
+  attemptReconnect: () => Promise<boolean>
+} {
+  let wasConnected = false
+  let lastServerKey: string | undefined
+  let reconnecting = false
+  return {
+    onIdeConnectionStateChange(connected: boolean, serverKey?: string) {
+      if (
+        connected &&
+        (!wasConnected ||
+          (serverKey !== undefined && serverKey !== lastServerKey))
+      ) {
+        opts.resetDiagnosticsBaseline()
+      }
+      wasConnected = connected
+      if (serverKey !== undefined) {
+        lastServerKey = serverKey
+      }
+    },
+    onConversationCleared() {
+      opts.resetDiagnosticsBaseline()
+    },
+    async attemptReconnect() {
+      if (reconnecting) return false
+      reconnecting = true
+      try {
+        const ok = await opts.reconnectIdeBridge()
+        if (ok) {
+          opts.resetDiagnosticsBaseline()
+          wasConnected = true
+        }
+        return ok
+      } finally {
+        reconnecting = false
+      }
+    },
+  }
+}
+
 export function useReplIntegrations(params: {
   store: Store<AppState>
   setAppState: SetAppState
@@ -215,6 +265,20 @@ export function useReplIntegrations(params: {
   onInitRef.current = onInit
   const diagnosticTrackerRef = useRef(diagnosticTracker)
   diagnosticTrackerRef.current = diagnosticTracker
+  const prevMsgCountRef = useRef(messages.length)
+  useEffect(() => {
+    // Official 2.1.337 (#367): reset editor diagnostics baseline on `/clear`
+    // (transition from non-empty conversation back to 0 messages) so VS Code
+    // editor errors are delivered again after `/clear`.
+    if (prevMsgCountRef.current > 0 && messages.length === 0) {
+      try {
+        diagnosticTrackerRef.current.reset?.()
+      } catch {
+        // best-effort baseline reset
+      }
+    }
+    prevMsgCountRef.current = messages.length
+  }, [messages.length])
   useEffect(() => {
     void onInitRef.current()
     return () => {

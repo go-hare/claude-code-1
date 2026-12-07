@@ -82,6 +82,39 @@ const bundledSkills: Command[] = []
 /** densable `bundledSkillKillSwitchSurvivors` — gold Foe(). */
 const bundledSkillKillSwitchSurvivors = new WeakSet<Command>()
 
+import { AbortError } from '../utils/errors.js'
+
+/**
+ * Official 2.1.336 #180 (`chunk-661zkt2s.js@29866`): race an async skill
+ * loading/extraction promise against an AbortSignal so Stop ends the turn
+ * immediately while built-in skills are still loading or extracting files.
+ */
+export function raceSkillWorkWithAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+): Promise<T> {
+  if (!signal) return promise
+  if (signal.aborted) {
+    return Promise.reject(new AbortError())
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(new AbortError())
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      value => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      err => {
+        signal.removeEventListener('abort', onAbort)
+        reject(err)
+      },
+    )
+  })
+}
+
 /**
  * Gold Kwd / wireSkillFilesExtraction — wraps `getPromptForCommand` so bundled
  * `files` extract once on first invocation and prepend the base-dir header.
@@ -108,6 +141,10 @@ export function wireSkillFilesExtraction(definition: BundledSkillDefinition): {
       if (ctx?.options?.isSkillPreload === true) {
         return inner(args, ctx, undefined)
       }
+      const signal = ctx?.abortController?.signal
+      if (signal?.aborted) {
+        throw new AbortError()
+      }
       const inflight = (extractionPromise ??= (async () => {
         const resolved =
           cachedResolvedFiles ?? (filesIsFn ? await files(ctx) : files)
@@ -118,16 +155,22 @@ export function wireSkillFilesExtraction(definition: BundledSkillDefinition): {
       })())
       let extractedDir: string | null
       try {
-        extractedDir = await inflight
+        extractedDir = await raceSkillWorkWithAbort(inflight, signal)
       } catch (e) {
-        // Gold Kwd: reset memo so a later invoke can retry.
-        if (extractionPromise === inflight) {
+        // Gold Kwd: reset memo so a later invoke can retry (keep in-flight on caller abort).
+        if (!(e instanceof AbortError) && extractionPromise === inflight) {
           extractionPromise = undefined
           cachedResolvedFiles = undefined
         }
         throw e
       }
-      const blocks = await inner(args, ctx, extractedDir)
+      if (signal?.aborted) {
+        throw new AbortError()
+      }
+      const blocks = await raceSkillWorkWithAbort(
+        inner(args, ctx, extractedDir),
+        signal,
+      )
       if (extractedDir === null) {
         // Gold Kwd retries extract next invoke (clears the promise).
         if (extractionPromise === inflight) extractionPromise = undefined

@@ -53,6 +53,80 @@ import {
   resolveAgentByMention,
 } from './shared.js'
 
+const AUXILIARY_QUERY_SOURCES = new Set<string>([
+  'side_question',
+  'app_side_question',
+  'extract_memories',
+])
+
+/**
+ * Official 2.1.337 #353 (`chunk-mr07s9dm.js@70400` `zo(querySource) === 'auxiliary'`):
+ * Read-only side chats (`side_question`, `app_side_question`) and memory
+ * extraction do not load workspace CLAUDE.md/rules files.
+ */
+export function isAuxiliaryQuerySource(
+  querySource: string | undefined,
+): boolean {
+  return querySource !== undefined && AUXILIARY_QUERY_SOURCES.has(querySource)
+}
+
+/**
+ * Official 2.1.337 #353 (`chunk-mr07s9dm.js@70400` `vTt(messages)`):
+ * True when instruction files (`CLAUDE.md` / rules) were already announced
+ * earlier in the conversation.
+ */
+export function hasPriorInstructionAnnouncementInMessages(
+  messages: readonly Message[],
+): boolean {
+  for (const msg of messages) {
+    if (msg.type === 'attachment') {
+      const att = msg.attachment as { type?: string }
+      if (
+        att?.type === 'nested_memory' ||
+        att?.type === 'claude_md' ||
+        att?.type === 'instructions'
+      ) {
+        return true
+      }
+    }
+    if (msg.type === 'user' && msg.isMeta) {
+      const content = msg.message?.content
+      const text =
+        typeof content === 'string'
+          ? content
+          : Array.isArray(content)
+            ? content
+                .map(b =>
+                  b && typeof b === 'object' && 'text' in b
+                    ? String(b.text)
+                    : '',
+                )
+                .join('\n')
+            : ''
+      if (text.includes('CLAUDE.md') || text.includes('claudeMd')) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+/**
+ * Official 2.1.337 #353 (`chunk-mr07s9dm.js@70400` `!(R && O)`):
+ * Suppress spurious "CLAUDE.md and rules files were no longer present"
+ * removal announcements inside read-only auxiliary side chats when instructions
+ * were already announced in the main conversation.
+ */
+export function shouldSuppressInstructionRemovalAnnouncement(
+  querySource: string | undefined,
+  messages: readonly Message[],
+): boolean {
+  return (
+    isAuxiliaryQuerySource(querySource) &&
+    hasPriorInstructionAnnouncementInMessages(messages)
+  )
+}
+
 export function createWithheldMemoryAttachments(
   entries: readonly WithheldMemoryEntry[],
   isNonInteractive = getIsNonInteractiveSession(),

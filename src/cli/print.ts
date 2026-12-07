@@ -401,6 +401,7 @@ export async function runHeadless<TState extends HeadlessAppState = AppState>(
   // In headless mode there is no React tree, so the useSettingsChange hook
   // never runs. Subscribe directly so that settings changes (including
   // managed-settings / policy updates) are fully applied.
+  let unsubscribeViewMode: (() => void) | undefined
   const unsubscribeSettingsChange = settingsChangeDetector.subscribe(
     (source, extra) => {
       applySettingsChange(source, setAppState, extra)
@@ -1039,6 +1040,31 @@ export async function runHeadless<TState extends HeadlessAppState = AppState>(
     restoreMemoryToggleFromWorkerState(restoredWorker)
     restoreCostStateFromWorker(restoredWorker)
 
+    // Official 2.1.335 (#51): hydrate artifact read versions & pathPins on resume.
+    if (initialMessages.length > 0) {
+      try {
+        const { restoreArtifactStateOnResume } = await import(
+          '../services/artifactAutoReact/conversationBoundary.js'
+        )
+        restoreArtifactStateOnResume(initialMessages)
+      } catch {
+        // Optional artifact state hydration
+      }
+    }
+
+    // Official 2.1.335 (#53): restore and sync `internal.view_mode` ('focus' | 'default')
+    // across cloud and Remote Control wake/restart.
+    try {
+      const { restoreAndSyncViewMode } = await import(
+        '../utils/sessionState.js'
+      )
+      unsubscribeViewMode = restoreAndSyncViewMode(restoredWorker, {
+        notifyInternalMetadataChanged,
+      })
+    } catch {
+      // Optional view mode restore
+    }
+
     // #1771 & #1816 (`ccr_kept_session_rules`): Restore session-scoped deny/ask
     // (and allow only when deny & ask are whole) from worker internal metadata
     // and latch keepsSessionRules before future AppState updates persist rules.
@@ -1390,17 +1416,52 @@ export async function runHeadless<TState extends HeadlessAppState = AppState>(
       }
     }
 
-    // Official 2.1.328 #644: wait (bounded 30s) for any in-flight headless
-    // enabled-plugin record/fetch pass before exiting a short headless session.
+    // Official 2.1.328 #644 & 2.1.336 #185/#187:
+    // Abort pending background plugin fetches on one-shot `-p` exit so refused
+    // or unresolvable npm registries never stall exit up to 30s; skip waiting
+    // on background status probes in nested one-shot `-p` runs.
     try {
-      await waitForHeadlessPluginInstallDrain()
+      const { isOneShotNestedPrintRun } = await import(
+        './print/wave337PrintRuntime.js'
+      )
+      const { abortPendingHeadlessPluginFetches } = await import(
+        '../utils/plugins/headlessPluginInstall.js'
+      )
+      const isOneShotNested = isOneShotNestedPrintRun({
+        hasSdkUrl: options.sdkUrl !== undefined,
+        isStreamJsonInput: typeof inputPrompt !== 'string',
+      })
+      abortPendingHeadlessPluginFetches()
+      if (!isOneShotNested) {
+        await waitForHeadlessPluginInstallDrain()
+      }
     } catch {
       // Non-critical at shutdown
     }
 
+    // Official 2.1.337 (#396): mark result `is_error: true` and exit 1 when
+    // auto mode could not check an action (opt-out via CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR=1).
+    let finalLastMessage = lastMessage
+    if (finalLastMessage?.type === 'result') {
+      try {
+        const { applyAutoModeUncheckedResultError } = await import(
+          './print/wave337PrintRuntime.js'
+        )
+        finalLastMessage = applyAutoModeUncheckedResultError(
+          finalLastMessage as unknown as Record<string, unknown>,
+          {
+            outputFormat: options.outputFormat,
+            sdkUrl: options.sdkUrl,
+          },
+        ) as unknown as typeof lastMessage
+      } catch {
+        // Keep original lastMessage
+      }
+    }
+
     let exitCode =
-      lastMessage?.type === 'result' &&
-      (lastMessage?.is_error || hasAutoModeNoCheckDenial(lastMessage))
+      finalLastMessage?.type === 'result' &&
+      (finalLastMessage?.is_error || hasAutoModeNoCheckDenial(finalLastMessage))
         ? 1
         : 0
     const fullDiskResult = await handlePrintFullDiskExit({
@@ -1415,6 +1476,7 @@ export async function runHeadless<TState extends HeadlessAppState = AppState>(
 
     gracefulShutdownSync(exitCode)
   } finally {
+    unsubscribeViewMode?.()
     unsubscribeSettingsChange()
     if (gcTimer !== undefined) {
       clearInterval(gcTimer)

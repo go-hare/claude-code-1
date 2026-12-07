@@ -73,7 +73,12 @@ import {
   sweepStaleKeepaliveReasons,
   updateTaskState,
 } from '../../utils/task/framework.js';
-import { createTaskRegistry, type TaskRegistry, updateTaskTranscriptMessage } from '../../utils/taskRegistry.js';
+import {
+  createTaskRegistry,
+  EMPTY_TASK_TRANSCRIPT,
+  type TaskRegistry,
+  updateTaskTranscriptMessage,
+} from '../../utils/taskRegistry.js';
 import { emitTaskProgress } from '../../utils/task/sdkProgress.js';
 import {
   getBootstrapSession,
@@ -3246,4 +3251,127 @@ export function unregisterAgentForeground(
 
   // Call cleanup outside of the state updater (avoid side effects in updater)
   cleanupFn?.();
+}
+
+/**
+ * Official 2.1.335 #61 (`chunk-pdvw9w0p.js@37700`):
+ * Store initial prompt `brief` messages alongside a background agent's
+ * in-memory transcript so waking an agent in a `--no-session-persistence`
+ * session does not lose its original task.
+ */
+const taskTranscriptBriefBySession = new RootSessionSlot<Map<string, Message[]>>(() => new Map());
+
+export function storeTaskTranscriptBrief(
+  taskId: string,
+  brief: readonly Message[],
+  setAppState?: (f: (prev: AppState) => AppState) => void,
+): void {
+  const copy = [...brief];
+  taskTranscriptBriefBySession.of(getBootstrapSession()).set(taskId, copy);
+  if (setAppState) {
+    setAppState(prev => {
+      const current = prev.transcripts?.[taskId] ?? EMPTY_TASK_TRANSCRIPT;
+      return {
+        ...prev,
+        transcripts: {
+          ...prev.transcripts,
+          [taskId]: {
+            ...current,
+            brief: copy,
+          },
+        },
+      };
+    });
+  }
+}
+
+export function getTaskTranscriptBrief(taskId: string, appState?: AppState): readonly Message[] | undefined {
+  const fromState = appState?.transcripts?.[taskId]?.brief;
+  if (Array.isArray(fromState) && fromState.length > 0) {
+    return fromState;
+  }
+  return taskTranscriptBriefBySession.peek(getBootstrapSession())?.get(taskId);
+}
+
+/**
+ * Official 2.1.337 #360 (`chunk-bd03k70m.js@745084` `_at`, `xat`, `XTe`):
+ * Suppress `"Claude is waiting for your input"` notifications while a parked
+ * background subagent is waiting on its own running command or Monitor watch.
+ */
+export function isParkedBackgroundAgent(task: TaskState | undefined): task is LocalAgentTaskState {
+  if (!task || !isLocalAgentTask(task)) return false;
+  if (task.quietlyParked === true) return false;
+  if (task.status !== 'completed') return false;
+  const reasons = task.keepaliveReasons;
+  return reasons !== undefined && reasons.size > 0;
+}
+
+export function getAgentRunningChildShellsAndMonitors(
+  agentId: string,
+  tasks: Readonly<Record<string, TaskState>>,
+): TaskState[] {
+  return Object.values(tasks).filter(t => {
+    if (t.status !== 'running') return false;
+    const ownerId = (t as { agentId?: string }).agentId;
+    if (ownerId !== agentId) return false;
+    if (t.type === 'monitor_mcp' || t.type === 'monitor_ws') return true;
+    if (t.type === 'local_bash' && (t as { isBackgrounded?: boolean }).isBackgrounded) {
+      return true;
+    }
+    return false;
+  });
+}
+
+export function hasBackgroundAgentWaitingOnOwnCommandOrMonitor(
+  tasks: Readonly<Record<string, TaskState>>,
+  lastSubmitTime: number,
+  classifyShellCommand?: (command: string) => string | undefined,
+): boolean {
+  return Object.values(tasks).some(task => {
+    if (!isParkedBackgroundAgent(task)) return false;
+    const children = getAgentRunningChildShellsAndMonitors(task.id, tasks);
+    return children.some(child => {
+      if (child.startTime < lastSubmitTime) return false;
+      if (child.type !== 'local_bash') return true;
+      const bashChild = child as { kind?: string; command?: string };
+      if (bashChild.kind === 'monitor') return true;
+      if (classifyShellCommand && typeof bashChild.command === 'string') {
+        return classifyShellCommand(bashChild.command) !== 'serve_or_watch';
+      }
+      return true;
+    });
+  });
+}
+
+/**
+ * Official 2.1.337 #336 (`chunk-bd03k70m.js`, `chunk-pevt6fwv.js`):
+ * Wake a parked background subagent in terminal mode when a Monitor watch it
+ * was waiting on terminates.
+ */
+let subagentResumeCallback: ((agentId: string, notice: string) => void) | undefined;
+
+export function setTerminalSubagentResumeHandler(
+  handler: ((agentId: string, notice: string) => void) | undefined,
+): void {
+  subagentResumeCallback = handler;
+}
+
+export function wakeParkedSubagentOnMonitorEnd(
+  agentId: string,
+  monitorEvent: { watchId: string; status: 'completed' | 'failed' | 'stopped'; summary: string },
+  registry: TaskRegistry,
+  onSubagentResume?: (agentId: string, notice: string) => void,
+): boolean {
+  const owner = registry.get(agentId);
+  if (!owner || !isLocalAgentTask(owner)) return false;
+  if (owner.status !== 'completed') return false;
+  const notice = `Monitor watch ${monitorEvent.watchId} ended (${monitorEvent.status}): ${monitorEvent.summary}`;
+  if (registry.mutateAppState) {
+    queuePendingMessage(agentId, notice, registry.mutateAppState, {
+      origin: { kind: 'task-notification' },
+    });
+  }
+  const resumeFn = onSubagentResume ?? subagentResumeCallback;
+  resumeFn?.(agentId, notice);
+  return true;
 }

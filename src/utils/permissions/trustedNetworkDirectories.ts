@@ -16,6 +16,7 @@
 import { isAbsolute, relative, resolve as resolvePath } from 'path'
 import type { ToolPermissionContext } from '../../Tool.js'
 import { getFsImplementation } from '../fsOperations.js'
+import { isWindowsLocalVolumePath } from '../path.js'
 import { getPlatform } from '../platform.js'
 import { containsVulnerableUncPath } from '../shell/readOnlyCommandValidation.js'
 
@@ -73,8 +74,11 @@ export function isWslUncPath(path: string): boolean {
   return m !== null && !/^\.{0,2}[. ]*$/.test(m[1] ?? '')
 }
 
-/** densable `ns` @1754600xx */
+/** densable `ns` @1754600xx + 2.1.336 (#179 `BG`/`LG` local volume junction allowance). */
 export function isUntrustedUncPath(path: string): boolean {
+  if (isWindowsLocalVolumePath(path)) {
+    return false
+  }
   return isUncOrNtPath(path) && !isWslUncPath(path)
 }
 

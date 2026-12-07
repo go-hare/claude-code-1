@@ -432,3 +432,207 @@ export function denyAutoModeUnavailableStop(
     endsTurn: true,
   }
 }
+
+/**
+ * Official 2.1.336 (#217 `chunk-872997pb.js@1228888` `PJ`):
+ * Route Bash/PowerShell commands carrying `allowed_domains` or requiring
+ * safety review through the auto-mode safety classifier (`classifierApprovable: true`)
+ * rather than fast-pathing past classifier inspection.
+ */
+export function buildAutoModeShellReviewDecision(opts: {
+  toolName: 'Bash' | 'PowerShell' | string
+  hasAllowedDomains?: boolean
+  command?: string
+  isCompoundOrScripted?: boolean
+  updatedInput?: Record<string, unknown>
+}): {
+  behavior: 'ask'
+  message: string
+  updatedInput?: Record<string, unknown>
+  decisionReason: {
+    type: 'safetyCheck'
+    reason: string
+    classifierApprovable: true
+  }
+} | null {
+  if (opts.hasAllowedDomains) {
+    return {
+      behavior: 'ask',
+      message: `${opts.toolName} carries allowed_domains, which the auto-mode classifier reviews together with the command.`,
+      ...(opts.updatedInput !== undefined && {
+        updatedInput: opts.updatedInput,
+      }),
+      decisionReason: {
+        type: 'safetyCheck',
+        reason: `A ${opts.toolName} call that carries allowed_domains is reviewed by the auto-mode classifier; allow rules and hook allows approve the command, not the hosts.`,
+        classifierApprovable: true,
+      },
+    }
+  }
+  if (
+    opts.isCompoundOrScripted ||
+    (opts.command !== undefined &&
+      (/[;&|`$()]|\b(?:curl|wget|Invoke-WebRequest|Invoke-RestMethod|iwr|irm|iex|Invoke-Expression)\b/i.test(
+        opts.command,
+      ) ||
+        opts.command.includes('\n')))
+  ) {
+    return {
+      behavior: 'ask',
+      message: `${opts.toolName} command requires auto-mode safety review.`,
+      ...(opts.updatedInput !== undefined && {
+        updatedInput: opts.updatedInput,
+      }),
+      decisionReason: {
+        type: 'safetyCheck',
+        reason: `Auto mode reviews this ${opts.toolName} command with the safety classifier before running it.`,
+        classifierApprovable: true,
+      },
+    }
+  }
+  return null
+}
+
+export type AutoModeFallbackSurface =
+  | 'vscode'
+  | 'desktop_code_tab'
+  | 'background_agent'
+  | 'terminal'
+  | 'headless'
+
+export type AutoModeInPlaceOfClassifierDecision =
+  | {
+      behavior: 'ask'
+      message: string
+      inPlaceOfClassifier: true
+      defaultToNo: true
+      suppressAlwaysAllowRule: true
+      hooksMayAllow: false
+      askRequiresUserInteraction: true
+      localDisplayOnly: true
+      personOnly: true
+      decisionReason: {
+        type: 'other'
+        reason: string
+      }
+    }
+  | {
+      behavior: 'deny'
+      message: string
+      decisionReason: {
+        type: 'classifier'
+        classifier: 'auto-mode'
+        reason: string
+      }
+    }
+
+/**
+ * Official 2.1.337 (#369 `chunk-872997pb.js@5310305`):
+ * When auto mode's safety check cannot run in VS Code, Claude Desktop Code tab,
+ * or background agents, ask the user for approval (`inPlaceOfClassifier: true`,
+ * `defaultToNo: true`, `suppressAlwaysAllowRule: true`, `hooksMayAllow: false`)
+ * instead of hard-refusing, while still refusing network/Remote Control approvals
+ * and headless sessions where nobody can approve.
+ */
+export function buildAutoModeInPlaceOfClassifierDecision(opts: {
+  toolName: string
+  surface: AutoModeFallbackSurface
+  canAskUser?: boolean
+  answeredOverNetwork?: boolean
+  heldByAutoModeDenyRule?: boolean
+  reason?: string
+}): AutoModeInPlaceOfClassifierDecision {
+  if (opts.answeredOverNetwork) {
+    return {
+      behavior: 'deny',
+      message: `${opts.toolName} was not run: an approval given while Remote Control is on doesn't count in the check's place.`,
+      decisionReason: {
+        type: 'classifier',
+        classifier: 'auto-mode',
+        reason:
+          "an approval given while Remote Control is on doesn't count in the check's place",
+      },
+    }
+  }
+  const canPrompt =
+    opts.canAskUser !== false &&
+    opts.heldByAutoModeDenyRule !== true &&
+    opts.surface !== 'headless'
+  if (!canPrompt) {
+    return {
+      behavior: 'deny',
+      message: `${opts.toolName} was not run: auto mode's safety check cannot judge this call in this session, and nobody can be asked to approve it here. This is not a judgment that it is unsafe.`,
+      decisionReason: {
+        type: 'classifier',
+        classifier: 'auto-mode',
+        reason:
+          opts.reason ??
+          "auto mode's safety check cannot run and nobody can approve this call",
+      },
+    }
+  }
+  const reason =
+    opts.reason ??
+    "Auto mode's safety check could not run for this action; asking you to approve it in the check's place."
+  return {
+    behavior: 'ask',
+    message: reason,
+    inPlaceOfClassifier: true,
+    defaultToNo: true,
+    suppressAlwaysAllowRule: true,
+    hooksMayAllow: false,
+    askRequiresUserInteraction: true,
+    localDisplayOnly: true,
+    personOnly: true,
+    decisionReason: {
+      type: 'other',
+      reason,
+    },
+  }
+}
+
+export type AutoModeSafetyCheckFailureEnvironment =
+  | { kind: 'gateway'; gatewayName?: string }
+  | {
+      kind: 'cloudProvider'
+      provider: 'bedrock' | 'vertex' | 'foundry' | 'mantle'
+    }
+  | { kind: 'selfHostedRunner' }
+  | { kind: 'firstParty' }
+
+/**
+ * Official 2.1.337 (#380 `chunk-872997pb.js@5310305,5332952`):
+ * Actionable diagnostic naming that auto mode's safety check was refused or
+ * may be blocked, and who can fix it on gateways, cloud providers, and
+ * self-hosted runners.
+ */
+export function formatAutoModeSafetyCheckRefusedDiagnostic(opts: {
+  environment: AutoModeSafetyCheckFailureEnvironment
+  httpStatus?: number
+  refused?: boolean
+}): string {
+  const statusSuffix =
+    opts.httpStatus !== undefined ? ` (HTTP ${opts.httpStatus})` : ''
+  const verb = opts.refused ? 'was refused' : 'may be blocked'
+  switch (opts.environment.kind) {
+    case 'gateway': {
+      const host = opts.environment.gatewayName ?? 'your LLM gateway'
+      return `Auto mode's safety check ${verb}${statusSuffix} because requests go through ${host}. Ask your gateway or organization administrator to allow and pass through Claude Code's auto-mode safety check requests, or switch out of auto mode.`
+    }
+    case 'cloudProvider': {
+      const providerLabel =
+        opts.environment.provider === 'bedrock'
+          ? 'Amazon Bedrock'
+          : opts.environment.provider === 'mantle'
+            ? 'Amazon Bedrock (Mantle)'
+            : opts.environment.provider === 'vertex'
+              ? 'Google Vertex AI'
+              : 'Microsoft Foundry'
+      return `Auto mode's safety check ${verb}${statusSuffix} on ${providerLabel}. Ask your cloud administrator to enable the safety-check model/permissions in ${providerLabel} or check your provider configuration, or switch out of auto mode.`
+    }
+    case 'selfHostedRunner':
+      return `Auto mode's safety check ${verb}${statusSuffix} on this self-hosted runner. Ask the self-hosted runner operator to check runner network/gateway policy and managed settings for auto mode, or switch out of auto mode.`
+    case 'firstParty':
+      return `Auto mode's safety check ${verb}${statusSuffix}. Try again or switch to another permission mode.`
+  }
+}

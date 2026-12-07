@@ -119,8 +119,259 @@ export type AutoCompactTrackingState = {
 const RAPID_REFILL_TURN_THRESHOLD = 3
 const RAPID_REFILL_TRIP_COUNT = 3
 
-export const AUTOCOMPACT_THRASHING_MESSAGE =
-  'Autocompact is thrashing: the context refilled to the limit within 3 turns of the previous compact, 3 times in a row. A file being read or a tool output is likely too large for the context window. Try reading in smaller chunks, or use /clear to start fresh.'
+export const AUTOCOMPACT_THRASHING_PREFIX =
+  'Autocompact is thrashing: the context refilled to the limit within 3 turns of the previous compact, 3 times in a row.'
+
+export const AUTOCOMPACT_THRASHING_MESSAGE = `${AUTOCOMPACT_THRASHING_PREFIX} A file being read or a tool output is likely too large for the context window. Try reading in smaller chunks, or use /clear to start fresh.`
+
+/**
+ * Official 2.1.335 (#70 `chunk-mr07s9dm.js@157000` `Sb`, `Tb = 3`):
+ * Tailored thrashing error when instruction files (`CLAUDE.md`) dominate the window.
+ */
+export const AUTOCOMPACT_THRASHING_INSTRUCTIONS_ERROR = `${AUTOCOMPACT_THRASHING_PREFIX} Instruction files such as CLAUDE.md take up more of the context than anything else, and they are sent again after each compact. Shorten them, then send a new message. If it happens again, start a new session.`
+
+export const THRASH_LARGEST_PART_DIVISOR = 3
+
+const KNOWN_ATTACHMENT_PART_TYPES = [
+  'instructions',
+  'claude_md',
+  'nested_memory',
+  'memory',
+  'file',
+  'directory',
+  'mcp_resource',
+  'skill',
+] as const
+
+export type ThrashRequestInspectionInput = {
+  systemPrompt?: readonly string[]
+  inlineTools?: ReadonlyArray<{ schema?: unknown }>
+  messages: readonly Message[]
+}
+
+function classifyMessagePartForThrash(msg: Message): string {
+  if (msg.type === 'user') {
+    if ((msg as { isCompactSummary?: boolean }).isCompactSummary === true) {
+      return 'summary'
+    }
+    const content = (msg as { message?: { content?: unknown } }).message
+      ?.content
+    if (
+      Array.isArray(content) &&
+      content.some(
+        b =>
+          typeof b === 'object' &&
+          b !== null &&
+          (b as { type?: unknown }).type === 'tool_result',
+      )
+    ) {
+      return 'tool_result'
+    }
+    if ((msg as { isMeta?: boolean }).isMeta === true) {
+      const text =
+        typeof content === 'string'
+          ? content
+          : Array.isArray(content)
+            ? content
+                .map(b =>
+                  typeof b === 'object' && b !== null && 'text' in b
+                    ? String((b as { text?: unknown }).text ?? '')
+                    : '',
+                )
+                .join('\n')
+            : ''
+      if (/CLAUDE\.md|Contents of .*CLAUDE\.md/i.test(text)) {
+        return 'attachment_instructions'
+      }
+      return 'hidden_message'
+    }
+    return 'prompt'
+  }
+  if (msg.type === 'attachment') {
+    const attType = String(
+      (msg as { attachment?: { type?: unknown } }).attachment?.type ?? '',
+    )
+    if (
+      attType === 'nested_memory' ||
+      attType === 'claude_md' ||
+      attType === 'instructions'
+    ) {
+      return 'attachment_instructions'
+    }
+    const matched = KNOWN_ATTACHMENT_PART_TYPES.find(t => t === attType)
+    return matched === undefined ? 'attachment_other' : `attachment_${matched}`
+  }
+  if (msg.type === 'assistant') {
+    return 'assistant'
+  }
+  return 'other'
+}
+
+function estimateMessageTokensRough(msg: Message, bytesPerToken = 4): number {
+  try {
+    const serialized = JSON.stringify(msg)
+    return Math.ceil(
+      Buffer.byteLength(serialized, 'utf8') / Math.max(1, bytesPerToken),
+    )
+  } catch {
+    return 0
+  }
+}
+
+/**
+ * Official 2.1.335 (#70 `Vu(request, { byCharacterKind })`):
+ * Tallies estimated tokens across request buckets and returns `[largestPart, largestTokens]`.
+ */
+export function findLargestRequestPart(
+  request: ThrashRequestInspectionInput,
+  opts?: { bytesPerToken?: number },
+): [string, number] | undefined {
+  const bpt = opts?.bytesPerToken ?? 4
+  const buckets = new Map<string, number>()
+  const sysChars = (request.systemPrompt ?? []).reduce(
+    (sum, s) => sum + (typeof s === 'string' ? s.length : 0),
+    0,
+  )
+  const toolsChars = (request.inlineTools ?? []).reduce((sum, t) => {
+    try {
+      return (
+        sum + (t.schema !== undefined ? JSON.stringify(t.schema).length : 0)
+      )
+    } catch {
+      return sum
+    }
+  }, 0)
+  buckets.set('system_prompt', sysChars / 4)
+  buckets.set('tools', toolsChars / 4)
+  for (const msg of request.messages) {
+    const bucket = classifyMessagePartForThrash(msg)
+    buckets.set(
+      bucket,
+      (buckets.get(bucket) ?? 0) + estimateMessageTokensRough(msg, bpt),
+    )
+  }
+  let best: [string, number] | undefined
+  for (const entry of buckets.entries()) {
+    if (best === undefined || entry[1] > best[1]) {
+      best = entry
+    }
+  }
+  return best
+}
+
+export type ThrashStopErrorResult = {
+  content: string
+  afterShrinkingFallback: boolean
+  apiErrorParams?: { largest_part: string }
+}
+
+/**
+ * Official 2.1.335 (#70 `Bi({ fallback, facts, configuredWindow, request })`):
+ * Builds the autocompact thrashing error, naming instruction files (`CLAUDE.md`)
+ * when `attachment_instructions` is the dominant part (>= window / 3), and emits
+ * `thrash_stop_largest_part` telemetry.
+ */
+export function buildThrashStopError(opts: {
+  contextWindow: number
+  afterShrinkingFallback?: boolean
+  request?: ThrashRequestInspectionInput
+  bytesPerToken?: number
+  hasUnusualMessages?: boolean
+  onTelemetry?: (event: string, value: string) => void
+}): ThrashStopErrorResult {
+  const base: ThrashStopErrorResult = {
+    content: AUTOCOMPACT_THRASHING_MESSAGE,
+    afterShrinkingFallback: opts.afterShrinkingFallback === true,
+  }
+  const emitTelemetry =
+    opts.onTelemetry ??
+    ((event: string, value: string) => {
+      logEvent(event, {
+        part: value as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+      })
+    })
+  try {
+    if (!opts.request) return base
+    const largest = findLargestRequestPart(opts.request, {
+      bytesPerToken: opts.bytesPerToken,
+    })
+    if (!largest) return base
+    const [largestPart, largestTokens] = largest
+    if (
+      base.afterShrinkingFallback ||
+      opts.hasUnusualMessages === true ||
+      largestTokens < opts.contextWindow / THRASH_LARGEST_PART_DIVISOR
+    ) {
+      emitTelemetry('thrash_stop_largest_part', `unnamed_${largestPart}`)
+      return base
+    }
+    emitTelemetry('thrash_stop_largest_part', largestPart)
+    return {
+      ...base,
+      ...(largestPart === 'attachment_instructions' && {
+        content: AUTOCOMPACT_THRASHING_INSTRUCTIONS_ERROR,
+      }),
+      apiErrorParams: { largest_part: largestPart },
+    }
+  } catch {
+    return base
+  }
+}
+
+/**
+ * Official 2.1.336 (#135 `chunk-mr07s9dm.js@219398` `BRn`/`BE`/`T$r`/`zh`/`pc`):
+ * User-visible warning line when automatic compaction gives up.
+ */
+export const AUTOCOMPACT_GAVE_UP_PREFIX = 'Could not compact'
+export const AUTOCOMPACT_TRY_MANUAL_HINT = 'try /compact'
+export const AUTOCOMPACT_MEDIA_TOO_LARGE_HINT =
+  'attached media too large · /clear to start fresh'
+
+export type AutoCompactFailureSummary = {
+  reason?:
+    | 'aborted'
+    | 'exhausted'
+    | 'too_few_groups'
+    | 'media_unstrippable'
+    | 'error'
+  detail?: string
+}
+
+export function formatAutoCompactGaveUpMessage(opts: {
+  consecutiveFailures: number
+  uncountedStopReached?: boolean
+  compactFailure?: AutoCompactFailureSummary
+  isInterrupted?: boolean
+  isNonInteractive?: boolean
+  isMainThread?: boolean
+}): string | undefined {
+  if (
+    (opts.consecutiveFailures !== MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES &&
+      opts.uncountedStopReached !== true) ||
+    opts.isInterrupted === true ||
+    opts.isNonInteractive === true ||
+    opts.isMainThread === false
+  ) {
+    return undefined
+  }
+  const failure = opts.compactFailure
+  switch (failure?.reason) {
+    case 'aborted':
+      return undefined
+    case 'exhausted':
+    case 'too_few_groups':
+      return `${AUTOCOMPACT_GAVE_UP_PREFIX} · ${AUTOCOMPACT_TRY_MANUAL_HINT}`
+    case 'media_unstrippable':
+      return `${AUTOCOMPACT_GAVE_UP_PREFIX} · ${AUTOCOMPACT_MEDIA_TOO_LARGE_HINT}`
+    case undefined:
+    case 'error': {
+      const detail = failure?.detail?.trim()
+      return detail
+        ? `${AUTOCOMPACT_GAVE_UP_PREFIX} · ${detail.slice(0, 120)}`
+        : AUTOCOMPACT_GAVE_UP_PREFIX
+    }
+  }
+}
 
 export function checkRapidRefillBreaker(tracking?: AutoCompactTrackingState): {
   action: 'trip' | 'proceed'

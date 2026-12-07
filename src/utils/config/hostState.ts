@@ -8,6 +8,8 @@ import type { GlobalConfig } from './schema.js'
 
 type LastGetConfigOutcome = 'parsed' | 'enoent' | 'parse-error' | 'read-error'
 
+export type StartupUnreadReason = 'fault' | 'mode'
+
 // Process-boot flag propagated to new hosts spawned after boot `enableConfigs()`
 // ran outside ALS, so isolated hosts do not throw 'Config accessed before allowed.'
 let defaultConfigReadingAllowed = false
@@ -23,6 +25,10 @@ export type ConfigHostState = {
   insideGetConfig: boolean
   fullDiskSaveCode: string | undefined
   lastGetConfigOutcome: LastGetConfigOutcome
+  readRejectedAtStart: boolean
+  unreadAtStart: StartupUnreadReason | undefined
+  lastReadErrno: string | undefined
+  memoryBeganAsDefaults: boolean
   fallbackReadFoundNoFile: boolean
   doubtsNoFile: boolean
   configCreateRefused: boolean
@@ -54,6 +60,10 @@ const configStateByHost = new HostSlot<ConfigHostState>(() => ({
   insideGetConfig: false,
   fullDiskSaveCode: undefined,
   lastGetConfigOutcome: 'parsed',
+  readRejectedAtStart: false,
+  unreadAtStart: undefined,
+  lastReadErrno: undefined,
+  memoryBeganAsDefaults: false,
   fallbackReadFoundNoFile: false,
   doubtsNoFile: false,
   configCreateRefused: false,
@@ -171,6 +181,10 @@ export function getGlobalConfigWriteFlagsForTesting(): {
   configCreateRefused: boolean
   createRefusedThisProcess: boolean
   lastGetConfigOutcome: LastGetConfigOutcome
+  readRejectedAtStart: boolean
+  unreadAtStart: StartupUnreadReason | undefined
+  lastReadErrno: string | undefined
+  memoryBeganAsDefaults: boolean
 } {
   const hostState = getConfigHostState()
   return {
@@ -179,6 +193,10 @@ export function getGlobalConfigWriteFlagsForTesting(): {
     configCreateRefused: hostState.configCreateRefused,
     createRefusedThisProcess: hostState.createRefusedThisProcess,
     lastGetConfigOutcome: hostState.lastGetConfigOutcome,
+    readRejectedAtStart: hostState.readRejectedAtStart,
+    unreadAtStart: hostState.unreadAtStart,
+    lastReadErrno: hostState.lastReadErrno,
+    memoryBeganAsDefaults: hostState.memoryBeganAsDefaults,
   }
 }
 
@@ -204,6 +222,10 @@ export function resetGlobalConfigWriteFlagsForTesting(): void {
   hostState.startupParseErrorBackupPath = undefined
   hostState.unparseableFileLeftAlone = false
   hostState.lastGetConfigOutcome = 'parsed'
+  hostState.readRejectedAtStart = false
+  hostState.unreadAtStart = undefined
+  hostState.lastReadErrno = undefined
+  hostState.memoryBeganAsDefaults = false
   hostState.globalConfigCache = { config: null, mtime: 0 }
 }
 

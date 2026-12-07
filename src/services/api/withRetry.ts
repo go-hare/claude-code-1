@@ -2888,8 +2888,8 @@ export async function* withRetry<T>(
         throw new CannotRetryError(error, retryContext)
       }
 
-      // Official 2.1.301 (#843) + 2.1.328 (`Hs` 429 usage-limit wait cap):
-      // Driven by `persistent` (`zHe()` ignores `CLAUDE_CODE_RETRY_WATCHDOG_SCOPE`).
+      // Official 2.1.301 (#843) + 2.1.328 (`Hs` 429 usage-limit wait cap)
+      // + 2.1.336 (#137 `lei`): subagent model-limit wait cap.
       let isUsageLimit429 = false
       let usageLimitOverrideDelay: number | undefined
       if (persistent && error instanceof APIError && error.status === 429) {
@@ -2899,9 +2899,21 @@ export async function* withRetry<T>(
           error.headers?.get?.('anthropic-ratelimit-unified-status') ===
             'rejected'
         ) {
-          const maxUsageLimitWaitMs = getRetryWatchdogMaxUsageLimitWaitMs()
+          const maxUsageLimitWaitMs =
+            getRetryWatchdogMaxUsageLimitWaitMs() ?? Infinity
+          const rateLimitType =
+            error.headers?.get?.(
+              'anthropic-ratelimit-unified-representative-claim',
+            ) ??
+            error.headers?.get?.('anthropic-ratelimit-unified-claim') ??
+            undefined
+          const maxSubagentModelWaitMs =
+            (options.querySource?.startsWith('agent:')
+              ? getSubagentModelLimitMaxWaitMs(options.model, rateLimitType)
+              : undefined) ?? Infinity
           const remainingUsageLimitWait =
-            (maxUsageLimitWaitMs ?? Infinity) - usageLimitSpentMs
+            Math.min(maxUsageLimitWaitMs, maxSubagentModelWaitMs) -
+            usageLimitSpentMs
           if (resetDelay > remainingUsageLimitWait) {
             const overageStatus = error.headers?.get?.(
               'anthropic-ratelimit-unified-overage-status',
@@ -2915,6 +2927,17 @@ export async function* withRetry<T>(
               remainingUsageLimitWait <= 0 ||
               (!overageAllowed && disabledReason !== 'fetch_error')
             ) {
+              const reason =
+                maxSubagentModelWaitMs < maxUsageLimitWaitMs
+                  ? 'api_request_subagent_model_limit_wait_too_long'
+                  : 'api_request_usage_limit_wait_too_long'
+              logEvent('tengu_api_retry_watchdog_wait_too_long', {
+                reason:
+                  reason as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+                model:
+                  options.model as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+                delay_ms: resetDelay,
+              })
               throw new CannotRetryError(error, retryContext)
             }
             usageLimitOverrideDelay = overageAllowed
@@ -3237,6 +3260,61 @@ export function getRetryWatchdogMaxUsageLimitWaitMs(): number | undefined {
   return parseOptionalNonNegativeIntEnv(
     'CLAUDE_CODE_RETRY_WATCHDOG_MAX_USAGE_LIMIT_WAIT_MS',
   )
+}
+
+/**
+ * Official 2.1.336 (#137): CLAUDE_CODE_RETRY_WATCHDOG_MAX_SUBAGENT_MODEL_LIMIT_WAIT_MS
+ */
+export function getRetryWatchdogMaxSubagentModelLimitWaitMs():
+  | number
+  | undefined {
+  return parseOptionalNonNegativeIntEnv(
+    'CLAUDE_CODE_RETRY_WATCHDOG_MAX_SUBAGENT_MODEL_LIMIT_WAIT_MS',
+  )
+}
+
+/**
+ * Classify a unified rate-limit claim header (`W5r` in official `chunk-872997pb.js@3748929`).
+ */
+export function classifyUnifiedRateLimitClaim(
+  rateLimitType: string | undefined | null,
+): 'model' | 'account' | undefined {
+  if (!rateLimitType) return undefined
+  const lower = rateLimitType.trim().toLowerCase()
+  if (!lower) return undefined
+  if (
+    lower.includes('model') ||
+    lower.includes('opus') ||
+    lower.includes('sonnet') ||
+    lower.includes('haiku') ||
+    lower.includes('fable') ||
+    lower.includes('mythos')
+  ) {
+    return 'model'
+  }
+  return 'account'
+}
+
+/**
+ * Official 2.1.336 (#137 `lei(model, rateLimitType)`):
+ * Maximum ms a subagent may wait for a model-scoped rate limit under retry watchdog.
+ */
+export function getSubagentModelLimitMaxWaitMs(
+  model: string,
+  rateLimitType: string | undefined | null,
+): number | undefined {
+  if (!isRetryWatchdogEnabled()) return undefined
+  const maxWait = getRetryWatchdogMaxSubagentModelLimitWaitMs()
+  if (maxWait === undefined) return undefined
+  const kind = classifyUnifiedRateLimitClaim(rateLimitType)
+  if (kind === undefined) return undefined
+  const lowerModel = model.toLowerCase()
+  const isModelScopedEligible =
+    kind === 'model' ||
+    lowerModel.includes('opus') ||
+    lowerModel.includes('fable') ||
+    lowerModel.includes('mythos')
+  return isModelScopedEligible ? maxWait : undefined
 }
 
 /** Official 2.1.305 (#1035): CLAUDE_CODE_RETRY_WATCHDOG_USAGE_LIMIT_RECHECK_MS */

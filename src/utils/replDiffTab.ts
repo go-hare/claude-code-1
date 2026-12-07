@@ -1,6 +1,16 @@
-import { isAbsolute, join } from 'path'
+import { existsSync, statSync } from 'fs'
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  sep,
+} from 'path'
+import { fileURLToPath, pathToFileURL } from 'url'
 import { useEffect, useRef } from 'react'
-import { getSessionId } from '../bootstrap/state.js'
+import { getOriginalCwd, getSessionId } from '../bootstrap/state.js'
 import type { AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS } from '../services/analytics/index.js'
 import { logEvent } from '../services/analytics/index.js'
 import type { AppState } from '../state/AppStateStore.js'
@@ -527,4 +537,209 @@ export function useReplDiffAutoOpenBaseline(
   }, [effectiveEnabled, host, setAppState])
 
   return baselineRef.current
+}
+
+/**
+ * Official 2.1.335 (#3) / 2.1.337 (#383) `kOr`: click-to-view is available
+ * in fullscreen mode outside VS Code, when focused on main session, terminal
+ * is >= 110 columns wide, and cwd is inside a git repo.
+ */
+export function canClickToView(args: {
+  fullscreen: boolean
+  columns: number
+  isThinClient: boolean
+  isMainFocused: boolean
+  hasGitRepo: boolean
+  isVscodeTerminal?: boolean
+}): boolean {
+  const isVscode =
+    args.isVscodeTerminal ??
+    (process.env.TERM_PROGRAM === 'vscode' || Boolean(process.env.VSCODE_PID))
+  return (
+    args.fullscreen &&
+    !isVscode &&
+    !args.isThinClient &&
+    args.isMainFocused &&
+    args.columns >= DIFF_SIDEBAR_MIN_COLS &&
+    args.hasGitRepo
+  )
+}
+
+function isWithinRoot(candidate: string, root: string): boolean {
+  const rel = relative(root, candidate)
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
+}
+
+/**
+ * Official 2.1.335 `q0o`: root for clicked-file resolution — prefers original
+ * cwd when current cwd moved inside it, else current cwd.
+ */
+export function getClickToViewRoot(
+  cwd: string = getCwd(),
+  originalCwd: string = getOriginalCwd(),
+): string {
+  return isWithinRoot(cwd, originalCwd) ? originalCwd : cwd
+}
+
+/**
+ * Official 2.1.335 `Pe` + 2.1.337 (#375): check that `candidatePath` is inside
+ * `root`, readable (exists as a regular file), and not denied by read rules.
+ */
+export function isReadableClickedFile(
+  candidatePath: string,
+  root: string,
+  permissionContext: ToolPermissionContext,
+): boolean {
+  if (!isWithinRoot(candidatePath, root)) return false
+  if (
+    matchingRuleForInput(candidatePath, permissionContext, 'read', 'deny') !==
+    null
+  ) {
+    return false
+  }
+  try {
+    return existsSync(candidatePath) && statSync(candidatePath).isFile()
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Official 2.1.335 `Ce`: transition AppState to show a clicked file in the
+ * side panel (recording whether closing returns to `closed` or `diff`).
+ */
+export function openClickedFileInPanel(
+  prev: AppState,
+  target: { path: string; line?: number },
+): AppState {
+  const absPath = resolve(getCwd(), target.path)
+  if (
+    prev.panelFileView?.path === absPath &&
+    prev.panelFileView.line === target.line &&
+    prev.replTab === 'diff'
+  ) {
+    return prev
+  }
+  const returnTo: 'closed' | 'diff' =
+    prev.replTab !== 'diff'
+      ? 'closed'
+      : (prev.panelFileView?.returnTo ?? 'diff')
+  return {
+    ...prev,
+    panelFileView: { path: absPath, line: target.line, returnTo },
+    replTab: 'diff',
+  }
+}
+
+/**
+ * Official 2.1.337 (#383) `kCn`: mark whether the clicked file panel currently
+ * owns keyboard focus (`ctrl+x tab`).
+ */
+export function setPanelFileViewHasKeys(
+  prev: AppState,
+  hasKeys: boolean,
+): AppState {
+  if (
+    prev.panelFileView === null ||
+    (prev.panelFileView.hasKeys ?? false) === hasKeys
+  ) {
+    return prev
+  }
+  return {
+    ...prev,
+    panelFileView: { ...prev.panelFileView, hasKeys },
+  }
+}
+
+/**
+ * Official 2.1.335 (#3) + 2.1.337 (#375) `lKi`: resolve a clicked `file://`
+ * URL (with optional `#L<n>` line anchor and `?in=<cwd>` base dir) into a
+ * side-panel opener callback. Walks up from `?in` (or current cwd) toward the
+ * session root/original cwd so clicking a relative path in a reply still opens
+ * the file even after Claude changed folders with `cd`.
+ */
+export function resolveClickedFileOpener(
+  rawUrl: string,
+  options: {
+    getState: () => AppState
+    setState: SetAppState
+    isAvailable: (state: AppState) => boolean
+    cwd?: string
+    originalCwd?: string
+  },
+): (() => void) | undefined {
+  let parsed: URL
+  try {
+    parsed = new URL(rawUrl)
+  } catch {
+    return undefined
+  }
+  if (parsed.protocol !== 'file:') return undefined
+  if (parsed.host !== '' && parsed.host !== 'localhost') return undefined
+  const lineMatch = /^#L(\d+)/.exec(parsed.hash)
+  const line = lineMatch?.[1] === undefined ? undefined : Number(lineMatch[1])
+  let filePath: string
+  try {
+    filePath = fileURLToPath(parsed)
+  } catch {
+    return undefined
+  }
+  const cwd = options.cwd ?? getCwd()
+  const originalCwd = options.originalCwd ?? getOriginalCwd()
+  const root = getClickToViewRoot(cwd, originalCwd)
+  if (!isWithinRoot(filePath, root)) return undefined
+  if (basename(filePath) === '') return undefined
+  if (!options.isAvailable(options.getState())) return undefined
+
+  const inParam = parsed.searchParams.get('in')
+  return () => {
+    const { toolPermissionContext } = options.getState()
+    const candidates: string[] = [filePath]
+    // Also try re-anchoring against current cwd and walking up to root (#375)
+    let anchor = inParam ?? cwd
+    if (isWithinRoot(filePath, anchor)) {
+      const rel = relative(anchor, filePath)
+      while (isWithinRoot(anchor, root) && anchor.length > root.length) {
+        const parent = dirname(anchor)
+        if (parent === anchor) break
+        anchor = parent
+        const candidate = resolve(anchor, rel)
+        if (!candidates.includes(candidate)) candidates.push(candidate)
+      }
+    }
+    // If filePath was resolved relative to originalCwd before Claude ran `cd`,
+    // also check resolving that relative path under current cwd (#375).
+    if (cwd !== originalCwd && isWithinRoot(filePath, originalCwd)) {
+      const relFromOrig = relative(originalCwd, filePath)
+      const underCurrent = resolve(cwd, relFromOrig)
+      if (!candidates.includes(underCurrent)) candidates.push(underCurrent)
+    }
+    const chosen =
+      candidates.find(candidate =>
+        isReadableClickedFile(candidate, root, toolPermissionContext),
+      ) ?? filePath
+    options.setState(prev =>
+      openClickedFileInPanel(prev, { path: chosen, line }),
+    )
+  }
+}
+
+/**
+ * Format an absolute or cwd-relative file path (plus optional 1-based line)
+ * as a `file:///` URL carrying `?in=<cwd>` for click-to-view (#3, #375).
+ */
+export function formatClickableFileUrl(
+  filePath: string,
+  line?: number,
+  cwd: string = getCwd(),
+): string {
+  const abs = isAbsolute(filePath) ? filePath : resolve(cwd, filePath)
+  const url = pathToFileURL(abs)
+  if (cwd && abs.startsWith(cwd + sep)) {
+    url.searchParams.set('in', cwd)
+  }
+  if (line !== undefined && Number.isFinite(line) && line > 0) {
+    url.hash = `L${Math.floor(line)}`
+  }
+  return url.href
 }

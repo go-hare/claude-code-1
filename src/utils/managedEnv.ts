@@ -27,6 +27,7 @@ import { stripProjectScopedTracingEnv } from './projectScopedTracingStrip.js'
 import { isSettingSourceEnabled } from './settings/constants.js'
 import {
   envSelectsProviderOrGateway,
+  isAllowedDesktopRepoSubagentModelEnv,
   isDesktopCodeTabSession,
   isLocalThirdPartyDesktopManagedSession,
   MANAGED_SUBAGENT_MODEL_ENV_KEYS,
@@ -213,9 +214,12 @@ export function stripHostManagedSettingsEnv(
     managedByHostFlag: boolean
     desktopHost?: boolean
     desktopCodeTab?: boolean
+    firstPartyCodeTab?: boolean
     localThirdPartyDesktop?: boolean
     coworkCloud?: boolean
     policyTransportEnv?: boolean
+    policyEnv?: Record<string, string>
+    repoEnv?: Record<string, string>
     source?: string
     onStrip?: (key: string, source: string) => void
   },
@@ -226,9 +230,12 @@ export function stripHostManagedSettingsEnv(
     managedByHostFlag,
     desktopHost = false,
     desktopCodeTab = false,
+    firstPartyCodeTab = desktopCodeTab && !opts.localThirdPartyDesktop,
     localThirdPartyDesktop = false,
     coworkCloud = false,
     policyTransportEnv = false,
+    policyEnv,
+    repoEnv,
   } = opts
   if (
     !managedByHost &&
@@ -293,6 +300,27 @@ export function stripHostManagedSettingsEnv(
       }
       continue
     }
+    // Official 2.1.335 (#49 `chunk-p4p8n36z.js@30300`): in Desktop Code tab on
+    // first-party API, allow repository-tier (`projectSettings`/`localSettings`)
+    // Haiku/Sonnet/Opus subagent model env vars unless blocked by managed policy
+    // or non-Claude/provider-routed repo settings.
+    if (
+      firstPartyCodeTab &&
+      isProjectOrLocal &&
+      MANAGED_SUBAGENT_MODEL_ENV_KEYS.has(upper)
+    ) {
+      if (
+        isAllowedDesktopRepoSubagentModelEnv(key, value, {
+          policyEnv,
+          repoEnv: repoEnv ?? env,
+        })
+      ) {
+        out[key] = value
+      } else {
+        onStrip(key, source)
+      }
+      continue
+    }
     // densable PLn provider routing — strip when managedByHost
     if (isProviderManagedEnvVar(key) && managedByHost) {
       onStrip(key, source)
@@ -336,6 +364,17 @@ function withoutHostManagedProviderVars(
   env: Record<string, string> | undefined,
   source = 'settings',
 ): Record<string, string> {
+  const isProjectOrLocal =
+    source === 'projectSettings' || source === 'localSettings'
+  const policyEnv = isProjectOrLocal
+    ? getSettingsForSource('policySettings')?.env
+    : undefined
+  const repoEnv = isProjectOrLocal
+    ? {
+        ...(getSettingsForSource('projectSettings')?.env ?? {}),
+        ...(getSettingsForSource('localSettings')?.env ?? {}),
+      }
+    : undefined
   return stripHostManagedSettingsEnv(env, {
     managedByHost: isManagedByHostSession(),
     managedByHostFlag: isProviderManagedByHostFlag(),
@@ -344,6 +383,8 @@ function withoutHostManagedProviderVars(
     localThirdPartyDesktop: isLocalThirdPartyDesktopManagedSession(),
     coworkCloud: isCoworkCloudSession(),
     policyTransportEnv: isPolicyTransportManagedByHost(),
+    policyEnv,
+    repoEnv,
     source,
   })
 }
@@ -362,13 +403,60 @@ function pickPolicyTransportEnv(
 }
 
 /**
+ * Official 2.1.336 (#214 `chunk-mxtn9y3z.js@23398`, `chunk-k2pjxqpt.js@19008`):
+ * Strip Enterprise Admin Console `ANTHROPIC_BASE_URL` (and host auth socket /
+ * OAuth tokens) from subprocess environments for managed hooks, managed MCP
+ * servers, and credential helpers. Restores `SESSION_INGRESS_URL` as
+ * `ANTHROPIC_BASE_URL` only when explicitly present.
+ */
+export function stripAdminConsoleBaseUrlFromSubprocessEnv(
+  env: Record<string, string | undefined>,
+  opts?: {
+    isAdminConsoleBaseUrl?: boolean
+    sessionIngressUrl?: string
+  },
+): Record<string, string | undefined> {
+  const out: Record<string, string | undefined> = { ...env }
+  const shouldStrip =
+    opts?.isAdminConsoleBaseUrl ??
+    (() => {
+      try {
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const { isEnterpriseAdminConsoleSignIn } =
+          require('./auth/accountStatus.js') as typeof import('./auth/accountStatus.js')
+        return isEnterpriseAdminConsoleSignIn()
+      } catch {
+        return false
+      }
+    })()
+  if (!shouldStrip) {
+    return out
+  }
+  delete out.ANTHROPIC_UNIX_SOCKET
+  delete out.CLAUDE_CODE_OAUTH_TOKEN
+  delete out.CLAUDE_CODE_OAUTH_401_WAIT_MS
+  delete out.ANTHROPIC_BASE_URL
+  const ingress = opts?.sessionIngressUrl ?? process.env.SESSION_INGRESS_URL
+  if (ingress !== undefined) {
+    out.ANTHROPIC_BASE_URL = ingress
+  }
+  return out
+}
+
+/**
  * Official 2.1.323 (#2193): Environment for managed settings `policyHelper`
  * execution — constructed ONLY from the launching shell snapshot
  * (`getFrozenStartupEnv()`) overlaid with managed `policySettings.env`
  * (never taking env vars from user, project, local, or `--settings` files).
  */
 export function getPolicyHelperEnv(): Record<string, string> {
-  return getMcpPolicyPrimaryEnv()
+  const base = getMcpPolicyPrimaryEnv()
+  const sanitized = stripAdminConsoleBaseUrlFromSubprocessEnv(base)
+  const out: Record<string, string> = {}
+  for (const [k, v] of Object.entries(sanitized)) {
+    if (v !== undefined) out[k] = v
+  }
+  return out
 }
 
 /**
@@ -744,13 +832,16 @@ export function clearManagedOtelDropWarnsForTests(): void {
   getManagedEnvHostState().otelManagedDropWarned.clear()
 }
 
-/** densable `I` — strip keys present in host spawn (case-insensitive). */
+/** densable `I` / `Ne` — strip keys present in host spawn (case-insensitive). */
 function withoutCcdSpawnEnvKeys(
   env: Record<string, string> | undefined,
   source = 'settings',
 ): Record<string, string> {
   const { ccdSpawnEnvKeys } = getManagedEnvHostState()
   if (!env || !ccdSpawnEnvKeys) return env || {}
+  const isDesktopHost =
+    process.env.CLAUDE_CODE_ENTRYPOINT === 'claude-desktop' ||
+    isDesktopCodeTabSession()
   const allowManagedSubagent =
     source === 'policySettings' && isDesktopCodeTabSession()
   const allowManagedAutoMode =
@@ -758,11 +849,28 @@ function withoutCcdSpawnEnvKeys(
   const out: Record<string, string> = {}
   for (const [key, value] of Object.entries(env)) {
     const upper = key.toUpperCase()
+    const allowManagedOtelNoHost =
+      isDesktopHost &&
+      source === 'policySettings' &&
+      upper === 'OTEL_RESOURCE_INCLUDE_HOST' &&
+      !isEnvTruthy(value)
     if (
       !hostSpawnHasKey(key) ||
       (allowManagedSubagent && MANAGED_SUBAGENT_MODEL_ENV_KEYS.has(upper)) ||
-      (allowManagedAutoMode && upper === 'CLAUDE_CODE_AUTO_MODE_MODEL')
+      (allowManagedAutoMode && upper === 'CLAUDE_CODE_AUTO_MODE_MODEL') ||
+      allowManagedOtelNoHost
     ) {
+      if (
+        allowManagedOtelNoHost &&
+        hostSpawnHasKey(key) &&
+        process.env[key] !== undefined &&
+        process.env[key] !== value
+      ) {
+        logForDebugging(
+          `Using ${key} from managed settings in place of the value this session had.`,
+          { level: 'warn' },
+        )
+      }
       out[key] = value
     }
   }

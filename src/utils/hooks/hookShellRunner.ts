@@ -12,7 +12,9 @@ import { getCwd } from '../cwd.js'
 import { logForDebugging } from '../debug.js'
 import { logForDiagnosticsNoPII } from '../diagLogs.js'
 import { errorMessage, getErrnoCode } from '../errors.js'
+import { isEnvTruthy } from '../envUtils.js'
 import { getPlatform } from '../platform.js'
+import { assertPluginHookCommandContained } from '../plugins/pathGuard.js'
 import {
   getPersonalPluginEnvSetKeys,
   withPersonalPluginEnvIsolated,
@@ -477,6 +479,18 @@ export async function execCommandHook(
     )
   }
   if (pluginRoot) {
+    // Official 2.1.335 #4: in cloud sessions (`CLAUDE_CODE_REMOTE`), plugin hooks
+    // must not traverse outside `CLAUDE_PLUGIN_ROOT` via `../`. Failing here
+    // surfaces a hook error and allows gating hooks (e.g. `onFailure: 'block'`)
+    // to block commands rather than executing escaped scripts.
+    if (isEnvTruthy(process.env.CLAUDE_CODE_REMOTE)) {
+      assertPluginHookCommandContained(pluginRoot, command)
+      if (execArgs) {
+        for (const arg of execArgs) {
+          assertPluginHookCommandContained(pluginRoot, arg)
+        }
+      }
+    }
     // Plugin directory gone (orphan GC race, concurrent session deleted it):
     // throw so callers yield a non-blocking error. Running would fail — and
     // `python3 <missing>.py` exits 2, the hook protocol's "block" code, which

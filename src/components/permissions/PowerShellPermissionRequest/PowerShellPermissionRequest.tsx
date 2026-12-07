@@ -216,6 +216,7 @@ export function PowerShellPermissionRequest(props: PermissionRequestProps): Reac
   }
 
   const networkAllowHosts = (toolUseConfirm as { networkAllowHosts?: readonly string[] }).networkAllowHosts;
+  const isFitted = true;
 
   return (
     <PermissionDialog
@@ -231,7 +232,7 @@ export function PowerShellPermissionRequest(props: PermissionRequestProps): Reac
           </PermissionPreviewGutter>
         </Box>
       ) : null}
-      <PermissionOverflowBox paddingX={1}>
+      <PermissionOverflowBox paddingX={1} marginY={1}>
         <PermissionPreviewGutter multiline={command.includes('\n')}>
           <Text>{PowerShellTool.renderToolUseMessage({ command, description }, { theme, verbose: true })}</Text>
         </PermissionPreviewGutter>
@@ -248,13 +249,17 @@ export function PowerShellPermissionRequest(props: PermissionRequestProps): Reac
             </Text>
           </Box>
         ) : null}
-        <PermissionRuleExplanation permissionResult={toolUseConfirm.permissionResult} toolType="command" />
+        <PermissionRuleExplanation
+          permissionResult={toolUseConfirm.permissionResult}
+          toolType="command"
+          framed={isFitted}
+        />
         {destructiveWarning && (
           <Box marginBottom={1}>
             <Text color="warning">{destructiveWarning}</Text>
           </Box>
         )}
-        <Text>Do you want to proceed?</Text>
+        {!isFitted && <Text>Do you want to proceed?</Text>}
         <Select
           options={options}
           inlineDescriptions

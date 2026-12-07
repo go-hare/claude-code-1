@@ -243,10 +243,14 @@ export function formatContextAsMarkdownTable(
     output += `\n`
   }
 
-  // MCP tools (official Dyr #1802: top-10 bounded + unloaded grouped by server)
+  // MCP tools (official Dyr #1802 & 2.1.335 #46: gate deferred MCP table on `id === 'mcp_tools_deferred'`)
   const hasDeferredMcp =
     isBounded &&
-    categories.some(cat => cat.isDeferred && cat.name.includes('MCP'))
+    categories.some(
+      cat =>
+        cat.id === 'mcp_tools_deferred' ||
+        (cat.id === undefined && cat.isDeferred && cat.name.includes('MCP')),
+    )
   const loadedMcpTools = hasDeferredMcp
     ? mcpTools.filter(tool => tool.isLoaded !== false)
     : mcpTools

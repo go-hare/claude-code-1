@@ -49,6 +49,43 @@ export function stripWindowsLongPathPrefixXpr(path: string): string {
 }
 
 /**
+ * Official 2.1.336 (#179 `chunk-e46qzywj.js@781308` `LG` & `BG`):
+ * - `WINDOWS_REMOTE_OR_UNSAFE_NT_RE` (`LG`): remote/UNC/Mup/LanmanRedirector/GLOBALROOT/Device NT paths (MUST stay blocked)
+ * - `WINDOWS_LOCAL_VOLUME_DEVICE_RE` (`BG`): local drive/drive-less volume GUID junctions (`\\?\Volume{GUID}\`, `HarddiskVolume`, etc.) allowed as local volumes.
+ */
+export const WINDOWS_REMOTE_OR_UNSAFE_NT_RE =
+  /^[\\/](?:UNC|Mup|LanmanRedirector|GLOBALROOT|GLOBAL\?\?|Global|DosDevices|Device)(?:[\\/]|$)/i
+
+export const WINDOWS_LOCAL_VOLUME_DEVICE_RE =
+  /^[\\/](?:[a-z]:|Volume\{[0-9a-f-]+\}|HarddiskVolume\d+|PhysicalDrive\d+|CdRom\d+|pipe)(?:[\\/]|$)/i
+
+/**
+ * True when `path` is a Windows local volume device path such as
+ * `\\?\Volume{12345678-1234-1234-1234-123456789abc}\...` or `\\?\C:\...`
+ * (and NOT a remote UNC / Mup / LanmanRedirector / GLOBALROOT path).
+ */
+export function isWindowsLocalVolumePath(path: string): boolean {
+  if (!/^[\\/]{2}[?.][\\/]/.test(path)) return false
+  const rest = path.slice(3)
+  if (WINDOWS_REMOTE_OR_UNSAFE_NT_RE.test(rest)) return false
+  return WINDOWS_LOCAL_VOLUME_DEVICE_RE.test(rest)
+}
+
+/**
+ * True when `path` targets an unsafe NT/UNC redirector (`UNC`, `Mup`,
+ * `LanmanRedirector`, `GLOBALROOT`, `DosDevices`, `Device`).
+ */
+export function isWindowsRemoteOrUnsafeNtDevicePath(path: string): boolean {
+  if (/^[\\/]{2}[?.][\\/]/.test(path)) {
+    return WINDOWS_REMOTE_OR_UNSAFE_NT_RE.test(path.slice(3))
+  }
+  if (/^[\\/]\?\?[\\/]/.test(path)) {
+    return WINDOWS_REMOTE_OR_UNSAFE_NT_RE.test(path.slice(3))
+  }
+  return false
+}
+
+/**
  * densable `UOo` — true when win32.toNamespacedPath looks like `\\?\UNC\…`
  * (network UNC that must not be resolve()'d against cwd).
  */

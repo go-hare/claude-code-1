@@ -86,7 +86,26 @@ type Props = {
   asSpokenText?: boolean;
   /** Gold 334 `Q` (#304): batch consecutive same-type rows into grouped blocks. */
   inBlocks?: boolean;
+  /** Official 2.1.337 (#317, `KNo`): shared width ruler across >500 lines / multiple hunks. */
+  blockWidth?: number;
 };
+
+function expandTabsForBlock(line: string, tabWidth = 4): string {
+  if (!line.includes('\t')) return line;
+  let out = '';
+  let col = 0;
+  for (const ch of line) {
+    if (ch === '\t') {
+      const spaces = tabWidth - (col % tabWidth);
+      out += ' '.repeat(spaces);
+      col += spaces;
+    } else {
+      out += ch;
+      col += 1;
+    }
+  }
+  return out;
+}
 
 // Threshold for when we show a full-line diff instead of word-level diffing
 const CHANGE_THRESHOLD = 0.4;
@@ -130,11 +149,14 @@ export function StructuredDiffFallback({
   width,
   asSpokenText = false,
   inBlocks = false,
+  blockWidth,
 }: Props): React.ReactNode {
   const [theme] = useTheme();
+  const effectiveWidth = blockWidth ?? width;
+  const effectiveInBlocks = inBlocks || blockWidth !== undefined;
   const diff = useMemo(
-    () => formatDiff(patch.lines, patch.oldStart, width, dim, theme, asSpokenText, inBlocks),
-    [patch.lines, patch.oldStart, width, dim, theme, asSpokenText, inBlocks],
+    () => formatDiff(patch.lines, patch.oldStart, effectiveWidth, dim, theme, asSpokenText, effectiveInBlocks),
+    [patch.lines, patch.oldStart, effectiveWidth, dim, theme, asSpokenText, effectiveInBlocks],
   );
 
   if (asSpokenText) {
@@ -440,13 +462,15 @@ export function formatDiff(
   const rawItems: Array<React.ReactNode | BlockRow> = ls.flatMap(
     (item, itemIndex): Array<React.ReactNode | BlockRow> => {
       const { type, code, i, wordDiff, matchedLine } = item;
+      // Official 2.1.337 (#317): normalize tabs to spaces before checking the
+      // ASCII/block-safe regex so diffs containing tabs stay on the fast block path.
       const blockType: 'add' | 'remove' | 'nochange' | undefined =
         inBlocks &&
         blockContentWidth > 1 &&
         type !== 'note' &&
         (item.truncatedChars ?? 0) === 0 &&
-        BLOCK_SAFE_CHARS_RE.test(code) &&
-        BLOCK_SAFE_CHARS_RE.test(item.originalCode)
+        BLOCK_SAFE_CHARS_RE.test(code.replaceAll('\t', ' ')) &&
+        BLOCK_SAFE_CHARS_RE.test(item.originalCode.replaceAll('\t', ' '))
           ? type
           : undefined;
 
@@ -472,7 +496,8 @@ export function formatDiff(
       // Calculate available width accounting for line number + space + diff prefix
       const diffPrefixWidth = 2; // "  " for unchanged, "+ " or "- " for changes
       const availableContentWidth = Math.max(1, safeWidth - maxWidth - 1 - diffPrefixWidth); // -1 for space after line number
-      const wrappedText = wrapText(code, availableContentWidth, 'wrap');
+      const displayCode = blockType ? expandTabsForBlock(code) : code;
+      const wrappedText = wrapText(displayCode, availableContentWidth, 'wrap');
       const wrappedLines = wrappedText.split('\n');
       const truncatedSuffix =
         item.truncatedChars && item.truncatedChars > 0 ? formatTruncatedSuffix(item.truncatedChars) : '';

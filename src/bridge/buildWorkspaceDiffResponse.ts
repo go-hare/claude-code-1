@@ -83,8 +83,19 @@ function gitArgs(args: string[]): string[] {
     'core.hooksPath=/dev/null',
     '-c',
     'core.fsmonitor=',
+    '-c',
+    'diff.suppressBlankEmpty=false',
     ...withLocks,
   ]
+}
+
+/**
+ * Official 2.1.337 (#365): format a single-file git pathspec literally so
+ * filenames containing brackets (`[id].tsx`) or glob stars (`a*b.ts`) never
+ * match other files in cloud / `claude remote-control` diffs.
+ */
+export function formatLiteralGitPathspec(filePath: string): string {
+  return `:(literal)${filePath}`
 }
 
 function gitOpts(cwd: string, envOverride?: NodeJS.ProcessEnv) {
@@ -625,6 +636,8 @@ export async function buildWorkspaceDiffResponse(
         '--no-optional-locks',
         '-c',
         'diff.relative=false',
+        '-c',
+        'diff.suppressBlankEmpty=false',
         'diff',
         '--numstat',
       ]),

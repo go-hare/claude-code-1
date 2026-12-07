@@ -147,6 +147,59 @@ export function formatUnavailableBuiltInToolHint(toolName: string): string {
   return ''
 }
 
+const ASK_USER_QUESTION_TOOL_NAME = 'AskUserQuestion'
+
+/**
+ * Official 2.1.335 #72 (`chunk-872997pb.js@3632600`):
+ * Explain to Claude when a tool that was available earlier in the conversation
+ * can no longer run because its host app / source disconnected or no interactive
+ * host can answer it (`AskUserQuestion`).
+ */
+export function formatHostDisconnectedToolHint(
+  toolName: string,
+  options: {
+    wasSeenEarlier?: boolean
+    hostDisconnected?: boolean
+    canAnswerAskUserQuestion?: boolean
+  },
+): string {
+  if (!options.wasSeenEarlier && !options.hostDisconnected) {
+    return ''
+  }
+  const earlierClause = 'was available earlier in this conversation'
+  if (
+    toolName === ASK_USER_QUESTION_TOOL_NAME &&
+    options.canAnswerAskUserQuestion === false
+  ) {
+    return `. ${toolName} ${earlierClause}, but nobody in this session can answer it, so it cannot run. Continue without it; if you need the user's decision, ask in your response text instead.`
+  }
+  return `. ${toolName} ${earlierClause}, but nothing in this session provides it right now (its source was removed or disconnected, or this version no longer has it), so it cannot run. Continue without it.`
+}
+
+export function wasToolSeenInConversationMessages(
+  toolName: string,
+  messages: readonly Message[] | undefined,
+): boolean {
+  if (!messages || messages.length === 0) return false
+  for (const msg of messages) {
+    if (msg.type !== 'assistant') continue
+    const content = msg.message?.content
+    if (!Array.isArray(content)) continue
+    for (const block of content) {
+      if (
+        block &&
+        typeof block === 'object' &&
+        block.type === 'tool_use' &&
+        'name' in block &&
+        block.name === toolName
+      ) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
 const MCP_RESOURCE_TOOL_NAMES = new Set([
   'ListMcpResourcesTool',
   'ListMcpResources',

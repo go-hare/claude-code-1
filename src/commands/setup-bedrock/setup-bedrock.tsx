@@ -84,8 +84,24 @@ function SetupBedrockWizard({ onDone }: { onDone: LocalJSXCommandOnDone }): Reac
   const runVerify = useCallback(async () => {
     setStep('verifying');
     const data = buildData();
-    const result = await verifyBedrockWizardCredentials(data);
-    setVerifyResult(result);
+    // Official 2.1.336 (#155): ignore empty AWS_BEARER_TOKEN_BEDROCK="" so AWS SDK
+    // does not pick up an empty bearer token when verifying profile/accessKey/env.
+    const hadEmptyBearerEnv =
+      data.authMethod !== 'bearer' &&
+      Object.hasOwn(process.env, 'AWS_BEARER_TOKEN_BEDROCK') &&
+      !process.env.AWS_BEARER_TOKEN_BEDROCK?.trim();
+    const prevBearerEnv = process.env.AWS_BEARER_TOKEN_BEDROCK;
+    if (hadEmptyBearerEnv) {
+      delete process.env.AWS_BEARER_TOKEN_BEDROCK;
+    }
+    try {
+      const result = await verifyBedrockWizardCredentials(data);
+      setVerifyResult(result);
+    } finally {
+      if (hadEmptyBearerEnv && prevBearerEnv !== undefined) {
+        process.env.AWS_BEARER_TOKEN_BEDROCK = prevBearerEnv;
+      }
+    }
     setStep('result');
   }, [buildData]);
 
@@ -111,7 +127,11 @@ function SetupBedrockWizard({ onDone }: { onDone: LocalJSXCommandOnDone }): Reac
     if (data.authMethod === 'accessKey') {
       env.AWS_ACCESS_KEY_ID = data.accessKeyId;
       env.AWS_SECRET_ACCESS_KEY = data.secretAccessKey;
+      env.AWS_BEARER_TOKEN_BEDROCK = undefined;
       if (data.sessionToken) env.AWS_SESSION_TOKEN = data.sessionToken;
+    }
+    if (data.authMethod === 'environment' && !process.env.AWS_BEARER_TOKEN_BEDROCK?.trim()) {
+      env.AWS_BEARER_TOKEN_BEDROCK = undefined;
     }
     // Bedrock is env-driven (like /provider bedrock) — modelType enum has no
     // 'bedrock'; clear third-party pins so env CLAUDE_CODE_USE_BEDROCK wins.

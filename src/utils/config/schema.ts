@@ -361,6 +361,11 @@ export type GlobalConfig = {
   // Guest passes upsell tracking
   passesUpsellSeenCount?: number // Number of times the guest passes upsell has been shown
   hasVisitedPasses?: boolean // Whether the user has visited /passes command
+  // Official 2.1.336 (#183) per-org cached guest pass counts for upsell refresh
+  passesLastSeenByOrg?: Record<
+    string,
+    { remaining: number; limit: number | null }
+  >
   passesLastSeenRemaining?: number // Last seen remaining_passes count — reset upsell when it increases
 
   // Overage credit grant upsell tracking (keyed by org UUID — multi-org users).

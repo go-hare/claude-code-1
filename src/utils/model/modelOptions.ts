@@ -23,6 +23,7 @@ import { checkOpus1mAccess, checkSonnet1mAccess } from './check1mAccess.js'
 import { getAPIProvider, isFirstPartyAnthropicBaseUrl } from './providers.js'
 import { ALL_MODEL_CONFIGS } from './configs.js'
 import { isModelDenied } from './entitlementOverlay.js'
+import { isModelRetired } from './deprecation.js'
 import { FABLE_SLOGAN } from './fablePicker.js'
 import { isModelAllowed } from './modelAllowlist.js'
 import {
@@ -906,6 +907,19 @@ export function getModelOptions(fastMode = false): ModelOption[] {
     }
   }
 
+  // Official 2.1.336 (#218 `chunk-y1h1wpsy.js@30726`): omit retired models
+  // from `/model` options, while keeping the currently active model below.
+  const activeModel =
+    getUserSpecifiedModelSetting() ?? getInitialMainLoopModel() ?? null
+  const activeFilteredOptions = options.filter(
+    opt =>
+      opt.value === null ||
+      opt.value === activeModel ||
+      !isModelRetired(opt.value),
+  )
+  options.length = 0
+  options.push(...activeFilteredOptions)
+
   // Add custom model from either the current model value or the initial one
   // if it is not already in the options.
   let customModel: ModelSetting = null
@@ -953,6 +967,15 @@ export function getModelOptions(fastMode = false): ModelOption[] {
     }
     return filterModelOptionsByAllowlist(options)
   }
+}
+
+/**
+ * Official 2.1.336 (#218 `rGa(e)`): whether a model candidate is eligible to
+ * appear in the `/model` picker (omits retired models).
+ */
+export function isModelOptionEligibleForPicker(modelId: string): boolean {
+  if (!modelId || isModelRetired(modelId)) return false
+  return isModelAllowed(modelId)
 }
 
 /**

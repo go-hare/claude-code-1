@@ -464,6 +464,167 @@ export function saveMcpClientInfoToStorage({
   storage.update(updatedData)
 }
 
+/** Official 2.1.335 (#55, `chunk-p7yghtz5.js@4026`): max proactive refresh margin (5 min). */
+export const MAX_REFRESH_MARGIN_SECONDS = 300
+
+/**
+ * Official 2.1.335 (#55, `Me`): compute proactive refresh margin in seconds.
+ * Short-lived tokens (< 10 min) persist `receivedAt` and use half their lifetime,
+ * clamped to `[30, 300]` seconds, so 5-minute tokens refresh at ~2.5m left
+ * instead of before every request.
+ */
+export function computeRefreshMarginSeconds(entry: {
+  expiresAt?: number
+  receivedAt?: number
+}): number {
+  if (entry.expiresAt === undefined || typeof entry.receivedAt !== 'number') {
+    return MAX_REFRESH_MARGIN_SECONDS
+  }
+  return Math.min(
+    MAX_REFRESH_MARGIN_SECONDS,
+    Math.max(30, (entry.expiresAt - entry.receivedAt) / 2000),
+  )
+}
+
+/**
+ * Official 2.1.335 (#55, `qe`): record `receivedAt` only for short-lived tokens
+ * (`expires_in < 600` seconds).
+ */
+export function computeTokenReceivedAt(
+  expiresIn: number | undefined,
+): number | undefined {
+  return expiresIn !== undefined && expiresIn < 600 ? Date.now() : undefined
+}
+
+/**
+ * Official 2.1.335 (#55, `class Ue`): per-access-token state tracker that falls
+ * back to the full 300s margin whenever a token was refused or refresh failed.
+ */
+export class UnrefreshedTokenMarginTracker {
+  private readonly states = new Map<string, 'served' | 'refused' | 'failed'>()
+
+  marginSeconds(entry: {
+    accessToken?: string
+    expiresAt?: number
+    receivedAt?: number
+  }): number {
+    const state =
+      entry.accessToken !== undefined
+        ? this.states.get(entry.accessToken)
+        : undefined
+    if (state === 'refused' || state === 'failed') {
+      return MAX_REFRESH_MARGIN_SECONDS
+    }
+    return computeRefreshMarginSeconds(entry)
+  }
+
+  noteServed(accessToken: string): void {
+    this.keep(accessToken, 'served')
+  }
+
+  noteForbidden(accessToken: string): void {
+    if (!this.noteRefused(accessToken)) {
+      this.keep(accessToken, 'failed')
+    }
+  }
+
+  noteRefreshFailed(accessToken: string): void {
+    if (this.states.has(accessToken)) {
+      this.states.set(accessToken, 'failed')
+    }
+  }
+
+  noteRefused(accessToken: string): 'served' | 'refused' | undefined {
+    const prev = this.states.get(accessToken)
+    if (prev === undefined || prev === 'failed') return undefined
+    this.states.set(accessToken, 'refused')
+    return prev
+  }
+
+  private keep(
+    accessToken: string,
+    state: 'served' | 'refused' | 'failed',
+  ): void {
+    this.states.set(accessToken, state)
+    for (const key of [...this.states.keys()].slice(0, -16)) {
+      this.states.delete(key)
+    }
+  }
+}
+
+/**
+ * Official 2.1.337 (#337, `chunk-e247ee33.js` `tga` / `chunk-hv588rxe.js`):
+ * Tracks tokens actually presented/served by this session so a stale 401/clear
+ * or concurrent sign-in from VS Code / Claude Desktop / Remote Control never
+ * deletes a newer, still-working sign-in stored by another session.
+ */
+export class ServedSignInsTracker {
+  private readonly servedByServer = new Map<
+    string,
+    { era: number; accessToken: string; refreshToken?: string }
+  >()
+  private readonly clearsOf = new Map<string, number>()
+  private readonly maxEntries = 64
+
+  served(
+    serverKey: string,
+    era: number,
+    accessToken: string,
+    refreshToken?: string,
+  ): void {
+    this.servedByServer.set(serverKey, { era, accessToken, refreshToken })
+    for (const k of [...this.servedByServer.keys()].slice(
+      0,
+      -this.maxEntries,
+    )) {
+      this.servedByServer.delete(k)
+    }
+  }
+
+  getServed(
+    serverKey: string,
+  ): { era: number; accessToken: string; refreshToken?: string } | undefined {
+    return this.servedByServer.get(serverKey)
+  }
+
+  recordClear(serverKey: string, era: number): void {
+    const prev = this.clearsOf.get(serverKey)
+    this.clearsOf.set(serverKey, Math.max(era, prev ?? era))
+    for (const k of this.clearsOf.keys()) {
+      if (this.clearsOf.size <= this.maxEntries) break
+      this.clearsOf.delete(k)
+    }
+  }
+
+  wasClearedAtOrAfter(serverKey: string, era: number): boolean {
+    const clearedAt = this.clearsOf.get(serverKey)
+    return clearedAt !== undefined && clearedAt >= era
+  }
+
+  /**
+   * Returns true if `stored` still matches the token this session actually
+   * served (or has no token), so clearing it will not wipe another session's
+   * newer working sign-in.
+   */
+  canClearStoredToken(
+    serverKey: string,
+    stored: { accessToken?: string; refreshToken?: string } | undefined,
+  ): boolean {
+    if (!stored) return true
+    const served = this.servedByServer.get(serverKey)
+    if (!served) return true
+    const sameAccess =
+      !stored.accessToken || stored.accessToken === served.accessToken
+    const sameRefresh =
+      !stored.refreshToken ||
+      served.refreshToken === undefined ||
+      stored.refreshToken === served.refreshToken
+    return sameAccess && sameRefresh
+  }
+}
+
+export const globalServedSignIns = new ServedSignInsTracker()
+
 export function saveMcpTokensToStorage({
   serverName,
   serverConfig,
@@ -472,6 +633,7 @@ export function saveMcpTokensToStorage({
   context,
   metadataIssuer,
   expectedIssuer,
+  signInEra,
 }: {
   serverName: string
   serverConfig: McpSSEServerConfig | McpHTTPServerConfig
@@ -480,10 +642,18 @@ export function saveMcpTokensToStorage({
   context?: OAuthProviderContext
   metadataIssuer?: string
   expectedIssuer?: string
+  signInEra?: number
 }): void {
   const storage = getSecureStorage()
   const existingData = storage.read() || {}
   const serverKey = getServerKey(serverName, serverConfig)
+  if (
+    signInEra !== undefined &&
+    globalServedSignIns.wasClearedAtOrAfter(serverKey, signInEra)
+  ) {
+    logMCPDebug(serverName, 'Not saving tokens for a sign-in that was cleared')
+    return
+  }
   const existingEntry = existingData.mcpOAuth?.[serverKey]
   const persistedIssuer =
     tokens.issuer ??
@@ -491,6 +661,7 @@ export function saveMcpTokensToStorage({
     metadataIssuer ??
     expectedIssuer ??
     existingEntry?.issuer
+  const receivedAt = computeTokenReceivedAt(tokens.expires_in)
 
   logMCPDebug(serverName, `Saving tokens`)
   logMCPDebug(serverName, `Token expires in: ${tokens.expires_in}`)
@@ -507,6 +678,9 @@ export function saveMcpTokensToStorage({
         accessToken: tokens.access_token,
         refreshToken: tokens.refresh_token ?? existingEntry?.refreshToken,
         expiresAt: Date.now() + (tokens.expires_in || 3600) * 1000,
+        ...(receivedAt !== undefined
+          ? { receivedAt }
+          : { receivedAt: undefined }),
         scope: tokens.scope,
         ...(persistedIssuer !== undefined ? { issuer: persistedIssuer } : {}),
         // Keep redirectUri across token refresh for densable port reuse
@@ -538,18 +712,45 @@ export function invalidateMcpCredentialsInStorage(
   serverName: string,
   serverConfig: McpSSEServerConfig | McpHTTPServerConfig,
   scope: 'all' | 'client' | 'tokens' | 'discovery',
-): void {
+  casGuard?: {
+    expectedAccessToken?: string
+    expectedRefreshToken?: string
+    force?: boolean
+  },
+): boolean {
   const storage = getSecureStorage()
   const existingData = storage.read()
-  if (!existingData?.mcpOAuth) return
+  if (!existingData?.mcpOAuth) return false
 
   const serverKey = getServerKey(serverName, serverConfig)
   const tokenData = existingData.mcpOAuth[serverKey]
-  if (!tokenData) return
+  if (!tokenData) return false
+
+  // Official 2.1.337 (#337): Preserve a still-working sign-in stored by another
+  // session (VS Code / Claude Desktop / Remote Control) unless the stored token
+  // matches the rejected/served token or `force` is explicitly set.
+  if (!casGuard?.force && (scope === 'tokens' || scope === 'all')) {
+    const mismatchAccess =
+      casGuard?.expectedAccessToken !== undefined &&
+      Boolean(tokenData.accessToken) &&
+      tokenData.accessToken !== casGuard.expectedAccessToken
+    const mismatchRefresh =
+      casGuard?.expectedRefreshToken !== undefined &&
+      Boolean(tokenData.refreshToken) &&
+      tokenData.refreshToken !== casGuard.expectedRefreshToken
+    if (mismatchAccess || mismatchRefresh) {
+      logMCPDebug(
+        serverName,
+        `Preserving newer MCP OAuth sign-in stored by another session (scope: ${scope})`,
+      )
+      return false
+    }
+  }
 
   switch (scope) {
     case 'all':
       delete existingData.mcpOAuth[serverKey]
+      globalServedSignIns.recordClear(serverKey, Date.now())
       break
     case 'client':
       tokenData.clientId = undefined
@@ -559,6 +760,8 @@ export function invalidateMcpCredentialsInStorage(
       tokenData.accessToken = ''
       tokenData.refreshToken = undefined
       tokenData.expiresAt = 0
+      tokenData.receivedAt = undefined
+      globalServedSignIns.recordClear(serverKey, Date.now())
       break
     case 'discovery':
       tokenData.discoveryState = undefined
@@ -568,6 +771,7 @@ export function invalidateMcpCredentialsInStorage(
 
   storage.update(existingData)
   logMCPDebug(serverName, `Invalidated credentials (scope: ${scope})`)
+  return true
 }
 
 export function saveMcpDiscoveryStateToStorage(

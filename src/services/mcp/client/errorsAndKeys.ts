@@ -430,6 +430,53 @@ export type McpToolInfoWithKeys = NonNullable<Tool['mcpInfo']> & {
   denyKey?: string
   toolNameShared?: boolean
   legacyGrantRefused?: boolean
+  /** Official 2.1.337 (#311): host-provided Anthropic built-in MCP server flag. */
+  built_in?: boolean
+}
+
+/**
+ * Official 2.1.337 (#311, `chunk-872997pb.js@2713043`):
+ * Determines whether an MCP server qualifies for `built_in: true` on hook inputs.
+ */
+export function isBuiltInHostAnthropicMcpServer(
+  mcpInfo:
+    | Pick<
+        McpToolInfoWithKeys,
+        'dataFlowServerGiven' | 'serverProvenance' | 'built_in'
+      >
+    | undefined,
+): boolean {
+  if (!mcpInfo) return false
+  if (mcpInfo.built_in === true) return true
+  const given = mcpInfo.dataFlowServerGiven
+  if (given?.type !== 'anthropic') return false
+  const prov = mcpInfo.serverProvenance
+  return (
+    prov === 'desktop' || prov === 'vscode' || prov === 'ide' || prov === 'host'
+  )
+}
+
+/**
+ * Official 2.1.337 (#311): build `mcp_server` hook input payload with
+ * `built_in: true` stamped when server provenance is host-provided Anthropic built-in.
+ */
+export function buildMcpServerHookDetails(
+  mcpInfo: McpToolInfoWithKeys | undefined,
+): {
+  mcp_server?: {
+    name: string
+    scope?: string
+    built_in?: true
+  }
+} {
+  if (!mcpInfo) return {}
+  return {
+    mcp_server: {
+      name: mcpInfo.serverName,
+      ...(mcpInfo.scope !== undefined ? { scope: mcpInfo.scope } : {}),
+      ...(isBuiltInHostAnthropicMcpServer(mcpInfo) ? { built_in: true } : {}),
+    },
+  }
 }
 
 const STANDARD_KEY_MAX_LEN = 54

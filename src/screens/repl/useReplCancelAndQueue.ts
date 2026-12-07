@@ -51,6 +51,7 @@ import {
   createAssistantMessage,
 } from '../../utils/messages.js'
 import { applyPollEventDeliveryGuard } from '../../utils/permissions/permissionSetup.js'
+import { dispatchSessionStopHook } from '../../utils/plugins/functionHooks/promptAndSession.js'
 import type { ProcessUserInputContext } from '../../utils/processUserInput/processUserInput.js'
 import { getQuerySourceForREPL } from '../../utils/promptCategory.js'
 import type { QueryGuard } from '../../utils/QueryGuard.js'
@@ -330,6 +331,12 @@ export function useReplCancelAndQueue(params: {
       `[onCancel] focusedInputDialog=${focusedInputDialog} streamMode=${streamMode}`,
     )
     setLastTurnStopTime(Date.now())
+    // Official 2.1.335 (#9): dispatch `session.stop` hook on terminal Stop/Esc.
+    void dispatchSessionStopHook({
+      isTurnRunning: Boolean(currentAc || isLoading),
+      source: 'user',
+      via: 'terminal',
+    }).catch(() => {})
     if (isCodeModeEnabled() && (isLoading || turnController.abortController)) {
       // Official 2.1.332 (#60): if the user typed a prompt message during a
       // running command and presses Esc before Claude replies, let that

@@ -53,6 +53,7 @@ import { gracefulShutdownSync } from './gracefulShutdown.js'
 import { toError } from './errors.js'
 import { logError } from './log.js'
 import {
+  clearRepeatsUsageLimitAlert,
   enqueue,
   enqueueReportingAdmission,
   extractImagesFromValue,
@@ -62,6 +63,8 @@ import {
   settleScreening,
   shouldHandBackIdeSelection,
 } from './messageQueueManager.js'
+import { classifyInterruptAbortSignal } from './hooks/interruptReason.js'
+import { executeInterruptHooks } from './hooks.js'
 import {
   hasUltraplanKeyword,
   isUltraplanProductEnabled,
@@ -1248,17 +1251,43 @@ async function executeUserInput(params: ExecuteUserInputParams): Promise<void> {
     const resurrectOrHandBackOnAbort = ({
       cut,
       stays,
+      ctx: abortCtx,
     }: {
       cut: readonly QueuedCommand[]
       stays: readonly Message[]
+      ctx?: ProcessUserInputContext
     }): void => {
       const generationChanged = queryGuard.generation !== reservedGeneration
+      // Official 2.1.335 #11 (`chunk-bd03k70m.js@1720127`): classify abort via ket(signal)
+      const interruptDesc = classifyInterruptAbortSignal(abortController.signal)
       const userCancel =
         generationChanged &&
-        getAbortReasonMessage(abortController.signal.reason) === 'user-cancel'
+        (getAbortReasonMessage(abortController.signal.reason) ===
+          'user-cancel' ||
+          (interruptDesc?.source === 'user' && interruptDesc.reason === 'stop'))
       if (stays.length > 0) {
+        // Official 2.1.335 #48 (`ULn`): snapshot rewindable user rows in `stays`
+        // (including stopped `context: fork` skill rows) so `/rewind` lists the
+        // stopped row and keeps its edits attached to it.
+        if (fileHistoryEnabled()) {
+          stays.filter(selectableUserMessagesFilter).forEach(stayMsg => {
+            void fileHistoryMakeSnapshot(
+              (updater: (prev: FileHistoryState) => FileHistoryState) => {
+                setAppState(prev => ({
+                  ...prev,
+                  fileHistory: updater(prev.fileHistory),
+                }))
+              },
+              stayMsg.uuid,
+            )
+          })
+        }
         setMessages?.(prev => [...prev, ...stays])
       }
+      void executeInterruptHooks(
+        abortController.signal,
+        abortCtx ?? makeContext(),
+      )
       const historyInterrupted: QueuedCommand[] = []
       const resurrect: QueuedCommand[] = []
       for (const cmd of cut) {
@@ -1282,7 +1311,10 @@ async function executeUserInput(params: ExecuteUserInputParams): Promise<void> {
         const cmd = resurrect[idx]
         if (!cmd) continue
         enqueueReportingAdmission(
-          { ...cmd, admissionExempt: 'resurrected' },
+          {
+            ...clearRepeatsUsageLimitAlert(cmd),
+            admissionExempt: 'resurrected',
+          },
           { ahead: true },
         )
       }
@@ -1527,7 +1559,7 @@ async function executeUserInput(params: ExecuteUserInputParams): Promise<void> {
                   ? result.messages
                   : result.messages.filter(isNonPromptAttachment)),
               ]
-              resurrectOrHandBackOnAbort({ cut, stays })
+              resurrectOrHandBackOnAbort({ cut, stays, ctx })
               return
             }
             if (
@@ -1562,7 +1594,8 @@ async function executeUserInput(params: ExecuteUserInputParams): Promise<void> {
                 message.queueSkipSlashCommands = true
               if (
                 cmd.shouldQuery === false &&
-                cmd.queryHeldForNextTurn !== true
+                cmd.queryHeldForNextTurn !== true &&
+                cmd.repeatsUsageLimitAlert !== true
               )
                 message.queueTranscriptOnly = true
               for (const key of [

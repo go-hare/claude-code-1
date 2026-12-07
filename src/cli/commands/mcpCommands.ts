@@ -83,7 +83,7 @@ export function registerMcpCommands(program: CommanderCommand): void {
       new Option(
         '--web',
         'Add the server as a claude.ai connector instead of to local config',
-      ).hideHelp(),
+      ),
     )
   }
 

@@ -368,3 +368,31 @@ export function stripDaemonForceColorFromEnv(
     delete targetEnv[findEnvKey(targetEnv, 'FORCE_COLOR')]
   }
 }
+
+/** Official 2.1.336 (#138 `En = 600000`, `KGt` in `chunk-qbbhftzv.js@62086`). */
+export const DEFAULT_BASH_BACKGROUND_TIMEOUT_MS = 600_000
+export const MAX_BASH_BACKGROUND_TIMEOUT_MS = 1_800_000
+
+/**
+ * Official 2.1.336 (#138): parse `BASH_DEFAULT_BACKGROUND_TIMEOUT_MS` for
+ * Agent SDK and cloud/non-interactive sessions, bounded by max background
+ * timeout and leaving foreground `BASH_DEFAULT_TIMEOUT_MS` untouched.
+ */
+export function getBashDefaultBackgroundTimeoutMs(opts?: {
+  env?: NodeJS.ProcessEnv
+  defaultMs?: number
+  maxMs?: number
+}): number {
+  const env = opts?.env ?? process.env
+  const defaultMs = opts?.defaultMs ?? DEFAULT_BASH_BACKGROUND_TIMEOUT_MS
+  const maxMs = opts?.maxMs ?? MAX_BASH_BACKGROUND_TIMEOUT_MS
+  const raw = env.BASH_DEFAULT_BACKGROUND_TIMEOUT_MS?.trim()
+  if (!raw) {
+    return Math.min(defaultMs, maxMs)
+  }
+  const parsed = Number.parseInt(raw, 10)
+  if (!Number.isFinite(parsed) || parsed <= 0 || String(parsed) !== raw) {
+    return Math.min(defaultMs, maxMs)
+  }
+  return Math.min(parsed, maxMs)
+}

@@ -53,6 +53,8 @@ export class ClickEvent extends Event {
   readonly isWindowActivation: boolean
   /** densable `mods` — SGR Ir bits on the click (`hDn` 6th ctor arg). */
   readonly mods: ClickMods
+  /** Official 2.1.336 (#200): left press immediately trailed a handled pointer press near the same cell. */
+  trailsPointerPress = false
   /** densable `defaultAllowed` — handler called `allowDefault()`. */
   defaultAllowed = false
   /** densable `droppedAsStray` — handler called `dropAsStray()`. */

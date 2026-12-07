@@ -41,16 +41,89 @@ type HostMcpSkillsBackingCache = {
 
 type HostMcpSkillsState = {
   cache: HostMcpSkillsBackingCache
+  /** Official 2.1.337 #355: retain last successfully loaded skills per server on 429/transient errors. */
+  lastGoodSkills: Map<string, Command[]>
 }
 
 const mcpSkillsHostSlot = new HostSlot<HostMcpSkillsState>(() => ({
   cache: new LRUCache<string, Promise<Command[]>>({
     max: MCP_FETCH_CACHE_SIZE,
   }),
+  lastGoodSkills: new Map(),
 }))
 
+function getHostMcpSkillsState(): HostMcpSkillsState {
+  return mcpSkillsHostSlot.of(getBootstrapSessionHost())
+}
+
 function getHostMcpSkillsCache(): HostMcpSkillsBackingCache {
-  return mcpSkillsHostSlot.of(getBootstrapSessionHost()).cache
+  return getHostMcpSkillsState().cache
+}
+
+const MCP_SKILLS_TRANSIENT_ERROR_CODES = new Set<string | number>([
+  429,
+  -32603,
+  -32001,
+  -32000,
+  'REQUEST_TIMEOUT',
+  'CONNECTION_CLOSED',
+])
+
+/**
+ * Official 2.1.337 #355 (`chunk-6xr59sr7.js@4027`):
+ * Detect HTTP 429 rate-limiting or transient MCP RPC errors so a second
+ * startup request failing with 429 does not wipe previously fetched skills.
+ */
+export function isRateLimitOrTransientMcpSkillsError(error: unknown): boolean {
+  if (typeof error === 'object' && error !== null) {
+    const rec = error as {
+      status?: unknown
+      statusCode?: unknown
+      code?: unknown
+      response?: { status?: unknown }
+    }
+    for (const candidate of [
+      rec.status,
+      rec.statusCode,
+      rec.code,
+      rec.response?.status,
+    ]) {
+      if (
+        (typeof candidate === 'number' || typeof candidate === 'string') &&
+        MCP_SKILLS_TRANSIENT_ERROR_CODES.has(candidate)
+      ) {
+        return true
+      }
+    }
+  }
+  const msg = errorMessage(error).toLowerCase()
+  return (
+    msg.includes('429') ||
+    msg.includes('rate limit') ||
+    msg.includes('too many requests') ||
+    msg.includes('request_timeout') ||
+    msg.includes('connection_closed')
+  )
+}
+
+/**
+ * Official 2.1.337 #355 (`chunk-5yzcb73j.js@172977` `invalidateMcpSkillsExcept`):
+ * Evict cached MCP skills only for servers that are no longer connected.
+ */
+export function invalidateMcpSkillsExcept(
+  connectedServerNames: ReadonlySet<string>,
+): void {
+  const state = getHostMcpSkillsState()
+  for (const key of [...state.cache.keys()]) {
+    if (!connectedServerNames.has(key)) {
+      state.cache.delete(key)
+    }
+  }
+  for (const key of [...state.lastGoodSkills.keys()]) {
+    if (!connectedServerNames.has(key)) {
+      state.lastGoodSkills.delete(key)
+    }
+  }
 }
 
 const mcpSkillsCacheProxy: McpSkillsCache = {
@@ -203,11 +276,25 @@ async function fetchMcpSkillsForClientImpl(
       `Loaded ${commands.length} skill(s) from resources`,
     )
 
+    getHostMcpSkillsState().lastGoodSkills.set(client.name, commands)
     return commands
   } catch (error) {
     if (signal?.aborted) {
       cache.delete(client.name)
       return []
+    }
+    const previous = getHostMcpSkillsState().lastGoodSkills.get(client.name)
+    if (isRateLimitOrTransientMcpSkillsError(error)) {
+      // Official 2.1.337 #355: evict failed promise so a later refresh can retry,
+      // while returning previously fetched skills so rate-limiting never drops them.
+      cache.delete(client.name)
+      if (previous && previous.length > 0) {
+        logMCPDebug(
+          client.name,
+          `Rate-limited/transient error fetching skills (${errorMessage(error)}); keeping ${previous.length} cached skill(s)`,
+        )
+        return previous
+      }
     }
     logMCPError(
       client.name,

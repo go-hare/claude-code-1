@@ -130,7 +130,12 @@ type SessionStateHostState = {
   currentState: SessionState
   currentAutomationState: AutomationStateMetadata | null
   currentMetadata: SessionExternalMetadata
+  /** Official 2.1.335 (#53): focus view mode persisted across cloud/RC wake & restart. */
+  viewMode: SessionViewMode
+  viewModeListeners: Set<(mode: SessionViewMode) => void>
 }
+
+export type SessionViewMode = 'focus' | 'default'
 
 const sessionStateHostSlot = new HostSlot<SessionStateHostState>(() => {
   const hostState: SessionStateHostState = {
@@ -156,6 +161,8 @@ const sessionStateHostSlot = new HostSlot<SessionStateHostState>(() => {
     currentState: 'idle',
     currentAutomationState: null,
     currentMetadata: {},
+    viewMode: 'default',
+    viewModeListeners: new Set(),
   }
   return hostState
 })
@@ -733,6 +740,108 @@ export function notifyInternalMetadataChanged(
   getSessionStateHost().internalMetadataListener?.(metadata)
 }
 
+/** Official 2.1.335 (#50): read current session state. */
+export function getCurrentSessionState(): SessionState {
+  return getSessionStateHost().currentState
+}
+
+/**
+ * Official 2.1.335 (#50): clear pending_action metadata when an MCP URL
+ * elicitation completes or is cancelled by Stop.
+ */
+export function clearHeldRequiresActionIfMatching(
+  elicitationIdOrRequestId?: string,
+): void {
+  const hostState = getSessionStateHost()
+  const pending = hostState.currentMetadata.pending_action
+  if (!pending) return
+  if (
+    elicitationIdOrRequestId === undefined ||
+    pending.request_id === elicitationIdOrRequestId ||
+    pending.tool_use_id === elicitationIdOrRequestId ||
+    pending.tool_name.includes('elicitation')
+  ) {
+    hostState.hasPendingAction = false
+    hostState.currentMetadata = {
+      ...hostState.currentMetadata,
+      pending_action: null,
+    }
+    hostState.metadataListener?.({ pending_action: null })
+  }
+}
+
+/**
+ * Official 2.1.335 (#53, `chunk-84g9fb67.js@427106` `cY`):
+ * Parse persisted `internal.view_mode` from restored worker metadata.
+ */
+export function parseRestoredViewMode(
+  restored:
+    | RestoredWorkerState
+    | { internal?: Record<string, unknown> | null }
+    | null
+    | undefined,
+): SessionViewMode | undefined {
+  const raw = restored?.internal?.view_mode
+  return raw === 'focus' || raw === 'default' ? raw : undefined
+}
+
+export function getSessionViewMode(): SessionViewMode {
+  return getSessionStateHost().viewMode
+}
+
+export function setSessionViewMode(mode: SessionViewMode): void {
+  const hostState = getSessionStateHost()
+  if (hostState.viewMode === mode) return
+  hostState.viewMode = mode
+  for (const listener of [...hostState.viewModeListeners]) {
+    try {
+      listener(mode)
+    } catch {
+      // ignore listener errors
+    }
+  }
+}
+
+export function onSessionViewModeChanged(
+  listener: (mode: SessionViewMode) => void,
+): () => void {
+  const listeners = getSessionStateHost().viewModeListeners
+  listeners.add(listener)
+  return () => {
+    listeners.delete(listener)
+  }
+}
+
+/**
+ * Official 2.1.335 (#53, `chunk-84g9fb67.js@427106` `oU`):
+ * Restores `internal.view_mode` (`'focus' | 'default'`) across cloud/RC wake
+ * or restart and syncs subsequent changes via `notifyInternalMetadataChanged`.
+ */
+export function restoreAndSyncViewMode(
+  restored:
+    | RestoredWorkerState
+    | { internal?: Record<string, unknown> | null }
+    | null
+    | undefined,
+  sink: {
+    notifyInternalMetadataChanged: (meta: Record<string, unknown>) => void
+  } = { notifyInternalMetadataChanged },
+): () => void {
+  if (restored === null || restored === undefined) {
+    return () => {}
+  }
+  let lastSynced = parseRestoredViewMode(restored)
+  if (lastSynced !== undefined) {
+    setSessionViewMode(lastSynced)
+  }
+  return onSessionViewModeChanged(nextMode => {
+    if (nextMode !== lastSynced) {
+      lastSynced = nextMode
+      sink.notifyInternalMetadataChanged({ view_mode: nextMode })
+    }
+  })
+}
+
 export function resetSessionStateForTests(): void {
   const hostState = getSessionStateHost()
   hostState.stateListener = null
@@ -750,5 +859,7 @@ export function resetSessionStateForTests(): void {
   hostState.currentState = 'idle'
   hostState.currentAutomationState = null
   hostState.currentMetadata = {}
+  hostState.viewMode = 'default'
+  hostState.viewModeListeners.clear()
   hostState.nestedChainIdleTracker.reset()
 }

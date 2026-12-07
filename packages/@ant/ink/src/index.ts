@@ -326,6 +326,8 @@ export {
 } from './core/terminal-focus-state.js'
 export {
   getForcedHyperlinkSupport,
+  isAllowedOsc8HyperlinkUrl,
+  mayWriteHyperlinkInSession,
   mayWriteHyperlinksToStdout,
   mayWriteRawUrlHyperlink,
   supportsHyperlinks,
@@ -478,7 +480,12 @@ export {
 
 // Theme sub-components
 export { SearchBox } from './theme/SearchBox.js'
-export { Dialog, DialogWait, type DialogWaitProps } from './theme/Dialog.js'
+export {
+  Dialog,
+  DialogWait,
+  formatDialogCtrlCHint,
+  type DialogWaitProps,
+} from './theme/Dialog.js'
 export { Divider } from './theme/Divider.js'
 export { FuzzyPicker, type FuzzyPickerHandle } from './theme/FuzzyPicker.js'
 export { ListItem } from './theme/ListItem.js'
@@ -523,5 +530,6 @@ export {
   useModalScrollViewport,
   useModalClaimScrollBox,
 } from './theme/modalContext.js'
+export { sliceWithoutPartialAnsi } from './core/utils/sliceAnsi.js'
 export { Byline } from './theme/Byline.js'
 export { KeyboardShortcutHint } from './theme/KeyboardShortcutHint.js'

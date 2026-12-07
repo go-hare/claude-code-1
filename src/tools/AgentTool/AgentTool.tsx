@@ -49,6 +49,7 @@ import {
   registerAsyncAgent,
   resolvePanelOwnerAgentId,
   scheduleDeferredAgentProgressRebuild,
+  storeTaskTranscriptBrief,
   unregisterAgentForeground,
   updateAgentProgress as updateAsyncAgentProgress,
   updateProgressFromStreamTokenEstimate,
@@ -1670,6 +1671,7 @@ async function executeAgentCall(
     // on disk persistence (fork subagents load inherited context from disk).
     if (!isForkPath) {
       seedTaskTranscriptMessages(agentBackgroundTask.agentId, promptMessages, rootSetAppState);
+      storeTaskTranscriptBrief(agentBackgroundTask.agentId, promptMessages, rootSetAppState);
     }
 
     // Workload propagation: handlePromptSubmit wraps the entire turn in

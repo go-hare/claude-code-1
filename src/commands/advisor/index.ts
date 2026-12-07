@@ -8,6 +8,27 @@ import {
   shouldInferenceConfigCommandBeImmediate,
 } from '../../utils/immediateCommand.js'
 
+export async function getAdvisorArgumentCompletions(prefix: string) {
+  const query = prefix.trim().toLowerCase()
+  const items = [
+    ...getAdvisorCommandAliases().map(alias => ({
+      value: alias,
+      description: `Use ${alias} as advisor`,
+      isFinal: true,
+      appendSpace: false,
+    })),
+    {
+      value: 'off',
+      description: 'Disable advisor',
+      isFinal: true,
+      appendSpace: false,
+    },
+  ]
+  return query
+    ? items.filter(item => item.value.toLowerCase().startsWith(query))
+    : items
+}
+
 const advisor = {
   type: 'local-jsx',
   name: 'advisor',
@@ -16,6 +37,7 @@ const advisor = {
   get argumentHint() {
     return `[${[...getAdvisorCommandAliases(), 'off'].join('|')}]`
   },
+  getArgumentCompletions: args => getAdvisorArgumentCompletions(args),
   // densable 2.1.234: immediate:(e)=>e.trim()!==""?X3e():RVr()
   immediate: (args: string) =>
     args.trim() !== ''

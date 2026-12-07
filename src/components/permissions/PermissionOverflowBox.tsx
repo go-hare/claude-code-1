@@ -12,9 +12,16 @@ type Props = {
   paddingX?: number;
   marginTop?: number;
   marginBottom?: number;
+  marginY?: number;
 };
 
-export function PermissionOverflowBox({ children, paddingX = 1, marginTop, marginBottom }: Props): React.ReactNode {
+export function PermissionOverflowBox({
+  children,
+  paddingX = 1,
+  marginTop,
+  marginBottom,
+  marginY,
+}: Props): React.ReactNode {
   return (
     <Box
       borderStyle={isScreenReaderModeEnabled() ? undefined : 'dashed'}
@@ -24,8 +31,8 @@ export function PermissionOverflowBox({ children, paddingX = 1, marginTop, margi
       flexDirection="column"
       overflow="hidden"
       paddingX={paddingX}
-      marginTop={marginTop}
-      marginBottom={marginBottom}
+      marginTop={marginTop ?? marginY}
+      marginBottom={marginBottom ?? marginY}
     >
       {children}
     </Box>

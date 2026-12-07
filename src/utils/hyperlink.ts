@@ -1,6 +1,19 @@
 import chalk from 'chalk'
 import stripAnsi from 'strip-ansi'
-import { mayWriteRawUrlHyperlink, supportsHyperlinks } from '@anthropic/ink'
+import {
+  isAllowedOsc8HyperlinkUrl,
+  mayWriteHyperlinkInSession,
+  mayWriteHyperlinksToStdout,
+  mayWriteRawUrlHyperlink,
+  supportsHyperlinks,
+} from '@anthropic/ink'
+
+export {
+  isAllowedOsc8HyperlinkUrl,
+  mayWriteHyperlinkInSession,
+  mayWriteHyperlinksToStdout,
+  mayWriteRawUrlHyperlink,
+}
 
 // OSC 8 hyperlink escape sequences
 // Format: \e]8;;URL\e\\TEXT\e]8;;\e\\
@@ -43,13 +56,19 @@ export function createHyperlink(
   content?: string,
   options?: HyperlinkOptions,
 ): string {
-  const hasSupport = options?.supportsHyperlinks ?? supportsHyperlinks()
+  const hasSupport =
+    (options?.supportsHyperlinks ?? supportsHyperlinks()) &&
+    isAllowedOsc8HyperlinkUrl(url)
   const shownUrlStart = options?.shownUrlStart ?? ''
   if (!hasSupport) {
-    const shownUrl =
-      (options?.mayWriteHyperlink ?? mayWriteRawUrlHyperlink(url))
-        ? `${OSC8_START}${url}${OSC8_END}${url}${OSC8_START}${OSC8_END}`
-        : url
+    const canWriteUrl =
+      options?.mayWriteHyperlink ??
+      (isAllowedOsc8HyperlinkUrl(url) &&
+        (mayWriteRawUrlHyperlink(url) ||
+          (url.startsWith('file:///') && mayWriteHyperlinksToStdout())))
+    const shownUrl = canWriteUrl
+      ? `${OSC8_START}${url}${OSC8_END}${url}${OSC8_START}${OSC8_END}`
+      : url
     if (content !== undefined) {
       const plain = stripAnsi(content)
       if (!isEquivalentUrl(url, plain)) {

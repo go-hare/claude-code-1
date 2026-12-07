@@ -29,6 +29,79 @@ export const MANAGED_SUBAGENT_MODEL_ENV_KEYS = new Set<string>([
   'CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL',
 ])
 
+const DESKTOP_REPO_ALLOWED_SUBAGENT_ALIASES = new Set<string>([
+  '',
+  'inherit',
+  'haiku',
+  'sonnet',
+  'opus',
+])
+
+const DESKTOP_REPO_ALLOWED_CLAUDE_SUBAGENT_RE =
+  /^claude-(haiku|sonnet|opus)-[\w.-]+$/
+
+function getCaseInsensitiveEnvValues(
+  env: Record<string, string> | undefined,
+  upperKey: string,
+): string[] {
+  if (!env) return []
+  const out: string[] = []
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toUpperCase() === upperKey) {
+      out.push(v)
+    }
+  }
+  return out
+}
+
+/**
+ * Official 2.1.335 (#49 `chunk-p4p8n36z.js@30300`):
+ * In Claude Desktop's first-party Code tab, allow repository-tier
+ * (`projectSettings`/`localSettings`) `CLAUDE_CODE_SUBAGENT_MODEL` (and
+ * related `MANAGED_SUBAGENT_MODEL_ENV_KEYS`) when:
+ * - `policySettings.env` does NOT select a 3P provider/gateway and does NOT
+ *   set a truthy `CLAUDE_CODE_SUBAGENT_MODEL_FORCE`, AND
+ * - every `CLAUDE_CODE_SUBAGENT_MODEL` value across the combined repo env and
+ *   the candidate entry is one of `"" | "inherit" | "haiku" | "sonnet" | "opus"`,
+ *   OR matches `/^claude-(haiku|sonnet|opus)-[\w.-]+$/` when the repo env does
+ *   not select a third-party provider or gateway.
+ */
+export function isAllowedDesktopRepoSubagentModelEnv(
+  candidateKey: string,
+  candidateValue: string,
+  opts: {
+    policyEnv?: Record<string, string>
+    repoEnv?: Record<string, string>
+  },
+): boolean {
+  const policyEnv = opts.policyEnv ?? {}
+  const policyBlocks =
+    envSelectsProviderOrGateway(policyEnv) ||
+    getCaseInsensitiveEnvValues(
+      policyEnv,
+      'CLAUDE_CODE_SUBAGENT_MODEL_FORCE',
+    ).some(v => isEnvTruthy(v))
+  if (policyBlocks) return false
+
+  const repoEnv = opts.repoEnv ?? {}
+  const repoSelectsProvider = envSelectsProviderOrGateway(repoEnv)
+  const values = [
+    ...getCaseInsensitiveEnvValues(repoEnv, 'CLAUDE_CODE_SUBAGENT_MODEL'),
+    ...getCaseInsensitiveEnvValues(
+      { [candidateKey]: candidateValue },
+      'CLAUDE_CODE_SUBAGENT_MODEL',
+    ),
+  ]
+  return values.every(raw => {
+    const normalized = raw.trim().toLowerCase()
+    if (DESKTOP_REPO_ALLOWED_SUBAGENT_ALIASES.has(normalized)) return true
+    return (
+      !repoSelectsProvider &&
+      DESKTOP_REPO_ALLOWED_CLAUDE_SUBAGENT_RE.test(normalized)
+    )
+  })
+}
+
 /**
  * Official 2.1.332 (#110 `w2d`): model env keys whose non-`claude` model IDs
  * are ignored in user/project/local settings beside a gateway address when

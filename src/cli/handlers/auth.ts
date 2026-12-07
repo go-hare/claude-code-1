@@ -339,6 +339,14 @@ export async function authLogin({
       )
       process.exit(1)
     }
+    const { isSshOrHeadlessLinux, GATEWAY_IDP_PASTE_PROMPT } = await import(
+      '../../services/oauth/gatewayIdp.js'
+    )
+    if (isSshOrHeadlessLinux()) {
+      process.stdout.write(
+        `Over SSH or without a local display, run /login inside Claude Code so you can paste the callback address (${GATEWAY_IDP_PASTE_PROMPT}).\n`,
+      )
+    }
     process.stderr.write(
       "Claude Code can't start the sign-in to your organization's gateway: no organization gateway identity provider is configured in this machine's managed settings.\n",
     )
@@ -512,6 +520,14 @@ export async function authLogin({
 
     // Official 2.1.332 #9: verify login was actually persisted before reporting success.
     await verifyOAuthLoginSaved(installResult.storage)
+
+    // Official 2.1.336 (#157 `chunk-qmtacbjb.js@43245`): mark onboarding
+    // completed so first-run setup does not ask for sign-in again after
+    // `claude auth login` (including Enterprise Admin Console org sign-ins).
+    saveGlobalConfig(current => {
+      if (current.hasCompletedOnboarding) return current
+      return { ...current, hasCompletedOnboarding: true }
+    })
 
     logEvent('tengu_oauth_success', { loginWithClaudeAi })
 

@@ -38,12 +38,15 @@ import type { McpHTTPServerConfig, McpSSEServerConfig } from '../types.js'
 import { getLoggingSafeMcpBaseUrl } from '../utils.js'
 import { isLoopbackHttpUrl, isXaaEnabled } from '../xaaIdpLogin.js'
 import {
+  globalServedSignIns,
   invalidateMcpCredentialsInStorage,
   persistMcpStepUpScopeToStorage,
   readMcpCredentialStore,
   saveMcpClientInfoToStorage,
   saveMcpDiscoveryStateToStorage,
   saveMcpTokensToStorage,
+  ServedSignInsTracker,
+  UnrefreshedTokenMarginTracker,
   withMcpRefreshLock,
 } from './credentialStore.js'
 import {
@@ -151,6 +154,12 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
   private _refreshInProgress?: Promise<OAuthTokensWithIssuer | undefined>
   private _pendingStepUpScope?: string
   private _lastServedAccessToken?: string
+  private _lastServedRefreshToken?: string
+  /** Official 2.1.335 (#55): half-lifetime refresh margin tracker for short-lived tokens. */
+  readonly _unrefreshedTokens = new UnrefreshedTokenMarginTracker()
+  /** Official 2.1.337 (#337): per-provider served sign-ins tracker for concurrent session preservation. */
+  readonly servedSignIns = new ServedSignInsTracker()
+  private _signInEra = Date.now()
   private onAuthorizationUrlCallback?: (url: string) => void
   private skipBrowserOpen: boolean
   /** densable `lOt.sawAuthChallenge` — Trn stamps 401/403. */
@@ -488,7 +497,8 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
       this.serverConfig.oauth?.xaa &&
       !tokenData?.refreshToken &&
       (!tokenData?.accessToken ||
-        (tokenData.expiresAt - Date.now()) / 1000 <= 300)
+        (tokenData.expiresAt - Date.now()) / 1000 <=
+          this._unrefreshedTokens.marginSeconds(tokenData))
     ) {
       if (!this._refreshInProgress) {
         logMCPDebug(
@@ -537,9 +547,26 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
     }
 
     this._lastServedAccessToken = tokenData.accessToken
+    this._lastServedRefreshToken = tokenData.refreshToken
+    this._unrefreshedTokens.noteServed(tokenData.accessToken)
+    const serverKeyForServed = getServerKey(this.serverName, this.serverConfig)
+    this.servedSignIns.served(
+      serverKeyForServed,
+      this._signInEra,
+      tokenData.accessToken,
+      tokenData.refreshToken,
+    )
+    globalServedSignIns.served(
+      serverKeyForServed,
+      this._signInEra,
+      tokenData.accessToken,
+      tokenData.refreshToken,
+    )
 
     // Check if token is expired
     const expiresIn = (tokenData.expiresAt - Date.now()) / 1000
+    const refreshMarginSeconds =
+      this._unrefreshedTokens.marginSeconds(tokenData)
 
     // Step-up check: if a 403 insufficient_scope was detected and the current
     // token doesn't have the requested scope, omit refresh_token below so the
@@ -567,7 +594,12 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
     // While MCP servers should return 401 for expired tokens (which triggers SDK-level refresh), proactively refreshing
     // before expiry provides a smoother user experience.
     // Skip when step-up is pending — refreshing can't elevate scope (RFC 6749 §6).
-    if (expiresIn <= 300 && tokenData.refreshToken && !needsStepUp) {
+    // Official 2.1.335 (#55): use half-lifetime margin (clamped [30s, 300s]) for short-lived tokens.
+    if (
+      expiresIn <= refreshMarginSeconds &&
+      tokenData.refreshToken &&
+      !needsStepUp
+    ) {
       // Reuse existing refresh promise if one is in progress to prevent concurrent refreshes
       if (!this._refreshInProgress) {
         logMCPDebug(
@@ -600,11 +632,13 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
           this.serverName,
           `Token refresh failed, returning current tokens`,
         )
+        this._unrefreshedTokens.noteRefreshFailed(tokenData.accessToken)
       } catch (error) {
         logMCPDebug(
           this.serverName,
           `Token refresh error: ${errorMessage(error)}`,
         )
+        this._unrefreshedTokens.noteRefreshFailed(tokenData.accessToken)
       }
     }
 
@@ -847,16 +881,26 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
 
   async invalidateCredentials(
     scope: 'all' | 'client' | 'tokens' | 'verifier' | 'discovery',
+    options?: { force?: boolean },
   ): Promise<void> {
     return this.runInProviderSession(async () => {
       if (scope === 'verifier') {
         this._codeVerifier = undefined
         return
       }
+      if (this._lastServedAccessToken) {
+        this._unrefreshedTokens.noteRefused(this._lastServedAccessToken)
+      }
       invalidateMcpCredentialsInStorage(
         this.serverName,
         this.serverConfig,
         scope,
+        options?.force
+          ? { force: true }
+          : {
+              expectedAccessToken: this._lastServedAccessToken,
+              expectedRefreshToken: this._lastServedRefreshToken,
+            },
       )
     })
   }
@@ -1009,7 +1053,7 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
         }
         if (tokenData) {
           const expiresIn = (tokenData.expiresAt - Date.now()) / 1000
-          if (expiresIn > 300) {
+          if (expiresIn > this._unrefreshedTokens.marginSeconds(tokenData)) {
             logMCPDebug(
               this.serverName,
               `Another process already refreshed tokens (expires in ${Math.floor(expiresIn)}s)`,
@@ -1057,7 +1101,11 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
       tokenData?.expiresAt != null
         ? (tokenData.expiresAt - Date.now()) / 1000
         : undefined
-    if (tokenData?.accessToken && (expiresIn == null || expiresIn > 300)) {
+    if (
+      tokenData?.accessToken &&
+      (expiresIn == null ||
+        expiresIn > this._unrefreshedTokens.marginSeconds(tokenData))
+    ) {
       logMCPDebug(
         this.serverName,
         `Another process landed fresh tokens; using those`,

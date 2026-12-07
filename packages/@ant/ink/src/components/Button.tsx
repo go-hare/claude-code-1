@@ -1,12 +1,11 @@
-import React, { type Ref, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import React, { type Ref, useCallback, useEffect, useRef, useState } from 'react';
 import type { Except } from 'type-fest';
 import type { DOMElement } from '../core/dom.js';
-import { MOUNT_SETTLE_MS, type ClickEvent } from '../core/events/click-event.js';
+import type { ClickEvent } from '../core/events/click-event.js';
 import type { FocusEvent } from '../core/events/focus-event.js';
 import type { KeyboardEvent } from '../core/events/keyboard-event.js';
 import type { Styles } from '../core/styles.js';
 import Box from './Box.js';
-import { ClockContext } from './ClockContext.js';
 
 type ButtonState = {
   focused: boolean;
@@ -48,7 +47,7 @@ function Button({
   onAction,
   tabIndex = 0,
   autoFocus,
-  mountSettleMs = MOUNT_SETTLE_MS,
+  mountSettleMs: _mountSettleMs,
   children,
   ref,
   ...style
@@ -56,8 +55,6 @@ function Button({
   const [isFocused, setIsFocused] = useState(false);
   const [isHovered, setIsHovered] = useState(false);
   const [isActive, setIsActive] = useState(false);
-  const clock = useContext(ClockContext);
-  const [mountedAt] = useState(() => clock?.now() ?? Date.now());
 
   const activeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -82,15 +79,16 @@ function Button({
 
   const handleClick = useCallback(
     (e: ClickEvent) => {
-      // densable Button: isWindowActivation || now-mountedAt < mountSettleMs
-      const now = clock?.now() ?? Date.now();
-      if (e.isWindowActivation || now - mountedAt < mountSettleMs) {
+      // Official 2.1.337 (#347 / `c4`): drop window-activation clicks only;
+      // do not drop clicks right after mount so freshly-rendered buttons act
+      // on the first click (InputGate handles dialog-mount stray protection).
+      if (e.isWindowActivation) {
         e.dropAsStray();
         return;
       }
       onAction();
     },
-    [clock, mountedAt, mountSettleMs, onAction],
+    [onAction],
   );
 
   const handleFocus = useCallback((_e: FocusEvent) => setIsFocused(true), []);

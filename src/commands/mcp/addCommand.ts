@@ -244,10 +244,46 @@ export function registerMcpAddCommand(mcp: Command): void {
         "Enable XAA (SEP-990) for this server. Requires 'claude mcp xaa setup' first. Also requires --client-id and --client-secret (for the MCP server's AS).",
       ).hideHelp(!isXaaEnabled()),
     )
-    .action(async (name, commandOrUrl, args, options) => {
+    .addOption(
+      new Option(
+        '--web',
+        'Add the server as a claude.ai connector instead of to local config',
+      ),
+    )
+    .action(async (name, commandOrUrl, args, options, command) => {
       // Commander.js handles -- natively: it consumes -- and everything after becomes args
       const actualCommand = commandOrUrl
       const actualArgs = args
+
+      // Official 2.1.335 (#1): `claude mcp add --web <name> <url>`
+      if (options.web) {
+        const unsupported: string[] = []
+        if (command?.getOptionValueSource('scope') === 'cli') {
+          unsupported.push('--scope')
+        }
+        if (options.transport !== undefined) unsupported.push('--transport')
+        if (options.env && options.env.length > 0) unsupported.push('--env')
+        if (options.header && options.header.length > 0) {
+          unsupported.push('--header')
+        }
+        if (options.clientId !== undefined) unsupported.push('--client-id')
+        if (options.clientSecret) unsupported.push('--client-secret')
+        if (options.callbackPort !== undefined) {
+          unsupported.push('--callback-port')
+        }
+        if (options.xaa) unsupported.push('--xaa')
+        if (actualArgs.length > 0) unsupported.push('extra arguments')
+
+        const { runMcpAddWeb } = await import('../../services/mcp/mcpAddWeb.js')
+        const result = await runMcpAddWeb(name ?? '', actualCommand ?? '', {
+          unsupportedOptions: unsupported,
+        })
+        if (!result.ok) {
+          cliError(result.message)
+        }
+        cliOk(result.message)
+        return
+      }
 
       // If no name is provided, error
       if (!name) {

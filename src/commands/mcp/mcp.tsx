@@ -9,9 +9,8 @@ import type { LocalJSXCommandOnDone } from '../../types/command.js';
 import { isBgSessionWithoutTerminal } from '../../utils/concurrentSessions.js';
 import { PluginSettings } from '../plugin/PluginSettings.js';
 
-/** densable Be usage line. */
-export const MCP_INLINE_USAGE =
-  'Usage: /mcp [reconnect|enable|disable [<server>|all]]. With no server name, applies to all.';
+/** Official 2.1.335 (#87): require explicit `<server>` or `all` for enable/disable. */
+export const MCP_INLINE_USAGE = 'Usage: /mcp [reconnect|enable|disable (<server>|all)].';
 
 const MCP_INLINE_ACTIONS = new Set(['reconnect', 'enable', 'disable']);
 
@@ -134,11 +133,15 @@ export async function call(onDone: LocalJSXCommandOnDone, _context: unknown, arg
       return <MCPReconnect serverName={target} onComplete={onDone} />;
     }
 
-    // densable: enable/disable stay available without terminal (steer without panel)
+    // Official 2.1.335 (#87, chunk-b138xt8k.js `xu`):
+    // `/mcp enable` and `/mcp disable` with no server name open `<MCPSettings />`
+    // in the interactive terminal; require an explicit server name or `all`.
     if (action === 'enable' || action === 'disable') {
-      return (
-        <MCPToggle action={action} target={parts.length > 1 ? parts.slice(1).join(' ') : 'all'} onComplete={onDone} />
-      );
+      const target = parts.slice(1).join(' ').trim();
+      if (target) {
+        return <MCPToggle action={action} target={target} onComplete={onDone} />;
+      }
+      // Fall through to open MCP screen below.
     }
   }
 

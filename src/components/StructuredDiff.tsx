@@ -44,6 +44,8 @@ type Props = {
   fileContent?: string; // Full file content for syntax context (multiline strings, etc.)
   width: number;
   skipHighlighting?: boolean; // Skip syntax highlighting
+  /** Official 2.1.337 (#317, `KNo`): shared width ruler across >500 lines / multiple hunks. */
+  blockWidth?: number;
 };
 
 // REPL.tsx renders <Messages> at two disjoint tree positions (transcript
@@ -152,7 +154,50 @@ function renderColorDiff(
   return entry;
 }
 
-const LARGE_FALLBACK_LINE_THRESHOLD = 500;
+export const LARGE_FALLBACK_LINE_THRESHOLD = 500;
+/** Official 2.1.336 (#140, `chunk-dm48p4c8.js` `ge = 4000`, `be = 60`): freeze guard threshold. */
+export const LARGE_DIFF_WRAPPED_LINE_THRESHOLD = 4000;
+export const LARGE_DIFF_WRAP_WIDTH = 60;
+const LARGE_DIFF_LINE_CAP = 2000;
+
+/**
+ * Official 2.1.336 (#140): return true when `hunks` would exceed 4,000
+ * estimated wrapped lines at width 60 so non-verbose unexpanded tool results
+ * show line counts + `ctrl+o` expand hint instead of freezing the UI.
+ */
+export function isLargeStructuredDiff(hunks: readonly StructuredPatchHunk[]): boolean {
+  let estimatedLines = 0;
+  for (const hunk of hunks) {
+    for (const line of hunk.lines) {
+      estimatedLines += Math.max(1, Math.ceil(Math.min(line.length, LARGE_DIFF_LINE_CAP) / LARGE_DIFF_WRAP_WIDTH));
+      if (estimatedLines > LARGE_DIFF_WRAPPED_LINE_THRESHOLD) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Official 2.1.337 (#317, `chunk-advsdg3v.js` `_Se`/`KNo`): count total lines
+ * across all hunks and return a shared blockWidth when > 500 lines and syntax
+ * highlighting is disabled/unavailable (and not screen-reader mode).
+ */
+export function computeSharedDiffBlockWidth(
+  hunks: readonly StructuredPatchHunk[],
+  width: number,
+  options: { isScreenReader: boolean; syntaxHighlightingDisabled: boolean; hasColorDiff: boolean },
+): number | undefined {
+  let totalLines = 0;
+  for (const hunk of hunks) {
+    totalLines += hunk.lines.length;
+    if (totalLines > LARGE_FALLBACK_LINE_THRESHOLD) break;
+  }
+  if (totalLines <= LARGE_FALLBACK_LINE_THRESHOLD) return undefined;
+  if (options.isScreenReader) return undefined;
+  if (!options.syntaxHighlightingDisabled && options.hasColorDiff) return undefined;
+  return Math.max(1, Math.floor(width));
+}
 
 function sumLineLengths(total: number, line: string): number {
   return total + line.length;
@@ -166,6 +211,7 @@ export const StructuredDiff = memo(function StructuredDiff({
   fileContent,
   width,
   skipHighlighting = false,
+  blockWidth,
 }: Props): React.ReactNode {
   const [theme] = useTheme();
   const settings = useSettings();
@@ -189,17 +235,24 @@ export const StructuredDiff = memo(function StructuredDiff({
       : renderColorDiff(patch, firstLine, filePath, fileContent ?? null, theme, safeWidth, dim, splitGutter);
 
   if (!cached) {
-    // Gold 334 `vRe` (#304): use grouped block rendering for very long diffs
-    // with syntax highlighting off, and single-Text spoken rendering for very
-    // long diffs in screen reader mode.
+    // Gold 334 `vRe` (#304) + 337 `KNo` (#317): use grouped block rendering for
+    // very long diffs (or when parent hoisted a shared blockWidth across >500
+    // lines of small hunks) with syntax highlighting off.
     if (
       !isScreenReader &&
-      (patch.lines.length > LARGE_FALLBACK_LINE_THRESHOLD ||
+      (blockWidth !== undefined ||
+        patch.lines.length > LARGE_FALLBACK_LINE_THRESHOLD ||
         patch.lines.reduce(sumLineLengths, 0) > LARGE_FALLBACK_LINE_THRESHOLD * safeWidth)
     ) {
       return (
         <Box flexDirection="column">
-          <StructuredDiffFallback patch={effectivePatch} dim={dim} width={safeWidth} inBlocks />
+          <StructuredDiffFallback
+            patch={effectivePatch}
+            dim={dim}
+            width={blockWidth ?? safeWidth}
+            blockWidth={blockWidth}
+            inBlocks
+          />
         </Box>
       );
     }
@@ -249,6 +302,8 @@ export function StructuredDiffList({
   filePath,
   firstLine,
   fileContent,
+  verbose = false,
+  expanded = false,
 }: {
   hunks: StructuredPatchHunk[];
   dim: boolean;
@@ -256,7 +311,23 @@ export function StructuredDiffList({
   filePath: string;
   firstLine: string | null;
   fileContent?: string;
+  verbose?: boolean;
+  expanded?: boolean;
 }): React.ReactNode {
+  const settings = useSettings();
+  const isScreenReader = isScreenReaderModeEnabled();
+  // Official 2.1.336 (#140): avoid freezing on huge unexpanded diffs (> 4000 wrapped lines).
+  if (!verbose && !expanded && isLargeStructuredDiff(hunks)) {
+    const totalLines = hunks.reduce((sum, h) => sum + h.lines.length, 0);
+    return <Text dimColor>… +{totalLines} lines (ctrl+o to expand)</Text>;
+  }
+  // Official 2.1.337 (#317): hoist a single shared blockWidth ruler across
+  // > 500 total lines (e.g. thousands of small hunks) when highlighting is off.
+  const blockWidth = computeSharedDiffBlockWidth(hunks, width, {
+    isScreenReader,
+    syntaxHighlightingDisabled: settings.syntaxHighlightingDisabled ?? false,
+    hasColorDiff: expectColorDiff() !== null,
+  });
   return intersperse(
     hunks.map((patch, idx) => (
       <Box key={`hunk-${idx}`} flexDirection="column">
@@ -267,6 +338,7 @@ export function StructuredDiffList({
           filePath={filePath}
           firstLine={firstLine}
           fileContent={fileContent}
+          blockWidth={blockWidth}
         />
       </Box>
     )),

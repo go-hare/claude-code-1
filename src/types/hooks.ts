@@ -13,8 +13,41 @@ import { HOOK_EVENTS, type HookEvent } from './hookEvents.js'
 
 export { HOOK_EVENTS, type HookEvent }
 
+/** Official 2.1.335 #11: `Interrupt` hook event name & input types. */
+export const INTERRUPT_HOOK_EVENT = 'Interrupt' as const
+
+export type InterruptHookSource = 'user' | 'session' | 'system'
+export type InterruptHookReason =
+  | 'stop'
+  | 'permission_denied'
+  | 'rewind'
+  | 'other'
+export type InterruptHookVia = 'terminal' | 'client'
+
+export type InterruptHookInput = {
+  session_id: string
+  transcript_path: string
+  cwd: string
+  permission_mode?: string
+  agent_id?: string
+  agent_type?: string
+  hook_event_name: typeof INTERRUPT_HOOK_EVENT
+  source: InterruptHookSource
+  reason: InterruptHookReason
+  via?: InterruptHookVia
+}
+
+/** Official 2.1.337 #311: MCP server metadata delivered to tool hook inputs. */
+export type ToolHookMcpServerMetadata = {
+  name: string
+  source: string
+  built_in?: true
+}
+
 export function isHookEvent(value: string): value is HookEvent {
-  return HOOK_EVENTS.includes(value as HookEvent)
+  return (
+    HOOK_EVENTS.includes(value as HookEvent) || value === INTERRUPT_HOOK_EVENT
+  )
 }
 
 // Prompt elicitation protocol types. The `prompt` key acts as discriminator

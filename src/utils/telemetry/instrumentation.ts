@@ -450,10 +450,60 @@ export function bootstrapTelemetry() {
     }
   }
 
+  // Official 2.1.336 (#158 `chunk-y19mkfkx.js@37393`): preserve managed
+  // settings' OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE when an
+  // Enterprise Admin Console telemetry collector is configured.
+  applyManagedOtelMetricsTemporalityPreference()
+
   // Set default tempoality to 'delta' because it's the more sane default
   if (!process.env.OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE) {
     process.env.OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE = 'delta'
   }
+}
+
+const VALID_OTEL_METRICS_TEMPORALITY_RE = /^(cumulative|delta|lowmemory)$/i
+
+/**
+ * Official 2.1.336 (#158): apply managed settings'
+ * `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE` (case-insensitive key on
+ * Windows) when validated against `cumulative | delta | lowmemory`.
+ */
+export function applyManagedOtelMetricsTemporalityPreference(opts?: {
+  managedEnv?: Record<string, string | undefined>
+  targetEnv?: NodeJS.ProcessEnv
+  platform?: NodeJS.Platform
+}): string | undefined {
+  const targetEnv = opts?.targetEnv ?? process.env
+  const platform = opts?.platform ?? process.platform
+  let managedEnv = opts?.managedEnv
+  if (managedEnv === undefined) {
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const { getSettingsForSource } =
+        require('../settings/settings.js') as typeof import('../settings/settings.js')
+      managedEnv = getSettingsForSource('policySettings')?.env
+    } catch {
+      managedEnv = undefined
+    }
+  }
+  if (!managedEnv) return undefined
+  let raw: string | undefined
+  for (const [k, v] of Object.entries(managedEnv)) {
+    const matches =
+      platform === 'win32'
+        ? k.toUpperCase() ===
+          'OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE'
+        : k === 'OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE'
+    if (matches && typeof v === 'string') {
+      raw = v.trim()
+      break
+    }
+  }
+  if (raw && VALID_OTEL_METRICS_TEMPORALITY_RE.test(raw)) {
+    targetEnv.OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE = raw
+    return raw
+  }
+  return undefined
 }
 
 // Per OTEL spec, "none" means "no automatically configured exporter for this signal".

@@ -538,6 +538,29 @@ export function getOAuthHeaders(accessToken: string): Record<string, string> {
 }
 
 /**
+ * Official 2.1.337 (#351, `chunk-872997pb.js`):
+ * Exact user-facing error when teleporting an empty Remote Control (`bridge`) session.
+ */
+export const EMPTY_BRIDGE_TELEPORT_ERROR =
+  "Can't teleport this Remote Control session because there's nothing to copy from the cloud. Continue it on the computer that runs it, or in the Claude app."
+
+/**
+ * Official 2.1.337 (#351): reject teleporting an empty Remote Control session
+ * instead of opening a blank local session.
+ */
+export function assertNonEmptyBridgeTeleport(
+  environmentKind: string | null | undefined,
+  logLength: number,
+): void {
+  if (environmentKind === 'bridge' && logLength === 0) {
+    throw new TeleportOperationError(
+      EMPTY_BRIDGE_TELEPORT_ERROR,
+      EMPTY_BRIDGE_TELEPORT_ERROR,
+    )
+  }
+}
+
+/**
  * densable l3e fetchSession — GET /v1/code/sessions/{id}, first-party only.
  * Optional accessToken avoids a second prepareApiRequest when caller already has one.
  */

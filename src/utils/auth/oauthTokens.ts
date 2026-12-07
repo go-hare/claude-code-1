@@ -113,6 +113,125 @@ export function saveOAuthTokensIfNeeded(tokens: OAuthTokens): {
   }
 }
 
+export type OAuthCasSaveOutcome = 'saved' | 'adopted_sibling' | 'save_failed'
+
+/**
+ * Official 2.1.337 (#332 `bOi`, `chunk-zcwbv349.js@835196`):
+ * Compare-and-swap post-refresh OAuth token save that verifies the stored
+ * `refreshToken` still matches `postedRefreshToken` (or is empty) before writing,
+ * preventing a slow token renewal from clobbering a newer `claude auth login`.
+ */
+export function saveOAuthTokensWithCas(opts: {
+  isCompromised: boolean
+  postedRefreshToken: string
+  refreshedTokens: OAuthTokens
+  readStored?: () => Record<string, unknown> | null
+  writeStored?: (data: Record<string, unknown>) => { success: boolean }
+}): OAuthCasSaveOutcome {
+  const { isCompromised, postedRefreshToken, refreshedTokens } = opts
+  if (isCompromised) {
+    logEvent('tengu_oauth_token_refresh_lock_compromised_post_post', {})
+  }
+  if (
+    !shouldUseClaudeAIAuth(refreshedTokens.scopes) ||
+    !refreshedTokens.refreshToken ||
+    !refreshedTokens.expiresAt
+  ) {
+    const res = saveOAuthTokensIfNeeded(refreshedTokens)
+    return res.success ? 'saved' : 'save_failed'
+  }
+
+  const secureStorage = getSecureStorage()
+  const storageBackend =
+    secureStorage.name as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS
+  const readFn = opts.readStored ?? (() => secureStorage.read())
+  const writeFn = opts.writeStored ?? (data => secureStorage.update(data))
+
+  try {
+    const current = (readFn() ?? {}) as {
+      claudeAiOauth?: {
+        accessToken?: string
+        refreshToken?: string
+        expiresAt?: number
+        refreshTokenExpiresAt?: number
+        scopes?: string[]
+        subscriptionType?: string | null
+        subscriptionTypeSource?: string
+        subscriptionTypeVerifiedAt?: number
+        rateLimitTier?: string | null
+      } | null
+      [key: string]: unknown
+    }
+    const existingOauth = current.claudeAiOauth
+    const storedRefresh = existingOauth?.refreshToken
+    const matchesPosted =
+      existingOauth !== undefined &&
+      existingOauth !== null &&
+      (storedRefresh === '' || storedRefresh === postedRefreshToken)
+
+    if (!matchesPosted) {
+      logEvent(
+        isCompromised
+          ? 'tengu_oauth_refresh_compromised_cas_adopted_sibling'
+          : 'tengu_oauth_refresh_save_adopted_newer_write',
+        {},
+      )
+      getClaudeAIOAuthTokens.cache?.clear?.()
+      clearKeychainCache()
+      return 'adopted_sibling'
+    }
+
+    const updated = {
+      ...current,
+      claudeAiOauth: {
+        accessToken: refreshedTokens.accessToken,
+        refreshToken: refreshedTokens.refreshToken,
+        expiresAt: refreshedTokens.expiresAt,
+        refreshTokenExpiresAt:
+          refreshedTokens.refreshTokenExpiresAt ??
+          existingOauth?.refreshTokenExpiresAt ??
+          undefined,
+        scopes: refreshedTokens.scopes,
+        subscriptionType:
+          refreshedTokens.subscriptionType ??
+          existingOauth?.subscriptionType ??
+          null,
+        subscriptionTypeSource:
+          refreshedTokens.subscriptionTypeSource ??
+          existingOauth?.subscriptionTypeSource ??
+          undefined,
+        subscriptionTypeVerifiedAt:
+          refreshedTokens.subscriptionTypeVerifiedAt ??
+          existingOauth?.subscriptionTypeVerifiedAt ??
+          undefined,
+        rateLimitTier:
+          refreshedTokens.rateLimitTier ?? existingOauth?.rateLimitTier ?? null,
+      },
+    }
+    const status = writeFn(updated)
+    if (status.success) {
+      logEvent('tengu_oauth_tokens_saved', { storageBackend })
+      if (isCompromised) {
+        logEvent('tengu_oauth_refresh_compromised_cas_saved', {})
+      }
+    } else {
+      logEvent('tengu_oauth_tokens_save_failed', { storageBackend })
+    }
+    getClaudeAIOAuthTokens.cache?.clear?.()
+    Ip()
+    return status.success ? 'saved' : 'save_failed'
+  } catch (error) {
+    logError(error)
+    logEvent('tengu_oauth_tokens_save_exception', {
+      storageBackend,
+      error: errorMessage(
+        error,
+      ) as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+    })
+    return 'save_failed'
+  }
+}
+
 /**
  * leftover 239 uD + credentials/<profile>.json — not ua()/keychain.
  * Throws AnthropicProfileOauthError when expired with no refresh (oRr).

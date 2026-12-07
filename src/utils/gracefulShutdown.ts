@@ -1696,6 +1696,16 @@ export async function gracefulShutdown(
       } catch {
         // Silently ignore cleanup errors
       }
+      // Official 2.1.337 (#342): await Windows process-tree termination before
+      // process.exit so child commands do not outlive Claude Code under heavy load.
+      try {
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const { killAllActiveShellProcessTreesAsync } =
+          require('./ShellCommand.js') as typeof import('./ShellCommand.js')
+        await killAllActiveShellProcessTreesAsync(1500)
+      } catch {
+        // Best-effort process-tree cleanup
+      }
     })()
 
     // densable: race mEe() against tde=2000 (CLEANUP_DRAIN_TIMEOUT_MS)

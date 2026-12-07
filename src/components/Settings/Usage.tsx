@@ -125,7 +125,13 @@ function LimitBar({
       <Box flexDirection="column" flexShrink={0}>
         <Text bold>{title}</Text>
         <Box flexDirection="row" gap={1}>
-          <ProgressBar ratio={ratio} width={maxBarWidth} fillColor="rate_limit_fill" emptyColor="rate_limit_empty" />
+          <ProgressBar
+            ratio={ratio}
+            width={maxBarWidth}
+            fillColor="rate_limit_fill"
+            emptyColor="rate_limit_empty"
+            aria-label={false}
+          />
           <Text>{usedText}</Text>
         </Box>
         {subtext && <Text dimColor>{subtext}</Text>}
@@ -145,7 +151,13 @@ function LimitBar({
           )}
         </Text>
         <TrailingLines lines={trailingLines} />
-        <ProgressBar ratio={ratio} width={maxWidth} fillColor="rate_limit_fill" emptyColor="rate_limit_empty" />
+        <ProgressBar
+          ratio={ratio}
+          width={maxWidth}
+          fillColor="rate_limit_fill"
+          emptyColor="rate_limit_empty"
+          aria-label={false}
+        />
         <Text>{usedText}</Text>
       </Box>
     );

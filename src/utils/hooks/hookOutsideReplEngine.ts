@@ -93,6 +93,7 @@ function holdOutsideHookActivity(
       [
         'MessageDisplay',
         'SessionEnd',
+        'Interrupt',
         'PermissionRequest',
         'Notification',
       ].includes(event) ||

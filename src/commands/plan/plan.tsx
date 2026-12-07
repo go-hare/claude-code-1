@@ -87,9 +87,16 @@ export async function call(
   // If user typed "/plan open", open in editor
   const argList = args.trim().split(/\s+/);
   if (argList[0] === 'open') {
+    // Official 2.1.335 (#34): report missing editor instead of falsely saying opened.
+    if (!getExternalEditor()) {
+      onDone(`No editor is configured. Set $EDITOR or $VISUAL to open ${planPath}.`);
+      return null;
+    }
     const result = await editFileInEditor(planPath);
     if (result.error) {
       onDone(`Failed to open plan in editor: ${result.error}`);
+    } else if (result.content === null) {
+      onDone(`No editor is configured. Set $EDITOR or $VISUAL to open ${planPath}.`);
     } else {
       onDone(`Opened plan in editor: ${planPath}`);
     }

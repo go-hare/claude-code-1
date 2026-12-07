@@ -545,13 +545,20 @@ function ElicitationFormDialog({
     }
 
     if (trimmedValue === '') {
-      // Official 2.1.326 #90: Emptying a required string field must unset it so
-      // it no longer keeps its ✓ tick as if a valid value were provided.
+      // Official 2.1.326 #90 & 2.1.335 #38 (`UWe`/`ur`):
+      // - Required string field: unset so it no longer keeps its ✓ tick.
+      // - Optional string field: if previously set and schema has minLength,
+      //   unset to undefined so empty string doesn't fail minLength on accept;
+      //   otherwise keep '' and always clear any stale validation error.
       const isFieldRequired = schemaFields.some(f => f.name === fieldName && f.isRequired);
       if (isFieldRequired) {
         unsetField(fieldName);
-      } else if (formValues[fieldName] !== undefined) {
-        setField(fieldName, '');
+      } else {
+        if (formValues[fieldName] !== undefined) {
+          const hasMinLength = 'minLength' in schema && Boolean(schema.minLength);
+          setField(fieldName, hasMinLength ? undefined : '');
+        }
+        updateValidationError(fieldName);
       }
       return;
     }

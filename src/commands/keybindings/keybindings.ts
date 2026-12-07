@@ -6,6 +6,7 @@ import {
 } from '../../keybindings/loadUserBindings.js'
 import { generateKeybindingsTemplate } from '../../keybindings/template.js'
 import { errorMessage, getErrnoCode } from '../../utils/errors.js'
+import { getExternalEditor } from '../../utils/editor.js'
 import { editFileInEditor } from '../../utils/promptEditor.js'
 import { isSafeModeEnabled, safeModeDisableHint } from '../../utils/safeMode.js'
 
@@ -36,12 +37,29 @@ export async function call(): Promise<{ type: 'text'; value: string }> {
     }
   }
 
+  // Official 2.1.335 (#34): report missing editor instead of falsely claiming
+  // the file was opened in an editor when $VISUAL/$EDITOR is not configured.
+  if (!getExternalEditor()) {
+    return {
+      type: 'text',
+      value: fileExists
+        ? `Keybindings file at ${keybindingsPath} · no editor is configured (set $VISUAL or $EDITOR to open it).`
+        : `Wrote ${keybindingsPath} · no $VISUAL/$EDITOR set to open it.`,
+    }
+  }
+
   // Open in editor
   const result = await editFileInEditor(keybindingsPath)
   if (result.error) {
     return {
       type: 'text',
-      value: `${fileExists ? 'Opened' : 'Created'} ${keybindingsPath}. Could not open in editor: ${result.error}`,
+      value: `${fileExists ? 'Keybindings file at' : 'Created'} ${keybindingsPath}. Could not open in editor: ${result.error}`,
+    }
+  }
+  if (result.content === null) {
+    return {
+      type: 'text',
+      value: `${fileExists ? 'Keybindings file at' : 'Created'} ${keybindingsPath}. No editor is configured (set $VISUAL or $EDITOR).`,
     }
   }
   const safeSuffix = isSafeModeEnabled()

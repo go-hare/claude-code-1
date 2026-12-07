@@ -5,6 +5,7 @@ import { PrBadge } from '../../components/PrBadge.js';
 import { notifySelectionCopied, useSelectionClearKeybinding } from '../../components/ScrollKeybindingHandler.js';
 import { useNotifications } from '../../context/notifications.js';
 import { useCopyOnSelect, useSelectionBgColor } from '../../hooks/useCopyOnSelect.js';
+import { isEnterpriseAdminConsoleSignIn } from '../../utils/auth.js';
 import {
   FLEET_LOOP_KICK_TIMES,
   FLEET_NOT_DELETED_LABEL,
@@ -28,6 +29,11 @@ import { fleetPrStatuses } from '../fleetView/prStatuses.js';
 import { AGENT_VIEW_EMPTY_HEADING, AGENT_VIEW_EMPTY_SUBTITLE, truncateFromStart } from './helpers.js';
 import type { InlineGroupEditing } from './types.js';
 
+/** Official 2.1.336 (#154): suppress `claude /login` hint in Enterprise Admin Console organizations. */
+export function shouldShowAgentsNotSignedInHint(hasCredentials: boolean): boolean {
+  return !hasCredentials && !isEnterpriseAdminConsoleSignIn();
+}
+
 /** Official 2.1.328 empty state (`chunk@307833918.js:121121..121550`). */
 export function AgentViewEmptyState({
   hasCredentials,
@@ -42,7 +48,7 @@ export function AgentViewEmptyState({
         <Text bold>{AGENT_VIEW_EMPTY_HEADING}</Text>
         <Text dimColor>{AGENT_VIEW_EMPTY_SUBTITLE}</Text>
       </Box>
-      {!hasCredentials && (
+      {shouldShowAgentsNotSignedInHint(hasCredentials) && (
         <Text color="warning" wrap={'truncate' as never}>
           Not signed in. Press <Text bold>l</Text> to sign in, or run <Text bold>claude /login</Text>.
         </Text>

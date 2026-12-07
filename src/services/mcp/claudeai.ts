@@ -79,15 +79,90 @@ function createFetchClaudeAiMcpConfigsMemo() {
   return fn
 }
 
+export type ClaudeAiConnectorListStatus =
+  | 'idle'
+  | 'settled'
+  | 'fetch_failed'
+  | 'ineligible'
+
 type HostClaudeAiMcpState = {
   sessionClaudeAiMcpConnected: Set<string>
   fetchConfigsMemo: ReturnType<typeof createFetchClaudeAiMcpConfigsMemo>
+  connectorListStatus: ClaudeAiConnectorListStatus
 }
 
 const hostClaudeAiMcpSlot = new HostSlot<HostClaudeAiMcpState>(() => ({
   sessionClaudeAiMcpConnected: new Set<string>(),
   fetchConfigsMemo: createFetchClaudeAiMcpConfigsMemo(),
+  connectorListStatus: 'idle',
 }))
+
+export function getClaudeAiConnectorListStatus(): ClaudeAiConnectorListStatus {
+  return getHostClaudeAiMcpState().connectorListStatus
+}
+
+export function setClaudeAiConnectorListStatus(
+  status: ClaudeAiConnectorListStatus,
+): void {
+  getHostClaudeAiMcpState().connectorListStatus = status
+}
+
+export type ClaudeAiConnectorDirectoryMatch = {
+  name: string
+  url: string
+  connectUrl?: string
+}
+
+/**
+ * Official 2.1.335 (#1, `Ae(url)`): best-effort lookup of a connector URL in
+ * claude.ai's connector directory. Returns `undefined` when not found or
+ * unreachable so `--web` falls back to custom connector flow.
+ */
+export async function lookupClaudeAiConnectorDirectory(
+  url: string,
+): Promise<ClaudeAiConnectorDirectoryMatch | undefined> {
+  const tokens = getClaudeAIOAuthTokens()
+  if (!tokens?.accessToken) return undefined
+  const oauthConfig = getOauthConfig()
+  const baseOrigin = oauthConfig.CLAUDE_AI_ORIGIN || 'https://claude.ai'
+  try {
+    const resp = await axios.get<{
+      data?: Array<{
+        name?: string
+        display_name?: string
+        url?: string
+        connect_url?: string
+      }>
+    }>(`${baseOrigin}/api/mcp/directory`, {
+      params: { url },
+      headers: {
+        Authorization: `Bearer ${tokens.accessToken}`,
+        'anthropic-beta': MCP_SERVERS_BETA_HEADER,
+      },
+      timeout: FETCH_TIMEOUT_MS,
+      validateStatus: () => true,
+    })
+    if (resp.status !== 200 || !Array.isArray(resp.data?.data)) {
+      return undefined
+    }
+    const normalizedTarget = url.replace(/\/+$/, '').toLowerCase()
+    const match = resp.data.data.find(
+      item =>
+        typeof item.url === 'string' &&
+        item.url.replace(/\/+$/, '').toLowerCase() === normalizedTarget,
+    )
+    if (!match) return undefined
+    const name = match.name || match.display_name
+    if (!name) return undefined
+    return {
+      name,
+      url: match.url ?? url,
+      connectUrl: match.connect_url,
+    }
+  } catch {
+    return undefined
+  }
+}
 
 function getHostClaudeAiMcpState(): HostClaudeAiMcpState {
   return hostClaudeAiMcpSlot.of(getBootstrapSessionHost())
@@ -274,6 +349,7 @@ async function fetchClaudeAIMcpConfigsIfEligibleImpl(): Promise<
     logForDebugging(
       `[claudeai-mcp] Fetched ${Object.keys(configs).length} servers`,
     )
+    getHostClaudeAiMcpState().connectorListStatus = 'settled'
     logEvent('tengu_claudeai_mcp_eligibility', {
       state:
         'eligible' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -281,6 +357,7 @@ async function fetchClaudeAIMcpConfigsIfEligibleImpl(): Promise<
     return configs
   } catch {
     logForDebugging(`[claudeai-mcp] Fetch failed`)
+    getHostClaudeAiMcpState().connectorListStatus = 'fetch_failed'
     return {}
   }
 }
@@ -303,6 +380,7 @@ export const fetchClaudeAIMcpConfigsIfEligible: ReturnType<
  */
 export function clearClaudeAIMcpConfigsCache(): void {
   fetchClaudeAIMcpConfigsIfEligible.cache.clear?.()
+  getHostClaudeAiMcpState().connectorListStatus = 'idle'
   // Also clear the auth cache so freshly-authorized servers get re-connected
   clearMcpAuthCache()
 }

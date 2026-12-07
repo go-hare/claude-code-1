@@ -257,6 +257,63 @@ export class BoundedStdioClientTransport extends StdioClientTransport {
   }
 }
 
+/**
+ * Official 2.1.336 (#143, `chunk-hfb00yyq.js@344036`):
+ * Ensures HTTP `202` responses for `notifications/initialized` fire-and-forget
+ * `_startOrAuthSse({ resumptionToken: undefined }).catch(err => this.onerror?.(err))`
+ * rather than blocking `send()` / `connect()` up to 25s waiting for an
+ * unacknowledged GET SSE stream.
+ */
+export class NonBlockingInitSseStreamableHTTPTransport extends StreamableHTTPClientTransport {
+  private _inInitializedNotificationSend = false
+
+  constructor(url: URL, options?: StreamableHTTPClientTransportOptions) {
+    super(url, options)
+    const origStartOrAuthSse = Reflect.get(this, '_startOrAuthSse') as
+      | ((opts: { resumptionToken?: string }) => Promise<void>)
+      | undefined
+    if (typeof origStartOrAuthSse === 'function') {
+      const boundOrig = origStartOrAuthSse.bind(this)
+      Reflect.set(
+        this,
+        '_startOrAuthSse',
+        (opts: { resumptionToken?: string }) => {
+          if (this._inInitializedNotificationSend) {
+            void boundOrig(opts).catch(err => {
+              this.onerror?.(
+                err instanceof Error ? err : new Error(String(err)),
+              )
+            })
+            return Promise.resolve()
+          }
+          return boundOrig(opts)
+        },
+      )
+    }
+  }
+
+  override async send(
+    message: Parameters<StreamableHTTPClientTransport['send']>[0],
+    options?: Parameters<StreamableHTTPClientTransport['send']>[1],
+  ): Promise<void> {
+    const isInitNotif =
+      !Array.isArray(message) &&
+      typeof message === 'object' &&
+      message !== null &&
+      'method' in message &&
+      (message as { method?: unknown }).method === 'notifications/initialized'
+    if (!isInitNotif) {
+      return super.send(message, options)
+    }
+    this._inInitializedNotificationSend = true
+    try {
+      return await super.send(message, options)
+    } finally {
+      this._inInitializedNotificationSend = false
+    }
+  }
+}
+
 export async function buildInitialMcpTransport(
   name: string,
   serverRef: ScopedMcpServerConfig,
@@ -596,7 +653,7 @@ export async function buildInitialMcpTransport(
       })}`,
     )
 
-    transport = new StreamableHTTPClientTransport(
+    transport = new NonBlockingInitSseStreamableHTTPTransport(
       new URL(serverRef.url),
       transportOptions,
     )
@@ -668,7 +725,7 @@ export async function buildInitialMcpTransport(
       },
     }
 
-    transport = new StreamableHTTPClientTransport(
+    transport = new NonBlockingInitSseStreamableHTTPTransport(
       new URL(proxyUrl),
       transportOptions,
     )
@@ -864,7 +921,7 @@ export async function recreateMcpTransportForPinnedLegacy(
         },
       },
     }
-    return new StreamableHTTPClientTransport(
+    return new NonBlockingInitSseStreamableHTTPTransport(
       new URL(serverRef.url),
       transportOptions,
     )
@@ -895,7 +952,7 @@ export async function recreateMcpTransportForPinnedLegacy(
         },
       },
     }
-    return new StreamableHTTPClientTransport(
+    return new NonBlockingInitSseStreamableHTTPTransport(
       new URL(proxyUrl),
       transportOptions,
     )

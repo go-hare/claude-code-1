@@ -143,7 +143,10 @@ import { notifyCommandLifecycle } from './utils/commandLifecycle.js'
 import { ESCALATED_MAX_TOKENS } from './utils/context.js'
 import { logForDebugging } from './utils/debug.js'
 import { headlessProfilerCheckpoint } from './utils/headlessProfiler.js'
-import { executeStopFailureHooks } from './utils/hooks.js'
+import {
+  executeInterruptHooks,
+  executeStopFailureHooks,
+} from './utils/hooks.js'
 import { executePostSamplingHooks } from './utils/hooks/postSamplingHooks.js'
 import { logError } from './utils/log.js'
 import {
@@ -961,6 +964,11 @@ async function* queryLoop(
 
       // Handle streaming abort before anything else
       if (toolUseContext.abortController.signal.aborted) {
+        // Official 2.1.335 #11: fire non-blocking Interrupt hook surviving turn abort
+        void executeInterruptHooks(
+          toolUseContext.abortController.signal,
+          toolUseContext,
+        )
         return yield* handleStreamingAbort({
           streamingToolExecutor,
           withheldSameModelRefusal,
@@ -1862,6 +1870,11 @@ async function* queryLoop(
       })
 
       if (toolUseContext.abortController.signal.aborted) {
+        // Official 2.1.335 #11: fire non-blocking Interrupt hook surviving turn abort
+        void executeInterruptHooks(
+          toolUseContext.abortController.signal,
+          updatedToolUseContext,
+        )
         return yield* handleAbortedToolsExit({
           toolUseContext,
           turnCount,

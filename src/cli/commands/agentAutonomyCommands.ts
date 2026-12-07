@@ -3,10 +3,22 @@ import {
   type Command as CommanderCommand,
   Option,
 } from '@commander-js/extra-typings'
+import { isEnterpriseAdminConsoleSignIn } from '../../utils/auth.js'
 import { parseCliEffortArg } from '../../utils/effort.js'
 import { getAutoModeEnabledStateIfCached } from '../../utils/permissions/permissionSetup.js'
 import { RESTRICTED_DISPATCH_OPTION_HELP } from '../../utils/restricted.js'
 import { buildAgentsArgsFromOptsWithGlobals } from './shared.js'
+
+/**
+ * Official 2.1.336 (#154): `claude agents` must not wrongly suggest `/login`
+ * in organizations managed in Anthropic's Enterprise Admin Console.
+ */
+export function formatAgentsAuthHint(hasCredentials: boolean): string | null {
+  if (hasCredentials || isEnterpriseAdminConsoleSignIn()) {
+    return null
+  }
+  return 'Not signed in. Press l to sign in, or run claude /login.'
+}
 
 export function registerAgentAutonomyCommands(program: CommanderCommand): void {
   // `claude ssh <host> [dir]` — registered here only so --help shows it.

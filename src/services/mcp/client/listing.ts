@@ -253,6 +253,35 @@ export function composeMcpToolsFromRawListing(
           ? { accountMemory: true }
           : {}),
         ...(accountMemoryServer ? { accountMemoryServer: true } : {}),
+        ...((
+          client.config as {
+            built_in?: boolean
+            dataFlowServerGiven?: McpToolInfoWithKeys['dataFlowServerGiven']
+            serverProvenance?: string
+          }
+        ).built_in === true
+          ? { built_in: true }
+          : {}),
+        ...((
+          client.config as {
+            dataFlowServerGiven?: McpToolInfoWithKeys['dataFlowServerGiven']
+          }
+        ).dataFlowServerGiven !== undefined
+          ? {
+              dataFlowServerGiven: (
+                client.config as {
+                  dataFlowServerGiven?: McpToolInfoWithKeys['dataFlowServerGiven']
+                }
+              ).dataFlowServerGiven,
+            }
+          : {}),
+        ...((client.config as { serverProvenance?: string })
+          .serverProvenance !== undefined
+          ? {
+              serverProvenance: (client.config as { serverProvenance?: string })
+                .serverProvenance,
+            }
+          : {}),
       }
       const {
         create: _mcpCreate,

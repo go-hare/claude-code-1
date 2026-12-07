@@ -26,7 +26,12 @@ import {
 } from 'src/utils/accountOnHold.js'
 import type { AgentContext } from 'src/utils/agentContext.js'
 import { getUserAgent } from 'src/utils/http.js'
-import { getSmallFastModel } from 'src/utils/model/model.js'
+import { getMainLoopModel, getSmallFastModel } from 'src/utils/model/model.js'
+import { firstPartyNameToCanonical } from 'src/utils/model/canonicalName.js'
+import {
+  resolveAwsRegionForModel,
+  resolveOrganizationBedrockFipsUrl,
+} from 'src/utils/model/bedrock.js'
 import {
   getAPIProvider,
   isFirstPartyAnthropicBaseUrl,
@@ -798,29 +803,56 @@ export async function getAnthropicClient({
   // Gateway / firstParty fall through past these branches.
   if (requestProvider === 'bedrock' && useBedrock) {
     const { BedrockClient } = await import('./bedrockClient.js')
-    // Use region override for small fast model if specified
-    const awsRegion =
-      model === getSmallFastModel() &&
-      process.env.ANTHROPIC_SMALL_FAST_MODEL_AWS_REGION
-        ? process.env.ANTHROPIC_SMALL_FAST_MODEL_AWS_REGION
-        : getAWSRegion()
+    // Official 2.1.335 (#88 `na`): use small-fast region override ONLY when
+    // model matches small-fast under canonical identity AND differs from main model.
+    const awsRegion = resolveAwsRegionForModel({
+      model,
+      smallFastModel: getSmallFastModel(),
+      mainLoopModel: getMainLoopModel(),
+      defaultRegion: getAWSRegion(),
+      smallFastRegion: process.env.ANTHROPIC_SMALL_FAST_MODEL_AWS_REGION,
+      isBedrockOrMantle: true,
+      canonicalize: firstPartyNameToCanonical,
+    })
+
+    // Official 2.1.336 (#213): AWS GovCloud (`us-gov-*`) Bedrock defaults to
+    // FIPS runtime endpoint when no custom ANTHROPIC_BEDROCK_BASE_URL is set.
+    const govCloudFipsBaseUrl = resolveOrganizationBedrockFipsUrl(
+      awsRegion,
+      process.env.ANTHROPIC_BEDROCK_BASE_URL,
+    )
 
     const bedrockArgs: Record<string, unknown> = {
       ...ARGS,
       awsRegion,
+      ...(govCloudFipsBaseUrl &&
+        !(ARGS as { baseURL?: string }).baseURL && {
+          baseURL: govCloudFipsBaseUrl,
+        }),
       ...(skipBedrockAuth && {
         skipAuth: true,
       }),
       ...(isDebugToStdErr() && { logger: createStderrLogger() }),
     }
 
-    // Add API key authentication if available
-    if (process.env.AWS_BEARER_TOKEN_BEDROCK) {
+    // Add API key authentication if available (env token or Enterprise Admin Console Bedrock proxy IdP bearer)
+    let bedrockBearerToken = process.env.AWS_BEARER_TOKEN_BEDROCK?.trim()
+    if (!bedrockBearerToken) {
+      try {
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const { getActiveGatewayIdpBearerToken } =
+          require('../oauth/gatewayIdp.js') as typeof import('../oauth/gatewayIdp.js')
+        bedrockBearerToken = getActiveGatewayIdpBearerToken('bedrock')
+      } catch {
+        // Optional gatewayIdp module
+      }
+    }
+    if (bedrockBearerToken) {
       bedrockArgs.skipAuth = true
-      // Add the Bearer token for Bedrock API key authentication
+      // Add the Bearer token for Bedrock API key or proxy IdP authentication
       bedrockArgs.defaultHeaders = {
         ...(bedrockArgs.defaultHeaders as Record<string, string> | undefined),
-        Authorization: `Bearer ${process.env.AWS_BEARER_TOKEN_BEDROCK}`,
+        Authorization: `Bearer ${bedrockBearerToken}`,
       }
     } else if (!skipBedrockAuth) {
       // Official 2.1.207: host-managed desktop credentials (Qv/vpe) skip
@@ -1119,10 +1151,19 @@ export async function getAnthropicClient({
         }
       }
     }
+    const mantleAwsRegion = resolveAwsRegionForModel({
+      model,
+      smallFastModel: getSmallFastModel(),
+      mainLoopModel: getMainLoopModel(),
+      defaultRegion: getAWSRegion(),
+      smallFastRegion: process.env.ANTHROPIC_SMALL_FAST_MODEL_AWS_REGION,
+      isBedrockOrMantle: true,
+      canonicalize: firstPartyNameToCanonical,
+    })
     const mantleArgs: ConstructorParameters<typeof AnthropicBedrockMantle>[0] =
       {
         ...ARGS,
-        awsRegion: getAWSRegion(),
+        awsRegion: mantleAwsRegion,
         defaultHeaders: bearerToken
           ? {
               ...peeled.rest,

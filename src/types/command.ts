@@ -346,6 +346,14 @@ export type CommandBase = {
       appendSpace?: boolean
     }>
   >
+  /**
+   * Official 2.1.335 (#2, `chunk-bd03k70m.js` `ait`): when true, pressing Enter
+   * accepts the highlighted argument completion even without arrowing first.
+   * When omitted/false on non-prompt commands (`/model`, `/effort`, `/mcp`,
+   * `/advisor`, `/tui`, `/color`, `/plugin`, `/config`), Enter executes the
+   * user's typed text unless they explicitly arrowed onto a suggestion.
+   */
+  enterTakesArgumentCompletion?: boolean
   /** Official menu/typeahead blurb (Fmr menuDescription). Distinct from whenToUse. */
   menuDescription?: string
   /** Official 2.1.307 (#1088): short listing description for skills/commands. */

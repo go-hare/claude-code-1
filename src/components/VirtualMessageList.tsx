@@ -42,6 +42,7 @@ import {
   UUID_PREFIX_LENGTH,
 } from '../utils/plugins/uiSelectionRowHolding.js';
 import { setTranscriptRevealHost, type TranscriptRevealBlock } from '../utils/plugins/transcriptReveal.js';
+import { notifyUiViewScrolledBack } from '../utils/plugins/functionHooks/uiRender.js';
 import type { ScrollPinRevealHost } from '../utils/scrollPin.js';
 import {
   isNavigableMessage,
@@ -490,6 +491,17 @@ export function computeClampedHighlightRowOffset(params: {
   const clampedScrollTop = Math.max(0, Math.min(params.scrollTop + params.pendingDelta, maxScroll));
   const lo = params.top - clampedScrollTop;
   return { clampedScrollTop, lo, rowOffset: params.vpTop + lo };
+}
+
+/**
+ * Official 2.1.337 (#377): clamp restored scroll offset to `[0, maxOffset]`
+ * when cancelling transcript search (`ctrl+o`) deep inside a long message so
+ * out-of-range offsets never crash virtual scroll or layout slicing.
+ */
+export function clampRestoredScrollOffset(targetOffset: number, scrollHeight: number, viewportHeight: number): number {
+  if (!Number.isFinite(targetOffset)) return 0;
+  const maxOffset = Math.max(0, scrollHeight - Math.max(0, viewportHeight));
+  return Math.max(0, Math.min(Math.floor(targetOffset), maxOffset));
 }
 
 export function VirtualMessageList({
@@ -991,12 +1003,19 @@ export function VirtualMessageList({
     if (restoreAnchorPendingRef.current) {
       restoreAnchorPendingRef.current = false;
       const anchor = searchAnchor.current;
+      const scroll = scrollRef.current;
       if (anchor === 'bottom') {
-        scrollRef.current?.scrollToBottom();
+        scroll?.scrollToBottom();
       } else if (anchor !== null) {
         const idx = jumpState.current.keys.indexOf(anchor.key);
-        if (idx >= 0) {
-          scrollToAnchoredRef.current(idx, anchor.rowsPast);
+        if (idx >= 0 && idx < jumpState.current.messages.length) {
+          const safeRowsPast = Math.max(0, Number.isFinite(anchor.rowsPast) ? anchor.rowsPast : 0);
+          scrollToAnchoredRef.current(idx, safeRowsPast);
+        } else if (scroll) {
+          // Official 2.1.337 (#377): anchor message disappeared/compacted while searching — clamp safely.
+          scroll.scrollTo(
+            clampRestoredScrollOffset(scroll.getScrollTop(), scroll.getScrollHeight(), scroll.getViewportHeight()),
+          );
         }
       }
     }
@@ -1037,10 +1056,14 @@ export function VirtualMessageList({
     }
 
     scanRequestRef.current = null;
-    // Precise scrollTo — scrollToIndex got us in the neighborhood
-    // (item is mounted, maybe a few-dozen rows off due to overscan
-    // estimate drift). Now land it at top-HEADROOM.
-    s.scrollTo(Math.max(0, getItemTop(idx) - HEADROOM));
+    // Official 2.1.337 (#378): anchor via scrollToElement with explicit block
+    // AND precise scrollTo fallback so fullscreen search matches always scroll
+    // into view even when element height/top shifts across initial render.
+    const itemTop = getItemTop(idx);
+    if (itemTop >= 0) {
+      s.scrollTo(Math.max(0, itemTop - HEADROOM));
+    }
+    s.scrollToElement(el, Math.max(0, -HEADROOM), { block: 'start' });
     const positions = scanElement?.(el) ?? [];
     elementPositions.current = { msgIdx: idx, positions };
     logForDebugging(`seek(i=${idx} t=${tries}): ${positions.length} positions`);
@@ -1051,6 +1074,10 @@ export function VirtualMessageList({
     }
     const ord = wantLast ? positions.length - 1 : 0;
     searchState.current.screenOrd = ord;
+    const targetMatch = positions[ord];
+    if (targetMatch !== undefined) {
+      s.scrollToElement(el, Math.max(0, targetMatch.row - HEADROOM), { block: 'nearest' });
+    }
     highlightRef.current(ord);
     const pending = pendingStepRef.current;
     if (pending) {
@@ -1147,12 +1174,17 @@ export function VirtualMessageList({
 
   function scrollToMessageElement(s: ScrollBoxHandle, el: DOMElement, top: number, rowsPast?: number): void {
     if (rowsPast !== undefined) {
-      s.scrollTo(Math.max(0, top + rowsPast));
+      const clamped = clampRestoredScrollOffset(
+        top + Math.max(0, rowsPast),
+        s.getScrollHeight(),
+        s.getViewportHeight(),
+      );
+      s.scrollTo(clamped);
       return;
     }
     const marginTop = getFirstContentMarginTop(el);
-    s.scrollTo(top + marginTop);
-    s.scrollToElement(el, marginTop);
+    s.scrollTo(Math.max(0, top + marginTop));
+    s.scrollToElement(el, marginTop, { block: 'start' });
   }
 
   function getAnchorIfVisible(): number | null {
@@ -1654,6 +1686,12 @@ function StickyTracker({
   const handle = scrollViewport.handle;
   const isSticky = handle?.isSticky() ?? true;
   const target = Math.max(0, (handle?.getScrollTop() ?? 0) + (handle?.getPendingDelta() ?? 0));
+
+  // Official 2.1.336 (#133): notify plugin ui.render sites whenever
+  // view.isScrolledBack flips (re-runs site hooks only on boolean flip).
+  useEffect(() => {
+    notifyUiViewScrolledBack(!isSticky);
+  }, [isSticky]);
 
   const { firstVisible, firstVisibleTop, idx, text } = computeStickyPromptScan({
     start,

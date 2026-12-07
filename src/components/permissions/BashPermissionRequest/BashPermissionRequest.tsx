@@ -318,6 +318,8 @@ function BashPermissionRequestInner({
     }
   }
 
+  const isFitted = true;
+
   return (
     <PermissionDialog
       workerBadge={workerBadge}
@@ -332,19 +334,23 @@ function BashPermissionRequestInner({
           </PermissionPreviewGutter>
         </Box>
       ) : null}
-      <PermissionOverflowBox paddingX={1}>
+      <PermissionOverflowBox paddingX={1} marginY={1}>
         <PermissionPreviewGutter multiline={command.includes('\n')}>
           <Text>{BashTool.renderToolUseMessage({ command, description }, { theme, verbose: true })}</Text>
         </PermissionPreviewGutter>
       </PermissionOverflowBox>
       <Box flexDirection="column" paddingX={1}>
-        <PermissionRuleExplanation permissionResult={toolUseConfirm.permissionResult} toolType="command" />
+        <PermissionRuleExplanation
+          permissionResult={toolUseConfirm.permissionResult}
+          toolType="command"
+          framed={isFitted}
+        />
         {destructiveWarning && (
           <Box marginBottom={1}>
             <Text color="warning">{destructiveWarning}</Text>
           </Box>
         )}
-        <Text>Do you want to proceed?</Text>
+        {!isFitted && <Text>Do you want to proceed?</Text>}
         <Select
           options={options}
           inlineDescriptions

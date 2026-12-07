@@ -29,6 +29,10 @@ import { getAuthStatus } from './getAuthStatus.js';
 import { WorkspaceKeyInputContainer } from './WorkspaceKeyInput.js';
 import { removeWorkspaceKey } from '../../services/auth/saveWorkspaceKey.js';
 import { clearSessionOrgEffortCaps } from '../../utils/effort.js';
+import {
+  relaunchAfterGatewayLogin,
+  shouldRelaunchAfterEnterpriseBedrockProxyLogin,
+} from '../../utils/gatewayLoginRelaunch.js';
 
 /** densable lnr */
 export const LOGIN_HANDOFF_SIGNED_IN = "Signed in. Review your organization's managed settings to continue.";
@@ -214,6 +218,38 @@ export async function call(onDone: LocalJSXCommandOnDone, context: LocalJSXComma
             // Reset killswitch gate checks and re-run with new org
             resetAutoModeGateCheck();
             const appState = context.getAppState();
+            // Official 2.1.337 (#331): if /login signed into an Enterprise Admin
+            // Console Amazon Bedrock proxy, flush conversation and relaunch cleanly.
+            try {
+              // eslint-disable-next-line @typescript-eslint/no-require-imports
+              const { getActiveGatewayIdpSession } =
+                require('../../services/oauth/gatewayIdp.js') as typeof import('../../services/oauth/gatewayIdp.js');
+              const bedrockProxySession = getActiveGatewayIdpSession('bedrock');
+              if (
+                bedrockProxySession !== undefined &&
+                shouldRelaunchAfterEnterpriseBedrockProxyLogin({
+                  isEnterpriseBedrockProxy: true,
+                })
+              ) {
+                const hostname = (() => {
+                  try {
+                    return new URL(bedrockProxySession.connection.url).hostname;
+                  } catch {
+                    return bedrockProxySession.connection.url;
+                  }
+                })();
+                await relaunchAfterGatewayLogin({
+                  hostname,
+                  accountSwitched: true,
+                  isEnterpriseBedrockProxy: true,
+                  toolPermissionContext: appState.toolPermissionContext,
+                });
+              }
+            } catch (err) {
+              logForDebugging(
+                `[login] Enterprise Bedrock proxy relaunch check failed: ${err instanceof Error ? err.message : String(err)}`,
+              );
+            }
             const autoModePromise = Promise.resolve(
               checkAndDisableAutoModeIfNeeded(appState.toolPermissionContext, context.setAppState, appState.fastMode),
             ).catch(err => {

@@ -22,7 +22,12 @@ import { isMacosOptionChar, MACOS_OPTION_SPECIAL_CHARS } from '../../../utils/ke
 import { getPlatform } from '../../../utils/platform.js';
 import { getPanesState } from '../../../utils/plugins/functionHooks/panes.js';
 import { fhState, hasMatchingFunctionHook } from '../../../utils/plugins/functionHooks/state.js';
-import { dispatchUiKeyEvent, isUiKeyWayOut } from '../../../utils/plugins/functionHooks/uiRender.js';
+import {
+  dispatchUiKeyEvent,
+  isUiKeyWayOut,
+  isUnboundUiKeyChord,
+} from '../../../utils/plugins/functionHooks/uiRender.js';
+import { notePromptDigitOrigin } from '../../FeedbackSurvey/useDebouncedDigitInput.js';
 import { resolveKeyHoldUiKeyName, resolvePaneInkKeyName } from '../../pluginRaster/paneSite.js';
 import { getModeFromInput } from '../inputModes.js';
 import { computeNfcInsertResult } from '../utils.js';
@@ -186,11 +191,37 @@ export function usePromptRawInput({
     },
     askFor(holdKey: KeyHoldKey) {
       if (!isRawPromptInputActive || isAnyPluginFocusSiteHeld() || holdKey.superKey) return undefined;
-      if (keybindingCtx?.pendingChord !== null && keybindingCtx?.pendingChord !== undefined) {
-        return undefined;
-      }
       const keyName = resolveKeyHoldUiKeyName(holdKey);
       if (keyName === undefined) return undefined;
+      const pendingChord = keybindingCtx?.pendingChord;
+      if (pendingChord !== null && pendingChord !== undefined) {
+        // #308 (2.1.337): forward unbound chords starting with a bound prefix
+        // and ending in a letter (e.g. "ctrl+x c") whole as `key` in `ui.key`.
+        const chordCandidate =
+          !holdKey.ctrl && !holdKey.meta && !holdKey.shift && /^[a-z]$/i.test(keyName)
+            ? `${pendingChord} ${keyName.toLowerCase()}`
+            : undefined;
+        if (chordCandidate === undefined || !isUnboundUiKeyChord(chordCandidate)) {
+          return undefined;
+        }
+        const chordInput = {
+          key: chordCandidate,
+          ctrl: false,
+          meta: false,
+          shift: false,
+          component: 'Prompt' as const,
+          requestId: 'site:prompt',
+        };
+        if (!hasMatchingFunctionHook('ui.key', chordInput)) return undefined;
+        return async ({ signal, pass, take }) => {
+          const res = await dispatchUiKeyEvent(chordInput, { signal });
+          if (res.consumed) {
+            take('ui.key');
+            return;
+          }
+          pass(() => false);
+        };
+      }
       const defaultAction = resolvePromptDefaultAction(keyName, holdKey);
       const uiKeyInput = {
         key: keyName,
@@ -267,6 +298,12 @@ export function usePromptRawInput({
       // double-Esc Rewind while a dialog is in the foreground.
       if (!isRawPromptInputActive) {
         return;
+      }
+
+      // #394 (2.1.337): record typed keystroke origin so above-prompt number
+      // shortcuts can distinguish live typing from pasted/history-recalled digits.
+      if (char && !key.ctrl && !key.meta && !key.escape && !key.return) {
+        notePromptDigitOrigin('typed', char);
       }
 
       // densable SQw: backspace/delete/ctrl+u|w|k clears queueEditIndex

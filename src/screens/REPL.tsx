@@ -4,6 +4,8 @@ import {
   AlternateScreen,
   Box,
   MenuWaitContext,
+  Ns,
+  useKeybinding,
   useTerminalFocus,
   useTerminalNotification,
   useTheme,
@@ -164,16 +166,25 @@ import {
   getPanesState,
   getRasterFrameVersion,
   getShownPluginPane,
+  hasVisibleOrToggleablePluginPanel,
   offerPlacement,
   subscribeRasterFrames,
 } from '../utils/plugins/functionHooksModules.js';
+import { getCwd } from '../utils/cwd.js';
 import { getPromptInputCursorState, subscribePromptInputCursorStore } from '../utils/promptInputCursorStore.js';
 import {
   extractBashHostsFromMessages,
   extractBashToolsFromMessages,
   extractReadFilesFromMessages,
 } from '../utils/queryHelpers.js';
-import { computeDiffSidebarWidth, diffSidebarHasGitRepo, useReplDiffAutoOpenBaseline } from '../utils/replDiffTab.js';
+import {
+  canClickToView,
+  computeDiffSidebarWidth,
+  diffSidebarHasGitRepo,
+  resolveClickedFileOpener,
+  setPanelFileViewHasKeys,
+  useReplDiffAutoOpenBaseline,
+} from '../utils/replDiffTab.js';
 import { removeLeaderToolUseConfirm } from '../utils/swarm/leaderPermissionBridge.js';
 import { createTaskRegistry } from '../utils/taskRegistry.js';
 import { createContentReplacementState, provisionContentReplacementState } from '../utils/toolResultStorage.js';
@@ -361,16 +372,9 @@ function REPLInner({
   }, [hostEngine, hostEngineOwned]);
 
   // Mount-time env gates
-  const titleDisabled = useMemo(() => {
-    try {
-      const { isTerminalTitleDisabled } =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js');
-      return isTerminalTitleDisabled();
-    } catch {
-      return isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_TERMINAL_TITLE);
-    }
-  }, []);
+  // Official 2.1.337 (#366): terminal title generation is gated strictly by
+  // CLAUDE_CODE_DISABLE_TERMINAL_TITLE — NOT blocked by CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC.
+  const titleDisabled = useMemo(() => isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_TERMINAL_TITLE), []);
   const moreRightEnabled = useMemo(
     () => process.env.USER_TYPE === 'ant' && isEnvTruthy(process.env.CLAUDE_MORERIGHT),
     [],
@@ -458,6 +462,68 @@ function REPLInner({
 
   // Core controller instances
   const store = useAppStateStore();
+  // Official 2.1.335/2.1.337 (#3, #375, #383): wire Ink `panelOpenerFor` for
+  // fullscreen click-to-view outside VS Code (>=110 cols, git repo), resolving
+  // file:// URLs against original cwd / repo root even after Claude changed folder.
+  useEffect(() => {
+    const inkInstance = Ns().get(process.stdout);
+    if (!inkInstance) return;
+    const prevOpener = inkInstance.panelOpenerFor;
+    inkInstance.panelOpenerFor = (url: string) =>
+      resolveClickedFileOpener(url, {
+        getState: () => store.getState(),
+        setState: store.setState,
+        isAvailable: state =>
+          canClickToView({
+            fullscreen: isFullscreenEnvEnabled(),
+            columns: process.stdout.columns ?? 0,
+            isThinClient: getIsRemoteMode(),
+            isMainFocused: !state.viewingAgentTaskId,
+            hasGitRepo: diffSidebarHasGitRepo(),
+          }),
+        cwd: getCwd(),
+      });
+    return () => {
+      inkInstance.panelOpenerFor = prevOpener;
+    };
+  }, [store]);
+
+  // Official 2.1.337 (#383): `Pane` keybindings for clicked-file side panel
+  // (`ctrl+x x` closes the clicked-file view; `ctrl+x tab` toggles keyboard focus).
+  const panelFileView = useAppState(s => s.panelFileView);
+  useKeybinding(
+    'pane:close',
+    () => {
+      if (!panelFileView) return false;
+      store.setState(prev => {
+        if (!prev.panelFileView) return prev;
+        const returnToDiff = prev.panelFileView.returnTo === 'diff';
+        return {
+          ...prev,
+          panelFileView: null,
+          replTab: returnToDiff ? 'diff' : 'convo',
+          diffPanelVisible: returnToDiff,
+        };
+      });
+    },
+    { context: 'Pane', isActive: panelFileView !== null },
+  );
+  useKeybinding(
+    'abovePrompt:focus',
+    () => {
+      if (!panelFileView) return false;
+      store.setState(prev => setPanelFileViewHasKeys(prev, !(prev.panelFileView?.hasKeys ?? false)));
+    },
+    { context: 'Pane', isActive: panelFileView !== null },
+  );
+  // Official 2.1.335 (#62): gate `abovePrompt:toggle` (`ctrl+x ctrl+a`) so an
+  // empty plugin panel never toggles into `"▸ plugin panel hidden"`.
+  const hasToggleablePluginPanel = hasVisibleOrToggleablePluginPanel({
+    isCollapsed: false,
+    hasAbovePromptRows: false,
+    hasOpenPanes: getPanesState().open.length > 0,
+  });
+  void hasToggleablePluginPanel;
   const mcpConnections = useMcpConnections();
   const sessionHooksRegistry = useSessionHooksRegistry();
   const appStateSession = useAppStateSession();

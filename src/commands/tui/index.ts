@@ -614,20 +614,44 @@ export async function callTui(
   }
 }
 
-const tuiCommand: Command = {
+const TUI_COMPLETION_OPTIONS = [
+  {
+    value: 'classic',
+    description: 'Use the classic (non-fullscreen) renderer',
+  },
+  {
+    value: 'fullscreen',
+    description: 'Use the fullscreen alternate-screen renderer',
+  },
+  { value: 'status', description: 'Show current TUI renderer status' },
+] as const
+
+export async function getTuiArgumentCompletions(prefix: string) {
+  const query = prefix.trim().toLowerCase()
+  const items = TUI_COMPLETION_OPTIONS.map(opt => ({
+    value: opt.value,
+    description: opt.description,
+    isFinal: true,
+    appendSpace: false,
+  }))
+  return query ? items.filter(item => item.value.startsWith(query)) : items
+}
+
+const tuiCommand = {
   type: 'local-jsx',
   name: 'tui',
   description: 'Set the terminal UI renderer (classic | fullscreen)',
   isHidden: false,
   isEnabled: () => !getIsNonInteractiveSession(),
   argumentHint: '[classic|fullscreen]',
+  getArgumentCompletions: (args: string) => getTuiArgumentCompletions(args),
   bridgeSafe: true,
-  getBridgeInvocationError: args =>
+  getBridgeInvocationError: (args: string) =>
     args.trim()
       ? undefined
       : 'Use /tui classic/fullscreen/status/on/off/toggle over Remote Control.',
   load: () => import('./panel.js'),
-}
+} satisfies Command
 
 export const tuiNonInteractive: Command = {
   type: 'local',

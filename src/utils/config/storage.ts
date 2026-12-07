@@ -35,10 +35,43 @@ import {
   isUnparseableFileLeftAlone,
   oweReloadThroughStorage,
   reloadThroughStorageOnce,
+  type StartupUnreadReason,
   setDefaultConfigReadingAllowed,
   wouldLoseAuthState,
   writeThroughGlobalConfigCache,
 } from './hostState.js'
+
+/**
+ * Official 2.1.335 (#35) `s$` / `a$`: errno codes indicating a transient
+ * drive/network I/O fault or timeout at startup, plus unreadable mode check.
+ */
+const STARTUP_READ_FAULT_ERRNOS = new Set([
+  'EIO',
+  'ESTALE',
+  'ETIMEDOUT',
+  'EDEADLK',
+])
+
+export function classifyStartupUnreadReason(
+  stats: { isFile?: () => boolean; uid?: number; mode?: number } | null,
+  errno: string | undefined,
+): StartupUnreadReason | undefined {
+  if (errno !== undefined && STARTUP_READ_FAULT_ERRNOS.has(errno)) {
+    return 'fault'
+  }
+  const currentUid =
+    typeof process.getuid === 'function' ? process.getuid() : undefined
+  if (
+    stats?.isFile?.() &&
+    currentUid !== undefined &&
+    stats.uid === currentUid &&
+    typeof stats.mode === 'number' &&
+    (stats.mode & 0o400) === 0
+  ) {
+    return 'mode'
+  }
+  return undefined
+}
 import { migrateConfigFields, removeProjectHistory } from './migrations.js'
 import {
   createDefaultGlobalConfig,
@@ -205,6 +238,19 @@ export function saveConfigWithLock<A extends object>(
     // momentarily corrupted (concurrent writes, kill-during-write), this
     // returns defaults -- we must not write those back over good config.
     const currentConfig = getConfig(file, createDefault)
+    const hostStateForSave = getConfigHostState()
+    if (
+      file === getGlobalClaudeFile() &&
+      hostStateForSave.unreadAtStart !== undefined &&
+      hostStateForSave.lastGetConfigOutcome === 'read-error'
+    ) {
+      logForDebugging(
+        'saveConfigWithLock: the file could not be read at start-up and still cannot; writing nothing.',
+        { level: 'error' },
+      )
+      hostStateForSave.doubtsNoFile = true
+      return false
+    }
     if (file === getGlobalClaudeFile() && wouldLoseAuthState(currentConfig)) {
       logForDebugging(
         'saveConfigWithLock: re-read config is missing auth that cache has; refusing to write to avoid wiping ~/.claude.json. See GH #3117.',
@@ -427,6 +473,7 @@ export function getConfig<A>(
           })
         }
         hostState.lastGetConfigOutcome = 'parsed'
+        hostState.lastReadErrno = undefined
         return {
           ...createDefault(),
           ...parsedConfig,
@@ -455,6 +502,7 @@ export function getConfig<A>(
   } catch (error) {
     // Handle file not found - check for backup and return default
     const errCode = getErrnoCode(error)
+    hostState.lastReadErrno = errCode
     hostState.lastGetConfigOutcome =
       error instanceof ConfigParseError
         ? 'parse-error'
@@ -721,12 +769,28 @@ export function enableConfigs(storageV5?: StorageV5): void {
   // Any reads to configuration before this flag is set show an console warning
   // to prevent us from adding config reading during module initialization
   hostState.configReadingAllowed = true
+  // Official 2.1.335 (#35): stat before startup read so drive I/O errors or
+  // unreadable-mode files are classified and never overwritten with defaults.
+  const globalFile = getGlobalClaudeFile()
+  let startupStats: {
+    isFile?: () => boolean
+    uid?: number
+    mode?: number
+  } | null = null
+  try {
+    startupStats = getFsImplementation().statSync(globalFile)
+  } catch {
+    // Missing or unreadable stat
+  }
   // We only check the global config because currently all the configs share a file
-  getConfig(
-    getGlobalClaudeFile(),
-    createDefaultGlobalConfig,
-    true /* throw on invalid */,
-  )
+  getConfig(globalFile, createDefaultGlobalConfig, true /* throw on invalid */)
+  hostState.readRejectedAtStart =
+    hostState.lastGetConfigOutcome === 'read-error'
+  hostState.unreadAtStart = hostState.readRejectedAtStart
+    ? classifyStartupUnreadReason(startupStats, hostState.lastReadErrno)
+    : undefined
+  hostState.memoryBeganAsDefaults =
+    hostState.readRejectedAtStart || hostState.lastGetConfigOutcome === 'enoent'
 
   if (storageV5 === undefined) {
     oweReloadThroughStorage()

@@ -53,6 +53,7 @@ import {
 import type { PastedContent } from '../config.js';
 import { logForDebugging } from '../debug.js';
 import { isCoordinatorMainThread } from '../../coordinator/coordinatorMode.js';
+import { filterSkillDisallowedToolsForSubagent } from 'src/tools/SkillTool/SkillTool.js';
 import { SKILL_TOOL_NAME } from 'src/tools/SkillTool/constants.js';
 import { AbortError, errorMessage, isAbortError, MalformedCommandError } from '../errors.js';
 import { getDisplayPath } from '../file.js';
@@ -1426,6 +1427,7 @@ async function processSlashCommandBody(
     deferAutonomyCompletion,
     lineCheck,
     forkDispatched,
+    ownPassCutShort,
   } = slashResult;
 
   // Local slash commands that skip messages
@@ -1487,6 +1489,7 @@ async function processSlashCommandBody(
       deferAutonomyCompletion,
       ...(lineCheck !== undefined && { lineCheck }),
       ...(forkDispatched && { forkDispatched }),
+      ...(ownPassCutShort && { ownPassCutShort }),
     };
   }
 
@@ -1581,6 +1584,7 @@ async function processSlashCommandBody(
     deferAutonomyCompletion,
     ...(lineCheck !== undefined && { lineCheck }),
     ...(forkDispatched && { forkDispatched }),
+    ...(ownPassCutShort && { ownPassCutShort }),
   };
 }
 
@@ -2219,6 +2223,9 @@ async function getMessagesForSlashCommand(
               forked.messages.splice(1, 0, effortNotice);
             }
             forked.forkDispatched = true;
+            if (context.abortController?.signal.aborted) {
+              forked.ownPassCutShort = true;
+            }
             return forked;
           }
 
@@ -2628,8 +2635,11 @@ async function getMessagesForPromptSlashCommand(
       ? []
       : parseToolListFromCLI(await resolveTrustedSkillAllowedTools(command));
   // densable 2.1.229 — command.disallowedTools → alwaysDenyRules.command
-  const additionalDisallowedTools = parseToolListFromCLI(
-    command.type === 'prompt' ? (command.disallowedTools ?? []) : [],
+  // Official 2.1.336 #167 (`chunk-k4y9mnay.js`): preserve `Agent(web-fetch)`
+  // when a forked subagent lacks direct `WebFetch` and relies on `web-fetch` agent.
+  const additionalDisallowedTools = filterSkillDisallowedToolsForSubagent(
+    parseToolListFromCLI(command.type === 'prompt' ? (command.disallowedTools ?? []) : []),
+    context,
   );
   if (additionalDisallowedTools.length > 0) {
     context.setToolPermissionContext(prev => {

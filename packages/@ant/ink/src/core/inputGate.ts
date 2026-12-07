@@ -105,7 +105,7 @@ export class InputGate {
         ? this.last.runFrom
         : Number.NEGATIVE_INFINITY
 
-    this.last = { input, at, runFrom }
+    this.last = { input, at: Math.max(at, this.last.at), runFrom }
     this.lastFrame = frame
 
     if (
@@ -172,6 +172,22 @@ export class InputGate {
     }
 
     return false
+  }
+
+  /** Official 2.1.336 (`noteTakenPress`): record a pointer press taken by a DualInk target. */
+  noteTakenPress(target: DOMElement, at: number): void {
+    const { frame, question } = findGate(target)
+    const inDroppedWindow =
+      frame?.wait?.dropped !== undefined &&
+      at - this.last.at < REPEAT_DROPPED_WINDOW_MS
+    if (
+      !frame ||
+      (question &&
+        (inDroppedWindow ||
+          at < latestFirstFrameWrittenAt(question) + EARLY_KEY_WINDOW_MS))
+    ) {
+      this.drops(target, frame ? 'click' : this.last.input, at)
+    }
   }
 
   noteStrayText(target: DOMElement): void {

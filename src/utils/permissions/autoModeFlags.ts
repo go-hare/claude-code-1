@@ -41,6 +41,8 @@ export type AutoModeFlagConfig = {
   fallbackModelByModel?: Record<string, string>
   twoStageClassifier?: boolean | 'fast' | 'thinking'
   priorAssistantContext?: boolean
+  /** Official 2.1.337 (#387 `MHe`): default-enable reading short replies with Claude's preceding question. */
+  listHumanReplies?: boolean
   sameTurnSiblingContext?: boolean
   editRemovalVisibility?: boolean
   editRemovalCap?: number
@@ -231,6 +233,45 @@ export function resolvePriorAssistantContext(
     gb.priorAssistantContext,
     false,
   )
+}
+
+/**
+ * Official 2.1.337 (#387 `MHe()` / `BGr()` in `chunk-872997pb.js@1565698`):
+ * Include Claude's preceding question alongside short user replies (like `"yes"`)
+ * in the auto-mode classifier transcript whenever auto-mode config is active
+ * (including Remote Control and Team/Enterprise cloud sessions), unless blocked
+ * by env override or non-interactive/cowork constraints.
+ */
+export function shouldIncludePriorAssistantContextForHumanReplies(opts?: {
+  env?: NodeJS.ProcessEnv
+  gb?: AutoModeFlagConfig
+  isCoworkSession?: boolean
+  isHeadlessBlocked?: boolean
+}): boolean {
+  const env = opts?.env ?? process.env
+  const gb = opts?.gb ?? readGbConfig()
+  const prior = resolvePriorAssistantContext(env, gb)
+  if (prior.src === 'env') {
+    return prior.value
+  }
+  const listHumanReplies =
+    gb.listHumanReplies !== undefined
+      ? gb.listHumanReplies
+      : gb !== EMPTY_AUTO_MODE_CONFIG
+  if (!(prior.value || listHumanReplies === true)) {
+    return false
+  }
+  if (opts?.isHeadlessBlocked === true) {
+    return false
+  }
+  const isCowork =
+    opts?.isCoworkSession ??
+    (isEnvTruthy(env.CLAUDE_CODE_IS_COWORK) ||
+      env.CLAUDE_CODE_ENTRYPOINT === 'cowork-cloud')
+  if (isCowork && !isEnvTruthy(env.CLAUDE_CODE_COWORK_MARKS_DISPATCH_SENDS)) {
+    return false
+  }
+  return true
 }
 
 /** Official vZi / hOg — same-turn sibling tool context. */

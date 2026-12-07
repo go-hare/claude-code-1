@@ -91,7 +91,10 @@ import {
 } from 'src/services/mcp/config.js'
 import { withDiagnosticsTiming } from 'src/utils/diagLogs.js'
 import { downloadUserSettings } from 'src/services/settingsSync/index.js'
-import { installPluginsForHeadless } from '../../utils/plugins/headlessPluginInstall.js'
+import {
+  installPluginsForHeadless,
+  scheduleHeadlessBackgroundPluginFetch,
+} from '../../utils/plugins/headlessPluginInstall.js'
 import { isSyncPluginsOrInstallEnabled } from 'src/utils/residualFinalEnvGates.js'
 import { refreshActivePlugins } from '../../utils/plugins/refresh.js'
 import { getCommands, clearCommandsCache } from '../../commands.js'
@@ -1103,7 +1106,12 @@ export function initializeStreamingMcpAndPlugins(
     if (isSyncPluginsOrInstallEnabled()) {
       streamCtx.pluginInstallPromise = installPluginsAndApplyMcpInBackground()
     } else {
-      void installPluginsAndApplyMcpInBackground()
+      // Official 2.1.335 (#89) & 2.1.336 (#187): non-blocking background plugin
+      // fetch that can be aborted cleanly on `-p` exit so refused registries
+      // never stall shutdown up to 30s.
+      scheduleHeadlessBackgroundPluginFetch(() =>
+        installPluginsAndApplyMcpInBackground(),
+      )
     }
   }
   // Clear all plugin-related caches, reload commands/agents/hooks.

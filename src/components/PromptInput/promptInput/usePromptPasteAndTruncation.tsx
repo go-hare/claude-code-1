@@ -23,6 +23,27 @@ import { cacheImagePath, storeImage } from '../../../utils/imageStore.js';
 import { getPlatform } from '../../../utils/platform.js';
 import { stampSlashNameOnlyPastedGaps } from '../../../utils/ultraplanKeyword.js';
 import { getModeFromInput, getValueFromInput } from '../inputModes.js';
+import { notePromptDigitOrigin } from '../../FeedbackSurvey/useDebouncedDigitInput.js';
+
+/**
+ * Official 2.1.337 (#315): strip the common copied left margin (leading spaces)
+ * from multi-line commands pasted into shell mode (`!`), e.g. when copied from
+ * Claude's indented replies, while preserving relative indentation.
+ */
+export function dedentShellModePaste(text: string): string {
+  if (!text.includes('\n')) return text;
+  const lines = text.split('\n');
+  let minIndent = Number.POSITIVE_INFINITY;
+  for (const line of lines) {
+    if (line.trim().length === 0) continue;
+    let spaces = 0;
+    while (spaces < line.length && line[spaces] === ' ') spaces++;
+    if (spaces < minIndent) minIndent = spaces;
+    if (minIndent === 0) return text;
+  }
+  if (!Number.isFinite(minIndent) || minIndent <= 0) return text;
+  return lines.map(line => (line.trim().length === 0 ? '' : line.slice(minIndent))).join('\n');
+}
 import {
   noteUserEditForTruncation,
   TRUNCATE_INPUT_THRESHOLD,
@@ -444,13 +465,39 @@ export function usePromptPasteAndTruncation({
         .replaceAll('\t', '    ');
 
       // Match typed/auto-suggest: `!cmd` pasted into empty input enters bash mode.
+      let effectiveMode: PromptInputMode = mode;
       if (input.length === 0) {
         const pastedMode = getModeFromInput(text);
         if (pastedMode !== 'prompt') {
           onModeChange(pastedMode);
+          effectiveMode = pastedMode;
           text = getValueFromInput(text);
         }
+      } else if (mode === 'bash' && getModeFromInput(text) === 'bash') {
+        // Official 2.1.337 (#316): when re-pasting a long `!cmd` to expand its
+        // collapsed placeholder, strip the leading `!` so the content comparison
+        // matches the stored bash paste and expands in place instead of appending
+        // a duplicate `!` command that would execute twice.
+        const candidateStripped = getValueFromInput(text);
+        const dedentedCandidate = dedentShellModePaste(candidateStripped);
+        if (
+          prevCollapsedPasteId !== null &&
+          pastedContentsRef.current[prevCollapsedPasteId]?.type === 'text' &&
+          (pastedContentsRef.current[prevCollapsedPasteId]?.content === candidateStripped ||
+            pastedContentsRef.current[prevCollapsedPasteId]?.content === dedentedCandidate)
+        ) {
+          text = pastedContentsRef.current[prevCollapsedPasteId]!.content;
+        }
       }
+
+      // Official 2.1.337 (#315): strip copied left margin from multi-line shell pastes.
+      if (effectiveMode === 'bash') {
+        text = dedentShellModePaste(text);
+      }
+
+      // Official 2.1.337 (#394): mark pasted single digits so above-prompt number
+      // shortcuts ignore pasted digits and keep them as text in the prompt.
+      notePromptDigitOrigin('pasted', text);
 
       // Official 2.1.328 (`KS` @320743337): "paste again to expand" replaces the
       // just-inserted collapsed placeholder with its full text. In fullscreen

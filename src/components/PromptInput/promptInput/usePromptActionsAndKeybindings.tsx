@@ -1,5 +1,5 @@
 import { feature } from 'bun:bundle';
-import { Text } from '@anthropic/ink';
+import { Ns, Text } from '@anthropic/ink';
 import * as path from 'path';
 import type * as React from 'react';
 import { useCallback, useEffect, useMemo, useRef } from 'react';
@@ -20,7 +20,6 @@ import { isKbCohesionFixesEnabled } from 'src/utils/systemPromptArms.js';
 import type { UseInputBufferResult } from '../../../hooks/useInputBuffer.js';
 import { useOptionalKeybindingContext } from '../../../keybindings/KeybindingContext.js';
 import { useKeybinding, useKeybindings } from '../../../keybindings/useKeybinding.js';
-import { getFeatureValue_CACHED_MAY_BE_STALE } from '../../../services/analytics/growthbook.js';
 import type { MCPServerConnection } from '../../../services/mcp/types.js';
 import { abortSpeculation } from '../../../services/PromptSuggestion/speculation.js';
 import type { InProcessTeammateTaskState } from '../../../tasks/InProcessTeammateTask/types.js';
@@ -32,16 +31,18 @@ import { clearHeldClearedDraft, restoreCleared } from '../../../utils/clearedDra
 import { getGlobalConfig, type PastedContent, saveGlobalConfig } from '../../../utils/config.js';
 import { logForDebugging } from '../../../utils/debug.js';
 import { errorMessage } from '../../../utils/errors.js';
+import { getExternalEditor } from '../../../utils/editor.js';
 import { isFastModeAvailable, isFastModeEnabled } from '../../../utils/fastMode.js';
 import {
   applyLeftArrowGestureDecision,
+  checkLeftArrowOAuthOrgConflict,
   decideLeftArrowEmptyGesture,
   LEFT_ARROW_AGAIN_NOTIFICATION_KEY,
   LEFT_ARROW_ARM_WINDOW_MS,
   LEFT_ARROW_ATTACH_HINT,
-  LEFT_ARROW_CONFIRM_HINT,
   type LeftArrowGestureState,
 } from '../../../utils/leftArrowGesture.js';
+import { notePromptDigitOrigin } from '../../FeedbackSurvey/useDebouncedDigitInput.js';
 import { logError } from '../../../utils/log.js';
 import { collectLastAssistantTextsForEditor } from '../../../utils/messages.js';
 import { cyclePermissionMode, getNextPermissionMode } from '../../../utils/permissions/getNextPermissionMode.js';
@@ -301,6 +302,7 @@ export function usePromptActionsAndKeybindings({
       }
     }
 
+    notePromptDigitOrigin('history');
     onHistoryUp();
   }
 
@@ -394,8 +396,21 @@ export function usePromptActionsAndKeybindings({
 
   // Handler for chat:externalEditor - edit in $EDITOR
   const handleExternalEditor = useCallback(async () => {
+    // Official 2.1.335 (#34): report missing editor instead of doing nothing.
+    if (!getExternalEditor()) {
+      addNotification({
+        key: 'external-editor-error',
+        text: 'No editor is configured. Set $EDITOR or $VISUAL.',
+        color: 'warning',
+        priority: 'high',
+      });
+      return;
+    }
     logEvent('tengu_external_editor_used', {});
     setIsExternalEditorActive(true);
+    // Official 2.1.337 (#327): signal terminal handoff so voice dictation stops cleanly.
+    const inkInstance = Ns().get(process.stdout);
+    inkInstance?.announceHandOff();
 
     try {
       // densable Gge(K,w,Hr): last assistant texts when externalEditorContext.
@@ -431,6 +446,7 @@ export function usePromptActionsAndKeybindings({
         priority: 'high',
       });
     } finally {
+      inkInstance?.resumeAfterHandOff();
       setIsExternalEditorActive(false);
     }
   }, [
@@ -729,10 +745,20 @@ export function usePromptActionsAndKeybindings({
     { context: 'Global', isActive: quickSearchActive },
   );
 
+  // Official 2.1.337 (#359): block Ctrl+R prompt history search behind an open
+  // slash-command screen / modal overlay (especially while Claude is working
+  // outside fullscreen), and auto-close an open history picker if an overlay opens.
+  useEffect(() => {
+    if (isModalOverlayActive && showHistoryPicker) {
+      setShowHistoryPicker(false);
+    }
+  }, [isModalOverlayActive, showHistoryPicker, setShowHistoryPicker]);
+
   useKeybinding(
     'history:search',
     () => {
       if (feature('HISTORY_PICKER')) {
+        if (isModalOverlayActive) return;
         setShowHistoryPicker(true);
         setHelpOpen(false);
       }
@@ -756,7 +782,9 @@ export function usePromptActionsAndKeybindings({
     },
   );
 
-  // densable 2.1.218 #4: idp/sdp editing-quiet confirm (not always-on 800ms double-press)
+  // Official 2.1.337 (#399 & #393): `←` opens agent view on first press after
+  // emptying prompt or navigating history, and refuses when CLAUDE_CODE_OAUTH_TOKEN
+  // belongs to a different organization than the saved /login account.
   const onLeftArrowOnEmptyMessage =
     process.env.CLAUDE_BG_BACKEND === 'daemon'
       ? undefined
@@ -771,13 +799,22 @@ export function usePromptActionsAndKeybindings({
               }
               return;
             }
+            const oauthConflict = checkLeftArrowOAuthOrgConflict();
+            if (oauthConflict !== null) {
+              addNotification({
+                key: LEFT_ARROW_AGAIN_NOTIFICATION_KEY,
+                text: oauthConflict,
+                color: 'error',
+                priority: 'immediate',
+                timeoutMs: 6000,
+              });
+              return;
+            }
             const now = Date.now();
-            const editingGuard = getFeatureValue_CACHED_MAY_BE_STALE('tengu_left_arrow_editing_guard', true);
             const decision = decideLeftArrowEmptyGesture(
               leftArrowGestureRef.current,
               now,
               true, // soloKeypress — empty + offset 0 path only reaches here
-              editingGuard,
             );
             applyLeftArrowGestureDecision(leftArrowGestureRef.current, decision, now);
             switch (decision) {
@@ -789,26 +826,6 @@ export function usePromptActionsAndKeybindings({
                   leftArrowArmTimerRef.current = null;
                 }
                 onLeftArrowOnEmptyProp();
-                break;
-              }
-              case 'arm': {
-                setLeftArrowHintShown(true);
-                addNotification({
-                  key: LEFT_ARROW_AGAIN_NOTIFICATION_KEY,
-                  text: LEFT_ARROW_CONFIRM_HINT,
-                  priority: 'immediate',
-                  timeoutMs: LEFT_ARROW_ARM_WINDOW_MS,
-                });
-                logEvent('tengu_left_arrow_blocked', {
-                  reason: 'editing-quiet' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-                });
-                if (leftArrowArmTimerRef.current) {
-                  clearTimeout(leftArrowArmTimerRef.current);
-                }
-                leftArrowArmTimerRef.current = setTimeout(() => {
-                  setLeftArrowHintShown(false);
-                  leftArrowArmTimerRef.current = null;
-                }, LEFT_ARROW_ARM_WINDOW_MS);
                 break;
               }
               case 'absorb':

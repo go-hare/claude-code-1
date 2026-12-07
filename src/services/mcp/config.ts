@@ -1174,9 +1174,70 @@ export function isMcpServerDenied(
 }
 
 /**
- * Check if an MCP server is allowed by enterprise policy
- * Checks name-based, command-based, and URL-based restrictions
- * densable eUe — policy command/url entries expand ${VAR} via Y6u only
+ * Official 2.1.335 (#77, `chunk-cgz8axyw.js@7232–7420` `be(e, o)`):
+ * Project Enterprise Admin Console MCP policy settings (`localStdioEnabled` and
+ * `allowedPluginServers`) into managed MCP settings overrides.
+ * When `localStdioEnabled === false`, sets
+ * `{ strictPluginOnlyCustomization: ['mcp'], allowedMcpServers: [{ serverUrl: '*' }], allowManagedMcpServersOnly: true }`
+ * so local stdio MCP servers are blocked unless explicitly named in the admin allowlist.
+ */
+export function projectEnterpriseAdminConsoleMcpPolicy(
+  mcpPolicy: {
+    localStdioEnabled?: boolean
+    allowedPluginServers?: ReadonlyArray<{ serverUrl: string }>
+  },
+  options?: { thirdParty?: boolean; policyActive?: boolean },
+): {
+  strictPluginOnlyCustomization?: string[]
+  allowedMcpServers?: Array<{ serverUrl: string }>
+  allowManagedMcpServersOnly?: boolean
+} {
+  const pluginServers = options?.thirdParty
+    ? mcpPolicy.allowedPluginServers
+    : undefined
+  if (pluginServers) {
+    return {
+      strictPluginOnlyCustomization: ['mcp'],
+      allowedMcpServers: pluginServers.map(entry => ({
+        serverUrl: entry.serverUrl,
+      })),
+      allowManagedMcpServersOnly: true,
+    }
+  }
+  if (options?.policyActive === false) {
+    return {}
+  }
+  return {
+    strictPluginOnlyCustomization: ['mcp'],
+    ...(mcpPolicy.localStdioEnabled === false
+      ? {
+          allowedMcpServers: [{ serverUrl: '*' }],
+          allowManagedMcpServersOnly: true,
+        }
+      : {}),
+  }
+}
+
+/**
+ * Official 2.1.337 (#397, `chunk-872997pb.js@2786755`):
+ * Returns true if the server is Claude Code's built-in Artifacts MCP server,
+ * which is exempt from `allowedMcpServers` allowlist blocking while remaining
+ * subject to `deniedMcpServers` and the organization's Artifacts setting.
+ */
+export function isBuiltInArtifactsMcpServer(
+  serverName: string,
+  config?: McpServerConfig,
+): boolean {
+  const builtIn = (config as { built_in?: boolean } | undefined)?.built_in
+  return (
+    serverName === 'claude-artifacts' ||
+    (builtIn === true &&
+      (serverName === 'artifacts' || serverName.includes('artifact')))
+  )
+}
+
+/**
+ * Checks whether an MCP server is allowed by managed policy
  * (startup freeze + managed-settings env; no settings-file fallback).
  * @param serverName The name of the server to check
  * @param config Optional server config for command/URL-based matching
@@ -1189,6 +1250,19 @@ export function isMcpServerAllowedByPolicy(
   // Denylist takes absolute precedence
   if (isMcpServerDenied(serverName, config)) {
     return false
+  }
+
+  // Official 2.1.337 (#397): `allowedMcpServers` no longer blocks Claude Code's
+  // own built-in Artifacts MCP server (`deniedMcpServers` above and org
+  // Artifacts entitlement/setting still do).
+  if (isBuiltInArtifactsMcpServer(serverName, config)) {
+    const policySettings = getSettingsForSource('policySettings') as
+      | (SettingsJson & { artifactsEnabled?: boolean })
+      | undefined
+    if (policySettings?.artifactsEnabled === false) {
+      return false
+    }
+    return true
   }
 
   // 2.1.305 #1056 (SEA ek): enterprise/managed-mcp.json entries that do NOT
@@ -1204,21 +1278,31 @@ export function isMcpServerAllowedByPolicy(
     return true
   }
 
-  const settings = getMcpAllowlistSettings()
-  if (!settings.allowedMcpServers) {
+  const rawSettings = getMcpAllowlistSettings() as SettingsJson & {
+    mcp?: { localStdioEnabled?: boolean }
+    localStdioEnabled?: boolean
+  }
+  const localStdioDisabled =
+    rawSettings.localStdioEnabled === false ||
+    rawSettings.mcp?.localStdioEnabled === false
+  const effectiveAllowedMcpServers =
+    rawSettings.allowedMcpServers ??
+    (localStdioDisabled ? [{ serverUrl: '*' }] : undefined)
+
+  if (!effectiveAllowedMcpServers) {
     return true // No allowlist restrictions (undefined)
   }
 
   // Empty allowlist means block all servers
-  if (settings.allowedMcpServers.length === 0) {
+  if (effectiveAllowedMcpServers.length === 0) {
     return false
   }
 
   // Check if allowlist contains any command-based or URL-based entries
-  const hasCommandEntries = settings.allowedMcpServers.some(
+  const hasCommandEntries = effectiveAllowedMcpServers.some(
     isMcpServerCommandEntry,
   )
-  const hasUrlEntries = settings.allowedMcpServers.some(isMcpServerUrlEntry)
+  const hasUrlEntries = effectiveAllowedMcpServers.some(isMcpServerUrlEntry)
 
   if (config) {
     // densable Y6u for allow path (no fallbackEnv)
@@ -1233,7 +1317,7 @@ export function isMcpServerAllowedByPolicy(
         const expandedServerCommand = serverCommand.map(
           expandMcpServerSideString,
         )
-        for (const entry of settings.allowedMcpServers) {
+        for (const entry of effectiveAllowedMcpServers) {
           if (!isMcpServerCommandEntry(entry)) continue
           const expandedPolicyCommand = entry.serverCommand.map(
             part => expandMcpPolicyPredicate(part, policyEnv).expanded,
@@ -1247,7 +1331,7 @@ export function isMcpServerAllowedByPolicy(
         return false // Stdio server doesn't match any command entry
       } else {
         // No command entries, check name-based allowance
-        for (const entry of settings.allowedMcpServers) {
+        for (const entry of effectiveAllowedMcpServers) {
           if (isMcpServerNameEntry(entry) && entry.serverName === serverName) {
             return true
           }
@@ -1259,7 +1343,7 @@ export function isMcpServerAllowedByPolicy(
       if (hasUrlEntries) {
         // If ANY serverUrl entries exist, remote servers MUST match one of them
         const expandedServerUrl = expandMcpServerSideString(serverUrl)
-        for (const entry of settings.allowedMcpServers) {
+        for (const entry of effectiveAllowedMcpServers) {
           if (!isMcpServerUrlEntry(entry)) continue
           // densable J6u/TCt: allowlist fail-closed on unsafe URL expansion
           const { expanded: expandedPattern, unsafeExpansion } =
@@ -1274,7 +1358,7 @@ export function isMcpServerAllowedByPolicy(
         return false // Remote server doesn't match any URL entry
       } else {
         // No URL entries, check name-based allowance
-        for (const entry of settings.allowedMcpServers) {
+        for (const entry of effectiveAllowedMcpServers) {
           if (isMcpServerNameEntry(entry) && entry.serverName === serverName) {
             return true
           }
@@ -1283,7 +1367,7 @@ export function isMcpServerAllowedByPolicy(
       }
     } else {
       // Unknown server type - check name-based allowance only
-      for (const entry of settings.allowedMcpServers) {
+      for (const entry of effectiveAllowedMcpServers) {
         if (isMcpServerNameEntry(entry) && entry.serverName === serverName) {
           return true
         }
@@ -1293,7 +1377,7 @@ export function isMcpServerAllowedByPolicy(
   }
 
   // No config provided - check name-based allowance only
-  for (const entry of settings.allowedMcpServers) {
+  for (const entry of effectiveAllowedMcpServers) {
     if (isMcpServerNameEntry(entry) && entry.serverName === serverName) {
       return true
     }

@@ -11,6 +11,7 @@ import type { ToolUseContext } from 'src/Tool.js'
 import type { InternalPermissionMode } from 'src/types/permissions.js'
 import {
   enqueueMainAgentTakeoverNotice,
+  getTaskTranscriptBrief,
   registerAsyncAgent,
 } from 'src/tasks/LocalAgentTask/LocalAgentTask.js'
 import { assembleToolPool } from 'src/tools.js'
@@ -647,11 +648,16 @@ async function resumeAgentBackgroundAfterClaim({
           err instanceof Error ? err.message : String(err),
         )
   }
-  // densable Aye / #985 / Official 2.1.331 `Jo` (@324587300): disk missing or
-  // partial → merge/fallback to in-memory `AppState.transcripts[agentId]`
-  // (or legacy `task.messages`) mirrored during the run.
+  // densable Aye / #985 / Official 2.1.331 `Jo` (@324587300) + 2.1.335 #61
+  // (`chunk-pdvw9w0p.js@37700`): disk missing or partial → merge/fallback to
+  // in-memory `AppState.transcripts[agentId]` (prepending deduplicated `brief`
+  // before `messages`) or legacy `task.messages` mirrored during the run.
+  type TranscriptMessages = NonNullable<typeof transcript>['messages']
   const appStateForMirror = toolUseContext.getAppState()
-  const transcriptMirror = appStateForMirror.transcripts?.[agentId]?.messages
+  const transcriptEntry = appStateForMirror.transcripts?.[agentId]
+  const transcriptMirror = transcriptEntry?.messages
+  const transcriptBrief =
+    transcriptEntry?.brief ?? getTaskTranscriptBrief(agentId, appStateForMirror)
   const task = appStateForMirror.tasks?.[agentId]
   const legacyTaskMessages =
     task &&
@@ -659,18 +665,25 @@ async function resumeAgentBackgroundAfterClaim({
     'messages' in task &&
     Array.isArray(task.messages) &&
     task.messages.length > 0
-      ? (task.messages as NonNullable<typeof transcript>['messages'])
+      ? (task.messages as TranscriptMessages)
       : undefined
   const mirrored =
     transcriptMirror && transcriptMirror.length > 0
-      ? (transcriptMirror as NonNullable<typeof transcript>['messages'])
+      ? (transcriptMirror as TranscriptMessages)
       : legacyTaskMessages
   if (!transcript && mirrored) {
+    const briefMessages = transcriptBrief as TranscriptMessages | undefined
+    const dedupedBrief =
+      briefMessages && briefMessages.length > 0
+        ? briefMessages.filter(b => !mirrored.some(m => m.uuid === b.uuid))
+        : []
+    const combinedMessages =
+      dedupedBrief.length > 0 ? [...dedupedBrief, ...mirrored] : mirrored
     logForDebugging(
       `[resumeAgentBackground ${agentId}] disk transcript missing; using ${mirrored.length} in-memory messages mirrored during the run`,
     )
     transcript = {
-      messages: mirrored,
+      messages: combinedMessages,
       contentReplacements: [],
     }
   } else if (

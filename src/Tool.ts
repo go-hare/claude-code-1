@@ -219,6 +219,76 @@ export type CompactProgressEvent =
   | { type: 'compact_start'; hintText?: string | null }
   | { type: 'compact_end' }
 
+export type UntilHooksEndStack = {
+  readonly disposed: boolean
+  use<T extends { [Symbol.dispose](): void } | null | undefined>(value: T): T
+  defer(onDispose: () => void): void
+  move(): UntilHooksEndStack
+  dispose(): void
+  [Symbol.dispose](): void
+}
+
+/**
+ * Create a `DisposableStack`-compatible cleanup stack for `ToolUseContext.untilHooksEnd`.
+ * Works identically under both Bun and Node.js runtimes.
+ */
+export function createUntilHooksEndStack(): UntilHooksEndStack {
+  let disposed = false
+  let callbacks: Array<() => void> = []
+
+  const stack: UntilHooksEndStack = {
+    get disposed() {
+      return disposed
+    },
+    use<T extends { [Symbol.dispose](): void } | null | undefined>(
+      value: T,
+    ): T {
+      if (disposed) {
+        throw new ReferenceError('Cannot add resources to a disposed stack')
+      }
+      if (value != null) {
+        callbacks.push(() => value[Symbol.dispose]())
+      }
+      return value
+    },
+    defer(onDispose: () => void): void {
+      if (disposed) {
+        throw new ReferenceError('Cannot defer callbacks on a disposed stack')
+      }
+      callbacks.push(onDispose)
+    },
+    move(): UntilHooksEndStack {
+      if (disposed) {
+        throw new ReferenceError('Cannot move a disposed stack')
+      }
+      const moved = createUntilHooksEndStack()
+      const owned = callbacks
+      callbacks = []
+      disposed = true
+      for (const fn of owned) {
+        moved.defer(fn)
+      }
+      return moved
+    },
+    dispose(): void {
+      if (disposed) return
+      disposed = true
+      const toRun = callbacks.splice(0).reverse()
+      for (const fn of toRun) {
+        try {
+          fn()
+        } catch {
+          // Best-effort cleanup matching DisposableStack error isolation for temp artifacts
+        }
+      }
+    },
+    [Symbol.dispose](): void {
+      stack.dispose()
+    },
+  }
+  return stack
+}
+
 export type ToolUseContext = {
   options: {
     commands: Command[]
@@ -420,6 +490,13 @@ export type ToolUseContext = {
    * finish the turn without starting another model call (Ki armed).
    */
   shouldStopBeforeNextApiCall?: () => boolean
+  /**
+   * Official 2.1.335 #84 (`chunk-872997pb.js@3693395,5485842`): per-tool-call
+   * cleanup stack (`untilHooksEnd`) spanning `tool.call` and awaited
+   * `PostToolUse` hooks before disposing temporary resources (such as Read's
+   * extracted PDF page image `outputDir`).
+   */
+  untilHooksEnd?: UntilHooksEndStack
   activeTaskExecutionContext?: ActiveTaskExecutionContext
   readFileState: FileStateCache
   getAppState(): AppState
@@ -1092,6 +1169,16 @@ export type Tool<
      * densable `Dn` `...Z&&{accountMemory:!0}` — X2e(server, toolName).
      */
     accountMemory?: boolean
+    /**
+     * Official 2.1.337 #311 (`chunk-872997pb.js@2713043` `aSe`): host-supplied
+     * data-flow server identity and provenance for `mcp_server.built_in: true`.
+     */
+    dataFlowServerGiven?: {
+      type?: string
+      id?: string
+    }
+    serverProvenance?: string
+    builtIn?: boolean
   }
   readonly name: string
   /**

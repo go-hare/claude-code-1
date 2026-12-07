@@ -201,6 +201,7 @@ type Props = {
     isWindowActivation?: boolean,
     mods?: { shift: boolean; alt: boolean; ctrl: boolean },
     pressedAt?: number,
+    trailsPointerPress?: boolean,
   ) => MouseClickResult;
   // Dispatch hover (onMouseEnter/onMouseLeave) as the pointer moves over
   // DOM elements. Called for mode-1003 motion events with no button held.
@@ -272,6 +273,11 @@ type Props = {
    */
   readonly fileLinkOpensInPanel?: () => boolean;
   /**
+   * Official 2.1.335 (#3) `panelOpenerFor` — returns a side-panel opener for
+   * clickable file:// hyperlinks when click-to-view is active, or undefined.
+   */
+  readonly panelOpenerFor?: (url: string) => (() => void) | undefined;
+  /**
    * densable `onPointerPress` — Xd + Wl kind down. True skips selection.
    */
   readonly onPointerPress?: (
@@ -280,6 +286,7 @@ type Props = {
     button: number,
     mods: { shift?: boolean; alt?: boolean; ctrl?: boolean },
     fine?: { col: number; row: number },
+    pressedAt?: number,
   ) => boolean;
   /**
    * densable `onPointerDrag` — captured node Wl kind move. True skips
@@ -593,6 +600,12 @@ export default class App extends PureComponent<Props, State> {
   lastClickCol = -1;
   lastClickRow = -1;
   clickCount = 0;
+  /** Official 2.1.336 (#200): last DualInk pointer press target for trailsPointerPress tracking. */
+  targetRun = { at: Number.NEGATIVE_INFINITY, col: -1, row: -1 };
+  /** Official 2.1.336 (#200): true when current left press trails a handled pointer press near the same cell. */
+  pressTrailsTarget = false;
+  /** Official 2.1.335 (#3): monotonic counter of non-motion presses to gate deferred panel opener. */
+  pressCount = 0;
   /** densable `pressIsWindowActivation` — last left-press was click-to-focus. */
   pressIsWindowActivation = false;
   /** densable `windowActivationClickArmed` — next consume can mark activation. */
@@ -1381,6 +1394,7 @@ export function handleMouseEvent(app: App, m: ParsedMouse): void {
     }
     // densable x1: non-motion clears a leftover pending paste (left press cancels).
     if ((m.button & 0x20) === 0) {
+      app.pressCount = (app.pressCount ?? 0) + 1;
       app.pendingPastePress = null;
     }
     // densable x1: DualInk drag consume before selection-drag / non-left paste.
@@ -1426,8 +1440,9 @@ export function handleMouseEvent(app: App, m: ParsedMouse): void {
       app.props.onSelectionChange();
     }
     // densable x1: onPointerPress left as `0` (`g===0` / baseButton).
-    if (app.props.onPointerPress?.(col, row, baseButton, mods, m.fine)) {
+    if (app.props.onPointerPress?.(col, row, baseButton, mods, m.fine, app.pressedAt)) {
       app.clickCount = 0;
+      app.targetRun = { at: Date.now(), col, row };
       return;
     }
     // Fresh left press. Detect multi-click HERE (not on release) so the
@@ -1438,6 +1453,16 @@ export function handleMouseEvent(app: App, m: ParsedMouse): void {
     const now = Date.now();
     // Official 2.1.328: latch press timestamp so release passes press time to InputGate.
     app.mouseDownAt = app.pressedAt;
+    // Official 2.1.336 (#200): detect presses immediately trailing a handled pointer press.
+    const prevTarget = app.targetRun;
+    app.pressTrailsTarget =
+      prevTarget !== undefined &&
+      now - prevTarget.at < MULTI_CLICK_TIMEOUT_MS &&
+      Math.abs(col - prevTarget.col) <= MULTI_CLICK_DISTANCE &&
+      Math.abs(row - prevTarget.row) <= MULTI_CLICK_DISTANCE;
+    if (app.pressTrailsTarget) {
+      app.targetRun = { at: now, col, row };
+    }
     // densable: pressIsWindowActivation = consumeLatch(now) && now-Jhf()<yvf
     app.pressIsWindowActivation =
       app.consumeWindowActivationLatch(now) && now - getTerminalFocusGainedAt() < WINDOW_ACTIVATION_GRACE_MS;
@@ -1518,6 +1543,7 @@ export function handleMouseEvent(app: App, m: ParsedMouse): void {
       app.pressIsWindowActivation,
       sgrButtonMods(m.button),
       app.mouseDownAt,
+      app.pressTrailsTarget,
     );
     if (clickResult === 'stray' || clickResult === 'repeat') {
       app.clickCount = 0;
@@ -1528,39 +1554,35 @@ export function handleMouseEvent(app: App, m: ParsedMouse): void {
       // still reflects what the user clicked — deferring only the
       // browser-open so double-click can cancel it.
       const url = app.props.getHyperlinkAt(col, row);
-      // xterm.js (VS Code, Cursor, Windsurf, etc.) has its own OSC 8 link
-      // handler that fires on Cmd+click *without consuming the mouse event*
-      // (Linkifier._handleMouseUp calls link.activate() but never
-      // preventDefault/stopPropagation). The click is also forwarded to the
-      // pty as SGR, so both VS Code's terminalLinkManager AND our handler
-      // here would open the URL — twice. We can't filter on Cmd: xterm.js
-      // drops metaKey before SGR encoding (ICoreMouseEvent has no meta
-      // field; the SGR bit we call 'meta' is wired to alt). Let xterm.js
-      // own link-opening; Cmd+click is the native UX there anyway.
-      // densable: url && TERM_PROGRAM!=="vscode" && !xi() &&
-      //   ((button&24)!==0 || macCmdClick() || ME())
-      // ME = isGhosttyXtversion. Do not treat ME as false.
+      const hasModifier = (m.button & 24) !== 0;
+      const canHandleOutsideVscode = Boolean(url) && process.env.TERM_PROGRAM !== 'vscode' && !isXtermJs();
+      const opensInPanel = canHandleOutsideVscode && !hasModifier && app.props.panelOpenerFor?.(url!) !== undefined;
       if (
-        url &&
-        process.env.TERM_PROGRAM !== 'vscode' &&
-        !isXtermJs() &&
-        ((m.button & 24) !== 0 || macCmdClickArrivesWithoutSgrModifierBit() || isGhosttyXtversion())
+        opensInPanel ||
+        (canHandleOutsideVscode && (hasModifier || macCmdClickArrivesWithoutSgrModifierBit() || isGhosttyXtversion()))
       ) {
         // Clear any prior pending timer — clicking a second link
         // supersedes the first (only the latest click opens).
         if (app.pendingHyperlinkTimer) {
           clearTimeout(app.pendingHyperlinkTimer);
         }
-        app.pendingHyperlinkOpensInPanel = false;
+        const capturedPressCount = app.pressCount;
+        app.pendingHyperlinkOpensInPanel = opensInPanel;
         app.pendingHyperlinkTimer = setTimeout(
-          (app, url) => {
-            app.pendingHyperlinkTimer = null;
-            app.pendingHyperlinkOpensInPanel = false;
-            app.props.onOpenHyperlink(url);
+          (targetApp, targetUrl, inPanel, pressCountAtClick) => {
+            targetApp.pendingHyperlinkTimer = null;
+            targetApp.pendingHyperlinkOpensInPanel = false;
+            if (!inPanel) {
+              targetApp.props.onOpenHyperlink(targetUrl);
+            } else if (targetApp.pressCount === pressCountAtClick) {
+              targetApp.props.panelOpenerFor?.(targetUrl)?.();
+            }
           },
           MULTI_CLICK_TIMEOUT_MS,
           app,
-          url,
+          url!,
+          opensInPanel,
+          capturedPressCount,
         );
       }
     }

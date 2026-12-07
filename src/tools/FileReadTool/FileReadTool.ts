@@ -1,5 +1,5 @@
 import type { Base64ImageSource } from '@anthropic-ai/sdk/resources/index.mjs'
-import { constants as fsConstants } from 'fs'
+import { constants as fsConstants, rmSync } from 'fs'
 import {
   type FileHandle,
   lstat,
@@ -31,6 +31,7 @@ import {
 import { discoverAndActivateSkillsForFilePath } from 'src/skills/loadSkillsDir.js'
 import {
   buildTool,
+  createUntilHooksEndStack,
   isNativeToolDisabledInThisProcess,
   resolveToolUseContext,
   type ToolCallContext,
@@ -582,7 +583,9 @@ const outputSchema = lazySchema(() => {
         count: z.number().describe('Number of pages extracted'),
         outputDir: z
           .string()
-          .describe('Directory containing extracted page images'),
+          .describe(
+            'Temporary directory containing extracted page images. Do not rely on it after the call and the PostToolUse hooks that it waits for',
+          ),
       }),
     }),
     z.object({
@@ -1569,51 +1572,77 @@ async function callInner(
       if (!extractResult.success) {
         throw new Error(extractResult.error.message)
       }
-      logEvent('tengu_pdf_page_extraction', {
-        success: true,
-        pageCount: extractResult.data.file.count,
-        fileSize: extractResult.data.file.originalSize,
-        hasPageRange: true,
-      })
-      logFileOperation({
-        operation: 'read',
-        tool: 'FileReadTool',
-        filePath: fullFilePath,
-        content: `PDF pages ${pages}`,
-      })
-      const entries = await readdir(extractResult.data.file.outputDir)
-      const imageFiles = entries.filter(f => f.endsWith('.jpg')).sort()
-      const imageBlocks = await Promise.all(
-        imageFiles.map(async f => {
-          const imgPath = path.join(extractResult.data.file.outputDir, f)
-          const imgBuffer = await readFileAsync(imgPath)
-          const resized = await maybeResizeAndDownsampleImageBuffer(
-            imgBuffer,
-            imgBuffer.length,
-            'jpeg',
-          )
-          return {
-            type: 'image' as const,
-            source: {
-              type: 'base64' as const,
-              media_type:
-                `image/${resized.mediaType}` as Base64ImageSource['media_type'],
-              data: resized.buffer.toString('base64'),
-            },
+      // Official 2.1.335 #84 (`chunk-872997pb.js@5485842`): clean up the
+      // temporary extracted PDF page-image directory after `tool.call` AND
+      // awaited `PostToolUse` hooks finish (or immediately if `untilHooksEnd`
+      // is absent/disposed or an error occurs before returning).
+      const outputDirToClean = extractResult.data.file.outputDir
+      const outputDirCleanup = createUntilHooksEndStack()
+      if (outputDirToClean) {
+        outputDirCleanup.defer(() => {
+          try {
+            rmSync(outputDirToClean, { recursive: true, force: true })
+          } catch {
+            // Best-effort cleanup of temp PDF extraction directory
           }
-        }),
-      )
-      return {
-        data: extractResult.data,
-        ...(imageBlocks.length > 0 && {
-          newMessages: [
-            createUserMessage({
-              content: imageBlocks,
-              isMeta: true,
-              turnCompanion: true,
-            }),
-          ],
-        }),
+        })
+      }
+      try {
+        logEvent('tengu_pdf_page_extraction', {
+          success: true,
+          pageCount: extractResult.data.file.count,
+          fileSize: extractResult.data.file.originalSize,
+          hasPageRange: true,
+        })
+        logFileOperation({
+          operation: 'read',
+          tool: 'FileReadTool',
+          filePath: fullFilePath,
+          content: `PDF pages ${pages}`,
+        })
+        const entries = await readdir(extractResult.data.file.outputDir)
+        const imageFiles = entries.filter(f => f.endsWith('.jpg')).sort()
+        const imageBlocks = await Promise.all(
+          imageFiles.map(async f => {
+            const imgPath = path.join(extractResult.data.file.outputDir, f)
+            const imgBuffer = await readFileAsync(imgPath)
+            const resized = await maybeResizeAndDownsampleImageBuffer(
+              imgBuffer,
+              imgBuffer.length,
+              'jpeg',
+            )
+            return {
+              type: 'image' as const,
+              source: {
+                type: 'base64' as const,
+                media_type:
+                  `image/${resized.mediaType}` as Base64ImageSource['media_type'],
+                data: resized.buffer.toString('base64'),
+              },
+            }
+          }),
+        )
+        const untilHooksEnd = resolveToolUseContext(
+          deps,
+          callCtx,
+        )?.untilHooksEnd
+        if (untilHooksEnd?.disposed === false) {
+          untilHooksEnd.use(outputDirCleanup.move())
+        }
+        return {
+          data: extractResult.data,
+          ...(imageBlocks.length > 0 && {
+            newMessages: [
+              createUserMessage({
+                content: imageBlocks,
+                isMeta: true,
+                turnCompanion: true,
+              }),
+            ],
+          }),
+        }
+      } finally {
+        outputDirCleanup.dispose()
       }
     }
 

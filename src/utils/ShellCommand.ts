@@ -85,6 +85,109 @@ function treeKillNoFlash(
   treeKill(pid, signal, callback)
 }
 
+const activeShellChildPids = new Set<number>()
+
+export function registerActiveShellPid(pid: number | undefined): void {
+  if (pid !== undefined && Number.isInteger(pid) && pid > 0) {
+    activeShellChildPids.add(pid)
+  }
+}
+
+export function unregisterActiveShellPid(pid: number | undefined): void {
+  if (pid !== undefined) {
+    activeShellChildPids.delete(pid)
+  }
+}
+
+export function getActiveShellPids(): number[] {
+  return [...activeShellChildPids]
+}
+
+/**
+ * Official 2.1.336 (#145) & 2.1.337 (#342 `chunk-zcwbv349.js@752471`):
+ * Enumerate Windows child PIDs via Bun.ant Toolhelp32 snapshot when available
+ * (or PowerShell Win32_Process fallback) and await full process-tree kill
+ * (`taskkill.exe /PID <pid> /T /F`) so child processes do not outlive Claude
+ * Code on stop or exit under heavy CPU load.
+ */
+export function listWindowsChildPidsToolhelp(
+  parentPid: number,
+): Array<{ pid: number; name: string }> | undefined {
+  const bunAnt = (
+    globalThis as {
+      Bun?: {
+        ant?: {
+          windowsProcessList?: () => Array<{
+            pid: number
+            ppid: number
+            name: string
+          }> | null
+        }
+      }
+    }
+  ).Bun?.ant
+  if (typeof bunAnt?.windowsProcessList !== 'function') {
+    return undefined
+  }
+  try {
+    const list = bunAnt.windowsProcessList()
+    if (!list) return undefined
+    return list
+      .filter(entry => entry.ppid === parentPid)
+      .map(entry => ({ pid: entry.pid, name: entry.name }))
+  } catch {
+    return undefined
+  }
+}
+
+export function killProcessTreeAsync(
+  pid: number,
+  signal: NodeJS.Signals | number = 'SIGKILL',
+  timeoutMs = 3000,
+): Promise<void> {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return Promise.resolve()
+  }
+  return new Promise(resolve => {
+    let settled = false
+    const done = () => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      unregisterActiveShellPid(pid)
+      resolve()
+    }
+    const timer = setTimeout(done, timeoutMs)
+    timer.unref?.()
+    if (process.platform === 'win32') {
+      // Best-effort Toolhelp32 pre-kill of direct children before taskkill /T /F
+      const children = listWindowsChildPidsToolhelp(pid)
+      if (children) {
+        for (const child of children) {
+          try {
+            process.kill(child.pid, 'SIGKILL')
+          } catch {
+            // Already exited or protected
+          }
+        }
+      }
+    }
+    treeKillNoFlash(pid, signal, () => {
+      done()
+    })
+  })
+}
+
+export async function killAllActiveShellProcessTreesAsync(
+  timeoutMs = 3000,
+): Promise<void> {
+  const pids = getActiveShellPids()
+  if (pids.length === 0) return
+  await Promise.allSettled(
+    pids.map(pid => killProcessTreeAsync(pid, 'SIGKILL', timeoutMs)),
+  )
+}
+
 export type ExecResult = {
   stdout: string
   stderr: string
@@ -299,6 +402,7 @@ class ShellCommandImpl implements ShellCommand {
     this.#shouldAutoBackground = shouldAutoBackground
     this.#maxOutputBytes = maxOutputBytes
     this.taskOutput = taskOutput
+    registerActiveShellPid(childProcess.pid)
 
     // In file mode (bash commands), both stdout and stderr go to the
     // output file fd — childProcess.stdout/.stderr are both null.
@@ -344,6 +448,7 @@ class ShellCommandImpl implements ShellCommand {
   }
 
   #exitHandler(code: number | null, signal: NodeJS.Signals | null): void {
+    unregisterActiveShellPid(this.#childProcess.pid)
     // densable / POSIX shell: SIGTERM → 128+15 = 143 (same as #doKill(SIGTERM)).
     // Do not use 144 (that would be 128+16 / SIGTOP) — external SIGTERM and
     // timeout kill must share the densable 143 code so #handleExit can gate

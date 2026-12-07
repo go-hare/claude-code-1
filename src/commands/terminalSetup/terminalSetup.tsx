@@ -381,6 +381,47 @@ type VSCodeKeybinding = {
   when: string;
 };
 
+/**
+ * Official 2.1.335 (#31) `chunk-vsrs4wsk.js` (`Yr` / `Yqi`): parse VS Code /
+ * Cursor / Windsurf `settings.json` with JSONC `allowTrailingComma: true` and
+ * update `terminal.integrated.mouseWheelScrollSensitivity` without failing on
+ * trailing commas or comments.
+ */
+export const VSCODE_MOUSE_WHEEL_SCROLL_SENSITIVITY_KEY = 'terminal.integrated.mouseWheelScrollSensitivity';
+export const VSCODE_RECOMMENDED_SCROLL_SENSITIVITY = 3;
+
+export function parseVSCodeSettingsJsonc(content: string): Record<string, unknown> | null {
+  const errors: ParseError[] = [];
+  const parsed = parseJsonc(content, errors, { allowTrailingComma: true });
+  if (errors.length > 0 || !isPlainObject(parsed)) {
+    return null;
+  }
+  return parsed;
+}
+
+export function updateVSCodeScrollSensitivityJsonc(
+  content: string,
+  sensitivity: number = VSCODE_RECOMMENDED_SCROLL_SENSITIVITY,
+): { updated: string; previous: number | null } | { error: string } {
+  const trimmed = content.trim();
+  const baseText = trimmed === '' ? '{}' : content;
+  const parsed = parseVSCodeSettingsJsonc(baseText);
+  if (parsed === null) {
+    return { error: 'Could not parse VS Code settings.json as valid JSON/JSONC.' };
+  }
+  const prevRaw = parsed[VSCODE_MOUSE_WHEEL_SCROLL_SENSITIVITY_KEY];
+  const previous = typeof prevRaw === 'number' ? prevRaw : null;
+  const edits = modify(baseText, [VSCODE_MOUSE_WHEEL_SCROLL_SENSITIVITY_KEY], sensitivity, {
+    formattingOptions: { insertSpaces: true, tabSize: 2 },
+  });
+  const updated = edits.length > 0 ? applyEdits(baseText, edits) : baseText;
+  const verify = parseVSCodeSettingsJsonc(updated);
+  if (verify === null || verify[VSCODE_MOUSE_WHEEL_SCROLL_SENSITIVITY_KEY] !== sensitivity) {
+    return { error: 'Failed to update VS Code settings.json safely.' };
+  }
+  return { updated, previous };
+}
+
 async function installBindingsForVSCodeTerminal(
   editor: 'VSCode' | 'Cursor' | 'Windsurf' = 'VSCode',
   theme: ThemeName,

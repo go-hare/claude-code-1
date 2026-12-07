@@ -15,8 +15,6 @@ import {
 describe('densable 2.1.218 #4 leftArrowGesture (idp/sdp)', () => {
   test('odp initial state is zeros', () => {
     expect(createLeftArrowGestureState()).toMatchObject({
-      editedEmptyAtMs: 0,
-      armedAtMs: 0,
       lastQualifiedLeftPressMs: 0,
       attachConfirmArmedAtMs: 0,
       absorbAnchorMs: 0,
@@ -40,7 +38,7 @@ describe('densable 2.1.218 #4 leftArrowGesture (idp/sdp)', () => {
     expect(decideLeftArrowEmptyGesture(s, 5000, true, true)).toBe('fire')
   })
 
-  test('recent empty-after-edit arms within 2000ms', () => {
+  test('recent empty-after-edit fires immediately on first press (2.1.337 #399)', () => {
     const s = createLeftArrowGestureState()
     noteLeftArrowInputEmptied(s, 1000)
     expect(
@@ -50,7 +48,7 @@ describe('densable 2.1.218 #4 leftArrowGesture (idp/sdp)', () => {
         true,
         true,
       ),
-    ).toBe('arm')
+    ).toBe('fire')
     expect(
       decideLeftArrowEmptyGesture(
         s,
@@ -61,32 +59,23 @@ describe('densable 2.1.218 #4 leftArrowGesture (idp/sdp)', () => {
     ).toBe('fire')
   })
 
-  test('second press within arm window fires', () => {
+  test('post-fire absorb window rejects quick repeat and fires after LEFT_ARROW_ABSORB_MS', () => {
     const s = createLeftArrowGestureState()
     noteLeftArrowInputEmptied(s, 1000)
     const t1 = 1100
-    expect(decideLeftArrowEmptyGesture(s, t1, true, true)).toBe('arm')
-    applyLeftArrowGestureDecision(s, 'arm', t1)
-    // absorb window: wait past ndp
+    expect(decideLeftArrowEmptyGesture(s, t1, true, true)).toBe('fire')
+    applyLeftArrowGestureDecision(s, 'fire', t1)
+    expect(decideLeftArrowEmptyGesture(s, t1 + 50, true, true)).toBe('absorb')
     const t2 = t1 + LEFT_ARROW_ABSORB_MS + 1
     expect(decideLeftArrowEmptyGesture(s, t2, true, true)).toBe('fire')
     applyLeftArrowGestureDecision(s, 'fire', t2)
-    expect(s.armedAtMs).toBe(0)
+    expect(s.attachConfirmArmedAtMs).toBe(0)
     expect(s.lastQualifiedLeftPressMs).toBe(t2)
   })
 
-  test('double-tap within absorb window is absorb', () => {
+  test('arm window expiry still fires cleanly (2.1.337 #399)', () => {
     const s = createLeftArrowGestureState()
     noteLeftArrowInputEmptied(s, 1000)
-    applyLeftArrowGestureDecision(s, 'arm', 1100)
-    expect(decideLeftArrowEmptyGesture(s, 1100 + 50, true, true)).toBe('absorb')
-  })
-
-  test('arm window expires after Dzs=3000 → re-arm if still in quiet', () => {
-    const s = createLeftArrowGestureState()
-    noteLeftArrowInputEmptied(s, 1000)
-    applyLeftArrowGestureDecision(s, 'arm', 1100)
-    // quiet expired and arm expired
     const t = 1100 + LEFT_ARROW_ARM_WINDOW_MS + 1
     expect(decideLeftArrowEmptyGesture(s, t, true, true)).toBe('fire')
   })

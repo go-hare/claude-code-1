@@ -20,6 +20,7 @@ import {
   createTaskRegistry,
   type TaskRegistry,
 } from '../../utils/taskRegistry.js'
+import { wakeParkedSubagentOnMonitorEnd } from '../LocalAgentTask/LocalAgentTask.js'
 
 export type MonitorMcpTaskState = TaskStateBase & {
   type: 'monitor_mcp'
@@ -169,11 +170,18 @@ export function completeMonitorMcpTask(
   if (!changed) return
   // densable hx(c, `monitor:${taskId}`, Xm). Skip only when Gge never attached.
   if (agentId && opts?.getAppState) {
-    detachMonitorKeepalive(
-      taskId,
+    const registry = createTaskRegistry(opts.getAppState, setAppState)
+    // Official 2.1.337 #336: wake parked background subagent waiting on this Monitor watch.
+    wakeParkedSubagentOnMonitorEnd(
       agentId,
-      createTaskRegistry(opts.getAppState, setAppState),
+      {
+        watchId: taskId,
+        status: 'completed',
+        summary: `Monitor "${description}" completed`,
+      },
+      registry,
     )
+    detachMonitorKeepalive(taskId, agentId, registry)
   }
   emitMonitorTerminatedSdk(
     taskId,
@@ -209,11 +217,17 @@ export function failMonitorMcpTask(
   })
   if (!changed) return
   if (agentId && getAppState) {
-    detachMonitorKeepalive(
-      taskId,
+    const registry = createTaskRegistry(getAppState, setAppState)
+    wakeParkedSubagentOnMonitorEnd(
       agentId,
-      createTaskRegistry(getAppState, setAppState),
+      {
+        watchId: taskId,
+        status: 'failed',
+        summary: `Monitor "${description}" failed`,
+      },
+      registry,
     )
+    detachMonitorKeepalive(taskId, agentId, registry)
   }
   emitMonitorTerminatedSdk(
     taskId,

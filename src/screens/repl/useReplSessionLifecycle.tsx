@@ -22,6 +22,7 @@ import type { Notification } from '../../context/notifications.js';
 import { getStoredSessionCosts, resetCostState, saveCurrentSessionCosts } from '../../cost-tracker.js';
 import type { DialogStore, RequestDialog } from '../../dialog/index.js';
 import { openResumeReturnIfNeeded } from '../../dialog/index.js';
+import { restoreArtifactStateOnResume } from '../../services/artifactAutoReact/conversationBoundary.js';
 import {
   applyCodeModePlan,
   type didSessionEndDuringCodeModeScript,
@@ -56,6 +57,7 @@ import { formatOutsideReplHookFailures } from '../../utils/hooks/hookErrorDispla
 import type { MessageQueueInstance, SetAppState } from '../../utils/messageQueueManager.js';
 import { createSystemMessage, createUserMessage } from '../../utils/messages.js';
 import { copyPlanForFork, copyPlanForResume } from '../../utils/plans.js';
+import { createInstalledPluginsAdoptionWatcher } from '../../utils/plugins/installedPluginsManager.js';
 import { ensurePluginAgentLoadedForResume, mergeCliAgentsIntoDefinitions } from '../../utils/plugins/refresh.js';
 import type { QueryGuard } from '../../utils/QueryGuard.js';
 import { setCwd } from '../../utils/Shell.js';
@@ -209,6 +211,31 @@ export function useReplSessionLifecycle(params: {
     },
     [requestDialog, dialogStore, store, resumeReturnClearRef, resumeReturnCompactRef],
   );
+
+  // Official 2.1.337 (#385): watch installed_plugins.json so plugins installed
+  // from another terminal are adopted into this open session automatically.
+  const pluginAdoptionWatcherRef = useRef<ReturnType<typeof createInstalledPluginsAdoptionWatcher> | null>(null);
+  useEffect(() => {
+    const watcher = createInstalledPluginsAdoptionWatcher();
+    pluginAdoptionWatcherRef.current = watcher;
+    const poll = () => {
+      try {
+        const added = watcher.pollNewPlugins();
+        if (added.length > 0) {
+          logForDebugging(`[plugins] Adopted ${added.length} newly installed plugin(s): ${added.join(', ')}`);
+        }
+      } catch {
+        // best-effort polling
+      }
+    };
+    const timer = setInterval(poll, 30_000);
+    return () => {
+      clearInterval(timer);
+      if (pluginAdoptionWatcherRef.current === watcher) {
+        pluginAdoptionWatcherRef.current = null;
+      }
+    };
+  }, []);
 
   // densable iXg(Gm, Gxt) — after session load, not picker intercept.
   const resumeReturnOfferedRef = useRef(false);
@@ -427,6 +454,14 @@ export function useReplSessionLifecycle(params: {
           model: mainLoopModel,
           messages,
         });
+
+        // Official 2.1.335 (#51): reconstruct artifact read versions and pathPins
+        // from the resumed (possibly compacted) transcript.
+        try {
+          restoreArtifactStateOnResume(messages);
+        } catch {
+          // best-effort artifact state restoration
+        }
 
         messages.push(...hookMessages);
         const initialUserMessage = takeInitialUserMessage();

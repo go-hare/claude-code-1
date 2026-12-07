@@ -648,11 +648,13 @@ export async function loadTeleportSessionMessages(params: {
       teleportResult.branch,
     )
     if (!teleportResult.log || teleportResult.log.length === 0) {
-      process.stderr.write(
-        chalk.red(
-          'Error: Could not find session history for the teleported session.\n',
-        ),
-      )
+      const envKind = (teleportResult as { environmentKind?: string | null })
+        .environmentKind
+      const msg =
+        envKind === 'bridge'
+          ? "Can't teleport this Remote Control session because there's nothing to copy from the cloud. Continue it on the computer that runs it, or in the Claude app."
+          : 'Error: Could not find session history for the teleported session.'
+      process.stderr.write(chalk.red(`${msg}\n`))
       await gracefulShutdown(1)
     }
     messages = processMessagesForTeleportResume(teleportResult.log, branchError)
@@ -711,9 +713,30 @@ export async function loadTeleportSessionMessages(params: {
         '../../components/TeleportProgress.js'
       )
       const result = await teleportWithProgress(root, teleport)
-      // Official 2.1.323 #2073: do not open an empty session when the
-      // server could not find the session's history.
+      // Official 2.1.323 #2073 & 2.1.337 #351: do not open an empty session
+      // when the server could not find history, and give a specific error for
+      // empty Remote Control (`bridge`) sessions.
       if (!result.messages || result.messages.length === 0) {
+        const envKind =
+          (
+            sessionData as {
+              environment_kind?: string | null
+              session_context?: { environment_kind?: string | null }
+            }
+          ).environment_kind ??
+          (
+            sessionData as {
+              session_context?: { environment_kind?: string | null }
+            }
+          ).session_context?.environment_kind
+        if (envKind === 'bridge') {
+          const bridgeMsg =
+            "Can't teleport this Remote Control session because there's nothing to copy from the cloud. Continue it on the computer that runs it, or in the Claude app."
+          throw new TeleportOperationError(
+            bridgeMsg,
+            chalk.red(`${bridgeMsg}\n`),
+          )
+        }
         throw new TeleportOperationError(
           `Could not find session history for ${teleport}.`,
           chalk.red(`Error: Could not find session history for ${teleport}.\n`),

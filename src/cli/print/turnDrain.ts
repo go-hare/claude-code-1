@@ -97,6 +97,7 @@ import {
   serializePrintWireMessage,
   hasAutoModeNoCheckDenial,
 } from './outputFormatting.js'
+import { waitForPendingMcpServer } from './wave337PrintRuntime.js'
 import { randomUUID } from 'crypto'
 import type { SDKMessage } from 'src/entrypoints/agentSdkTypes.js'
 import { getRunningTasks } from '../../utils/task/framework.js'
@@ -788,6 +789,27 @@ export async function runDrainCommandQueue(
 
     streamCtx.abortController = createAbortController()
     const turnStartTime = feature('FILE_PERSISTENCE') ? Date.now() : undefined
+
+    // Official 2.1.336 (#195): wait briefly for a named MCP server if the
+    // headless user prompt starts with `/mcp__<server>__<prompt>` and that
+    // server is still `pending`, so it dispatches as a command instead of plain text.
+    if (drainState.command.mode === 'prompt') {
+      const promptTextForMcp =
+        typeof input === 'string'
+          ? input
+          : (
+              input.find(b => b.type === 'text') as
+                | { type: 'text'; text: string }
+                | undefined
+            )?.text
+      if (promptTextForMcp && promptTextForMcp.trim().startsWith('/mcp__')) {
+        await waitForPendingMcpServer({
+          promptText: promptTextForMcp,
+          getClients: () => streamCtx.getAppState().mcp.clients,
+          timeoutMs: drainState.configuredMcpStartupWaitMs ?? 10_000,
+        })
+      }
+    }
 
     // densable firstCommandMountJoin — await held hearth/grants once
     // before the first ask(); subsequent turns no-op (slots nulled).

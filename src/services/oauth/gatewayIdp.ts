@@ -1,0 +1,455 @@
+/**
+ * Official 2.1.335 (#5) & 2.1.336 (#128, #164) `chunk-jgy1ecx2.js` + `chunk-2x6n93pb.js`:
+ * Organization gateway & Amazon Bedrock proxy OIDC PKCE Identity Provider sign-in,
+ * `/gateway-sign-in/callback`, SSH/headless Linux port-forward hint, pasted callback
+ * URL redemption (`takesPastedAddress`/`submit`), and TLS certificate error reporting.
+ */
+
+import { createHash, randomBytes } from 'crypto'
+import { getBootstrapSessionHost, HostSlot } from '../../utils/sessionHost.js'
+
+export const GATEWAY_IDP_CALLBACK_PATH = '/gateway-sign-in/callback'
+
+export const DEFAULT_GATEWAY_IDP_SCOPES = [
+  'openid',
+  'profile',
+  'email',
+  'offline_access',
+] as const
+
+export const GATEWAY_IDP_REDIRECT_HINT = `If the sign-in page says the redirect address isn't registered, ask your administrator to add the address ending in ${GATEWAY_IDP_CALLBACK_PATH} at your organization's identity provider.`
+
+export const GATEWAY_IDP_PASTE_PROMPT =
+  "If a page won't load after sign-in, paste its address here and nowhere else."
+
+export const GATEWAY_IDP_TLS_CERT_CODES = new Set<string>([
+  'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+  'UNABLE_TO_GET_ISSUER_CERT',
+  'UNABLE_TO_GET_ISSUER_CERT_LOCALLY',
+  'DEPTH_ZERO_SELF_SIGNED_CERT',
+  'SELF_SIGNED_CERT_IN_CHAIN',
+  'CERT_UNTRUSTED',
+  'CERT_HAS_EXPIRED',
+  'CERT_NOT_YET_VALID',
+  'ERR_TLS_CERT_ALTNAME_INVALID',
+])
+
+export type GatewayIdpFailureKind =
+  | 'discovery'
+  | 'callback'
+  | 'token_exchange'
+  | 'cancelled'
+  | 'unknown'
+
+export class GatewayIdpError extends Error {
+  readonly failure: GatewayIdpFailureKind
+
+  constructor(failure: GatewayIdpFailureKind, message: string) {
+    super(message)
+    this.name = 'GatewayIdpError'
+    this.failure = failure
+  }
+}
+
+export type GatewayIdpProviderKind = 'firstParty' | 'bedrock'
+
+export type GatewayIdpOidcConfig = {
+  issuer?: string
+  authorizationEndpoint?: string
+  tokenEndpoint?: string
+  clientId: string
+  scopes?: string
+  bearerTokenType?: 'id_token' | 'access_token'
+  appendOfflineAccess?: boolean
+  audience?: string
+}
+
+export type GatewayIdpConnection = {
+  identityProviderSignIn: true
+  provider: GatewayIdpProviderKind
+  authScheme: 'bearer'
+  silentRefresh: boolean
+  url: string
+  oidc: GatewayIdpOidcConfig
+  fetchedAt: number
+  organizationUuid?: string
+  takesPastedAddress: boolean
+}
+
+export type GatewayIdpTokenSet = {
+  accessToken: string
+  idToken?: string
+  refreshToken?: string
+  expiresAtMs: number
+  scope?: string
+  signedInAs?: string
+}
+
+/**
+ * Official `I()` (`chunk-jgy1ecx2.js@1450`): true when running over SSH or on
+ * headless Linux without DISPLAY / WAYLAND_DISPLAY.
+ */
+export function isSshOrHeadlessLinux(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  return (
+    Boolean(env.SSH_CONNECTION) ||
+    (platform === 'linux' && !env.DISPLAY && !env.WAYLAND_DISPLAY)
+  )
+}
+
+/**
+ * Official `Lro(url)` (`chunk-jgy1ecx2.js@1200`): SSH tunnel hint when
+ * browser cannot directly reach the loopback `/gateway-sign-in/callback` port.
+ */
+export function getSshPortForwardHint(
+  authorizationUrl: string,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string | undefined {
+  if (!isSshOrHeadlessLinux(env, platform)) {
+    return undefined
+  }
+  try {
+    const redirectUri = new URL(authorizationUrl).searchParams.get(
+      'redirect_uri',
+    )
+    if (redirectUri === null) return undefined
+    const parsed = new URL(redirectUri)
+    const host = parsed.hostname
+    const port = parsed.port || (parsed.protocol === 'https:' ? '443' : '80')
+    return `The page after sign-in loads only if your browser can reach port ${port} on this computer. To load it over SSH, first run this where your browser is: ssh -N -L ${port}:${host}:${port} <this computer>`
+  } catch {
+    return undefined
+  }
+}
+
+function extractTlsErrorCode(err: unknown): string | undefined {
+  if (!err || typeof err !== 'object') return undefined
+  const direct = (err as { code?: unknown }).code
+  if (typeof direct === 'string' && direct.length > 0) {
+    return direct
+  }
+  const cause = (err as { cause?: unknown }).cause
+  if (cause && typeof cause === 'object') {
+    const nested = (cause as { code?: unknown }).code
+    if (typeof nested === 'string' && nested.length > 0) {
+      return nested
+    }
+  }
+  return undefined
+}
+
+/**
+ * Official 2.1.336 (#164 `chunk-jgy1ecx2.js@7543` `x(e)`):
+ * Report TLS certificate verification failures during org IdP sign-in as
+ * explicit certificate errors rather than a generic network problem.
+ */
+export function formatGatewayIdpConnectionError(err: unknown): string {
+  const code = extractTlsErrorCode(err)
+  if (code === undefined || !GATEWAY_IDP_TLS_CERT_CODES.has(code)) {
+    return "Claude Code could not connect to your organization's identity provider. Check your network. Then try again."
+  }
+  const base = `Claude Code could not verify the certificate of your organization's identity provider (${code}).`
+  if (code === 'UNABLE_TO_GET_ISSUER_CERT') {
+    return `${base} A CA certificate that this computer trusts is missing its issuer. This often happens after a CA certificate is renewed. Add the issuer to the system certificate store or the NODE_EXTRA_CA_CERTS file, or remove that CA certificate. If you can't, ask your IT administrator. Then start Claude Code again.`
+  }
+  if (
+    code === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' ||
+    code === 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY'
+  ) {
+    return `${base} The certificates that Claude Code received don't lead to an authority that it trusts. Ask your IT administrator which cause applies. A proxy that inspects TLS traffic, or a private authority, may have signed them. If so, set NODE_EXTRA_CA_CERTS to a file that holds that authority's certificate.`
+  }
+  return `${base} Check your system certificate store or NODE_EXTRA_CA_CERTS, or ask your IT administrator.`
+}
+
+/**
+ * Official `b(oidc)` (`chunk-jgy1ecx2.js@3400`): resolve OIDC scopes.
+ */
+export function resolveGatewayIdpScopes(oidc: GatewayIdpOidcConfig): string[] {
+  const custom = oidc.scopes?.split(/\s+/).filter(Boolean) ?? []
+  if (custom.length === 0) {
+    return [...DEFAULT_GATEWAY_IDP_SCOPES]
+  }
+  if (oidc.bearerTokenType === 'access_token') {
+    return oidc.appendOfflineAccess !== false &&
+      !custom.includes('offline_access')
+      ? [...custom, 'offline_access']
+      : custom
+  }
+  return custom.includes('openid') ? custom : ['openid', ...custom]
+}
+
+/**
+ * Generate PKCE verifier + S256 challenge + state for OIDC gateway IdP sign-in.
+ */
+export function generateGatewayIdpPkce(): {
+  codeVerifier: string
+  codeChallenge: string
+  state: string
+} {
+  const codeVerifier = randomBytes(32).toString('base64url')
+  const codeChallenge = createHash('sha256')
+    .update(codeVerifier)
+    .digest('base64url')
+  const state = randomBytes(24).toString('base64url')
+  return { codeVerifier, codeChallenge, state }
+}
+
+/**
+ * Build OIDC authorization URL for loopback `/gateway-sign-in/callback`.
+ */
+export function buildGatewayIdpAuthorizationUrl(opts: {
+  authorizationEndpoint: string
+  clientId: string
+  redirectUri: string
+  codeChallenge: string
+  state: string
+  scopes: readonly string[]
+  audience?: string
+}): string {
+  const url = new URL(opts.authorizationEndpoint)
+  url.searchParams.set('response_type', 'code')
+  url.searchParams.set('client_id', opts.clientId)
+  url.searchParams.set('redirect_uri', opts.redirectUri)
+  url.searchParams.set('scope', opts.scopes.join(' '))
+  url.searchParams.set('code_challenge', opts.codeChallenge)
+  url.searchParams.set('code_challenge_method', 'S256')
+  url.searchParams.set('state', opts.state)
+  if (opts.audience) {
+    url.searchParams.set('audience', opts.audience)
+  }
+  return url.toString()
+}
+
+/**
+ * Official `chunk-xr6w049x.js@7965` & `chunk-rxvreb7g.js@7147` (`iMi`):
+ * Construct a normalized GatewayIdpConnection supporting both Claude gateway
+ * (`firstParty`) and Amazon Bedrock proxy (`bedrock`).
+ */
+export function createGatewayIdpConnection(opts: {
+  provider: 'gateway' | 'firstParty' | 'bedrock'
+  url: string
+  oidc: GatewayIdpOidcConfig
+  organizationUuid?: string
+  fetchedAt?: number
+}): GatewayIdpConnection {
+  return {
+    identityProviderSignIn: true,
+    provider: opts.provider === 'bedrock' ? 'bedrock' : 'firstParty',
+    authScheme: 'bearer',
+    silentRefresh: true,
+    url: opts.url,
+    oidc: opts.oidc,
+    fetchedAt: opts.fetchedAt ?? Date.now(),
+    ...(opts.organizationUuid !== undefined && {
+      organizationUuid: opts.organizationUuid,
+    }),
+    takesPastedAddress: true,
+  }
+}
+
+/**
+ * Parse a user-pasted `/gateway-sign-in/callback?code=...&state=...` URL
+ * (for SSH / headless Linux manual paste sign-in).
+ */
+export function parsePastedGatewayCallbackUrl(
+  rawInput: string,
+  expectedState: string,
+): { code: string; state: string; iss?: string } | { error: string } | null {
+  const trimmed = rawInput.trim()
+  if (!trimmed) return null
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    return null
+  }
+  if (parsed.pathname !== GATEWAY_IDP_CALLBACK_PATH) {
+    return null
+  }
+  const errParam = parsed.searchParams.get('error')
+  if (errParam) {
+    const desc = parsed.searchParams.get('error_description')
+    return { error: desc ? `${errParam}: ${desc}` : errParam }
+  }
+  const code = parsed.searchParams.get('code')
+  const state = parsed.searchParams.get('state')
+  if (!code || !state || state !== expectedState) {
+    return null
+  }
+  const iss = parsed.searchParams.get('iss') ?? undefined
+  return { code, state, ...(iss !== undefined && { iss }) }
+}
+
+export type GatewayIdpLoginState =
+  | { state: 'idle' }
+  | {
+      state: 'waiting'
+      authorizationUrl: string
+      takesPastedAddress: boolean
+      sshHint?: string
+    }
+  | { state: 'redeeming' }
+  | { state: 'saving' }
+  | { state: 'done'; signedInAs?: string }
+  | { state: 'cancelled' }
+  | { state: 'error'; message: string }
+
+export type GatewayIdpSignInHandle = {
+  authorizationUrl: string
+  tokens: Promise<GatewayIdpTokenSet>
+  cancel: () => void
+  submit?: (pastedUrl: string) => boolean
+}
+
+/**
+ * Official 2.1.335 (#5) `CXn` (`chunk-2x6n93pb.js@1475`):
+ * State machine driving `/login` & CLI gateway IdP sign-in with pasted-address
+ * submission (`waiting` -> `redeeming` -> `saving` -> `done`).
+ */
+export class GatewayIdpLoginController {
+  private currentState: GatewayIdpLoginState = { state: 'idle' }
+  private generation = 0
+  private handle: GatewayIdpSignInHandle | undefined
+  private readonly listeners = new Set<(state: GatewayIdpLoginState) => void>()
+
+  constructor(
+    private readonly connection: GatewayIdpConnection,
+    private readonly deps: {
+      startSignIn: (
+        connection: GatewayIdpConnection,
+      ) => Promise<GatewayIdpSignInHandle>
+      saveTokens: (
+        connection: GatewayIdpConnection,
+        tokens: GatewayIdpTokenSet,
+      ) => Promise<{ signedInAs?: string }>
+      openPage?: (url: string) => void
+    },
+  ) {}
+
+  getState(): GatewayIdpLoginState {
+    return this.currentState
+  }
+
+  subscribe(listener: (state: GatewayIdpLoginState) => void): () => void {
+    this.listeners.add(listener)
+    return () => {
+      this.listeners.delete(listener)
+    }
+  }
+
+  private setState(next: GatewayIdpLoginState): void {
+    this.currentState = next
+    for (const listener of this.listeners) {
+      listener(next)
+    }
+  }
+
+  async start(): Promise<void> {
+    const gen = ++this.generation
+    try {
+      const handle = await this.deps.startSignIn(this.connection)
+      if (gen !== this.generation) {
+        handle.cancel()
+        return
+      }
+      this.handle = handle
+      const sshHint = getSshPortForwardHint(handle.authorizationUrl)
+      this.setState({
+        state: 'waiting',
+        authorizationUrl: handle.authorizationUrl,
+        takesPastedAddress: Boolean(
+          this.connection.takesPastedAddress && handle.submit !== undefined,
+        ),
+        ...(sshHint !== undefined && { sshHint }),
+      })
+      this.deps.openPage?.(handle.authorizationUrl)
+      const tokens = await handle.tokens
+      if (gen !== this.generation) return
+      this.setState({ state: 'saving' })
+      const { signedInAs } = await this.deps.saveTokens(this.connection, tokens)
+      if (gen !== this.generation) return
+      this.generation += 1
+      setActiveGatewayIdpSession(this.connection, tokens)
+      this.setState({ state: 'done', signedInAs })
+    } catch (err) {
+      this.fail(gen, err)
+    }
+  }
+
+  submit(pastedUrl: string): boolean {
+    if (this.currentState.state !== 'waiting') return true
+    if (
+      !this.currentState.takesPastedAddress ||
+      !this.handle?.submit?.(pastedUrl)
+    ) {
+      return false
+    }
+    this.setState({ state: 'redeeming' })
+    return true
+  }
+
+  cancel(): void {
+    const s = this.currentState.state
+    if (s === 'saving' || s === 'done' || s === 'cancelled') return
+    this.generation += 1
+    this.handle?.cancel()
+    this.setState({ state: 'cancelled' })
+  }
+
+  private fail(gen: number, err: unknown): void {
+    if (gen !== this.generation) return
+    const message =
+      err instanceof GatewayIdpError
+        ? err.message
+        : "Claude Code could not sign in to your organization's gateway. Try again."
+    this.setState({ state: 'error', message })
+  }
+}
+
+type StoredGatewayIdpSession = {
+  connection: GatewayIdpConnection
+  tokens: GatewayIdpTokenSet
+}
+
+const gatewayIdpSessionSlot = new HostSlot<{
+  byProvider: Map<GatewayIdpProviderKind, StoredGatewayIdpSession>
+}>(() => ({
+  byProvider: new Map(),
+}))
+
+export function setActiveGatewayIdpSession(
+  connection: GatewayIdpConnection,
+  tokens: GatewayIdpTokenSet,
+): void {
+  gatewayIdpSessionSlot
+    .of(getBootstrapSessionHost())
+    .byProvider.set(connection.provider, { connection, tokens })
+}
+
+export function getActiveGatewayIdpSession(
+  provider: GatewayIdpProviderKind,
+): StoredGatewayIdpSession | undefined {
+  return gatewayIdpSessionSlot
+    .of(getBootstrapSessionHost())
+    .byProvider.get(provider)
+}
+
+export function getActiveGatewayIdpBearerToken(
+  provider: GatewayIdpProviderKind,
+  nowMs: number = Date.now(),
+): string | undefined {
+  const session = getActiveGatewayIdpSession(provider)
+  if (!session) return undefined
+  if (session.tokens.expiresAtMs <= nowMs) return undefined
+  return session.connection.oidc.bearerTokenType === 'id_token' &&
+    session.tokens.idToken
+    ? session.tokens.idToken
+    : session.tokens.accessToken
+}
+
+export function clearActiveGatewayIdpSessionsForTesting(): void {
+  gatewayIdpSessionSlot.of(getBootstrapSessionHost()).byProvider.clear()
+}

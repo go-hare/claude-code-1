@@ -320,7 +320,58 @@ export interface ISandboxManager {
   needsRestartForLocalConnections(): boolean
   /** Official 2.1.331 — profile-read security warnings captured for this host */
   getProfileReadSecurityWarnings(): string[]
+  /** Official 2.1.336 (#206) — true when managed sandbox policy leaves zero outbound network access */
+  isSandboxNetworkCompletelyBlockedByManagedPolicy(): boolean
   reset(): Promise<void>
+}
+
+/**
+ * Official 2.1.336 (#206 `chunk-872997pb.js@1228888`):
+ * True when sandbox is enabled and managed policy leaves the sandbox with
+ * zero outbound network access (either `allowManagedDomainsOnly === true` with
+ * empty `allowedDomains`, or `allowUnsandboxedCommands === false` with empty
+ * `allowedHosts`).
+ */
+export function isSandboxNetworkCompletelyBlockedByManagedPolicy(opts?: {
+  sandboxEnabled?: boolean
+  allowManagedDomainsOnly?: boolean
+  allowedDomains?: readonly string[]
+  allowUnsandboxedCommands?: boolean
+}): boolean {
+  const enabled = opts?.sandboxEnabled ?? isSandboxingEnabled()
+  if (!enabled) return false
+  const policySettings = (() => {
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const { getSettingsForSource } =
+        require('../settings/settings.js') as typeof import('../settings/settings.js')
+      return getSettingsForSource('policySettings')
+    } catch {
+      return undefined
+    }
+  })()
+  const managedNetwork = policySettings?.sandbox?.network
+  const managedDomainsOnly =
+    opts?.allowManagedDomainsOnly ??
+    managedNetwork?.allowManagedDomainsOnly === true
+  const allowedDomains =
+    opts?.allowedDomains ??
+    managedNetwork?.allowedDomains ??
+    BaseSandboxManager.getNetworkRestrictionConfig()?.allowedHosts ??
+    []
+  if (managedDomainsOnly && allowedDomains.length === 0) {
+    return true
+  }
+  const unsandboxedAllowed =
+    opts?.allowUnsandboxedCommands ?? areUnsandboxedCommandsAllowed()
+  if (
+    !unsandboxedAllowed &&
+    policySettings?.sandbox?.enabled === true &&
+    allowedDomains.length === 0
+  ) {
+    return true
+  }
+  return false
 }
 
 /**
@@ -355,6 +406,7 @@ export const SandboxManager: ISandboxManager = {
   needsRestartForTlsTerminate,
   needsRestartForLocalConnections,
   getProfileReadSecurityWarnings,
+  isSandboxNetworkCompletelyBlockedByManagedPolicy,
   reset,
   checkDependencies,
 

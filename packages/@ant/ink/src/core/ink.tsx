@@ -1142,12 +1142,30 @@ export default class Ink {
   unsubscribeExit: () => void = () => {};
 
   /**
+   * Official 2.1.337 (#327, `announceHandOff` / `resumeAfterHandOff`):
+   * notify listeners (e.g. active voice dictation) before terminal handoff
+   * to an external editor and after resuming from it.
+   */
+  announceHandOff(): void {
+    this.appRef.current?.internal_eventEmitter.emit('handOff');
+  }
+
+  resumeAfterHandOff(): void {
+    try {
+      this.resume();
+    } finally {
+      this.appRef.current?.internal_eventEmitter.emit('handBack');
+    }
+  }
+
+  /**
    * densable 2.1.216 prepareTerminalForHandoff — GUI external editor path.
    * Pause Ink, disable mouse tracking + focus events, release stdin so the
    * host terminal does not emit mouse/focus garbage while a detached GUI
    * editor owns the window. Pair with restoreTerminalAfterHandoff().
    */
   prepareTerminalForHandoff(): void {
+    this.announceHandOff();
     this.pause();
     this.forgetPointer();
     this.options.stdout.write((this.altScreenMouseTracking !== 'off' ? DISABLE_MOUSE_TRACKING : '') + DFE);
@@ -1162,7 +1180,7 @@ export default class Ink {
   restoreTerminalAfterHandoff(): void {
     this.resumeStdin();
     this.options.stdout.write(this.mouseOnSeq() + EFE);
-    this.resume();
+    this.resumeAfterHandOff();
   }
 
   /**
@@ -1172,6 +1190,7 @@ export default class Ink {
    * Call `exitAlternateScreen()` when done to restore Ink.
    */
   enterAlternateScreen(): void {
+    this.announceHandOff();
     this.pause();
     const uncovered = this.uncover();
     if (uncovered !== '') {
@@ -1226,7 +1245,7 @@ export default class Ink {
         this.repaint();
       }
     }
-    this.resume();
+    this.resumeAfterHandOff();
   }
 
   /**
@@ -3146,12 +3165,13 @@ export default class Ink {
     button: number,
     mods: { shift?: boolean; alt?: boolean; ctrl?: boolean },
     fine?: { col: number; row: number },
+    pressedAt?: number,
   ): boolean => {
     if (!this.pointer.canAcceptPointerPress(this.altScreenActive)) return false;
     this.releasePointerCapture(col, row, mods, fine);
     const target = findPointerHoverTarget(this.rootNode, col, row);
     if (!target) return false;
-    this.pointer.capture = { node: target, button, col, row };
+    this.pointer.capture = { node: target, button, col, row, pressedAt };
     dispatchPointer(target, 'down', col, row, button, mods, fine);
     return true;
   };
@@ -3182,6 +3202,13 @@ export default class Ink {
     mods: { shift?: boolean; alt?: boolean; ctrl?: boolean },
     fine?: { col: number; row: number },
   ): boolean => {
+    const pressedAt = this.pointer.capture?.pressedAt;
+    if (pressedAt !== undefined) {
+      const hit = hitTest(this.rootNode, col, row) ?? this.rootNode;
+      if (this.isTimingPresses()) {
+        this.inputGate.noteTakenPress(hit, pressedAt);
+      }
+    }
     return this.releasePointerCapture(col, row, mods, fine);
   };
 
@@ -3771,6 +3798,7 @@ export default class Ink {
     isWindowActivation = false,
     mods?: ClickMods,
     pressedAt?: number,
+    trailsPointerPress = false,
   ): MouseClickResult {
     if (!this.showsWhatInputAnswers()) return 'stray';
     if (!this.altScreenActive) return 'unhandled';
@@ -3779,6 +3807,7 @@ export default class Ink {
       cellIsBlankForHover(this.rootNode, this.frontFrame.screen, hit, col, row) && !this.litWhereClicked(hit, col, row);
     const hyperlinkUrl = this.getHyperlinkAt(col, row);
     const event = new ClickEvent(col, row, blank, hyperlinkUrl, isWindowActivation, mods ?? EMPTY_CLICK_MODS);
+    event.trailsPointerPress = trailsPointerPress;
     if (hit && !isWindowActivation && this.dropsInput(hit, 'click', pressedAt)) return 'stray';
     this.pointer.notifyClicks(hit, event);
     const handled = bubbleClick(this.rootNode, event, hit);
@@ -3978,6 +4007,16 @@ export default class Ink {
    */
   openHyperlink(url: string): void {
     this.onHyperlinkClick?.(url);
+  }
+
+  /**
+   * Official 2.1.335 (#3) `panelOpenerFor` — set by REPL to open clickable
+   * `file://` hyperlinks in the fullscreen side panel when click-to-view is active.
+   */
+  panelOpenerFor: ((url: string) => (() => void) | undefined) | undefined;
+
+  resolvePanelOpener(url: string): (() => void) | undefined {
+    return this.panelOpenerFor?.(url);
   }
 
   /**
@@ -4193,6 +4232,7 @@ export default class Ink {
         getHyperlinkAt={this.getHyperlinkAt}
         onOpenHyperlink={this.openHyperlink}
         fileLinkOpensInPanel={this.fileLinkOpensInPanel}
+        panelOpenerFor={this.resolvePanelOpener}
         onMultiClick={this.handleMultiClick}
         onSelectionStart={this.handleSelectionStart}
         onSelectionDrag={this.handleSelectionDrag}

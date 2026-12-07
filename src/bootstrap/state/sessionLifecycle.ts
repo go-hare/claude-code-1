@@ -1,3 +1,6 @@
+import { createHash } from 'node:crypto'
+import { existsSync } from 'node:fs'
+import { join as joinPath } from 'node:path'
 import type { AgentColorName } from 'src/tools/AgentTool/agentColorManager.js'
 import type { AgentId, SessionId } from 'src/types/ids.js'
 import { randomUUID } from 'src/utils/crypto.js'
@@ -318,4 +321,115 @@ export function setPlanSlugCacheEntry(sessionId: string, slug: string): void {
 export function getSessionCreatedTeams(): Set<string> {
   return (getActiveSubconversation()?.sessionCreatedTeams ??
     getBootstrapSession().sessionScratch.sessionCreatedTeams()) as Set<string>
+}
+
+// ---------------------------------------------------------------------------
+// Official 2.1.335 (#72): printInputClosed latch on SDK/host stdin EOF
+// ---------------------------------------------------------------------------
+
+let printInputClosedFlag = false
+
+export function isPrintInputClosed(): boolean {
+  return printInputClosedFlag
+}
+
+export function markPrintInputClosed(): void {
+  printInputClosedFlag = true
+}
+
+export function resetPrintInputClosedForTests(): void {
+  printInputClosedFlag = false
+}
+
+/**
+ * Official 2.1.335 (#72, `chunk-872997pb.js@3632600`):
+ * Explain to Claude that a previously-seen host/MCP tool can no longer run
+ * because its source was removed or disconnected (e.g. host app disconnected).
+ */
+export function formatHostDisconnectedToolError(
+  toolName: string,
+  previouslySeen = true,
+): string {
+  if (toolName === 'AskUserQuestion') {
+    return `${toolName} cannot run right now: nobody in this session can answer it, so it cannot run. Continue without it; if you need the user's decision, ask in your response text instead.`
+  }
+  const verb = previouslySeen ? 'was available earlier' : 'was requested'
+  return `${toolName} ${verb}, but nothing in this session provides it right now (its source was removed or disconnected, or this version no longer has it), so it cannot run. Continue without it.`
+}
+
+// ---------------------------------------------------------------------------
+// Official 2.1.336 (#172, `chunk-h7wxhhz9.js` `b8t`/`Ta` + `tengu_rosy_mitten`):
+// Preserve macOS scratchpad directory across resumed sessions.
+// ---------------------------------------------------------------------------
+
+export function shortSessionFolderName(sessionId: string): string {
+  return createHash('sha256').update(sessionId).digest('hex').slice(0, 12)
+}
+
+export function resolveResumedScratchpadDir(params: {
+  baseTempDir: string
+  sanitizedCwd: string
+  sessionId: string
+  useShortHash?: boolean
+  pathExists?: (p: string) => boolean
+}): string {
+  const exists = params.pathExists ?? existsSync
+  const legacyPath = joinPath(
+    params.baseTempDir,
+    params.sanitizedCwd,
+    params.sessionId,
+    'scratchpad',
+  )
+  const shortPath = joinPath(
+    params.baseTempDir,
+    's',
+    shortSessionFolderName(params.sessionId),
+    'scratchpad',
+  )
+  // If resuming a session whose scratchpad already exists at either location,
+  // preserve the existing directory instead of pointing to a fresh empty one.
+  if (exists(shortPath)) return shortPath
+  if (exists(legacyPath)) return legacyPath
+  return params.useShortHash ? shortPath : legacyPath
+}
+
+// ---------------------------------------------------------------------------
+// Official 2.1.337 (#341, `chunk-zcwbv349.js` `T5t` / `chunk-vhg2t003.js` `qmr`):
+// Detect IDE / Desktop read-only helper & config-probe processes so they do
+// not register in `/list-agents` / `claude agents` or bind UDS inbox sockets.
+// ---------------------------------------------------------------------------
+
+export function isReadOnlyHelperProcess(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const truthy = (v: string | undefined): boolean =>
+    v !== undefined && v !== '' && v !== '0' && v.toLowerCase() !== 'false'
+  if (truthy(env.CLAUDE_CODE_CONFIG_PROBE)) return true
+  const isIdeOrDesktop =
+    env.CLAUDE_CODE_ENTRYPOINT === 'claude-desktop' ||
+    env.CLAUDE_CODE_ENTRYPOINT === 'claude-vscode' ||
+    env.CLAUDE_CODE_ENTRYPOINT === 'ide' ||
+    truthy(env.CLAUDE_CODE_IDE_HELPER)
+  if (
+    isIdeOrDesktop &&
+    (truthy(env.CLAUDE_CODE_SKIP_PROMPT_HISTORY) ||
+      truthy(env.CLAUDE_CODE_STARTER_SAVES_NOTHING))
+  ) {
+    return true
+  }
+  return false
+}
+
+// ---------------------------------------------------------------------------
+// Official 2.1.336 (#216): dirs declined via "No" at startup `--add-dir` prompt
+// ---------------------------------------------------------------------------
+
+let startupLeftOutAddDirs: string[] = []
+
+export function setStartupLeftOutAddDirs(dirs: readonly string[]): void {
+  startupLeftOutAddDirs = [...dirs]
+}
+
+export function getStartupLeftOutAddDirs(): readonly string[] {
+  return startupLeftOutAddDirs
 }

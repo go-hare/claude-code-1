@@ -113,6 +113,99 @@ export function getDeferredToolsDeltaAttachment(
 }
 
 /**
+ * Official 2.1.337 #382 (`chunk-872997pb.js@3348969,3356524` `bke` / `L7`):
+ * Collect previously discovered/loaded MCP tools across compaction boundaries
+ * from BOTH `compactMetadata.preCompactDiscoveredTools` and prior
+ * `deferred_tools_delta` (`addedTools` / `surfacedNames`) plus `surfacedOnWire`,
+ * unconditionally (no GrowthBook / telemetry / first-party provider gates).
+ */
+export function collectPostCompactDiscoveredMcpTools(
+  messages: readonly Message[],
+  surfacedOnWire?: ReadonlySet<string>,
+): string[] {
+  const discovered = new Set<string>()
+  if (surfacedOnWire) {
+    for (const name of surfacedOnWire) {
+      if (name.startsWith('mcp__')) {
+        discovered.add(name)
+      }
+    }
+  }
+  for (const msg of messages) {
+    if (msg.type === 'system' && msg.subtype === 'compact_boundary') {
+      const meta = (
+        msg as { compactMetadata?: { preCompactDiscoveredTools?: unknown } }
+      ).compactMetadata
+      if (Array.isArray(meta?.preCompactDiscoveredTools)) {
+        for (const name of meta.preCompactDiscoveredTools) {
+          if (typeof name === 'string' && name.startsWith('mcp__')) {
+            discovered.add(name)
+          }
+        }
+      }
+    }
+    if (msg.type === 'attachment') {
+      const att = msg.attachment as {
+        type?: string
+        addedTools?: unknown
+        surfacedNames?: unknown
+      }
+      if (att?.type === 'deferred_tools_delta') {
+        if (Array.isArray(att.addedTools)) {
+          for (const name of att.addedTools) {
+            if (typeof name === 'string' && name.startsWith('mcp__')) {
+              discovered.add(name)
+            }
+          }
+        }
+        if (Array.isArray(att.surfacedNames)) {
+          for (const name of att.surfacedNames) {
+            if (typeof name === 'string' && name.startsWith('mcp__')) {
+              discovered.add(name)
+            }
+          }
+        }
+      }
+    }
+  }
+  return [...discovered].sort()
+}
+
+/**
+ * Official 2.1.337 #382: Build a post-compaction `deferred_tools_delta` reminder
+ * for previously loaded MCP tools that are still present in `tools`, working
+ * even on 3P providers or when telemetry / feature flags are disabled.
+ */
+export function getPostCompactMcpToolsReminderAttachment(
+  tools: Tools,
+  preCompactMessages: readonly Message[],
+  postCompactMessages: readonly Message[],
+  surfacedOnWire?: ReadonlySet<string>,
+): Attachment[] {
+  const preDiscovered = collectPostCompactDiscoveredMcpTools(
+    preCompactMessages,
+    surfacedOnWire,
+  )
+  if (preDiscovered.length === 0) return []
+  const alreadyInPost = new Set(
+    collectPostCompactDiscoveredMcpTools(postCompactMessages),
+  )
+  const availableToolNames = new Set(tools.map(t => t.name))
+  const missingToRemind = preDiscovered.filter(
+    name => availableToolNames.has(name) && !alreadyInPost.has(name),
+  )
+  if (missingToRemind.length === 0) return []
+  return [
+    {
+      type: 'deferred_tools_delta',
+      addedNames: missingToRemind,
+      addedLines: missingToRemind,
+      removedNames: [],
+    },
+  ]
+}
+
+/**
  * Diff the current filtered agent pool against what's already been announced
  * in this conversation (reconstructed from prior agent_listing_delta
  * attachments). Returns [] if nothing changed or the gate is off.

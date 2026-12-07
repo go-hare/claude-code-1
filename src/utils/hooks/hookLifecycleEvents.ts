@@ -7,6 +7,8 @@ import {
 import type { AppState } from '../../state/AppState.js'
 import type { ToolUseContext } from '../../Tool.js'
 import {
+  INTERRUPT_HOOK_EVENT,
+  type InterruptHookInput,
   isAsyncHookJSONOutput,
   isSyncHookJSONOutput,
 } from '../../types/hooks.js'
@@ -19,7 +21,10 @@ import {
   getErrnoCode,
   TelemetrySafeError_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
 } from '../errors.js'
+import { logError } from '../log.js'
 import { extractTextContent } from '../messages.js'
+import { classifyInterruptAbortSignal } from './interruptReason.js'
+import { getFeatureValue_CACHED_MAY_BE_STALE } from 'src/services/analytics/growthbook.js'
 import {
   hasMatchingFunctionHook,
   runFunctionHookChain,
@@ -157,6 +162,73 @@ export async function executeStopFailureHooks(
     timeoutMs,
     matchQuery: error,
     storageV5: toolUseContext?.storageV5 ?? getPinnedStorageV5(),
+  })
+}
+
+/** Official 2.1.335 #11 (`chunk-872997pb.js@5755869` `MYi`, `gbd`): Interrupt hook gate & timeout. */
+export const INTERRUPT_HOOK_FEATURE_FLAG = 'tengu_jolly_tulip'
+export const INTERRUPT_HOOK_TIMEOUT_MS = 30_000
+
+/**
+ * Official 2.1.335 #11 (`chunk-872997pb.js@5755869` `xHa` / `IYi`):
+ * Execute non-blocking `Interrupt` hooks when a turn ends aborted.
+ * Survives turn abort (no turn signal passed), gated by `tengu_jolly_tulip`
+ * (default true), and matches against `input.source`.
+ */
+export function executeInterruptHooks(
+  signal: AbortSignal,
+  toolUseContext: ToolUseContext,
+  timeoutMs: number = INTERRUPT_HOOK_TIMEOUT_MS,
+): Promise<void> {
+  return executeInterruptHooksImpl(signal, toolUseContext, timeoutMs).catch(
+    logError,
+  )
+}
+
+async function executeInterruptHooksImpl(
+  signal: AbortSignal,
+  toolUseContext: ToolUseContext,
+  timeoutMs: number,
+): Promise<void> {
+  const descriptor = classifyInterruptAbortSignal(signal)
+  if (descriptor === undefined) {
+    return
+  }
+  if (
+    isDelegatedObservation(getAgentContext()) ||
+    toolUseContext.options.settingsHooksOff === true
+  ) {
+    return
+  }
+  const appState = toolUseContext.getAppState()
+  const sessionId = getSessionId()
+  if (
+    !hasHookForEvent(
+      INTERRUPT_HOOK_EVENT as unknown as HookInput['hook_event_name'],
+      appState,
+      sessionId,
+    )
+  ) {
+    return
+  }
+  if (
+    getFeatureValue_CACHED_MAY_BE_STALE(INTERRUPT_HOOK_FEATURE_FLAG, true) ===
+    false
+  ) {
+    return
+  }
+  const permissionMode = appState.toolPermissionContext?.mode
+  const hookInput: InterruptHookInput = {
+    ...createBaseHookInput(permissionMode, sessionId, toolUseContext),
+    hook_event_name: INTERRUPT_HOOK_EVENT,
+    ...descriptor,
+  }
+  await executeHooksOutsideREPL({
+    getAppState: toolUseContext.getAppState,
+    hookInput: hookInput as unknown as HookInput,
+    timeoutMs,
+    matchQuery: descriptor.source,
+    storageV5: toolUseContext.storageV5 ?? getPinnedStorageV5(),
   })
 }
 

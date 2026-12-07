@@ -8,7 +8,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useSetVoiceState } from '../context/voice.js'
-import { useTerminalFocus } from '@anthropic/ink'
+import { useStdin, useTerminalFocus } from '@anthropic/ink'
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
@@ -183,6 +183,13 @@ const SUPPORTED_LANGUAGE_CODES = new Set([
   'no',
 ])
 
+// Official 2.1.337 (#371) `chunk-9wjmp5tb.js` (`ult`): strip leading regional
+// qualifiers ("Brazilian Portuguese", "British English", "Latin American Spanish")
+// and split on non-letter boundaries ("Português (Brasil)") before map lookup.
+const REGIONAL_LANGUAGE_PREFIX_RE =
+  /^(?:(?:latin[ -])?american|australian|austrian|belgian|brazil|brazilian|british|canadian|castilian|european|indian|mexican|swiss|uk|us)[ -]+/
+const COMPOUND_LEADING_TOKENS = new Set(['bahasa', 'hindi'])
+
 // Normalize a language preference string (from settings.language) to a
 // BCP-47 code supported by the voice_stream endpoint.  Returns the
 // default language if the input cannot be resolved.  When the input is
@@ -196,9 +203,16 @@ export function normalizeLanguageForSTT(language: string | undefined): {
   const lower = language.normalize('NFC').toLowerCase().trim()
   if (!lower) return { code: DEFAULT_STT_LANGUAGE }
   if (SUPPORTED_LANGUAGE_CODES.has(lower)) return { code: lower }
-  const fromName = Object.hasOwn(LANGUAGE_NAME_TO_CODE, lower)
-    ? LANGUAGE_NAME_TO_CODE[lower]
-    : undefined
+  const [firstToken = ''] = lower
+    .replace(REGIONAL_LANGUAGE_PREFIX_RE, '')
+    .split(/[^\p{L}\p{M}]/u)
+  const candidates = COMPOUND_LEADING_TOKENS.has(firstToken)
+    ? [lower]
+    : [lower, firstToken]
+  const matchedKey = candidates.find(c =>
+    Object.hasOwn(LANGUAGE_NAME_TO_CODE, c),
+  )
+  const fromName = matchedKey ? LANGUAGE_NAME_TO_CODE[matchedKey] : undefined
   if (fromName) return { code: fromName }
   const base = lower.split(/[-_]/)[0]
   const resolvedBase = base
@@ -1486,6 +1500,31 @@ export function useVoice({
       )
     }
   }, [])
+
+  // Official 2.1.337 (#327) `chunk-qt30bhkk.js`: stop active voice dictation
+  // when the terminal is handed off (Ctrl+G external editor) or suspended (Ctrl+Z).
+  const { internal_eventEmitter } = useStdin()
+  const finishForHandOff = useCallback((): void => {
+    if (stateRef.current === 'idle') return
+    logForDebugging(
+      '[voice] handOff/suspend received, stopping voice dictation',
+    )
+    if (tapTriggeredRef.current) {
+      finishRecording(TAP_STOP_REASONS.terminalDetached)
+    } else {
+      cleanup()
+      updateState('idle')
+    }
+  }, [cleanup])
+
+  useEffect(() => {
+    internal_eventEmitter.on('handOff', finishForHandOff)
+    internal_eventEmitter.on('suspend', finishForHandOff)
+    return () => {
+      internal_eventEmitter.off('handOff', finishForHandOff)
+      internal_eventEmitter.off('suspend', finishForHandOff)
+    }
+  }, [internal_eventEmitter, finishForHandOff])
 
   // Cleanup only when disabled or unmounted - NOT on state changes
   useEffect(() => {

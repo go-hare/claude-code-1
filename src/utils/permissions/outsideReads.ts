@@ -1463,15 +1463,13 @@ export function checkBashArgvUnderOutsideReadsBlock(
     return buildOutsideReadRuntimePathAsk(base)
   }
 
-  // Shell code-execution builtins (`eval`, `source`, `.`) cannot be statically
-  // checked against the read block (covers legacy parse-unavailable fallback as
-  // well as direct argv inspection).
-  if (
-    !sandboxFenced &&
-    (base === 'eval' || base === 'source' || base === '.')
-  ) {
+  // Official 2.1.337 (#319 `chunk-872997pb.js@1484314` `VAn`):
+  // Shell code-execution builtins (`eval`, `source`, `.`, `coproc`, `exec`, `trap`)
+  // match ONLY exact bare `argv[0]` (`cmd`), never via `basename()`, so worktree
+  // sessions and subagents do not refuse paths/branches like `tests/eval` or `x/source`.
+  if (!sandboxFenced && isDynamicShellBuiltinArgv0(cmd)) {
     return buildOutsideReadUnanalyzableAsk(
-      `${base} executes shell code dynamically, which cannot be checked against the read block`,
+      `${cmd} executes shell code dynamically, which cannot be checked against the read block`,
     )
   }
 
@@ -1501,4 +1499,24 @@ export function checkBashArgvUnderOutsideReadsBlock(
     }
   }
   return firstAsk
+}
+
+/**
+ * Official 2.1.337 (#319 `chunk-872997pb.js@1484314` `VAn`, `chunk-fgwj94s8.js@247171`):
+ * Match dynamic shell code-execution builtins ONLY on exact bare `argv[0]`
+ * (never via `basename()` or across arguments), so worktree sessions and
+ * subagents do not refuse commands naming paths or branches like `tests/eval`
+ * or `x/source`.
+ */
+export const DYNAMIC_SHELL_BUILTINS = new Set([
+  '.',
+  'coproc',
+  'eval',
+  'exec',
+  'source',
+  'trap',
+])
+
+export function isDynamicShellBuiltinArgv0(argv0: string | undefined): boolean {
+  return argv0 !== undefined && DYNAMIC_SHELL_BUILTINS.has(argv0)
 }

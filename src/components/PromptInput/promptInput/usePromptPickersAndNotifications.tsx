@@ -1,5 +1,5 @@
 import { feature } from 'bun:bundle';
-import { Box, Text } from '@anthropic/ink';
+import { Box, Dialog, Text } from '@anthropic/ink';
 import type * as React from 'react';
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import {
@@ -34,9 +34,9 @@ import {
 } from '../../../utils/fastMode.js';
 import { isOpus1mMergeEnabled, modelDisplayString } from '../../../utils/model/model.js';
 import { Dv } from '../../../utils/model/modelNoticeCode.js';
+import { type OptionWithDescription, Select } from '../../CustomSelect/index.js';
 import { getEffortNotificationText } from '../../EffortIndicator.js';
 import { ModelPicker } from '../../ModelPicker.js';
-import { ThinkingToggle } from '../../ThinkingToggle.js';
 import { formatQueuedIdeSelection } from '../PromptInputQueuedCommands.js';
 import { useSteppedEffortTag, useUltracodeShimmerIndex } from './borderAndTags.js';
 import { formatIdeSelectionLeadingPill, getPromptInputNotificationLatch, ideSelectionSignature } from './helpers.js';
@@ -326,12 +326,13 @@ export function usePromptPickersAndNotifications({
     setShowThinkingToggle(false);
   }, [setShowThinkingToggle]);
 
-  // Memoize the thinking toggle element
+  // Memoize the thinking toggle element (#368: gold `Pee` — uses Dialog with
+  // `onCancel` so double Ctrl+C closes the picker instead of exiting Claude Code).
   const thinkingToggleElement = useMemo(() => {
     if (!showThinkingToggle) return null;
     return (
       <Box flexDirection="column" marginTop={1}>
-        <ThinkingToggle
+        <ThinkingModePicker
           currentValue={thinkingEnabled ?? true}
           onSelect={handleThinkingSelect}
           onCancel={handleThinkingCancel}
@@ -339,7 +340,7 @@ export function usePromptPickersAndNotifications({
         />
       </Box>
     );
-  }, [showThinkingToggle, thinkingEnabled, handleThinkingSelect, handleThinkingCancel, messages.length]);
+  }, [showThinkingToggle, thinkingEnabled, handleThinkingSelect, handleThinkingCancel, messages]);
 
   return {
     ultracodeActive,
@@ -352,4 +353,88 @@ export function usePromptPickersAndNotifications({
     fastModePickerElement,
     thinkingToggleElement,
   };
+}
+
+const THINKING_MODE_OPTIONS: OptionWithDescription<string>[] = [
+  {
+    value: 'true',
+    label: 'On',
+    description: 'Claude will think before responding',
+  },
+  {
+    value: 'false',
+    label: 'Off',
+    description: 'Claude will respond without extended thinking',
+  },
+];
+
+/**
+ * Gold 2.1.337 `Pee` (#368): Thinking mode picker backed by `<Dialog>` so
+ * double Ctrl+C cancels and closes the picker instead of exiting Claude Code.
+ */
+export function ThinkingModePicker({
+  currentValue,
+  onSelect,
+  onCancel,
+  isMidConversation,
+}: {
+  currentValue: boolean;
+  onSelect: (enabled: boolean) => void;
+  onCancel: () => void;
+  isMidConversation?: boolean;
+}): React.ReactNode {
+  const [confirmationPending, setConfirmationPending] = useState<boolean | null>(null);
+
+  const handleSelectChange = useCallback(
+    (value: string) => {
+      const selected = value === 'true';
+      if (isMidConversation && selected !== currentValue) {
+        setConfirmationPending(selected);
+      } else {
+        onSelect(selected);
+      }
+    },
+    [isMidConversation, currentValue, onSelect],
+  );
+
+  if (confirmationPending === null) {
+    const current = String(currentValue);
+    return (
+      <Dialog
+        title="Thinking mode"
+        subtitle="Turn thinking on or off for this session."
+        onCancel={onCancel}
+        enterAction="select"
+      >
+        <Select
+          defaultValue={current}
+          defaultFocusValue={current}
+          options={THINKING_MODE_OPTIONS}
+          onChange={handleSelectChange}
+          onCancel={onCancel}
+          visibleOptionCount={2}
+        />
+      </Dialog>
+    );
+  }
+
+  return (
+    <Dialog
+      title="Change thinking mode?"
+      color="warning"
+      onCancel={() => setConfirmationPending(null)}
+      keys={[
+        {
+          action: 'confirm:yes',
+          hint: 'confirm',
+          run: () => onSelect(confirmationPending),
+        },
+      ]}
+    >
+      <Box flexDirection="column" gap={1}>
+        <Text color="warning">Changing thinking mode mid-conversation slows responses and may lower quality.</Text>
+        <Text dimColor>For best results, set it at the start of a session.</Text>
+      </Box>
+    </Dialog>
+  );
 }

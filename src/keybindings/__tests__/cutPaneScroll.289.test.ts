@@ -16,7 +16,7 @@ describe('densable 2.1.289 CUt Pane / PaneField / Scroll', () => {
     expect(KEYBINDING_CONTEXTS).toContain('PaneField')
     expect(KEYBINDING_CONTEXTS).toContain('Scroll')
     expect(KEYBINDING_CONTEXT_DESCRIPTIONS.Pane).toBe(
-      "When a plugin's pane has keyboard focus",
+      "When a plugin's pane or a clicked file has keyboard focus",
     )
     expect(KEYBINDING_CONTEXT_DESCRIPTIONS.PaneField).toBe(
       "When an input field or select in a plugin's pane has keyboard focus",

@@ -687,6 +687,27 @@ export async function dispatchWorkItem(
                 ),
               )
           },
+          onSessionTitleChanged: ({ name, byUser, atStart }) => {
+            // Official 2.1.336 (#153): propagate `SessionStart` hook titles
+            // (`given_by === 'session_start'`) and user renames to claude.ai/mobile.
+            if (!byUser && !atStart) return
+            if (atStart && titledSessions.has(compatSessionId)) return
+            titledSessions.add(compatSessionId)
+            logger.setSessionTitle(compatSessionId, name)
+            logForDebugging(
+              `[bridge:title] ${atStart ? 'session_start' : 'user'} title for ${compatSessionId}: ${name}`,
+            )
+            void titleWriter
+              .update(compatSessionId, name, {
+                baseUrl: config.apiBaseUrl,
+              })
+              .catch(err =>
+                logForDebugging(
+                  `[bridge:title] failed to update ${atStart ? 'session_start' : 'user'} title for ${compatSessionId}: ${err}`,
+                  { level: 'error' },
+                ),
+              )
+          },
         },
         sessionDir,
       )

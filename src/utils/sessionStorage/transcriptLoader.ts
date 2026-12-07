@@ -1738,9 +1738,14 @@ export async function loadTranscriptFile(
         if (entry.type === 'summary' && entry.leafUuid) {
           summaries.set(entry.leafUuid, entry.summary)
         } else if (entry.type === 'custom-title' && entry.sessionId) {
-          customTitles.set(entry.sessionId, entry.customTitle)
+          // Official 2.1.336 (#191): guard non-string customTitle in corrupted session files.
+          if (typeof entry.customTitle === 'string') {
+            customTitles.set(entry.sessionId, entry.customTitle)
+          }
         } else if (entry.type === 'ai-title' && entry.sessionId) {
-          aiTitles.set(entry.sessionId, entry.aiTitle)
+          if (typeof entry.aiTitle === 'string') {
+            aiTitles.set(entry.sessionId, entry.aiTitle)
+          }
         } else if (entry.type === 'ended-by-model' && entry.sessionId) {
           // densable: eKn() always false → always record marker
           endedByModelSessions.add(entry.sessionId)
@@ -1982,9 +1987,14 @@ export async function loadTranscriptFile(
         } else if (entry.type === 'summary' && entry.leafUuid) {
           summaries.set(entry.leafUuid, entry.summary)
         } else if (entry.type === 'custom-title' && entry.sessionId) {
-          customTitles.set(entry.sessionId, entry.customTitle)
+          // Official 2.1.336 (#191): guard non-string customTitle in corrupted session files.
+          if (typeof entry.customTitle === 'string') {
+            customTitles.set(entry.sessionId, entry.customTitle)
+          }
         } else if (entry.type === 'ai-title' && entry.sessionId) {
-          aiTitles.set(entry.sessionId, entry.aiTitle)
+          if (typeof entry.aiTitle === 'string') {
+            aiTitles.set(entry.sessionId, entry.aiTitle)
+          }
         } else if (entry.type === 'ended-by-model' && entry.sessionId) {
           // densable: if (X.type==="ended-by-model"&&X.sessionId&&!eKn()) i.add
           endedByModelSessions.add(entry.sessionId)
@@ -2913,4 +2923,166 @@ export function hasMissingEarlierMessages(
     return true
   }
   return false
+}
+
+// ---------------------------------------------------------------------------
+// Official 2.1.336 (#192, `chunk-872997pb.js@535240,805500` `sgd`/`bPr`/`$Ze`/`Rpn`):
+// Bounded cross-branch scan for >5 MB transcripts when `prunedBeforeFold` is true
+// so a repeated `control_response` never re-executes an already-finished tool call.
+// ---------------------------------------------------------------------------
+
+export const TRANSCRIPT_LARGE_FOLD_BYTES = 5_242_880 // 5 MiB (`sgd`)
+export const CROSS_BRANCH_SCAN_BUDGET_MS = 2_000 // 2 s (`bPr`)
+export const CROSS_BRANCH_SCAN_MAX_BYTES = 52_428_800 // 50 MiB (`$Ze`)
+
+export type CrossBranchToolResolutionResult = {
+  resolvedOnAnotherBranch: boolean
+  scannedBytes: number
+  timedOut: boolean
+}
+
+/**
+ * Scan raw JSONL transcript content (bounded to `maxBytes` and `budgetMs`)
+ * across ALL branches after the last `compact_boundary` to determine whether
+ * `toolUseId` already has a `tool_result`.
+ */
+export function scanTranscriptForToolResultAcrossBranches(
+  rawJsonl: string | Buffer,
+  toolUseId: string,
+  options?: {
+    maxBytes?: number
+    budgetMs?: number
+  },
+): CrossBranchToolResolutionResult {
+  const maxBytes = options?.maxBytes ?? CROSS_BRANCH_SCAN_MAX_BYTES
+  const budgetMs = options?.budgetMs ?? CROSS_BRANCH_SCAN_BUDGET_MS
+  const buf =
+    typeof rawJsonl === 'string' ? Buffer.from(rawJsonl, 'utf8') : rawJsonl
+  const startOffset = Math.max(0, buf.length - maxBytes)
+  const slice = startOffset > 0 ? buf.subarray(startOffset) : buf
+  const text = slice.toString('utf8')
+  const deadline = Date.now() + budgetMs
+
+  const lines = text.split('\n')
+  // Scan backwards from tail to the most recent compact_boundary so we check
+  // all branches in the current compaction epoch.
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    if ((i & 63) === 0 && Date.now() > deadline) {
+      return {
+        resolvedOnAnotherBranch: false,
+        scannedBytes: slice.length,
+        timedOut: true,
+      }
+    }
+    const line = lines[i]
+    if (!line) continue
+    if (line.includes('"compact_boundary"')) {
+      try {
+        const parsed = jsonParse(line) as { type?: string; subtype?: string }
+        if (parsed.type === 'system' && parsed.subtype === 'compact_boundary') {
+          break
+        }
+      } catch {
+        // ignore malformed line
+      }
+    }
+    if (!line.includes(toolUseId) || !line.includes('tool_result')) {
+      continue
+    }
+    try {
+      const parsed = jsonParse(line) as {
+        type?: string
+        message?: { content?: unknown }
+      }
+      if (parsed.type === 'user' && Array.isArray(parsed.message?.content)) {
+        for (const block of parsed.message.content) {
+          if (
+            typeof block === 'object' &&
+            block !== null &&
+            (block as { type?: unknown }).type === 'tool_result' &&
+            (block as { tool_use_id?: unknown }).tool_use_id === toolUseId
+          ) {
+            return {
+              resolvedOnAnotherBranch: true,
+              scannedBytes: slice.length,
+              timedOut: false,
+            }
+          }
+        }
+      }
+    } catch {
+      // ignore malformed line
+    }
+  }
+  return {
+    resolvedOnAnotherBranch: false,
+    scannedBytes: slice.length,
+    timedOut: false,
+  }
+}
+
+/**
+ * Official 2.1.336 (#192, `Zdt` `"every branch"`):
+ * Check if an unresolved `tool_use_id` was actually answered on another branch
+ * (either present in loaded `allEntries` or discovered via bounded raw scan
+ * when `prunedBeforeFold` is true on a >5 MB transcript).
+ */
+export function findUnresolvedToolUseAcrossBranches(params: {
+  toolUseId: string
+  loadedEntries: readonly Record<string, unknown>[]
+  prunedBeforeFold?: boolean
+  rawTranscriptTail?: string | Buffer
+  budgetMs?: number
+}): { unresolved: boolean; answeredOnAnotherBranch: boolean } {
+  const {
+    toolUseId,
+    loadedEntries,
+    prunedBeforeFold,
+    rawTranscriptTail,
+    budgetMs,
+  } = params
+  for (const entry of loadedEntries) {
+    if (entry.type !== 'user') continue
+    const msg = entry.message as { content?: unknown } | undefined
+    if (!Array.isArray(msg?.content)) continue
+    for (const block of msg.content) {
+      if (
+        typeof block === 'object' &&
+        block !== null &&
+        (block as { type?: unknown }).type === 'tool_result' &&
+        (block as { tool_use_id?: unknown }).tool_use_id === toolUseId
+      ) {
+        return { unresolved: false, answeredOnAnotherBranch: true }
+      }
+    }
+  }
+
+  if (prunedBeforeFold && rawTranscriptTail !== undefined) {
+    const scan = scanTranscriptForToolResultAcrossBranches(
+      rawTranscriptTail,
+      toolUseId,
+      { budgetMs },
+    )
+    if (scan.resolvedOnAnotherBranch) {
+      return { unresolved: false, answeredOnAnotherBranch: true }
+    }
+  }
+  return { unresolved: true, answeredOnAnotherBranch: false }
+}
+
+/**
+ * Official 2.1.336 (#207) & 2.1.337 (#379):
+ * Skip unused pre-compact transcript rows during resume load to reduce memory
+ * footprint unless `CLAUDE_CODE_DISABLE_PRECOMPACT_SKIP` is truthy.
+ */
+export function shouldSkipPreCompactRowsOnResume(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const v = env.CLAUDE_CODE_DISABLE_PRECOMPACT_SKIP
+  return !(
+    v !== undefined &&
+    v !== '' &&
+    v !== '0' &&
+    v.toLowerCase() !== 'false'
+  )
 }

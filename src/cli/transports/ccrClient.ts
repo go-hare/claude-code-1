@@ -25,6 +25,7 @@ import type {
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../../services/analytics/growthbook.js'
 import { logEvent } from '../../services/analytics/index.js'
 import { buildRetractedWireFields } from '../../query/queryHelpers.js'
+import { jsonStringify } from '../../utils/safeJson.js'
 import { sleep } from '../../utils/sleep.js'
 import { getClaudeCodeUserAgent } from '../../utils/userAgent.js'
 import {
@@ -298,6 +299,205 @@ type WorkerStateResponse = {
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/** Official 2.1.336 (#146, `chunk-dz0fhvte.js@34577` `Rs`): payload-scaled upload timeout. */
+export const CCR_TIMEOUT_BASE_MS = 10_000
+export const CCR_TIMEOUT_BYTES_PER_UNIT = 1_048_576
+export const CCR_TIMEOUT_MS_PER_MIB = 5_000
+export const CCR_TIMEOUT_NON_CUTTABLE_MIN_BYTES = 262_144
+export const CCR_TIMEOUT_RETRY_FACTOR = 1.5
+export const CCR_TIMEOUT_MAX_MS = 120_000
+
+export function computePayloadScaledTimeoutMs(
+  payload: { bytes: number; retryCount?: number; cuttable?: boolean },
+  bounds: { maxMs?: number; minMs?: number } = {},
+): number {
+  const minMs = bounds.minMs ?? CCR_TIMEOUT_BASE_MS
+  const maxMs = bounds.maxMs ?? CCR_TIMEOUT_MAX_MS
+  const base =
+    CCR_TIMEOUT_BASE_MS +
+    Math.round(
+      (payload.bytes / CCR_TIMEOUT_BYTES_PER_UNIT) *
+        (CCR_TIMEOUT_MS_PER_MIB / 1000),
+    ) *
+      1000
+  const scaled =
+    payload.bytes >= CCR_TIMEOUT_NON_CUTTABLE_MIN_BYTES && !payload.cuttable
+      ? base * CCR_TIMEOUT_RETRY_FACTOR ** (payload.retryCount ?? 0)
+      : base
+  return Math.max(minMs, Math.min(maxMs, Math.round(scaled)))
+}
+
+/** Official 2.1.336 (#194, `chunk-dz0fhvte.js@34577` `fe`): statuses that trigger drop/bisect/strip. */
+export function isEventBatchRejectedStatus(
+  status: number | undefined,
+): boolean {
+  return status === 400 || status === 413 || status === 422
+}
+
+/**
+ * Official 2.1.336 (#194): Strip oversized tool_result / image content from a
+ * single refused client event payload so durable messages still upload.
+ */
+export function stripOversizedEventPayload(
+  payload: EventPayload,
+): EventPayload | undefined {
+  const rec = payload as Record<string, unknown>
+  let changed = false
+  const next: Record<string, unknown> = { ...rec }
+  if (rec.tool_use_result !== undefined && rec.tool_use_result !== null) {
+    next.tool_use_result = '[omitted: payload too large for remote upload]'
+    changed = true
+  }
+  const msg = rec.message as { content?: unknown } | undefined
+  if (msg && Array.isArray(msg.content)) {
+    const newContent = msg.content.map(block => {
+      if (!block || typeof block !== 'object') return block
+      const b = block as Record<string, unknown>
+      if (b.type === 'image') {
+        changed = true
+        return {
+          type: 'text',
+          text: '[image omitted: payload too large for remote upload]',
+        }
+      }
+      if (b.type === 'tool_result') {
+        const contentStr =
+          typeof b.content === 'string' ? b.content : jsonStringify(b.content)
+        if (contentStr.length > 4096) {
+          changed = true
+          return {
+            ...b,
+            content: `${contentStr.slice(0, 2048)}\n...[truncated: payload too large for remote upload]`,
+          }
+        }
+      }
+      return block
+    })
+    if (changed) {
+      next.message = { ...msg, content: newContent }
+    }
+  }
+  if (!changed) return undefined
+  next.cut_for_size = 'oversized_content_omitted'
+  return next as EventPayload
+}
+
+/**
+ * Official 2.1.336 (#194, `chunk-dz0fhvte.js@65900`):
+ * Upload a batch of client events with 413/400/422 recovery:
+ * 1. Drop ephemeral events first and retry durables.
+ * 2. On rejection with >1 durable events, recursively bisect and upload each half.
+ * 3. On single oversized durable event (non-422), strip oversized tool results / images and retry.
+ */
+export async function uploadEventBatchWithFallback(
+  batch: ClientEvent[],
+  sendBatch: (
+    events: ClientEvent[],
+    timeoutMs: number,
+  ) => Promise<{ ok: boolean; status?: number; retryAfterMs?: number }>,
+): Promise<{ ok: boolean; status?: number; retryAfterMs?: number }> {
+  const bytes = Buffer.byteLength(jsonStringify(batch), 'utf8')
+  const timeoutMs = computePayloadScaledTimeoutMs({
+    bytes,
+    cuttable: batch.length > 1,
+  })
+  const first = await sendBatch(batch, timeoutMs)
+  if (first.ok || !isEventBatchRejectedStatus(first.status)) {
+    return first
+  }
+
+  let working = batch
+  let lastStatus = first.status
+
+  // Step 1: drop ephemeral events first and retry durable events
+  const durables = working.filter(e => !e.ephemeral)
+  const droppedEphemeral = working.length - durables.length
+  if (droppedEphemeral > 0) {
+    logForDebugging(
+      `CCRClient: client event POST rejected (${lastStatus}) — dropping ${droppedEphemeral} ephemeral event(s), retrying ${durables.length} durable event(s)`,
+      { level: 'warn' },
+    )
+    if (durables.length === 0) {
+      return { ok: true }
+    }
+    working = durables
+    const retryBytes = Buffer.byteLength(jsonStringify(working), 'utf8')
+    const retryRes = await sendBatch(
+      working,
+      computePayloadScaledTimeoutMs({
+        bytes: retryBytes,
+        cuttable: working.length > 1,
+      }),
+    )
+    if (retryRes.ok || !isEventBatchRejectedStatus(retryRes.status)) {
+      return retryRes
+    }
+    lastStatus = retryRes.status
+  }
+
+  // Step 2: recursively bisect multi-event durable batches
+  if (working.length > 1) {
+    const mid = Math.floor(working.length / 2)
+    const left = await uploadEventBatchWithFallback(
+      working.slice(0, mid),
+      sendBatch,
+    )
+    const right = await uploadEventBatchWithFallback(
+      working.slice(mid),
+      sendBatch,
+    )
+    return left.ok && right.ok ? { ok: true } : !left.ok ? left : right
+  }
+
+  // Step 3: single durable event rejected with 413/400 -> strip oversized content & retry
+  if (working.length === 1 && lastStatus !== 422) {
+    const single = working[0]!
+    const stripped = stripOversizedEventPayload(single.payload)
+    if (stripped) {
+      logForDiagnosticsNoPII('warn', 'cli_worker_events_refused_row_cut', {
+        status: lastStatus,
+      })
+      const cutEvent: ClientEvent = { ...single, payload: stripped }
+      const cutBytes = Buffer.byteLength(jsonStringify([cutEvent]), 'utf8')
+      const cutRes = await sendBatch(
+        [cutEvent],
+        computePayloadScaledTimeoutMs({ bytes: cutBytes, cuttable: false }),
+      )
+      if (cutRes.ok) {
+        return { ok: true }
+      }
+      return cutRes
+    }
+  }
+
+  // Drop unrecoverable 4xx single row so subsequent messages are not wedged forever
+  logForDiagnosticsNoPII('warn', 'cli_worker_events_4xx_dropped', {
+    status: lastStatus,
+    count: working.length,
+  })
+  return { ok: true }
+}
+
+/**
+ * Official 2.1.336 (#171, `chunk-dz0fhvte.js@46737,53877,96170`):
+ * Prevent cloud workers with very long histories from sending a goodbye / lease
+ * release while still hydrating `resume_load`, which caused repeated restart loops.
+ */
+export function shouldSkipGoodbyeDuringResumeLoad(opts: {
+  isRemoteCloud: boolean
+  isResumeLoadPhase: boolean
+  skipsGoodbyeDuringResumeLoad?: boolean
+}): boolean {
+  if (!opts.isRemoteCloud || !opts.isResumeLoadPhase) return false
+  if (
+    process.env.CLAUDE_CODE_DISABLE_RESUME_LOAD_GOODBYE_SKIP === '1' ||
+    process.env.CLAUDE_CODE_DISABLE_RESUME_LOAD_GOODBYE_SKIP === 'true'
+  ) {
+    return false
+  }
+  return opts.skipsGoodbyeDuringResumeLoad ?? true
 }
 
 function isWorkerStateRefused4xx(status: number | undefined): boolean {
@@ -963,11 +1163,16 @@ export class CCRClient {
       // HybridTransport's bound — high enough to be memory-only.
       maxQueueSize: 100_000,
       send: async batch => {
-        const result = await this.request(
-          'post',
-          '/worker/events',
-          { worker_epoch: this.workerEpoch, events: batch },
-          'client events',
+        const result = await uploadEventBatchWithFallback(
+          batch,
+          (events, timeoutMs) =>
+            this.request(
+              'post',
+              '/worker/events',
+              { worker_epoch: this.workerEpoch, events },
+              'client events',
+              { timeout: timeoutMs },
+            ),
         )
         if (!result.ok) {
           throw new RetryableError(

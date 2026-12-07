@@ -113,6 +113,26 @@ export function getShellOptionHardeningCommand(
 }
 
 /**
+ * Official 2.1.335 (#25 `chunk-872997pb.js@5949755`):
+ * Prevent `"nice(5) failed: operation not permitted"` for zsh background jobs
+ * inside the macOS sandbox by disabling `BG_NICE` before running commands.
+ */
+export function getMacOsSandboxedZshBgNiceCommand(opts: {
+  useSandbox: boolean
+  shellPath: string
+  platform?: string
+  shellPrefix?: string
+}): string | null {
+  const platform = opts.platform ?? getPlatform()
+  const target =
+    opts.shellPrefix ?? process.env.CLAUDE_CODE_SHELL_PREFIX ?? opts.shellPath
+  if (opts.useSandbox && platform === 'macos' && target.includes('zsh')) {
+    return '\\builtin setopt NO_BG_NICE 2>/dev/null || true'
+  }
+  return null
+}
+
+/**
  * Official 2.1.323 #2137 (`Gdi`/`f`): check whether a working directory is
  * genuinely gone (ENOENT/ENOTDIR) vs a drive/filesystem where `realpath`
  * cannot resolve the path (e.g. Windows Dokan/ImDisk/subst/WinFsp returning
@@ -822,6 +842,14 @@ export async function exec(
       } else {
         commandString = `${hardened} && ${commandString}`
       }
+    }
+    // Official 2.1.335 (#25): disable BG_NICE in macOS sandboxed zsh
+    const bgNiceCmd = getMacOsSandboxedZshBgNiceCommand({
+      useSandbox: shouldUseSandbox ?? false,
+      shellPath: provider.shellPath,
+    })
+    if (bgNiceCmd !== null && !commandString.includes(bgNiceCmd)) {
+      commandString = `${bgNiceCmd} && ${commandString}`
     }
   }
   if (shellType === 'bash' && !process.env.CLAUDE_CODE_SHELL_PREFIX) {

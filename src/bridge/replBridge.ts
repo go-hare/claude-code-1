@@ -44,7 +44,24 @@ import {
   createV2ReplTransport,
 } from './replBridgeTransport.js'
 import { updateSessionIngressAuthToken } from '../utils/sessionIngressAuth.js'
-import { setSessionMetadataChangedListener } from '../utils/sessionState.js'
+import {
+  getCurrentSessionState,
+  onSessionViewModeChanged,
+  setSessionMetadataChangedListener,
+  type SessionState,
+} from '../utils/sessionState.js'
+import {
+  getPluginCriticalPathCoordinator,
+  setModToolActivityHeartbeat,
+} from '../utils/plugins/functionHooks/runtimeWave337.js'
+import {
+  createTurnEndPendingHoldState,
+  holdAtTurnEnd,
+  keepsTurnEnded,
+  noteStateReported,
+  reportAfterTurnEnded,
+  type PendingControlRequestEntry,
+} from './turnEndPendingHold.js'
 import { getBootstrapSessionHost, HostSlot } from '../utils/sessionHost.js'
 import { isEnvTruthy, isInProtectedNamespace } from '../utils/envUtils.js'
 import { validateBridgeId } from './bridgeApi.js'
@@ -532,6 +549,26 @@ export async function initBridgeCore(
 
   let environmentId: string
   let environmentSecret: string
+  // Official 2.1.335 (#50) + #151 + #322 + Wave 1B (#41/#182):
+  const turnEndHoldState = createTurnEndPendingHoldState()
+  const pendingHoldRequests = new Map<string, PendingControlRequestEntry>()
+  let hasReceivedUserActivity = (initialMessages?.length ?? 0) > 0
+  let lastReportedBridgeState: SessionState = 'idle'
+  const reportBridgeState = (
+    nextState: SessionState,
+    details?: Parameters<ReplBridgeTransport['reportState']>[1],
+  ): void => {
+    lastReportedBridgeState = nextState
+    noteStateReported(turnEndHoldState, pendingHoldRequests, nextState, details)
+    getPluginCriticalPathCoordinator().setState(nextState)
+    transport?.reportState(nextState, details)
+  }
+  const unsubscribeViewModeSync = onSessionViewModeChanged(mode => {
+    transport?.reportMetadata?.({ view_mode: mode })
+  })
+  setModToolActivityHeartbeat(() => {
+    hasReceivedUserActivity = true
+  })
   try {
     const reg = await api.registerBridgeEnvironment(bridgeConfig)
     environmentId = reg.environment_id
@@ -1829,6 +1866,21 @@ export async function initBridgeCore(
       }
 
       if (perpetual) {
+        // Official 2.1.337 (#322): if an RC session was killed before any prompt
+        // ever arrived, archive the empty session instead of leaving a ghost row
+        // in claude.ai's session list.
+        if (!hasReceivedUserActivity && !skipArchiveLatch) {
+          unsubscribeViewModeSync()
+          setModToolActivityHeartbeat(undefined)
+          await archiveSession(currentSessionId)
+          await clearBridgePointer(dir)
+          transport = null
+          flushGate.drop()
+          logForDebugging(
+            `[bridge:repl] Teardown (perpetual empty-before-first-prompt): archived empty session=${currentSessionId}`,
+          )
+          return
+        }
         // Perpetual teardown is LOCAL-ONLY — do not send result, do not call
         // stopWork, do not close the transport. All of those signal the
         // server (and any mobile/attach subscribers) that the session is
@@ -1836,6 +1888,8 @@ export async function initBridgeCore(
         // process; the backend times the work-item lease back to pending on
         // its own (TTL 300s). Next daemon start reads the pointer and
         // reconnectSession re-queues work.
+        unsubscribeViewModeSync()
+        setModToolActivityHeartbeat(undefined)
         transport = null
         flushGate.drop()
         // Refresh the pointer mtime so that sessions lasting longer than
@@ -1854,24 +1908,37 @@ export async function initBridgeCore(
       // densable Ks: mzu(reason) then result, then skip or archive.
       // Re-read latch so late To(skipArchive) during this async work is honored
       // when we reach the skip branch (archive race still possible mid-flight).
+      unsubscribeViewModeSync()
+      setModToolActivityHeartbeat(undefined)
       const skipNow = skipArchiveLatch
       const reasonNow = teardownReason
       const teardownTransport = transport
       transport = null
       flushGate.drop()
+      // Official 2.1.336 (#151): skip redundant `idle`/result touch on `host_exit`
+      // when the RC session is already idle with no new activity so exiting does
+      // not bump `updated_at` and push idle sessions to the top of session lists.
+      const skipIdleTouch = shouldSkipIdleTouchOnHostExit({
+        reason: reasonNow,
+        currentState: lastReportedBridgeState,
+        globalSessionState: getCurrentSessionState(),
+        hasPendingHold: turnEndHoldState.holding,
+      })
       if (teardownTransport) {
-        if (reasonNow !== undefined) {
+        if (reasonNow !== undefined && !skipIdleTouch) {
           const reasonMsg = {
             ...makeWorkerShuttingDownMessage(currentSessionId, reasonNow),
             session_id: currentSessionId,
           } as unknown as TransportMessage
           void teardownTransport.write(reasonMsg as StdoutMessage)
         }
-        const resultMsg = {
-          ...makeResultMessage(currentSessionId),
-          session_id: currentSessionId,
-        } as unknown as TransportMessage
-        void teardownTransport.write(resultMsg as StdoutMessage)
+        if (!skipIdleTouch) {
+          const resultMsg = {
+            ...makeResultMessage(currentSessionId),
+            session_id: currentSessionId,
+          } as unknown as TransportMessage
+          void teardownTransport.write(resultMsg as StdoutMessage)
+        }
       }
 
       // densable Ks/Kr left-arrow: skip archive + stopWork + deregister so the
@@ -2067,6 +2134,9 @@ export async function initBridgeCore(
       }
       for (const msg of filtered) {
         if (msg.uuid) recentPostedUUIDs.add(msg.uuid as string)
+        if (msg.type === 'user' || msg.type === 'assistant') {
+          hasReceivedUserActivity = true
+        }
       }
       const events: TransportMessage[] = filtered.map(m => ({
         ...m,
@@ -2080,6 +2150,12 @@ export async function initBridgeCore(
           '[bridge:repl] Transport not configured, skipping control_request',
         )
         return false
+      }
+      const reqEntry: PendingControlRequestEntry = {
+        request: request as unknown as PendingControlRequestEntry['request'],
+      }
+      if (keepsTurnEnded(turnEndHoldState, reqEntry.request)) {
+        pendingHoldRequests.set(request.request_id, reqEntry)
       }
       const event: TransportMessage = {
         ...request,
@@ -2103,6 +2179,16 @@ export async function initBridgeCore(
         session_id: currentSessionId,
       } as TransportMessage
       void transport.write(event as StdoutMessage)
+      const reqId = response.response?.request_id
+      if (typeof reqId === 'string' && pendingHoldRequests.delete(reqId)) {
+        reportAfterTurnEnded(
+          turnEndHoldState,
+          pendingHoldRequests,
+          id => pendingHoldRequests.has(id),
+          lastReportedBridgeState,
+          reportBridgeState,
+        )
+      }
       logForDebugging('[bridge:repl] Sent control_response')
     },
     sendControlCancelRequest(requestId: string) {
@@ -2118,6 +2204,15 @@ export async function initBridgeCore(
         session_id: currentSessionId,
       } as TransportMessage
       void transport.write(event as StdoutMessage)
+      if (pendingHoldRequests.delete(requestId)) {
+        reportAfterTurnEnded(
+          turnEndHoldState,
+          pendingHoldRequests,
+          id => pendingHoldRequests.has(id),
+          lastReportedBridgeState,
+          reportBridgeState,
+        )
+      }
       logForDebugging(
         `[bridge:repl] Sent control_cancel_request request_id=${requestId}`,
       )
@@ -2129,7 +2224,18 @@ export async function initBridgeCore(
         )
         return
       }
-      transport.reportState('idle')
+      // Official 2.1.335 (#50): if an MCP form / dialog is still open at turn end,
+      // hold in `requires_action` instead of flipping straight to `idle`.
+      const held = holdAtTurnEnd(
+        turnEndHoldState,
+        pendingHoldRequests,
+        id => pendingHoldRequests.has(id),
+        lastReportedBridgeState,
+        reportBridgeState,
+      )
+      if (!held) {
+        reportBridgeState('idle')
+      }
       const resultMsg = {
         ...makeResultMessage(currentSessionId),
         session_id: currentSessionId,
@@ -2717,6 +2823,37 @@ async function startWorkPollLoop({
   logForDebugging(
     `[bridge:repl] Work poll loop ended (aborted=${signal.aborted}) env=${getCredentials().environmentId}`,
   )
+}
+
+/**
+ * Official 2.1.336 (#151): skip redundant `idle` / result writes during
+ * `host_exit` teardown when the RC session is already idle with no pending
+ * prompts so claude.ai does not bump `updated_at` and move idle sessions to
+ * the top of session lists.
+ */
+export function shouldSkipIdleTouchOnHostExit(params: {
+  reason: string | undefined
+  currentState: SessionState
+  globalSessionState: SessionState
+  hasPendingHold: boolean
+}): boolean {
+  return (
+    params.reason === 'host_exit' &&
+    params.currentState === 'idle' &&
+    params.globalSessionState === 'idle' &&
+    !params.hasPendingHold
+  )
+}
+
+/**
+ * Official 2.1.337 (#322): archive/clean up an RC session if it was killed
+ * before any prompt ever arrived (emptyAtQuit), unless skipArchive is explicitly set.
+ */
+export function shouldArchiveEmptyRcSessionOnExit(params: {
+  hasReceivedUserActivity: boolean
+  skipArchive: boolean
+}): boolean {
+  return !params.hasReceivedUserActivity && !params.skipArchive
 }
 
 // Exported for testing only

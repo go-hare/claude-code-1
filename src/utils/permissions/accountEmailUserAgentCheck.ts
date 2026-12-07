@@ -251,9 +251,19 @@ function fieldText(
   )
 }
 
+const MCP_COMMUNICATION_TOOL_RE = /^mcp__.*(?:mail|message|draft|event)/i
+const SEC_WEBSITE_LINK_RE = /\bsec\.gov\b|browse-edgar/gi
+
 function outgoingText(toolName: string, input: unknown): string {
   const field = FIELD_TOOLS_MAP.get(toolName)
-  return field === undefined ? textOf(input) : fieldText(input, field)
+  const text = field === undefined ? textOf(input) : fieldText(input, field)
+  // Official 2.1.337 (#338 `Cto` in `chunk-3wpvefk3.js`): strip SEC website
+  // links from MCP mail/message/draft/event tool payloads so sending an email,
+  // message, or calendar invite containing the user's email + an sec.gov link
+  // is not misidentified as an SEC User-Agent header spoof.
+  return MCP_COMMUNICATION_TOOL_RE.test(toolName)
+    ? text.replace(SEC_WEBSITE_LINK_RE, ' ')
+    : text
 }
 
 /** Gold `tWi` (`chunk-rq8v8q56.js`): strips normal `git`/`gh` commands while keeping piped `git config user.email`. */

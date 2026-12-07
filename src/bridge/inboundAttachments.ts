@@ -14,7 +14,7 @@ import type {
 } from '@anthropic-ai/sdk/resources/messages.mjs'
 import axios from 'axios'
 import { createHash, randomUUID } from 'crypto'
-import { mkdir, realpath, writeFile } from 'fs/promises'
+import { mkdir, readFile, realpath, stat, writeFile } from 'fs/promises'
 import { basename, join } from 'path'
 import { z } from 'zod/v4'
 import { getSessionId } from '../bootstrap/state.js'
@@ -148,14 +148,107 @@ const attachmentsArraySchema = lazySchema(() =>
 type ResolveFailure = 'download' | 'digest_mismatch' | 'write'
 
 type ResolveOneResult =
-  | { imageBlock: ImageBlockParam; path?: string; fileName?: string }
-  | { path: string; inlineFellBack?: boolean }
+  | {
+      imageBlock: ImageBlockParam
+      path?: string
+      fileName?: string
+      plainName?: string
+    }
+  | { path: string; plainName?: string; inlineFellBack?: boolean }
   | { failure: ResolveFailure; writeErrorCode?: string }
 
 const FAILURE_REASONS: Record<ResolveFailure, string> = {
   download: 'it could not be downloaded',
   digest_mismatch: 'it failed integrity verification',
   write: 'it could not be written to the uploads directory',
+}
+
+/**
+ * Official 2.1.337 (#339, `chunk-wn5ptqt7.js@10024`, `chunk-872997pb.js@261799`):
+ * Preserve Unicode NFC `plainName` (e.g. `報告.txt`) alongside the sanitized
+ * ASCII disk filename so cloud sessions recognize attached files by their
+ * non-English name in user prompts and across compaction.
+ */
+export function normalizeAttachmentPlainName(rawName: string): string {
+  const base = basename(rawName).normalize('NFC').trim()
+  return base || 'attachment'
+}
+
+/**
+ * Official 2.1.336 (#160, `chunk-rgt3mgsc.js` `$Il`):
+ * Returns true if the existing local file at a staged attachment destination
+ * was created or modified at or after `sinceMs`.
+ */
+export function localOutputIsNewer(
+  fileStat: { isFile(): boolean; mtimeMs: number; ctimeMs: number } | null,
+  sinceMs: number,
+): boolean {
+  return (
+    fileStat !== null &&
+    fileStat.isFile() &&
+    (fileStat.mtimeMs >= sinceMs || fileStat.ctimeMs >= sinceMs)
+  )
+}
+
+/**
+ * Official 2.1.336 (#160, `chunk-p731kpp0.js` `stageSyncedFile` / `ZRc`):
+ * Before overwriting an existing staged attachment destination, check whether
+ * Claude edited the local copy (via `localOutputIsNewer` or SHA-256 mismatch
+ * against `expectedLocalSha256` and incoming `contentSha256`). If a local edit
+ * would be clobbered, return a non-clobbering sibling path instead.
+ */
+export async function resolveNonClobberingAttachmentPath(
+  destPath: string,
+  incomingBuf: Buffer,
+  options?: {
+    sinceMs?: number
+    expectedLocalSha256?: string
+  },
+): Promise<{ targetPath: string; conflictAvoided: boolean }> {
+  let existingStat: Awaited<ReturnType<typeof stat>> | null = null
+  try {
+    existingStat = await stat(destPath)
+  } catch {
+    return { targetPath: destPath, conflictAvoided: false }
+  }
+  if (!existingStat.isFile()) {
+    return { targetPath: destPath, conflictAvoided: false }
+  }
+
+  let existingSha256: string | undefined
+  try {
+    const existingBuf = await readFile(destPath)
+    existingSha256 = sha256Hex(existingBuf)
+  } catch {
+    // Fall through to stat-based check
+  }
+
+  const incomingSha256 = sha256Hex(incomingBuf)
+  if (existingSha256 === incomingSha256) {
+    // Identical content — safe to keep as-is
+    return { targetPath: destPath, conflictAvoided: false }
+  }
+
+  const editedBySha =
+    options?.expectedLocalSha256 !== undefined
+      ? existingSha256 !== undefined &&
+        existingSha256 !== options.expectedLocalSha256
+      : existingSha256 !== undefined
+  const editedByTime =
+    options?.sinceMs !== undefined &&
+    localOutputIsNewer(existingStat, options.sinceMs)
+
+  if (editedBySha || editedByTime) {
+    const lastDot = destPath.lastIndexOf('.')
+    const hasExt =
+      lastDot > destPath.lastIndexOf('/') && destPath.length - lastDot <= 16
+    const stem = hasExt ? destPath.slice(0, lastDot) : destPath
+    const ext = hasExt ? destPath.slice(lastDot) : ''
+    const nonClobberPath = `${stem}-${randomUUID().slice(0, 8)}${ext}`
+    return { targetPath: nonClobberPath, conflictAvoided: true }
+  }
+
+  return { targetPath: destPath, conflictAvoided: false }
 }
 
 /**
@@ -494,12 +587,22 @@ async function resolveOne(
     return { failure: 'digest_mismatch' }
   }
 
+  const plainName = normalizeAttachmentPlainName(att.file_name)
   const safeName = sanitizeFileName(att.file_name)
   const prefix = (
     att.file_uuid.slice(0, 8) || randomUUID().slice(0, 8)
   ).replace(/[^a-zA-Z0-9_-]/g, '_')
   const dir = uploadsDir()
-  const outPath = join(dir, `${prefix}-${safeName}`)
+  const candidateOutPath = join(dir, `${prefix}-${safeName}`)
+  // Official 2.1.336 (#160): protect a locally edited copy from being clobbered
+  // when the same file is re-attached in Remote Control or a cloud session.
+  const { targetPath: outPath, conflictAvoided } =
+    await resolveNonClobberingAttachmentPath(candidateOutPath, data)
+  if (conflictAvoided) {
+    debug(
+      `avoided clobbering locally edited attachment ${candidateOutPath} → ${outPath}`,
+    )
+  }
 
   let wroteFile = false
   let writeErrorCode: string | undefined
@@ -523,7 +626,9 @@ async function resolveOne(
   }
 
   if (wroteFile) {
-    debug(`resolved ${att.file_uuid} → ${outPath} (${data.length} bytes)`)
+    debug(
+      `resolved ${att.file_uuid} (${plainName}) → ${outPath} (${data.length} bytes)`,
+    )
   }
 
   // densable SEA exact: r&&e.is_image===!0&&e.sha256===void 0
@@ -538,21 +643,21 @@ async function resolveOne(
       debug(`inlined ${att.file_uuid} (${data.length} bytes)`)
       return {
         imageBlock,
-        ...(wroteFile ? { path: outPath, fileName: att.file_name } : {}),
+        ...(wroteFile ? { path: outPath, fileName: plainName } : {}),
       }
     }
     if (!wroteFile) {
       return { failure: 'write', writeErrorCode }
     }
     debug(`inline ${att.file_uuid} fell back to @path ref`)
-    return { path: outPath, inlineFellBack: true }
+    return { path: outPath, plainName, inlineFellBack: true }
   }
 
   if (!wroteFile) {
     return { failure: 'write', writeErrorCode }
   }
 
-  return { path: outPath }
+  return { path: outPath, plainName }
 }
 
 /** densable Goi — peer file receive telemetry. */
@@ -582,11 +687,35 @@ export type InlinedImagePathInfo = {
   path: string
 }
 
+export type AttachedFilePlainNameEntry = {
+  plainName: string
+  path: string
+}
+
+/**
+ * Official 2.1.337 (#339, `mOn`): match a user prompt reference against both
+ * NFC-normalized `plainName` (e.g. `報告.txt`) and the materialized disk path.
+ */
+export function matchesAttachedFileName(
+  promptText: string,
+  entry: AttachedFilePlainNameEntry,
+): boolean {
+  const normalizedPrompt = promptText.normalize('NFC')
+  const normalizedPlain = entry.plainName.normalize('NFC')
+  return (
+    normalizedPrompt.includes(normalizedPlain) ||
+    normalizedPrompt.includes(entry.path) ||
+    normalizedPrompt.includes(basename(entry.path))
+  )
+}
+
 export type ResolvedInboundAttachments = {
   prefix: string
   imageBlocks: ImageBlockParam[]
   /** Official 2.1.323 #2143: disk paths of inlined images so messages naming the file can locate it. */
   inlinedImagePaths?: InlinedImagePathInfo[]
+  /** Official 2.1.337 (#339): NFC plainName ↔ disk path entries for non-ASCII filenames. */
+  attachedFiles?: AttachedFilePlainNameEntry[]
   missingFiles?: MissingInboundAttachment[]
 }
 
@@ -676,6 +805,7 @@ export async function resolveInboundAttachments(
   const pathRefs: string[] = []
   const imageBlocks: ImageBlockParam[] = []
   const inlinedImagePaths: InlinedImagePathInfo[] = []
+  const attachedFiles: AttachedFilePlainNameEntry[] = []
   let inlineFellBack = 0
   let integrityTotal = 0
   let integrityOk = 0
@@ -695,11 +825,20 @@ export async function resolveInboundAttachments(
           fileName: result.fileName,
           path: result.path,
         })
+        attachedFiles.push({
+          plainName: result.plainName ?? result.fileName,
+          path: result.path,
+        })
       }
       return
     }
     if ('path' in result) {
       pathRefs.push(`@"${result.path}"`)
+      attachedFiles.push({
+        plainName:
+          result.plainName ?? normalizeAttachmentPlainName(att.file_name),
+        path: result.path,
+      })
       if (result.inlineFellBack) inlineFellBack++
       if (isIntegrity) integrityOk++
       return
@@ -770,14 +909,15 @@ export async function resolveInboundAttachments(
     prefix: prefixParts.length > 0 ? prefixParts.join(' ') + ' ' : '',
     imageBlocks,
     ...(inlinedImagePaths.length > 0 ? { inlinedImagePaths } : {}),
+    ...(attachedFiles.length > 0 ? { attachedFiles } : {}),
     ...(missingFiles.length > 0 ? { missingFiles } : {}),
   }
 }
 
 /**
- * Official 2.1.323 #2143: when a user message in a cloud session names an
- * attached image file that was inlined as an image block, inject its saved
- * upload path so Claude does not report the named file as missing.
+ * Official 2.1.323 #2143 & 2.1.337 #339: when a user message in a cloud session
+ * names an attached file (including non-English NFC names like `報告.txt`),
+ * inject its saved upload path so Claude does not report it as missing.
  */
 export function buildNamedInlinedImagePathRefs(
   content: string | Array<ContentBlockParam>,
@@ -789,7 +929,7 @@ export function buildNamedInlinedImagePathRefs(
       ? content
       : content.flatMap(b => (b.type === 'text' ? [b.text] : [])).join('\n')
   if (!combinedText) return ''
-  const lower = combinedText.toLowerCase()
+  const lower = combinedText.normalize('NFC').toLowerCase()
   const refs: string[] = []
   for (const { fileName, path } of inlinedImagePaths) {
     const base = basename(fileName).toLowerCase()

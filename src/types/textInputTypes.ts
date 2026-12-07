@@ -625,6 +625,8 @@ export type QueuedCommand = {
    * handoff|handback|seeded|unmarked. No local producer; threaded 1:1.
    */
   artifactCommentTurn?: unknown
+  /** Official 2.1.336 #169 (`chunk-2rx0gnpg.js@2094` `khn`/`_Rr`): notification suppressed from querying because session is already at usage limit. */
+  repeatsUsageLimitAlert?: boolean
 }
 
 /**

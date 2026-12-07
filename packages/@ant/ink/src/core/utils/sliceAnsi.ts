@@ -103,3 +103,37 @@ export default function sliceAnsi(
   result += ansiCodesToString(undoAnsiCodes(activeStartCodes))
   return result
 }
+
+const TRAILING_PARTIAL_ANSI_RE =
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional ANSI CSI/OSC/DCS trailing fragment match
+  /\x1b(?:[\]PX^_][^\x1b\x07]*\x1b?|\[[\x30-\x3f]*[\x20-\x2f]*)$/
+// biome-ignore lint/suspicious/noControlCharactersInRegex: intentional ANSI CSI complete sequence match
+const COMPLETE_CSI_PREFIX_RE = /^\x1b\[[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]/
+// biome-ignore lint/suspicious/noControlCharactersInRegex: intentional ANSI OSC/DCS/SOS/PM/APC complete sequence match
+const COMPLETE_STRING_SEQ_PREFIX_RE = /^\x1b[\]PX^_][^\x1b\x07]*(?:\x07|\x1b\\)/
+
+/**
+ * Official 2.1.336 (#173, `chunk-n6f9474q.js` `u`): slice `input` up to
+ * `maxLen` code units without cutting in the middle of an ANSI CSI/OSC/DCS
+ * sequence (e.g. `\x1b[38;2;105;120` before `;130m`), preventing downstream
+ * control-char strippers from leaking `[38;2;105;120` as literal text.
+ */
+export function sliceWithoutPartialAnsi(input: string, maxLen: number): string {
+  if (maxLen <= 0) return ''
+  if (input.length <= maxLen) return input
+  let cut = maxLen
+  // Avoid splitting a UTF-16 surrogate pair
+  const lastCode = input.charCodeAt(cut - 1)
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff && cut > 1) {
+    cut -= 1
+  }
+  const sliced = input.slice(0, cut)
+  const partial = TRAILING_PARTIAL_ANSI_RE.exec(sliced)
+  if (partial === null) return sliced
+  const tail = input.slice(partial.index)
+  const isCompleteInOriginal =
+    tail[1] === '['
+      ? COMPLETE_CSI_PREFIX_RE.test(tail)
+      : COMPLETE_STRING_SEQ_PREFIX_RE.test(tail)
+  return isCompleteInOriginal ? sliced.slice(0, partial.index) : sliced
+}

@@ -299,10 +299,42 @@ export function resolveTeammateCompactionParams(
  * sends a permission request to the leader's inbox, waits for the response
  * in the teammate's own mailbox.
  */
-function createInProcessCanUseTool(
+/**
+ * Official 2.1.336 #130 (`chunk-bd03k70m.js@387102`, `chunk-35ayxpvf.js`):
+ * Tag an in-process teammate's permission request with `agent_id` so Remote
+ * Control can route `can_use_tool` prompts and `control_response` answers back
+ * to the teammate without clearing main-thread turn state.
+ */
+export function buildTeammateRemoteControlPermissionRequest(
+  identity: Pick<TeammateIdentity, 'agentId' | 'agentName' | 'teamName'>,
+  toolName: string,
+  input: Record<string, unknown>,
+  toolUseID: string,
+): {
+  subtype: 'can_use_tool'
+  tool_name: string
+  input: Record<string, unknown>
+  tool_use_id: string
+  agent_id: string
+  teammate_name: string
+  team_name: string
+} {
+  return {
+    subtype: 'can_use_tool',
+    tool_name: toolName,
+    input,
+    tool_use_id: toolUseID,
+    agent_id: identity.agentId,
+    teammate_name: identity.agentName,
+    team_name: identity.teamName,
+  }
+}
+
+export function createInProcessCanUseTool(
   identity: TeammateIdentity,
   abortController: AbortController,
   onPermissionWaitMs?: (waitMs: number) => void,
+  lifecycleSignal?: AbortSignal,
 ): CanUseToolFn {
   return async (
     tool,
@@ -349,8 +381,8 @@ function createInProcessCanUseTool(
       }
     }
 
-    // Check if aborted before showing UI
-    if (abortController.signal.aborted) {
+    // Check if aborted before showing UI (either work abort or teammate lifecycle stop, #159)
+    if (abortController.signal.aborted || lifecycleSignal?.aborted) {
       return { behavior: 'ask', message: SUBAGENT_REJECT_MESSAGE }
     }
 
@@ -362,7 +394,7 @@ function createInProcessCanUseTool(
       tools: toolUseContext.options.tools,
     })
 
-    if (abortController.signal.aborted) {
+    if (abortController.signal.aborted || lifecycleSignal?.aborted) {
       return { behavior: 'ask', message: SUBAGENT_REJECT_MESSAGE }
     }
 
@@ -393,12 +425,22 @@ function createInProcessCanUseTool(
         const onAbortListener = () => {
           if (decisionMade) return
           decisionMade = true
+          lifecycleSignal?.removeEventListener('abort', onLifecycleAbort)
           reportPermissionWait()
           resolve({ behavior: 'ask', message: SUBAGENT_REJECT_MESSAGE })
           removeLeaderToolUseConfirm(toolUseID)
         }
+        // Official 2.1.336 #159 (`chunk-35ayxpvf.js@3275`): stopping the
+        // teammate immediately aborts workController & dismisses the leader prompt.
+        const onLifecycleAbort = () => {
+          abortController.abort()
+          onAbortListener()
+        }
 
         abortController.signal.addEventListener('abort', onAbortListener, {
+          once: true,
+        })
+        lifecycleSignal?.addEventListener('abort', onLifecycleAbort, {
           once: true,
         })
 
@@ -408,7 +450,10 @@ function createInProcessCanUseTool(
           tool: tool as Tool,
           description,
           input,
-          toolUseContext,
+          toolUseContext: {
+            ...toolUseContext,
+            agentId: asAgentId(identity.agentId),
+          },
           toolUseID,
           permissionResult: result,
           permissionPromptStartTimeMs: permissionStartMs,
@@ -422,6 +467,7 @@ function createInProcessCanUseTool(
             if (decisionMade) return
             decisionMade = true
             abortController.signal.removeEventListener('abort', onAbortListener)
+            lifecycleSignal?.removeEventListener('abort', onLifecycleAbort)
             reportPermissionWait()
             removeLeaderToolUseConfirm(toolUseID)
             resolve({ behavior: 'ask', message: SUBAGENT_REJECT_MESSAGE })
@@ -435,6 +481,7 @@ function createInProcessCanUseTool(
             if (decisionMade) return
             decisionMade = true
             abortController.signal.removeEventListener('abort', onAbortListener)
+            lifecycleSignal?.removeEventListener('abort', onLifecycleAbort)
             reportPermissionWait()
             removeLeaderToolUseConfirm(toolUseID)
             persistPermissionUpdates(permissionUpdates)
@@ -472,6 +519,7 @@ function createInProcessCanUseTool(
             if (decisionMade) return
             decisionMade = true
             abortController.signal.removeEventListener('abort', onAbortListener)
+            lifecycleSignal?.removeEventListener('abort', onLifecycleAbort)
             reportPermissionWait()
             removeLeaderToolUseConfirm(toolUseID)
             const message = feedback
@@ -1538,8 +1586,39 @@ export async function runInProcessTeammate(
 
       // Create a per-turn abort controller for this iteration.
       // This allows Escape to stop current work without killing the whole teammate.
-      // The lifecycle abortController still kills the whole teammate if needed.
+      // Official 2.1.336 #159: link to lifecycle abortController.signal so stopping
+      // the teammate immediately aborts current work and dismisses any open leader prompt.
       const currentWorkAbortController = createAbortController()
+      const forwardLifecycleAbort = () => currentWorkAbortController.abort()
+      if (abortController.signal.aborted) {
+        currentWorkAbortController.abort()
+      } else {
+        abortController.signal.addEventListener(
+          'abort',
+          forwardLifecycleAbort,
+          {
+            once: true,
+          },
+        )
+      }
+
+      // Official 2.1.337 #325 (`chunk-35ayxpvf.js@15808`): build teammate-scoped
+      // effort permissionLayers so between-turn compaction & spinner use the
+      // teammate's own effort level rather than the lead's.
+      const teammatePermissionLayers =
+        resolvedEffort !== undefined
+          ? [
+              ...(toolUseContext.permissionLayers ?? []),
+              { kind: 'effort' as const, effort: resolvedEffort },
+            ]
+          : toolUseContext.permissionLayers
+      const teammateToolUseContext: ToolUseContext =
+        teammatePermissionLayers !== toolUseContext.permissionLayers
+          ? {
+              ...toolUseContext,
+              permissionLayers: teammatePermissionLayers,
+            }
+          : toolUseContext
 
       // Store the work controller in task state so UI can abort it, and stamp
       // Official 2.1.331 `turnStartTime` (@351222948) on AppState.transcripts[taskId].
@@ -1579,9 +1658,9 @@ export async function runInProcessTeammate(
         // session's readFileState cache or trigger the main session's UI callbacks.
         // Gold `_Bo` `onRetryStatus:void 0` — compact isolate does not Phn.
         const isolatedContext: ToolUseContext = {
-          ...toolUseContext,
+          ...teammateToolUseContext,
           options: {
-            ...toolUseContext.options,
+            ...teammateToolUseContext.options,
             mainLoopModel: compactionParams.model,
           },
           readFileState: cloneFileStateCache(toolUseContext.readFileState),
@@ -1672,10 +1751,17 @@ export async function runInProcessTeammate(
       // Run agent within contexts
       await runWithTeammateContext(teammateContext, async () => {
         return runWithAgentContext(agentContext, async () => {
-          // Mark task as running (not idle)
+          // Mark task as running (not idle) and stamp teammate's own effort (#325)
           updateTaskState(
             taskId,
-            task => ({ ...task, status: 'running', isIdle: false }),
+            task => ({
+              ...task,
+              status: 'running',
+              isIdle: false,
+              ...(resolvedEffort !== undefined
+                ? { effort: resolvedEffort }
+                : {}),
+            }),
             setAppState,
           )
           await setMemberActive(identity.teamName, identity.agentName, true)
@@ -1698,11 +1784,18 @@ export async function runInProcessTeammate(
             }
           })()
           leftoverTeammatePhn?.setMode('responding')
+          // Official 2.1.337 #325: stamp teammate's own effort onto its spinner
+          if (resolvedEffort !== undefined || model !== undefined) {
+            leftoverTeammatePhn?.setTurnEffort?.(
+              resolvedEffort ?? null,
+              compactionParams.model,
+            )
+          }
           try {
             for await (const message of runAgent({
               agentDefinition: iterationAgentDefinition,
               promptMessages,
-              toolUseContext,
+              toolUseContext: teammateToolUseContext,
               canUseTool: createInProcessCanUseTool(
                 identity,
                 currentWorkAbortController,
@@ -1716,6 +1809,7 @@ export async function runInProcessTeammate(
                     setAppState,
                   )
                 },
+                abortController.signal,
               ),
               isAsync: true,
               canShowPermissionPrompts: allowPermissionPrompts ?? true,
@@ -1900,6 +1994,10 @@ export async function runInProcessTeammate(
 
             return { success: true, messages: iterationMessages }
           } finally {
+            abortController.signal.removeEventListener(
+              'abort',
+              forwardLifecycleAbort,
+            )
             leftoverTeammatePhn?.setTurnEffort(null, null)
           }
         })

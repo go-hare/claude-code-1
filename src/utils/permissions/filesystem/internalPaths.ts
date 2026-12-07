@@ -151,17 +151,34 @@ const getClaudeTempDirMemoized = createHostMemoized<[], string, undefined>(
     // work out of the box; CLAUDE_CODE_TMPDIR still wins if explicitly set.
     const baseTmpDir = process.env.CLAUDE_CODE_TMPDIR || tmpdir()
 
-    // Resolve symlinks in the base temp directory (e.g., /tmp -> /private/tmp on macOS)
-    // This ensures the path matches resolved paths in permission checks
+    // Resolve symlinks in the full Claude temp directory (e.g., /tmp -> /private/tmp
+    // on macOS, AND %LOCALAPPDATA%\Temp\claude junction/symlink on Windows — #162).
+    // Resolving only baseTmpDir left a junction at Temp\claude unresolved and caused
+    // endless loops in Claude Desktop Code sessions.
     const fs = getFsImplementation()
+    const tempDirName = getClaudeTempDirName()
     let resolvedBaseTmpDir = baseTmpDir
     try {
       resolvedBaseTmpDir = fs.realpathSync(baseTmpDir)
     } catch {
       // If resolution fails, use the original path
     }
+    const candidateClaudeDir = join(resolvedBaseTmpDir, tempDirName)
+    let resolvedClaudeDir = candidateClaudeDir
+    try {
+      fs.mkdirSync(candidateClaudeDir)
+      resolvedClaudeDir = fs.realpathSync(candidateClaudeDir)
+    } catch {
+      try {
+        resolvedClaudeDir = fs.realpathSync(candidateClaudeDir)
+      } catch {
+        // Keep candidateClaudeDir if it cannot yet be created/resolved
+      }
+    }
 
-    return join(resolvedBaseTmpDir, getClaudeTempDirName()) + sep
+    return resolvedClaudeDir.endsWith(sep)
+      ? resolvedClaudeDir
+      : resolvedClaudeDir + sep
   },
 )
 

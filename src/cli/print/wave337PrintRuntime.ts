@@ -1,0 +1,569 @@
+/**
+ * Official 2.1.335–2.1.337 headless / print / SDK / cloud session runtime helpers:
+ * - #14:  `buildModelSessionMetadataFrame` (`system/session_metadata` `{ model }`)
+ * - #18:  `InterruptedResultWait` (hold SIGTERM shutdown for active command tool_result + transcript flush)
+ * - #26, #144, #356: `StopRetirementTracker` (`stopRowsWritten`, `parkedPermissionRetirement`, `rescueSuppressed`, `tail_not_a_stored_prompt`, pre-reply cancel marker)
+ * - #152: `PreTurnInterruptSparesTracker` (`stopsReadAheadOfTheirTurn`)
+ * - #153: `buildSessionStartTitleChangedFrame` (`system/session_title_changed` `given_by: 'session_start'`)
+ * - #176, #202: `SendNowAndDrainLatch` (`sendNowCutTurn`, `stopReachedTurn`, `resultOwed`, guaranteed reset)
+ * - #185, #203: `isOneShotNestedPrintRun`, `isSandboxedEnterprisePrintSkip`
+ * - #195: `extractMcpPromptServerName`, `waitForPendingMcpServer`
+ * - #329: `CloudUsageLimitNotificationGuard` (`repeatsUsageLimitAlert`)
+ * - #396: `applyAutoModeUncheckedResultError` (exact gold `CO(e, o)`)
+ */
+import { randomUUID } from 'node:crypto'
+import type { MCPServerConnection } from 'src/services/mcp/types.js'
+import { isEnvTruthy } from 'src/utils/envUtils.js'
+import { sleep } from 'src/utils/sleep.js'
+
+// ---------------------------------------------------------------------------
+// #14: system/session_metadata { model } on model change
+// ---------------------------------------------------------------------------
+
+export function buildModelSessionMetadataFrame(
+  model: string,
+  sessionId: string,
+): {
+  type: 'system'
+  subtype: 'session_metadata'
+  metadata: { model: string }
+  session_id: string
+  uuid: string
+} {
+  return {
+    type: 'system',
+    subtype: 'session_metadata',
+    metadata: { model },
+    session_id: sessionId,
+    uuid: randomUUID(),
+  }
+}
+
+// ---------------------------------------------------------------------------
+// #153: system/session_title_changed (given_by: 'session_start')
+// ---------------------------------------------------------------------------
+
+export function buildSessionStartTitleChangedFrame(
+  title: string,
+  sessionId: string,
+  givenBy: 'session_start' | 'user' = 'session_start',
+): {
+  type: 'system'
+  subtype: 'session_title_changed'
+  title: string
+  given_by: 'session_start' | 'user'
+  session_id: string
+  uuid: string
+} {
+  return {
+    type: 'system',
+    subtype: 'session_title_changed',
+    title,
+    given_by: givenBy,
+    session_id: sessionId,
+    uuid: randomUUID(),
+  }
+}
+
+// ---------------------------------------------------------------------------
+// #18: InterruptedResultWait holding SIGTERM for command tool_result + flush
+// ---------------------------------------------------------------------------
+
+export const INTERRUPTED_RESULT_WAIT_MAX_MS = 5_000
+export const INTERRUPTED_RESULT_FLUSH_MAX_MS = 2_000
+export const INTERRUPTED_RESULT_SHORTEN_MS = 1_000
+
+export class InterruptedResultWait {
+  private held: { until: 'output_end' | 'result'; atMs: number } | undefined
+  private resolveEnded!: () => void
+  readonly ended: Promise<void>
+  private settled = false
+  private shortenTimer: ReturnType<typeof setTimeout> | undefined
+
+  constructor() {
+    this.ended = new Promise<void>(resolve => {
+      this.resolveEnded = () => {
+        if (!this.settled) {
+          this.settled = true
+          resolve()
+        }
+      }
+    })
+  }
+
+  get isHolding(): boolean {
+    return this.held !== undefined && !this.settled
+  }
+
+  hold(until: 'output_end' | 'result'): void {
+    if (this.settled) return
+    this.held = { until, atMs: performance.now() }
+  }
+
+  shorten(shortenMs = INTERRUPTED_RESULT_SHORTEN_MS): void {
+    if (this.held === undefined || this.settled) return
+    const delay = Math.max(0, this.held.atMs + shortenMs - performance.now())
+    if (this.shortenTimer) clearTimeout(this.shortenTimer)
+    this.shortenTimer = setTimeout(() => this.end(), delay)
+    this.shortenTimer.unref?.()
+  }
+
+  noteResultWritten(): void {
+    if (this.held?.until === 'result') {
+      this.end()
+    }
+  }
+
+  end(): void {
+    if (this.shortenTimer) {
+      clearTimeout(this.shortenTimer)
+      this.shortenTimer = undefined
+    }
+    this.held = undefined
+    this.resolveEnded()
+  }
+
+  async waitForShutdownDrain(
+    flushTranscript: () => Promise<unknown>,
+    opts?: { resultBudgetMs?: number; flushBudgetMs?: number },
+  ): Promise<void> {
+    const resultBudget = opts?.resultBudgetMs ?? INTERRUPTED_RESULT_WAIT_MAX_MS
+    const flushBudget = opts?.flushBudgetMs ?? INTERRUPTED_RESULT_FLUSH_MAX_MS
+    if (this.isHolding) {
+      await Promise.race([this.ended, sleep(resultBudget)])
+    }
+    await Promise.race([flushTranscript().catch(() => {}), sleep(flushBudget)])
+  }
+}
+
+// ---------------------------------------------------------------------------
+// #26, #144, #356: StopRetirementTracker (parked permissions, Esc-stop, pre-reply cancel)
+// ---------------------------------------------------------------------------
+
+export type StopRowKind =
+  | 'parked_permission_stopped'
+  | 'pre_reply_cancelled'
+  | 'esc_stopped'
+  | 'taken_back_prompt'
+  | 'stop_hook_limit'
+
+export type DurableStopRow = {
+  type: 'system'
+  subtype: 'turn_stopped_durable'
+  kind: StopRowKind
+  requestId?: string
+  toolUseId?: string
+  userMessageUuid?: string
+  timestamp: string
+}
+
+export class StopRetirementTracker {
+  private _stopRowsWritten: Promise<void> = Promise.resolve()
+  private _parkedPermissionRetirement = false
+  private _rescueSuppressed = false
+  private readonly writtenRows: DurableStopRow[] = []
+
+  get stopRowsWritten(): Promise<void> {
+    return this._stopRowsWritten
+  }
+
+  get parkedPermissionRetirement(): boolean {
+    return this._parkedPermissionRetirement
+  }
+
+  get rescueSuppressed(): boolean {
+    return this._rescueSuppressed
+  }
+
+  get rows(): readonly DurableStopRow[] {
+    return this.writtenRows
+  }
+
+  recordStopRow(
+    kind: StopRowKind,
+    details: {
+      requestId?: string
+      toolUseId?: string
+      userMessageUuid?: string
+    },
+    persist?: (row: DurableStopRow) => Promise<void>,
+  ): Promise<void> {
+    if (kind === 'parked_permission_stopped') {
+      this._parkedPermissionRetirement = true
+    }
+    this._rescueSuppressed = true
+    const row: DurableStopRow = {
+      type: 'system',
+      subtype: 'turn_stopped_durable',
+      kind,
+      ...(details.requestId !== undefined
+        ? { requestId: details.requestId }
+        : {}),
+      ...(details.toolUseId !== undefined
+        ? { toolUseId: details.toolUseId }
+        : {}),
+      ...(details.userMessageUuid !== undefined
+        ? { userMessageUuid: details.userMessageUuid }
+        : {}),
+      timestamp: new Date().toISOString(),
+    }
+    this.writtenRows.push(row)
+    if (persist) {
+      const p = this._stopRowsWritten.then(() => persist(row).catch(() => {}))
+      this._stopRowsWritten = p
+      return p
+    }
+    return this._stopRowsWritten
+  }
+}
+
+/**
+ * Official 2.1.335 (#26) & 2.1.336 (#144) & 2.1.337 (#356):
+ * Determine whether an interrupted turn on resume/restart must NOT be auto-rerun.
+ */
+export function evaluateRestartRescueSuppression(params: {
+  messages: readonly Record<string, unknown>[]
+  rescueSuppressed?: boolean
+}): { suppress: boolean; reason: string | undefined } {
+  if (params.rescueSuppressed === true) {
+    return { suppress: true, reason: 'rescue_suppressed' }
+  }
+  const last = params.messages[params.messages.length - 1]
+  if (!last) {
+    return { suppress: true, reason: 'tail_not_a_stored_prompt' }
+  }
+  if (last.type === 'system' && last.subtype === 'turn_stopped_durable') {
+    return {
+      suppress: true,
+      reason:
+        typeof last.kind === 'string'
+          ? last.kind
+          : 'headless_interrupt_stored_over_cut_off_turn',
+    }
+  }
+  if (last.type !== 'user') {
+    return { suppress: true, reason: 'tail_not_a_stored_prompt' }
+  }
+  // Check for prior-session met goal_status or stop-hook limit markers
+  const hasTerminalStopMarker = params.messages.some(
+    m =>
+      (m.type === 'system' &&
+        (m.subtype === 'stop_hook_summary' ||
+          m.subtype === 'turn_stopped_durable') &&
+        m === last) ||
+      (m.type === 'attachment' &&
+        (m as { attachment?: { type?: string; met?: boolean } }).attachment
+          ?.type === 'goal_status' &&
+        (m as { attachment?: { met?: boolean } }).attachment?.met === true &&
+        m === last),
+  )
+  if (hasTerminalStopMarker) {
+    return { suppress: true, reason: 'stop_hook_limit' }
+  }
+  return { suppress: false, reason: undefined }
+}
+
+// ---------------------------------------------------------------------------
+// #152: stopsReadAheadOfTheirTurn sparing just-sent user messages
+// ---------------------------------------------------------------------------
+
+export class PreTurnInterruptSparesTracker {
+  private _stopsReadAheadOfTheirTurn = 0
+  private readonly sparedMessageUuids = new Set<string>()
+
+  noteInterruptAheadOfTurn(queuedUserMessageUuid?: string): void {
+    this._stopsReadAheadOfTheirTurn += 1
+    if (queuedUserMessageUuid) {
+      this.sparedMessageUuids.add(queuedUserMessageUuid)
+    }
+  }
+
+  get stopsReadAheadOfTheirTurn(): number {
+    return this._stopsReadAheadOfTheirTurn
+  }
+
+  isMessageSpared(uuid: string | undefined): boolean {
+    return uuid !== undefined && this.sparedMessageUuids.has(uuid)
+  }
+
+  consumeSpared(uuid: string | undefined): boolean {
+    if (!uuid || !this.sparedMessageUuids.has(uuid)) return false
+    this.sparedMessageUuids.delete(uuid)
+    return true
+  }
+}
+
+// ---------------------------------------------------------------------------
+// #176 & #202: sendNowCutTurn & turn-drain error/queue reset latch
+// ---------------------------------------------------------------------------
+
+export class SendNowAndDrainLatch {
+  turnUnderWay = false
+  resultOwed = false
+  stopReachedTurn = false
+  sendNowCutTurn = false
+
+  beginTurn(): void {
+    this.turnUnderWay = true
+    this.resultOwed = true
+    this.stopReachedTurn = false
+    this.sendNowCutTurn = false
+  }
+
+  markSendNowCut(): void {
+    this.sendNowCutTurn = true
+  }
+
+  /**
+   * Official 2.1.336 (#202): if Stop/Esc arrives right after Send Now cut the
+   * turn, still return `true` so active child commands/shells are aborted and
+   * killed rather than treated as already stopped by Send Now.
+   */
+  shouldPropagateStopAfterSendNow(): boolean {
+    if (this.sendNowCutTurn || this.turnUnderWay) {
+      this.stopReachedTurn = true
+      return true
+    }
+    return false
+  }
+
+  /** Official 2.1.336 (#176): guaranteed reset on turn completion/throw/abort. */
+  resetOnTurnFinally(): void {
+    this.turnUnderWay = false
+    this.resultOwed = false
+    this.stopReachedTurn = false
+    this.sendNowCutTurn = false
+  }
+}
+
+// ---------------------------------------------------------------------------
+// #185 & #203: one-shot `-p` nested & sandboxed Enterprise Admin Console skips
+// ---------------------------------------------------------------------------
+
+export function isOneShotNestedPrintRun(opts: {
+  hasSdkUrl: boolean
+  isStreamJsonInput: boolean
+  env?: NodeJS.ProcessEnv
+}): boolean {
+  if (opts.hasSdkUrl || opts.isStreamJsonInput) return false
+  const env = opts.env ?? process.env
+  return Boolean(
+    isEnvTruthy(env.CLAUDE_CODE_REMOTE) ||
+      env.CLAUDE_CODE_ENTRYPOINT === 'claude-desktop' ||
+      isEnvTruthy(env.CLAUDE_CODE_BRIDGE_SESSION) ||
+      isEnvTruthy(env.CLAUDECODE),
+  )
+}
+
+export function isSandboxedEnterprisePrintSkip(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  return isEnvTruthy(env.CLAUDE_CODE_SANDBOXED)
+}
+
+// ---------------------------------------------------------------------------
+// #195: waitForPendingMcp before dispatching `/mcp__<server>__<prompt>`
+// ---------------------------------------------------------------------------
+
+const MCP_PROMPT_PREFIX_RE = /^\/mcp__([a-zA-Z0-9_-]+)__[^\s]+/
+
+export function extractMcpPromptServerName(
+  promptText: string,
+): string | undefined {
+  const m = MCP_PROMPT_PREFIX_RE.exec(promptText.trim())
+  return m?.[1]
+}
+
+export async function waitForPendingMcpServer(params: {
+  promptText: string
+  getClients: () => readonly MCPServerConnection[]
+  timeoutMs?: number
+  pollIntervalMs?: number
+}): Promise<{ waited: boolean; serverName?: string; settled: boolean }> {
+  const serverName = extractMcpPromptServerName(params.promptText)
+  if (!serverName) return { waited: false, settled: true }
+  const normTarget = serverName.toLowerCase().replace(/[^a-z0-9_-]/g, '_')
+  const findMatch = () =>
+    params.getClients().find(c => {
+      const normName = c.name.toLowerCase().replace(/[^a-z0-9_-]/g, '_')
+      return c.name === serverName || normName === normTarget
+    })
+
+  const initial = findMatch()
+  if (!initial || initial.type !== 'pending') {
+    return { waited: false, serverName, settled: true }
+  }
+
+  const budget = Math.max(0, params.timeoutMs ?? 10_000)
+  const pollMs = Math.max(10, params.pollIntervalMs ?? 50)
+  const deadline = Date.now() + budget
+  while (Date.now() < deadline) {
+    await sleep(Math.min(pollMs, Math.max(1, deadline - Date.now())))
+    const current = findMatch()
+    if (!current || current.type !== 'pending') {
+      return { waited: true, serverName, settled: true }
+    }
+  }
+  return { waited: true, serverName, settled: false }
+}
+
+// ---------------------------------------------------------------------------
+// #329: Cloud usage-limit notification suppression (`repeatsUsageLimitAlert`)
+// ---------------------------------------------------------------------------
+
+export class CloudUsageLimitNotificationGuard {
+  private atUsageLimit = false
+  private suppressedCount = 0
+
+  markUsageLimitReached(): void {
+    this.atUsageLimit = true
+  }
+
+  clearUsageLimit(): void {
+    this.atUsageLimit = false
+  }
+
+  get isAtUsageLimit(): boolean {
+    return this.atUsageLimit
+  }
+
+  get suppressedNotifications(): number {
+    return this.suppressedCount
+  }
+
+  /**
+   * Official 2.1.337 (#329, `chunk-84g9fb67.js@333245` `repeatsUsageLimitAlert`):
+   * Returns true if the session is already at a usage limit and `cmd` is a
+   * background/task notification that would only trigger another refused API call.
+   */
+  repeatsUsageLimitAlert(cmd: {
+    mode?: string
+    isTaskNotification?: boolean
+    origin?: string
+  }): boolean {
+    if (!this.atUsageLimit) return false
+    const isNotification =
+      cmd.mode === 'task-notification' ||
+      cmd.mode === 'poll-event' ||
+      cmd.isTaskNotification === true ||
+      cmd.origin === 'task-notification'
+    if (isNotification) {
+      this.suppressedCount += 1
+      return true
+    }
+    return false
+  }
+}
+
+// ---------------------------------------------------------------------------
+// #396: auto_mode_unchecked result error & exit 1 (exact gold `CO(e, o)`)
+// ---------------------------------------------------------------------------
+
+export type AutoModeUncheckedPermissionDenial = {
+  tool_name: string
+  tool_use_id: string
+  auto_mode_unchecked?: string
+  [key: string]: unknown
+}
+
+export type SdkResultLike = {
+  type?: string
+  subtype?: string
+  is_error?: boolean
+  deferred_tool_use?: unknown
+  terminal_reason?: string
+  stopped_by_permission_check?: boolean
+  permission_denials?: AutoModeUncheckedPermissionDenial[]
+  errors?: string[]
+  [key: string]: unknown
+}
+
+const uncheckedErrorArrays = new WeakSet<readonly string[]>()
+
+const TERMINAL_REASONS_EXEMPT_FROM_UNCHECKED = new Set([
+  'aborted_tools',
+  'aborted_streaming',
+  'max_turns',
+])
+
+/**
+ * Official 2.1.337 (#396, `chunk-84g9fb67.js@239296` `CO(e, o)`):
+ * Marks `claude -p` and Agent SDK results with `is_error: true` when auto mode
+ * could not check one or more actions Claude tried (`auto_mode_unchecked`).
+ * Opt-out via `CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR=1`.
+ */
+export function applyAutoModeUncheckedResultError<T extends SdkResultLike>(
+  result: T,
+  opts: {
+    outputFormat?: string
+    sdkUrl?: string
+    isInteractiveRemoteHost?: boolean
+    env?: NodeJS.ProcessEnv
+  } = {},
+): T {
+  const denials = Array.isArray(result.permission_denials)
+    ? result.permission_denials
+    : []
+  const uncheckedMap = new Map<string, AutoModeUncheckedPermissionDenial>()
+  for (const d of denials) {
+    if (d && typeof d === 'object' && d.auto_mode_unchecked !== undefined) {
+      uncheckedMap.set(d.tool_use_id, d)
+    }
+  }
+  if (uncheckedMap.size === 0) return result
+
+  const isSuccess =
+    result.subtype === 'success' &&
+    !result.is_error &&
+    result.deferred_tool_use === undefined &&
+    !(
+      typeof result.terminal_reason === 'string' &&
+      TERMINAL_REASONS_EXEMPT_FROM_UNCHECKED.has(result.terminal_reason)
+    )
+  const isStoppedByPerm =
+    result.subtype === 'error_during_execution' &&
+    result.stopped_by_permission_check === true
+
+  if (!isSuccess && !isStoppedByPerm) return result
+
+  const env = opts.env ?? process.env
+  if (
+    isEnvTruthy(env.CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR) ||
+    isEnvTruthy(env.CLAUDE_CODE_EVAL_CONFINED)
+  ) {
+    return result
+  }
+  if (
+    opts.outputFormat === 'stream-json' &&
+    (opts.sdkUrl !== undefined || opts.isInteractiveRemoteHost === true)
+  ) {
+    return result
+  }
+
+  const toolCounts = new Map<string, number>()
+  for (const { tool_name } of uncheckedMap.values()) {
+    toolCounts.set(tool_name, (toolCounts.get(tool_name) ?? 0) + 1)
+  }
+  const summary = [...toolCounts]
+    .map(([name, count]) => (count > 1 ? `${name} (${count} calls)` : name))
+    .join(', ')
+  const noCheckInSession = [...uncheckedMap.values()].some(
+    d => d.auto_mode_unchecked === 'no_check_in_session',
+  )
+  const errorMsg = `Auto mode could not check some actions Claude tried, so they did not run: ${summary}. To run them, ${noCheckInSession ? '' : 'try again or '}use another permission mode. [auto_mode_unchecked]`
+  const nextErrors = [...(result.errors ?? []), errorMsg]
+  uncheckedErrorArrays.add(nextErrors)
+  return {
+    ...result,
+    is_error: true,
+    errors: nextErrors,
+  }
+}
+
+export function getAutoModeUncheckedErrorLine(
+  result: Pick<SdkResultLike, 'errors'>,
+): string | undefined {
+  return result.errors !== undefined && uncheckedErrorArrays.has(result.errors)
+    ? result.errors.at(-1)
+    : undefined
+}

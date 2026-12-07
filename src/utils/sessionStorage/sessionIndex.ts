@@ -123,6 +123,88 @@ export async function fetchLogs(limit?: number): Promise<LogOption[]> {
  * Deduplicates by sessionId (keeps most recent per session).
  * Searches across same-repo worktrees by default.
  */
+/**
+ * Official 2.1.335 (#37) & 2.1.337 (#323):
+ * Normalize session names for `--resume <name>` / `/resume <name>` lookup while
+ * preserving ZWJ (`\u200d`) and ZWNJ (`\u200c`) used in Persian, Urdu, Hindi,
+ * and joined emoji, stripping only directional/BOM controls.
+ */
+const STRIPPABLE_FORMAT_CHARS_RE =
+  /[\u200e\u200f\u202a-\u202e\u206a-\u206f\ufeff]/g
+
+export function normalizeSessionNameForLookup(name: string): string {
+  return name
+    .normalize('NFC')
+    .replace(STRIPPABLE_FORMAT_CHARS_RE, '')
+    .toLowerCase()
+    .trim()
+}
+
+export function sessionNameMatchesQuery(
+  title: string | undefined,
+  query: string,
+  exact = false,
+): boolean {
+  if (typeof title !== 'string') return false
+  const normTitle = normalizeSessionNameForLookup(title)
+  const normQuery = normalizeSessionNameForLookup(query)
+  if (!normTitle || !normQuery) return false
+  if (exact ? normTitle === normQuery : normTitle.includes(normQuery)) {
+    return true
+  }
+  // Fallback: match when user typed the query without ZWNJ/ZWJ or vice versa
+  const strippedTitle = normTitle.replace(/[\u200c\u200d]/g, '')
+  const strippedQuery = normQuery.replace(/[\u200c\u200d]/g, '')
+  if (!strippedQuery) return false
+  return exact
+    ? strippedTitle === strippedQuery
+    : strippedTitle.includes(strippedQuery)
+}
+
+/**
+ * Official 2.1.337 (#323): grapheme-cluster-safe truncation that never splits
+ * Persian/Urdu/Hindi words at ZWNJ (`\u200c`) or joined emoji at ZWJ (`\u200d`).
+ */
+export function truncateSessionNameGraphemeSafe(
+  name: string,
+  maxGraphemes: number,
+  ellipsis = '…',
+): string {
+  if (maxGraphemes <= 0) return ''
+  const SegmenterCtor = (
+    Intl as unknown as {
+      Segmenter?: new (
+        locale?: string,
+        opts?: { granularity: 'grapheme' },
+      ) => { segment(input: string): Iterable<{ segment: string }> }
+    }
+  ).Segmenter
+  if (!SegmenterCtor) {
+    const cps = [...name]
+    return cps.length <= maxGraphemes
+      ? name
+      : cps.slice(0, Math.max(0, maxGraphemes - 1)).join('') + ellipsis
+  }
+  const seg = new SegmenterCtor(undefined, { granularity: 'grapheme' })
+  const clusters: string[] = []
+  for (const part of seg.segment(name)) {
+    clusters.push(part.segment)
+  }
+  if (clusters.length <= maxGraphemes) return name
+  let cut = Math.max(1, maxGraphemes - ellipsis.length)
+  // Avoid cutting immediately before or after ZWNJ/ZWJ so joined words/emoji stay intact
+  while (
+    cut > 1 &&
+    (clusters[cut - 1]?.includes('\u200c') ||
+      clusters[cut - 1]?.includes('\u200d') ||
+      clusters[cut]?.startsWith('\u200c') ||
+      clusters[cut]?.startsWith('\u200d'))
+  ) {
+    cut -= 1
+  }
+  return clusters.slice(0, cut).join('') + ellipsis
+}
+
 export async function searchSessionsByCustomTitle(
   query: string,
   options?: { limit?: number; exact?: boolean },
@@ -133,13 +215,10 @@ export async function searchSessionsByCustomTitle(
   const allStatLogs = await getStatOnlyLogsForWorktrees(worktreePaths)
   // Enrich all logs to access customTitle metadata
   const { logs } = await enrichLogs(allStatLogs, 0, allStatLogs.length)
-  const normalizedQuery = query.toLowerCase().trim()
 
-  const matchingLogs = logs.filter(log => {
-    const title = log.customTitle?.toLowerCase().trim()
-    if (!title) return false
-    return exact ? title === normalizedQuery : title.includes(normalizedQuery)
-  })
+  const matchingLogs = logs.filter(log =>
+    sessionNameMatchesQuery(log.customTitle, query, Boolean(exact)),
+  )
 
   // Deduplicate by sessionId - multiple logs can have the same sessionId
   // if they're different branches of the same conversation. Keep most recent.

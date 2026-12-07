@@ -223,8 +223,9 @@ export function buildSessionAndModelRows(n: ConfigHkeBag): Setting[] {
     latestFastPickRef,
   } = n;
 
-  // Official 2.1.331 `_o` / `Ne` (@335501050): clear or sync any legacy localSettings
-  // shadow after writing tips / reduceMotion to userSettings via F().
+  // Official 2.1.331 `_o` / `Ne` (@335501050) + 2.1.337 #39 (`Lo` in chunk-hkcj90gp.js):
+  // clear or sync any legacy localSettings shadow after writing tips / reduceMotion
+  // to userSettings via F(), and surface localSettings save errors instead of dropping them.
   async function clearOrSyncLocalShadow(
     key: 'spinnerTipsEnabled' | 'prefersReducedMotion',
     value: boolean,
@@ -238,7 +239,16 @@ export function buildSessionAndModelRows(n: ConfigHkeBag): Setting[] {
         : undefined;
     const currentLocal = getSettingsForSource('localSettings')?.[key];
     if (currentLocal !== localVal) {
-      await persistSettingsForSource('localSettings', { [key]: localVal } as SettingsJson, undefined, storageV5);
+      const localRes = await persistSettingsForSource(
+        'localSettings',
+        { [key]: localVal } as SettingsJson,
+        undefined,
+        storageV5,
+      );
+      if ((localVal !== undefined || currentLocal !== undefined) && localRes.error) {
+        reportSaveResult?.(localRes);
+        return { error: localRes.error };
+      }
     }
     if (userSaveError) return { error: userSaveError };
     return undefined;

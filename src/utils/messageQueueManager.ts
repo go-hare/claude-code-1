@@ -56,6 +56,8 @@ export type QueuedCommand = Omit<BaseQueuedCommand, 'pollEvent'> & {
   endedAWait?: boolean
   /** Official 2.1.332 (#77): workflow run ID associated with a paused workflow notice. */
   pausedWorkflowRunId?: string
+  /** Official 2.1.336 #169 (`chunk-2rx0gnpg.js@2094` `khn`/`_Rr`): notification suppressed from querying because session is already at usage limit. */
+  repeatsUsageLimitAlert?: boolean
   pollEvent?: NonNullable<BaseQueuedCommand['pollEvent']> & {
     group?: string
     startsTurn?: boolean
@@ -99,6 +101,40 @@ import { getTurnAttributionKey } from './turnAttribution.js'
 import { escapeXml } from './xml.js'
 
 export type SetAppState = (f: (prev: AppState) => AppState) => void
+
+/**
+ * Official 2.1.336 #169 (`chunk-2rx0gnpg.js@2094` `khn`, `_Rr`, `Jcr`):
+ * Suppress repeated doomed API turns (and repeated usage-limit banners) when a
+ * background agent or workflow completion notification arrives while the
+ * session is already blocked at its usage limit.
+ */
+export function isRepeatsUsageLimitAlert(cmd: QueuedCommand): boolean {
+  return cmd.repeatsUsageLimitAlert === true
+}
+
+export function markRepeatsUsageLimitAlert(cmd: QueuedCommand): QueuedCommand {
+  return {
+    ...cmd,
+    shouldQuery: false,
+    repeatsUsageLimitAlert: true,
+  }
+}
+
+export function clearRepeatsUsageLimitAlert(cmd: QueuedCommand): QueuedCommand {
+  if (cmd.repeatsUsageLimitAlert !== true) return cmd
+  const { shouldQuery: _sq, repeatsUsageLimitAlert: _rula, ...rest } = cmd
+  return rest
+}
+
+export function shouldSuppressNotificationAtUsageLimit(
+  cmd: QueuedCommand,
+  isAtUsageLimit: boolean,
+): boolean {
+  if (!isAtUsageLimit) return false
+  return (
+    cmd.mode === 'task-notification' || cmd.origin?.kind === 'task-notification'
+  )
+}
 
 // ============================================================================
 // Logging helper (densable Qvo — session.append { door: 'queue' } writer)

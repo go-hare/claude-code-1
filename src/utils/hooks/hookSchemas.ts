@@ -253,3 +253,28 @@ export const hookJSONOutputSchema = lazySchema(() => {
   })
   return z.union([asyncHookResponseSchema, syncHookResponseSchema()])
 })
+
+/** Official 2.1.335 #11 (`chunk-fhg842zg.js@46799`): Interrupt hook input schema. */
+export const interruptHookInputSchema = lazySchema(() =>
+  z.object({
+    session_id: z.string(),
+    transcript_path: z.string(),
+    cwd: z.string(),
+    permission_mode: z.string().optional(),
+    agent_id: z.string().optional(),
+    agent_type: z.string().optional(),
+    hook_event_name: z.literal('Interrupt'),
+    source: z.enum(['user', 'session', 'system']),
+    reason: z.enum(['stop', 'permission_denied', 'rewind', 'other']),
+    via: z.enum(['terminal', 'client']).optional(),
+  }),
+)
+
+/** Official 2.1.337 #311 (`chunk-fhg842zg.js@36576`): MCP server metadata on tool hook inputs. */
+export const mcpServerHookMetadataSchema = lazySchema(() =>
+  z.object({
+    name: z.string(),
+    source: z.string(),
+    built_in: z.literal(true).optional(),
+  }),
+)

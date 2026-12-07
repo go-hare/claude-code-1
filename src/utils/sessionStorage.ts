@@ -309,6 +309,9 @@ export {
 export {
   fetchLogs,
   searchSessionsByCustomTitle,
+  normalizeSessionNameForLookup,
+  sessionNameMatchesQuery,
+  truncateSessionNameGraphemeSafe,
   getLastSessionLog,
   loadMessageLogs,
   loadAllProjectsMessageLogs,
@@ -321,3 +324,24 @@ export {
   getSessionFilesLite,
   enrichLogs,
 } from './sessionStorage/sessionIndex.js'
+
+export {
+  EARLY_CHECKPOINT_WHERE_NEEDED_KILL_SWITCH,
+  isEarlyCheckpointWhereNeededEnabled,
+  isEphemeralChildSession,
+} from './sessionStorage/project.js'
+
+export {
+  isExitSlashCommandEntry,
+  shouldSkipStaleExitLeafWrite,
+  preservePostCompactionHeadOnReplay,
+} from './sessionStorage/transcriptChain.js'
+
+export {
+  TRANSCRIPT_LARGE_FOLD_BYTES,
+  CROSS_BRANCH_SCAN_BUDGET_MS,
+  CROSS_BRANCH_SCAN_MAX_BYTES,
+  scanTranscriptForToolResultAcrossBranches,
+  findUnresolvedToolUseAcrossBranches,
+  shouldSkipPreCompactRowsOnResume,
+} from './sessionStorage/transcriptLoader.js'

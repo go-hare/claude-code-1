@@ -1,9 +1,14 @@
 /**
- * densable 2.1.247 J$ pin helpers for `forceLoginOrgUUID`.
+ * densable 2.1.247 J$ & 2.1.335 (#21 `wws`) / 2.1.336 (#139 `bws`) pin helpers
+ * for `forceLoginOrgUUID` and `allowedAdminConsoleOrgUUIDs`.
  *
  * Schema is `string | string[]`. Validation (`validateForceLoginOrg`) accepts
- * any listed org. The OAuth authorize URL only takes one `orgUUID`.
+ * any listed org case-insensitively with whitespace trimmed.
  */
+
+export function normalizeOrgUuid(uuid: string): string {
+  return uuid.trim().toLowerCase()
+}
 
 /**
  * densable J$ — `typeof n === "string" ? [n] : n`.
@@ -21,6 +26,75 @@ export function normalizeForceLoginOrgUuids(
     return undefined
   }
   return typeof pin === 'string' ? [pin] : pin
+}
+
+/**
+ * Official 2.1.335 (#21 `wws(e)`): case-insensitive trimmed UUID matching so
+ * `forceLoginOrgUUID` written in capital letters still matches the user's org.
+ */
+export function matchesOrgUuidPin(
+  tokenOrgUuid: string | undefined | null,
+  permittedOrgUuids: readonly string[] | undefined,
+): boolean {
+  if (!tokenOrgUuid || !permittedOrgUuids || permittedOrgUuids.length === 0) {
+    return false
+  }
+  const normalizedToken = normalizeOrgUuid(tokenOrgUuid)
+  if (!normalizedToken) return false
+  return permittedOrgUuids.some(
+    allowed => normalizeOrgUuid(allowed) === normalizedToken,
+  )
+}
+
+/**
+ * Official 2.1.336 (#139 `bws()` `chunk-ff2rzxq8.js@437`):
+ * Resolve the active org UUID pin for Enterprise Admin Console trust.
+ * `forceLoginOrgUUID` takes precedence; `allowedAdminConsoleOrgUUIDs` applies
+ * only when `forceLoginOrgUUID` is unset (and fail-closes on `[]`).
+ */
+export function resolveEffectiveOrgUuidPin(
+  policy:
+    | {
+        forceLoginOrgUUID?: string | string[]
+        allowedAdminConsoleOrgUUIDs?: string | string[]
+      }
+    | null
+    | undefined,
+):
+  | { name: 'forceLoginOrgUUID'; orgs: string[] | undefined }
+  | { name: 'allowedAdminConsoleOrgUUIDs'; orgs: string[] } {
+  const forcePin = policy?.forceLoginOrgUUID
+  if (forcePin !== undefined) {
+    return {
+      name: 'forceLoginOrgUUID',
+      orgs: normalizeForceLoginOrgUuids(forcePin),
+    }
+  }
+  const adminConsolePin = policy?.allowedAdminConsoleOrgUUIDs
+  if (adminConsolePin !== undefined) {
+    return {
+      name: 'allowedAdminConsoleOrgUUIDs',
+      orgs: normalizeForceLoginOrgUuids(adminConsolePin),
+    }
+  }
+  return { name: 'forceLoginOrgUUID', orgs: undefined }
+}
+
+/**
+ * Parse a raw `allowedAdminConsoleOrgUUIDs` managed setting value fail-closed:
+ * invalid non-string / non-string-array values degrade to `[]` (deny all).
+ */
+export function parseAllowedAdminConsoleOrgUuidsFailClosed(
+  raw: unknown,
+): string[] | undefined {
+  if (raw === undefined) return undefined
+  if (typeof raw === 'string') {
+    return raw.trim() ? [raw] : []
+  }
+  if (Array.isArray(raw) && raw.every(item => typeof item === 'string')) {
+    return raw
+  }
+  return []
 }
 
 /**

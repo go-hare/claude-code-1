@@ -971,3 +971,24 @@ export const LocalWorkflowTask: Task = {
     killWorkflowTask(taskId, registry)
   },
 }
+
+/**
+ * Official 2.1.337 #324 (`chunk-nkdzmqz2.js@8900`):
+ * Serialize a running `local_workflow` task with `workflow_run_id` preserved
+ * for container-restart orphan recovery notifications.
+ */
+export function serializeWorkflowTaskForOrphanNotification(
+  task: LocalWorkflowTaskState,
+): {
+  task_id: string
+  task_type: 'local_workflow'
+  description: string
+  workflow_run_id?: string
+} {
+  return {
+    task_id: task.id,
+    task_type: 'local_workflow',
+    description: task.description,
+    ...(task.workflowRunId ? { workflow_run_id: task.workflowRunId } : {}),
+  }
+}

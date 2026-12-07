@@ -169,6 +169,19 @@ function formatDialogKeyOn(on: string | readonly string[]): string {
   return Array.isArray(on) ? on.join('/') : String(on);
 }
 
+/**
+ * Official 2.1.337 (#386) `Ve` / `chunk-4n0yjegx.js`: contextual first-Ctrl+C
+ * prompt explaining what pressing Ctrl+C a second time will do (`exit` vs
+ * dialog `pressAgainAction` / `escapeAction`).
+ */
+export function formatDialogCtrlCHint(
+  keyName: string | null | undefined,
+  opts: { exitOnCtrlCD?: boolean; pressAgainAction?: string; escapeAction?: string } = {},
+): string {
+  const action = opts.exitOnCtrlCD ? 'exit' : (opts.pressAgainAction ?? opts.escapeAction ?? 'cancel');
+  return `Press ${keyName ?? 'Ctrl+C'} again to ${action}`;
+}
+
 type DialogProps = {
   title: React.ReactNode;
   titleEnd?: React.ReactNode;
@@ -290,7 +303,6 @@ export function Dialog({
     [isCancelActive, keys],
   );
 
-  const pendingAction = exitOnCtrlCD ? 'exit' : (pressAgainAction ?? escapeAction);
   const defaultGuideHints: React.ReactNode[] = [];
   let keysDeclaresEnter = false;
   if (keys) {
@@ -345,9 +357,7 @@ export function Dialog({
   }
 
   const defaultInputGuide = exitState.pending ? (
-    <Text>
-      Press {exitState.keyName} again to {pendingAction}
-    </Text>
+    <Text>{formatDialogCtrlCHint(exitState.keyName, { exitOnCtrlCD, pressAgainAction, escapeAction })}</Text>
   ) : (
     <Byline>{defaultGuideHints}</Byline>
   );

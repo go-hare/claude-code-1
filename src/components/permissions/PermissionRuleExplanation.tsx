@@ -18,6 +18,8 @@ export type PermissionRuleExplanationProps = {
   rowBudget?: number;
   rowColumns?: number;
   hideAskRuleHint?: boolean;
+  /** Official 2.1.337 (#388): compact framed layout inside fitted permission dialogs. */
+  framed?: boolean;
 };
 
 const MIN_REASON_ROW_BUDGET = 4;
@@ -187,6 +189,7 @@ export function PermissionRuleExplanation({
   rowBudget,
   rowColumns,
   hideAskRuleHint,
+  framed = false,
 }: PermissionRuleExplanationProps): React.ReactNode {
   const permissionMode = useAppState(s => s.toolPermissionContext.mode);
   const { columns, rows } = useTerminalSize();
@@ -222,7 +225,7 @@ export function PermissionRuleExplanation({
     (permissionResult?.decisionReason?.type === 'hook' && permissionMode === 'auto' ? 'warning' : undefined);
 
   return (
-    <Box marginBottom={1} flexDirection="column">
+    <Box marginBottom={framed ? 0 : 1} flexDirection="column">
       {strings && displayReason !== undefined && (
         <PermissionPreviewGutter multiline={displayReason.includes('\n')}>
           {themeColor ? (

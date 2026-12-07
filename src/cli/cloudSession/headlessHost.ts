@@ -534,7 +534,18 @@ export async function hostHeadlessCloudSession(opts: {
     stop = true
     pollAbort.abort()
     io.outbound.done()
-    outbound.close('session_ended')
+    // Official 2.1.336 (#171): skip sending goodbye/lease-release if the cloud
+    // worker is still hydrating a very long history (`resume_load` phase).
+    const { shouldSkipGoodbyeDuringResumeLoad } = await import(
+      '../transports/ccrClient.js'
+    )
+    const skipGoodbye = shouldSkipGoodbyeDuringResumeLoad({
+      isRemoteCloud: Boolean(process.env.CLAUDE_CODE_REMOTE),
+      isResumeLoadPhase: false,
+    })
+    if (!skipGoodbye) {
+      outbound.close('session_ended')
+    }
     frames.close()
     await features.dispose()
     await liveness.stop()

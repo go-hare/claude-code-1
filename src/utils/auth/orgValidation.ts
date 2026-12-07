@@ -8,7 +8,11 @@ import { readGatewayTokenFromDescriptor } from '../authFileDescriptor.js'
 import { isHostManagedProviderAuth } from '../aws.js'
 import { logForDebugging } from '../debug.js'
 import { errorMessage } from '../errors.js'
-import { normalizeForceLoginOrgUuids } from '../forceLoginOrg.js'
+import {
+  matchesOrgUuidPin,
+  normalizeForceLoginOrgUuids,
+  parseAllowedAdminConsoleOrgUuidsFailClosed,
+} from '../forceLoginOrg.js'
 import {
   formatPolicyUnreadableFailClose,
   getAdminManagedPolicyUnreadableError,
@@ -219,7 +223,7 @@ export async function validateForceLoginOrg(): Promise<OrgValidationResult> {
     }
   }
 
-  if (permittedOrgUuids.includes(tokenOrgUuid)) {
+  if (matchesOrgUuidPin(tokenOrgUuid, permittedOrgUuids)) {
     return { valid: true }
   }
 
@@ -383,4 +387,57 @@ async function getOauthOrgUuidFromTokenDetailed(
     }
   }
   return { orgUuid: undefined, networkEdgeBlocked }
+}
+
+/**
+ * Official 2.1.336 (#139 `chunk-ff2rzxq8.js@437`, `chunk-3rwn4pz9.js@2329`):
+ * Validate an Enterprise Admin Console organization UUID against machine-local
+ * managed `allowedAdminConsoleOrgUUIDs` (ignored if `forceLoginOrgUUID` is set;
+ * fail-closed on `[]` or invalid value; unlike `forceLoginOrgUUID`, non-admin-console
+ * API keys/tokens and claude.ai/Console logins remain allowed).
+ */
+export function validateAllowedAdminConsoleOrg(opts: {
+  orgUuid: string | undefined | null
+  isAdminConsoleSignIn: boolean
+  managedPolicy?: {
+    forceLoginOrgUUID?: string | string[]
+    allowedAdminConsoleOrgUUIDs?: unknown
+  } | null
+}): { valid: true } | { valid: false; message: string } {
+  // Unlike forceLoginOrgUUID, allowedAdminConsoleOrgUUIDs does not block API keys,
+  // tokens, or standard claude.ai/Console logins.
+  if (!opts.isAdminConsoleSignIn) {
+    return { valid: true }
+  }
+  const policy = opts.managedPolicy ?? getSettingsForSource('policySettings')
+  if (!policy) {
+    return { valid: true }
+  }
+  // Ignored when forceLoginOrgUUID is set (forceLoginOrgUUID governs instead).
+  if (policy.forceLoginOrgUUID !== undefined) {
+    const forced = normalizeForceLoginOrgUuids(policy.forceLoginOrgUUID)
+    if (matchesOrgUuidPin(opts.orgUuid, forced)) {
+      return { valid: true }
+    }
+    return {
+      valid: false,
+      message: `Organization ${opts.orgUuid ?? '(unknown)'} is not permitted by forceLoginOrgUUID in this machine's managed settings.`,
+    }
+  }
+  const allowed = parseAllowedAdminConsoleOrgUuidsFailClosed(
+    policy.allowedAdminConsoleOrgUUIDs,
+  )
+  if (allowed === undefined) {
+    return { valid: true }
+  }
+  if (matchesOrgUuidPin(opts.orgUuid, allowed)) {
+    return { valid: true }
+  }
+  return {
+    valid: false,
+    message:
+      allowed.length === 0
+        ? "This machine's managed settings do not permit any Enterprise Admin Console organization (allowedAdminConsoleOrgUUIDs is empty or invalid)."
+        : `Organization ${opts.orgUuid ?? '(unknown)'} is not listed in allowedAdminConsoleOrgUUIDs in this machine's managed settings.`,
+  }
 }

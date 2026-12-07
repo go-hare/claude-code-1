@@ -10,6 +10,47 @@ const DEFAULT_DEBOUNCE_MS = 400
 const DEFAULT_MOUNT_DELAY_MS = 600
 
 /**
+ * Official 2.1.337 (#394): origin of the latest prompt input mutation.
+ * Above-prompt number shortcuts (surveys, plugin bands) ignore digits that
+ * arrived via paste or prompt history recall and leave them in the prompt.
+ */
+export type PromptInputDigitOrigin = 'typed' | 'pasted' | 'history'
+
+let lastPromptDigitOrigin: PromptInputDigitOrigin = 'typed'
+let lastPromptDigitOriginValue = ''
+
+export function notePromptDigitOrigin(
+  origin: PromptInputDigitOrigin,
+  value = '',
+): void {
+  lastPromptDigitOrigin = origin
+  lastPromptDigitOriginValue = value
+}
+
+export function getLastPromptDigitOrigin(): {
+  origin: PromptInputDigitOrigin
+  value: string
+} {
+  return {
+    origin: lastPromptDigitOrigin,
+    value: lastPromptDigitOriginValue,
+  }
+}
+
+export function shouldSuppressNumberShortcutForOrigin(
+  inputValue: string,
+  explicitOrigin?: PromptInputDigitOrigin,
+): boolean {
+  const origin = explicitOrigin ?? lastPromptDigitOrigin
+  if (origin === 'typed') return false
+  if (explicitOrigin !== undefined) return true
+  return (
+    lastPromptDigitOriginValue === '' ||
+    lastPromptDigitOriginValue === inputValue
+  )
+}
+
+/**
  * Detects when the user types a single valid digit into the prompt input,
  * optionally debounces (when `acceptAfterPause` is true) or waits for Enter
  * (when `enterConfirms` is true / `acceptAfterPause` is false), trims the
@@ -29,6 +70,7 @@ export function useDebouncedDigitInput<T extends string = string>({
   acceptAfterPause = true,
   debounceMs = DEFAULT_DEBOUNCE_MS,
   mountDelayMs = DEFAULT_MOUNT_DELAY_MS,
+  inputOrigin,
 }: {
   inputValue: string
   setInputValue: (value: string) => void
@@ -40,6 +82,8 @@ export function useDebouncedDigitInput<T extends string = string>({
   acceptAfterPause?: boolean
   debounceMs?: number
   mountDelayMs?: number
+  /** Official 2.1.337 (#394): ignore pasted or history-recalled digits. */
+  inputOrigin?: PromptInputDigitOrigin
 }): void {
   const initialInputValue = useRef(inputValue)
   const hasTriggeredRef = useRef(false)
@@ -78,6 +122,7 @@ export function useDebouncedDigitInput<T extends string = string>({
       }
       if (
         inputValue.length !== 1 ||
+        shouldSuppressNumberShortcutForOrigin(inputValue, inputOrigin) ||
         (acceptAfterPause && inputValue === initialInputValue.current) ||
         isMountDelayed() ||
         (!acceptAfterPause && typedDuringMountDelayRef.current)
@@ -116,6 +161,7 @@ export function useDebouncedDigitInput<T extends string = string>({
     if (
       inputValue !== initialInputValue.current &&
       inputValue.length === 1 &&
+      !shouldSuppressNumberShortcutForOrigin(inputValue, inputOrigin) &&
       !isMountDelayed()
     ) {
       const lastChar = normalizeFullWidthDigits(inputValue)

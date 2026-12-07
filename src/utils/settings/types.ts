@@ -2024,6 +2024,25 @@ export const SettingsSchema = lazySchema(() =>
             'managed settings, login fails if the authenticated account does not ' +
             'belong to a listed organization.',
         ),
+      // Official 2.1.336 (#139): machine-managed-only Enterprise Admin Console org allowlist.
+      // Invalid values degrade fail-closed to `[]` (deny all); ignored when forceLoginOrgUUID is set.
+      allowedAdminConsoleOrgUUIDs: z
+        .preprocess(val => {
+          if (val === undefined) return undefined
+          if (typeof val === 'string') return val
+          if (
+            Array.isArray(val) &&
+            val.every(item => typeof item === 'string')
+          ) {
+            return val
+          }
+          return []
+        }, z.union([z.string(), z.array(z.string())]).optional())
+        .describe(
+          'Enterprise Admin Console organization UUID(s) permitted on this computer. ' +
+            'Honored only from machine-local managed settings and ignored when forceLoginOrgUUID is set. ' +
+            'Unlike forceLoginOrgUUID, allows API keys, tokens, and claude.ai/Console logins; invalid values fail closed to [].',
+        ),
       allowNestedModelAccessUnderForceLogin: z
         .boolean()
         .optional()

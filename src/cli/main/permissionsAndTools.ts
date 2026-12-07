@@ -337,6 +337,84 @@ export async function initializeStartupPermissions(params: {
   }
 }
 
+/**
+ * Official 2.1.337 (#328, `chunk-wrpzfabt.js@100588` `vl`):
+ * Legacy/removed tool names and bare `*` in `--allowedTools`, `--disallowedTools`,
+ * or `--tools` warn rather than aborting launch, and format valid exit resume flags.
+ */
+const LEGACY_OR_REMOVED_TOOL_NAMES = new Set([
+  'Task',
+  'TaskOutput',
+  'TeamCreate',
+  'TeamDelete',
+  'Config',
+  'LS',
+  'Batch',
+  'NotebookRead',
+])
+
+export function sanitizeCliToolListWithWarnings(params: {
+  allowedTools?: readonly string[]
+  disallowedTools?: readonly string[]
+  tools?: readonly string[]
+}): {
+  allowedTools: string[]
+  disallowedTools: string[]
+  tools: string[]
+  warnings: string[]
+} {
+  const warnings: string[] = []
+  const processList = (
+    flag: string,
+    items: readonly string[] | undefined,
+  ): string[] => {
+    if (!items) return []
+    const kept: string[] = []
+    for (const raw of items) {
+      const trimmed = raw.trim()
+      if (!trimmed) continue
+      if (trimmed === '*') {
+        warnings.push(
+          `${flag} contains bare "*", which is ignored rather than aborting launch.`,
+        )
+        continue
+      }
+      const baseName = trimmed.split('(')[0]?.trim() ?? trimmed
+      if (LEGACY_OR_REMOVED_TOOL_NAMES.has(baseName)) {
+        warnings.push(
+          `${flag} references legacy tool "${baseName}", which is no longer built in and was skipped.`,
+        )
+        continue
+      }
+      kept.push(trimmed)
+    }
+    return kept
+  }
+
+  return {
+    allowedTools: processList('--allowedTools', params.allowedTools),
+    disallowedTools: processList('--disallowedTools', params.disallowedTools),
+    tools: processList('--tools', params.tools),
+    warnings,
+  }
+}
+
+/**
+ * Official 2.1.337 (#328, `chunk-mxtn9y3z.js@6861`):
+ * Format `--allowedTools` / `--tools` lists for printed exit resume hints so
+ * shell-quoting and comma/space lists are always accepted on relaunch.
+ */
+export function formatResumeToolListFlag(
+  flag: '--allowedTools' | '--disallowedTools' | '--tools',
+  entries: readonly string[],
+): string {
+  const cleaned = entries.map(e => e.trim()).filter(Boolean)
+  if (cleaned.length === 0) return ''
+  const joined = cleaned.join(',')
+  const escaped = joined.replace(/'/g, `'\\''`)
+  return `${flag} '${escaped}'`
+}
+
 export function validateStreamAndPrintFlags(params: {
   options: RootCliOptions
   inputFormat: 'text' | 'stream-json' | undefined

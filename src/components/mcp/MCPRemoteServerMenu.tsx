@@ -30,7 +30,7 @@ import {
   excludeToolsByServer,
   filterMcpPromptsByServer,
 } from '../../services/mcp/utils.js';
-import { useAppState, useSetAppState } from '../../state/AppState.js';
+import { useAppState, useAppStateStore, useSetAppState } from '../../state/AppState.js';
 import { getOauthAccountInfo } from '../../utils/auth.js';
 import { openBrowser } from '../../utils/browser.js';
 import { BG_NO_TERMINAL_MCP_AUTH_MSG, isBgSessionWithoutTerminal } from '../../utils/concurrentSessions.js';
@@ -44,6 +44,7 @@ import TextInput from '../TextInput.js';
 import { CapabilitiesSection } from './CapabilitiesSection.js';
 import { MCP_COPIED_NATIVE, mcpCopiedViaDetail, mcpCopyShortcutKind, useMcpCopiedVia } from './mcpCopiedVia.js';
 import type { ClaudeAIServerInfo, HTTPServerInfo, SSEServerInfo } from './types.js';
+import { evaluateLiveMcpServerActionGuard, runSerializedMcpServerAction } from './utils/liveServerActionGuard.js';
 import { handleReconnectError, handleReconnectResult } from './utils/reconnectHelpers.js';
 
 function McpUrlCopyInline({ via }: { via: ClipboardPath | null }): React.ReactNode {
@@ -287,6 +288,7 @@ export function MCPRemoteServerMenu({
   const serverCommandsCount = filterMcpPromptsByServer(mcp.commands, server.name).length;
 
   const toggleMcpServer = useMcpToggleEnabled();
+  const appStateStore = useAppStateStore();
 
   const handleClaudeAIAuth = React.useCallback(async () => {
     const claudeAiBaseUrl = getOauthConfig().CLAUDE_AI_ORIGIN;
@@ -319,15 +321,23 @@ export function MCPRemoteServerMenu({
   const handleToggleEnabled = React.useCallback(async () => {
     // Official 2.1.326 #86: Ignore duplicate Enter while Enable/Disable is in flight.
     if (isTogglingRef.current) return;
-    isTogglingRef.current = true;
     const wasEnabled = server.client.type !== 'disabled';
+    const action: 'enable' | 'disable' = wasEnabled ? 'disable' : 'enable';
+    // Official 2.1.337 (#349): re-check live server state before toggling.
+    const guard = evaluateLiveMcpServerActionGuard(appStateStore.getState().mcp.clients, server.name, action);
+    if (!guard.proceed) {
+      onComplete?.(guard.message);
+      return;
+    }
+
+    isTogglingRef.current = true;
     setTogglingAction(wasEnabled ? 'disabling' : 'enabling');
 
     try {
-      await toggleMcpServer(server.name);
+      await runSerializedMcpServerAction(server.name, action, () => Promise.resolve(toggleMcpServer(server.name)));
       if (unmountedRef.current) return;
 
-      if (server.config.type === 'claudeai-proxy') {
+      if (guard.liveClient.config.type === 'claudeai-proxy') {
         logEvent('tengu_claudeai_mcp_toggle', {
           new_state: (wasEnabled
             ? 'disabled'
@@ -339,7 +349,6 @@ export function MCPRemoteServerMenu({
       onCancel();
     } catch (err) {
       if (unmountedRef.current) return;
-      const action = wasEnabled ? 'disable' : 'enable';
       onComplete?.(`Failed to ${action} MCP server '${server.name}': ${errorMessage(err)}`);
     } finally {
       isTogglingRef.current = false;
@@ -347,7 +356,7 @@ export function MCPRemoteServerMenu({
         setTogglingAction(null);
       }
     }
-  }, [server.client.type, server.config.type, server.name, toggleMcpServer, onCancel, onComplete]);
+  }, [appStateStore, server.client.type, server.name, toggleMcpServer, onCancel, onComplete]);
 
   const handleAuthenticate = React.useCallback(async () => {
     if (server.config.type === 'claudeai-proxy') return;
@@ -448,12 +457,27 @@ export function MCPRemoteServerMenu({
   const handleClearAuth = async () => {
     if (server.config.type === 'claudeai-proxy') return;
     if (isClearingAuthRef.current) return;
+    // Official 2.1.337 (#349): validate live server state/config before clearing auth.
+    const guard = evaluateLiveMcpServerActionGuard(appStateStore.getState().mcp.clients, server.name, 'clear-auth', {
+      type: server.config.type,
+      url: 'url' in server.config ? server.config.url : undefined,
+    });
+    if (!guard.proceed) {
+      onComplete?.(guard.message);
+      return;
+    }
+    const liveConfig = guard.liveClient.config;
+    if (liveConfig.type !== 'sse' && liveConfig.type !== 'http') {
+      onComplete?.(`MCP server "${server.name}" changed since this menu opened. Reopen /mcp and try again.`);
+      return;
+    }
+
     isClearingAuthRef.current = true;
 
     try {
-      if (server.config) {
+      await runSerializedMcpServerAction(server.name, 'clear-auth', async () => {
         // First revoke the authentication tokens and clear all auth state
-        const revokeResult = await revokeServerTokens(server.name, server.config);
+        const revokeResult = await revokeServerTokens(server.name, liveConfig);
         if (unmountedRef.current) return;
         if (!revokeResult.cleared) {
           onComplete?.(
@@ -465,8 +489,8 @@ export function MCPRemoteServerMenu({
 
         // Disconnect the client and clear the cache
         await clearServerCache(server.name, {
-          ...server.config,
-          scope: server.scope,
+          ...liveConfig,
+          scope: liveConfig.scope ?? server.scope,
         });
         if (unmountedRef.current) return;
 
@@ -495,8 +519,8 @@ export function MCPRemoteServerMenu({
         // Gold #1263: if the server was connected/needs-auth, dial without OAuth
         // so servers that work without sign-in reconnect as connected instead of
         // remaining marked failed.
-        if (server.client.type !== 'failed' && server.client.type !== 'disabled' && 'url' in server.config) {
-          dialedWithoutOAuth.set(server.name, server.config.url);
+        if (guard.liveClient.type !== 'failed' && guard.liveClient.type !== 'disabled' && 'url' in liveConfig) {
+          dialedWithoutOAuth.set(server.name, liveConfig.url);
           try {
             const result = await reconnectMcpServer(server.name);
             if (unmountedRef.current) return;
@@ -511,7 +535,7 @@ export function MCPRemoteServerMenu({
         }
 
         onComplete?.(`Authentication cleared for ${server.name}.`);
-      }
+      });
     } finally {
       isClearingAuthRef.current = false;
     }

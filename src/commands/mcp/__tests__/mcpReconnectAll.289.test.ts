@@ -36,7 +36,7 @@ describe('densable 2.1.289 /mcp reconnect all wiring', () => {
       MCP_INLINE_VIEW_UNAVAILABLE,
     } = await import('../mcp.js')
     expect(MCP_INLINE_USAGE).toBe(
-      'Usage: /mcp [reconnect|enable|disable [<server>|all]]. With no server name, applies to all.',
+      'Usage: /mcp [reconnect|enable|disable (<server>|all)].',
     )
     expect(formatUnrecognizedMcpAction('foo')).toBe(
       `"foo" isn't a recognized /mcp action. Try reconnect, enable, or disable.`,
@@ -53,10 +53,10 @@ describe('densable 2.1.289 /mcp reconnect all wiring', () => {
     expect(src).toContain('getIsInteractive()')
   })
 
-  test('argumentHint documents reconnect|enable|disable [<server>|all]', () => {
+  test('argumentHint documents reconnect|enable|disable (<server>|all)', () => {
     const src = readFileSync(MCP_INDEX, 'utf8')
     expect(src).toContain(
-      "argumentHint: '[reconnect|enable|disable [<server>|all]]'",
+      "argumentHint: '[reconnect|enable|disable (<server>|all)]'",
     )
   })
 

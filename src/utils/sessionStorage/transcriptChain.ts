@@ -1262,6 +1262,131 @@ export class CheckpointReachTracker {
       }
     }
   }
+
+  /**
+   * Official 2.1.335 (#42, `chunk-872997pb.js@688885` `Kri`):
+   * Returns `{ anchorUuid, cutRow, clearedToEmpty }` describing the active
+   * rewind cut so cloud session restart/retry prunes superseded failed messages.
+   */
+  rewindCutOfLoad():
+    | {
+        anchorUuid: UUID | undefined
+        cutRow: UUID | undefined
+        clearedToEmpty: boolean
+      }
+    | undefined {
+    const clearedToEmpty = this.cleared && !this.rewoundClear
+    if (clearedToEmpty) {
+      return {
+        anchorUuid: undefined,
+        cutRow: undefined,
+        clearedToEmpty: true,
+      }
+    }
+    if (this.rewindCutUuid !== undefined) {
+      return {
+        anchorUuid: this.checkpointLeafUuid,
+        cutRow: this.rewindCutUuid,
+        clearedToEmpty: false,
+      }
+    }
+    return undefined
+  }
+}
+
+/**
+ * Official 2.1.335 (#66): returns true when a transcript entry is a `/exit`
+ * local-command row that must not be treated as a conversation leaf.
+ */
+export function isExitSlashCommandEntry(entry: {
+  type?: string
+  message?: { content?: unknown }
+}): boolean {
+  if (entry.type !== 'user') return false
+  const content = entry.message?.content
+  const text =
+    typeof content === 'string'
+      ? content
+      : Array.isArray(content)
+        ? content
+            .map(b =>
+              typeof b === 'object' &&
+              b !== null &&
+              'text' in b &&
+              typeof (b as { text?: unknown }).text === 'string'
+                ? (b as { text: string }).text
+                : '',
+            )
+            .join('')
+        : ''
+  return (
+    text.includes('<command-name>/exit</command-name>') ||
+    text.includes('<command-name>/quit</command-name>') ||
+    text.includes('<local-command-stdout>Goodbye!')
+  )
+}
+
+/**
+ * Official 2.1.335 (#66): when `/exit` runs in an idle terminal, skip writing a
+ * stale `last-prompt` leaf if another terminal has already appended a newer leaf
+ * to the same session file on disk.
+ */
+export function shouldSkipStaleExitLeafWrite(params: {
+  diskLatestLeafUuid: string | undefined
+  ownKnownLeafUuid: string | undefined
+}): boolean {
+  if (!params.diskLatestLeafUuid) return false
+  if (!params.ownKnownLeafUuid) return true
+  return params.diskLatestLeafUuid !== params.ownKnownLeafUuid
+}
+
+/**
+ * Official 2.1.337 (#361, `chunk-84g9fb67.js@120778`, `chunk-872997pb.js@807528`):
+ * When a cloud session restarts and an earlier pre-compaction message UUID is
+ * replayed/re-seen, keep the latest post-`compact_boundary` head instead of
+ * rewinding and losing all post-compaction messages.
+ */
+export function preservePostCompactionHeadOnReplay<
+  T extends { uuid?: string; type?: string; subtype?: string },
+>(params: {
+  currentMessages: readonly T[]
+  incomingMessageUuid: string | undefined
+}): {
+  shouldKeepCurrentHead: boolean
+  conversationHasCompactBoundary: boolean
+  latestLeafUuid: string | undefined
+} {
+  const { currentMessages, incomingMessageUuid } = params
+  let lastBoundaryIdx = -1
+  for (let i = currentMessages.length - 1; i >= 0; i -= 1) {
+    const m = currentMessages[i]
+    if (m?.type === 'system' && m?.subtype === 'compact_boundary') {
+      lastBoundaryIdx = i
+      break
+    }
+  }
+  const conversationHasCompactBoundary = lastBoundaryIdx >= 0
+  const latestLeafUuid = currentMessages[currentMessages.length - 1]?.uuid
+  if (!conversationHasCompactBoundary || !incomingMessageUuid) {
+    return {
+      shouldKeepCurrentHead: false,
+      conversationHasCompactBoundary,
+      latestLeafUuid,
+    }
+  }
+  // Check if incomingMessageUuid belongs to a row BEFORE the latest compact_boundary
+  const preCompactIdx = currentMessages.findIndex(
+    (m, idx) => idx < lastBoundaryIdx && m?.uuid === incomingMessageUuid,
+  )
+  const inPostCompact = currentMessages.some(
+    (m, idx) => idx >= lastBoundaryIdx && m?.uuid === incomingMessageUuid,
+  )
+  const shouldKeepCurrentHead = preCompactIdx >= 0 && !inPostCompact
+  return {
+    shouldKeepCurrentHead,
+    conversationHasCompactBoundary,
+    latestLeafUuid,
+  }
 }
 
 /**

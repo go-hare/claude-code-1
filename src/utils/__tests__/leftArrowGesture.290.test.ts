@@ -9,10 +9,8 @@ import {
 } from '../leftArrowGesture.js'
 
 describe('2.1.290 #151 leftArrowGesture (vto / kto 150ms repeat absorb)', () => {
-  test('createLeftArrowGestureState initializes 325 fields', () => {
+  test('createLeftArrowGestureState initializes 337 fields', () => {
     expect(createLeftArrowGestureState()).toEqual({
-      editedEmptyAtMs: 0,
-      armedAtMs: 0,
       absorbAnchorMs: 0,
       lastQualifiedLeftPressMs: 0,
       attachConfirmArmedAtMs: 0,
@@ -20,26 +18,27 @@ describe('2.1.290 #151 leftArrowGesture (vto / kto 150ms repeat absorb)', () => 
     })
   })
 
-  test('arm → 100ms repeat absorbs, 200ms within 3000ms fires', () => {
+  test('2.1.337 #399: first press after emptying fires immediately (no editing-quiet arm), attach-arm still absorbs repeats', () => {
     expect(LEFT_ARROW_REPEAT_ABSORB_MS).toBe(150)
     expect(LEFT_ARROW_ABSORB_MS).toBe(1000)
 
     const s = createLeftArrowGestureState()
     noteLeftArrowInputEmptied(s, 1000)
-    expect(decideLeftArrowEmptyGesture(s, 1100, true, true)).toBe('arm')
-    applyLeftArrowGestureDecision(s, 'arm', 1100)
+    expect(decideLeftArrowEmptyGesture(s, 1100, true, true)).toBe('fire')
+    applyLeftArrowGestureDecision(s, 'fire', 1100)
+    expect(s.attachConfirmArmedAtMs).toBe(0)
+    expect(s.lastQualifiedLeftPressMs).toBe(1100)
 
-    // Within 150ms repeat absorb window -> absorb
-    expect(decideLeftArrowEmptyGesture(s, 1100 + 100, true, true)).toBe(
-      'absorb',
+    // Attach-quiet arm still uses 150ms repeat absorb before firing
+    const s2 = createLeftArrowGestureState()
+    expect(decideLeftArrowEmptyGesture(s2, 2000, true, true, true)).toBe(
+      'attach-arm',
     )
-    applyLeftArrowGestureDecision(s, 'absorb', 1100 + 100)
-
-    // After 150ms from lastQualifiedLeftPressMs (1200 + 160 = 1360) and within 3000ms arm window -> fire!
-    expect(decideLeftArrowEmptyGesture(s, 1360, true, true)).toBe('fire')
-    applyLeftArrowGestureDecision(s, 'fire', 1360)
-    expect(s.armedAtMs).toBe(0)
-    expect(s.editedEmptyAtMs).toBe(0)
+    applyLeftArrowGestureDecision(s2, 'attach-arm', 2000)
+    expect(decideLeftArrowEmptyGesture(s2, 2100, true, true, true)).toBe(
+      'attach-absorb',
+    )
+    expect(decideLeftArrowEmptyGesture(s2, 2200, true, true, true)).toBe('fire')
   })
 
   test('after fire, press within 1000ms absorbAnchorMs absorbs', () => {

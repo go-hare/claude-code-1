@@ -89,7 +89,33 @@ export type GatewayModelOption = {
 
 export type GatewayModelsCacheFile = {
   baseUrl?: string
-  models?: Array<{ id?: string; display_name?: string }>
+  fetchedAt?: number
+  models?: Array<{
+    id?: string
+    display_name?: string | null
+    description?: string | null
+  }>
+}
+
+/** Official 2.1.335 (#36) `oL = 100`: max description length for gateway model rows. */
+export const MAX_GATEWAY_MODEL_DESCRIPTION_LEN = 100
+
+// Strip ASCII/C1 control characters and ANSI CSI sequences from gateway labels/descriptions.
+// biome-ignore lint/suspicious/noControlCharactersInRegex: intentional sanitization of control chars from external gateway payloads
+const CONTROL_AND_ANSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]|[\x00-\x1f\x7f-\x9f]/g
+
+function sanitizeGatewayLabel(text: string): string {
+  return text.replace(CONTROL_AND_ANSI_RE, '').trim()
+}
+
+function sanitizeGatewayDescription(text: string): string {
+  return text.replace(CONTROL_AND_ANSI_RE, ' ').replace(/\s+/g, ' ').trim()
+}
+
+function truncateGatewayText(text: string, maxLen: number): string {
+  if (text.length <= maxLen) return text
+  if (maxLen <= 1) return text.slice(0, maxLen)
+  return `${text.slice(0, maxLen - 1)}…`
 }
 
 /** Official U5l densable — `<configHome>/cache/gateway-models.json`. */
@@ -130,16 +156,36 @@ export function parseGatewayModelOptionsFromCache(input: {
     if (!Array.isArray(parsed.models)) return []
     return parsed.models
       .filter(
-        (m): m is { id: string; display_name?: string } =>
+        (
+          m,
+        ): m is {
+          id: string
+          display_name?: string | null
+          description?: string | null
+        } =>
           typeof m?.id === 'string' &&
           m.id.length > 0 &&
           isGatewayUsableModelId(m.id),
       )
-      .map(m => ({
-        value: m.id,
-        label: m.display_name || m.id,
-        description: 'From gateway',
-      }))
+      .map(m => {
+        const displayName =
+          typeof m.display_name === 'string'
+            ? sanitizeGatewayLabel(m.display_name)
+            : ''
+        const sanitizedId = sanitizeGatewayLabel(m.id) || m.id
+        const sanitizedDesc =
+          typeof m.description === 'string'
+            ? truncateGatewayText(
+                sanitizeGatewayDescription(m.description),
+                MAX_GATEWAY_MODEL_DESCRIPTION_LEN,
+              )
+            : ''
+        return {
+          value: m.id,
+          label: displayName || sanitizedId,
+          description: sanitizedDesc || 'From gateway',
+        }
+      })
   } catch {
     return []
   }
@@ -166,19 +212,35 @@ export function planGatewayModelsCacheWrite(input: {
   const models = rows
     .map(row => {
       if (!row || typeof row !== 'object') return null
-      const r = row as { id?: unknown; display_name?: unknown; name?: unknown }
+      const r = row as {
+        id?: unknown
+        display_name?: unknown
+        name?: unknown
+        description?: unknown
+      }
       if (typeof r.id !== 'string' || !r.id) return null
       // densable 2.1.223 #9 — keep provider-prefixed Claude ids
       if (!isGatewayUsableModelId(r.id)) return null
       const display =
         typeof r.display_name === 'string'
           ? r.display_name
-          : typeof r.name === 'string'
-            ? r.name
-            : undefined
-      return display ? { id: r.id, display_name: display } : { id: r.id }
+          : r.display_name === null
+            ? ''
+            : typeof r.name === 'string'
+              ? r.name
+              : undefined
+      const description =
+        typeof r.description === 'string' ? r.description : undefined
+      return {
+        id: r.id,
+        ...(display !== undefined && { display_name: display }),
+        ...(description !== undefined && { description }),
+      }
     })
-    .filter((m): m is { id: string; display_name?: string } => m !== null)
+    .filter(
+      (m): m is { id: string; display_name?: string; description?: string } =>
+        m !== null,
+    )
   if (models.length === 0) return undefined
   return { baseUrl, models }
 }

@@ -583,6 +583,7 @@ function ExtraUsageDialogInner({ onDone, renamedFromExtraUsage = false }: Props)
               width={barWidth}
               fillColor="rate_limit_fill"
               emptyColor="rate_limit_empty"
+              aria-label={false}
             />
             <Text>{utilization}% used</Text>
           </Box>

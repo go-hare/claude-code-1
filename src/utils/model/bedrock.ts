@@ -360,6 +360,83 @@ export function deriveBedrockRegionPrefixFromAwsRegion(
 }
 
 /**
+ * Official 2.1.336 (#213 `chunk-j1mrqvph.js@10484` `$r`/`Xr`):
+ * Bedrock runtime and control-plane hosts use FIPS endpoints in AWS GovCloud (`us-gov-*`).
+ */
+export function getBedrockRuntimeHost(region: string): string {
+  return `bedrock-runtime${region.startsWith('us-gov-') ? '-fips' : ''}.${region}.amazonaws.com`
+}
+
+export function getBedrockControlPlaneHost(region: string): string {
+  return `bedrock${region.startsWith('us-gov-') ? '-fips' : ''}.${region}.amazonaws.com`
+}
+
+/**
+ * Official 2.1.336 (#213 `organizationBedrockFipsUrl`):
+ * When an Enterprise Admin Console org configures Amazon Bedrock in AWS GovCloud
+ * (`us-gov-*`) with no explicit custom base URL, default to the FIPS runtime URL.
+ */
+export function resolveOrganizationBedrockFipsUrl(
+  region: string | undefined | null,
+  explicitBaseUrl?: string | null,
+): string | undefined {
+  const trimmedBase = explicitBaseUrl?.trim()
+  if (trimmedBase) return undefined
+  const trimmedRegion = region?.trim()
+  if (!trimmedRegion || !trimmedRegion.startsWith('us-gov-')) return undefined
+  return `https://${getBedrockRuntimeHost(trimmedRegion)}`
+}
+
+/**
+ * Official 2.1.336 (#213): diagnostic hint for AWS GovCloud FIPS Bedrock routing.
+ */
+export function formatGovCloudBedrockFipsHint(region: string): string {
+  const host = getBedrockRuntimeHost(region)
+  return ` · In AWS GovCloud, Claude Code sends your requests to ${host}. If your network blocks that host, ask your admin to allow it or to set another address in the admin console.`
+}
+
+/**
+ * Official 2.1.335 (#88 `chunk-r9zbbyn5.js@298052` `na(model, explicitRegion)`):
+ * Route requests to `ANTHROPIC_SMALL_FAST_MODEL_AWS_REGION` ONLY when the requested
+ * model matches the small-fast model under canonical identity AND neither the
+ * requested model nor the small-fast model matches the main loop model (under
+ * exact or canonical spelling), keeping main-model requests in the main AWS region.
+ */
+export function resolveAwsRegionForModel(opts: {
+  model: string | undefined
+  smallFastModel: string | undefined
+  mainLoopModel: string | undefined
+  defaultRegion: string
+  explicitRegion?: string
+  smallFastRegion?: string
+  isBedrockOrMantle?: boolean
+  canonicalize?: (id: string) => string
+}): string {
+  const smallFastRegion = opts.smallFastRegion?.trim()
+  if (
+    opts.model &&
+    smallFastRegion &&
+    opts.smallFastModel &&
+    opts.isBedrockOrMantle !== false
+  ) {
+    const canon = opts.canonicalize ?? ((id: string) => id.trim().toLowerCase())
+    const modelId = canon(opts.model)
+    const smallFastId = canon(opts.smallFastModel)
+    const mainId = opts.mainLoopModel ? canon(opts.mainLoopModel) : undefined
+    const isMainModel =
+      opts.mainLoopModel !== undefined &&
+      (opts.model === opts.mainLoopModel ||
+        opts.smallFastModel === opts.mainLoopModel ||
+        (mainId !== undefined &&
+          (modelId === mainId || smallFastId === mainId)))
+    if (!isMainModel && modelId === smallFastId) {
+      return smallFastRegion
+    }
+  }
+  return opts.explicitRegion ?? opts.defaultRegion
+}
+
+/**
  * densable Qcr(e):
  *   if AWS region is us-gov-* → always "us-gov" (env cannot override residency)
  *   else ANTHROPIC_BEDROCK_REGION_PREFIX ?? Upt(e)

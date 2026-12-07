@@ -110,6 +110,29 @@ import {
   type ToolCallCoreCapture,
 } from './types.js'
 
+/**
+ * Official 2.1.337 #389 (`chunk-s6y6xtze.js@21808`):
+ * Inner Code Mode MCP tool calls (`toolUseContext.innerCall === true`) enforce
+ * a finite persistence threshold ceiling so large MCP responses are offloaded
+ * to disk rather than pinned in memory across long fullscreen sessions.
+ */
+export const INNER_CALL_MCP_PERSISTENCE_CEILING_CHARS = 50_000
+
+export function resolveEffectiveMaxResultSizeChars(
+  tool: Pick<Tool, 'maxResultSizeChars' | 'isMcp'>,
+  toolUseContext: Pick<ToolUseContext, 'innerCall'> & {
+    persistenceThresholdCeiling?: number
+  },
+): number {
+  const ceiling =
+    toolUseContext.persistenceThresholdCeiling ??
+    (toolUseContext.innerCall === true && tool.isMcp
+      ? INNER_CALL_MCP_PERSISTENCE_CEILING_CHARS
+      : undefined)
+  if (ceiling === undefined) return tool.maxResultSizeChars
+  return Math.min(tool.maxResultSizeChars, ceiling)
+}
+
 export function buildToolSpanAttributes(
   tool: Tool,
   processedInput: unknown,
@@ -864,13 +887,25 @@ export async function finalizeToolCallSuccess(opts: {
   ) {
     // Use the pre-mapped block when available (non-MCP tools where hooks
     // don't modify the output), otherwise map from scratch.
+    const effectiveMaxResultSizeChars = resolveEffectiveMaxResultSizeChars(
+      tool,
+      toolUseContext as ToolUseContext & {
+        persistenceThresholdCeiling?: number
+      },
+    )
     const rawToolResultBlock = preMappedBlock
       ? await processPreMappedToolResultBlock(
           preMappedBlock,
           tool.name,
-          tool.maxResultSizeChars,
+          effectiveMaxResultSizeChars,
         )
-      : await processToolResultBlock(tool, toolUseResult, toolUseID)
+      : await processToolResultBlock(
+          effectiveMaxResultSizeChars === tool.maxResultSizeChars
+            ? tool
+            : { ...tool, maxResultSizeChars: effectiveMaxResultSizeChars },
+          toolUseResult,
+          toolUseID,
+        )
     const baseToolResultBlock = appendCoerceResultNoteToToolResultBlock(
       rawToolResultBlock,
       coerceMeta?.resultNote,

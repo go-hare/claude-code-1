@@ -25,6 +25,11 @@ import type {
   SDKControlRequest,
   StdoutMessage,
 } from 'src/entrypoints/sdk/controlTypes.js'
+import {
+  buildModelSessionMetadataFrame,
+  SendNowAndDrainLatch,
+} from './wave337PrintRuntime.js'
+import { markPrintInputClosed } from 'src/bootstrap/state.js'
 import { logError } from 'src/utils/log.js'
 import {
   shouldRejectParkedControl,
@@ -143,6 +148,7 @@ export function startControlInputLoop(
     let initialized = false
     const midTurnHookRunner = createMidTurnHookRunner()
     const inFlightControlRequests = new Map<string, AbortController>()
+    const sendNowDrainLatch = new SendNowAndDrainLatch()
     logForDiagnosticsNoPII('info', 'cli_message_loop_started')
     for await (const message of streamCtx.structuredIO.structuredInput) {
       // Non-user events are handled inline (no queue). started→completed in
@@ -244,6 +250,14 @@ export function startControlInputLoop(
                   return movedBash > 0 || movedCalls > 0
                 },
               })
+              if (
+                sendNowRes.send_now === 'delivering' ||
+                sendNowRes.send_now === 'stopped'
+              ) {
+                // Official 2.1.336 (#202): remember Send Now cut the running turn
+                // so a subsequent Stop/Esc still propagates kill to active commands.
+                sendNowDrainLatch.markSendNowCut()
+              }
               logEvent('headless_interrupt_send_now', {
                 outcome: sendNowRes.send_now,
               })
@@ -257,9 +271,11 @@ export function startControlInputLoop(
             const spareBackgroundTasks =
               interruptReq.spare_background_tasks === true
             const hadActiveTurn = Boolean(
-              streamCtx.abortController &&
-                !streamCtx.abortController.signal.aborted,
+              (streamCtx.abortController &&
+                !streamCtx.abortController.signal.aborted) ||
+                sendNowDrainLatch.shouldPropagateStopAfterSendNow(),
             )
+            sendNowDrainLatch.resetOnTurnFinally()
             if (
               streamCtx.mcpStartupAbortRef.current &&
               !streamCtx.mcpStartupAbortRef.current.signal.aborted
@@ -610,6 +626,16 @@ export function startControlInputLoop(
                   setActiveUserSpecifiedModel: model => {
                     streamCtx.activeUserSpecifiedModel = model
                     streamCtx.queryEngine.setModel(model)
+                    // Official 2.1.335 (#14): emit `system/session_metadata` `{ model }`
+                    // so mobile apps and cloud UIs update the model button immediately.
+                    if (model) {
+                      streamCtx.output.enqueue(
+                        buildModelSessionMetadataFrame(
+                          model,
+                          getSessionId(),
+                        ) as unknown as StdoutMessage,
+                      )
+                    }
                   },
                   mutableMessages: streamCtx.mutableMessages,
                   injectModelSwitchBreadcrumbs:
@@ -1270,6 +1296,9 @@ export function startControlInputLoop(
       await midTurnHookRunner.waitForIdle()
     }
     streamCtx.inputClosed = true
+    // Official 2.1.335 (#72): latch printInputClosed on host/SDK stdin EOF so
+    // tool execution knows host-provided tools can no longer run.
+    markPrintInputClosed()
     // Official 2.1.328 (#673) `tengu_cinder_swift`: when the input stream
     // closes with an open/parked AskUserQuestion prompt (default ON for 3P
     // providers or when telemetry/GrowthBook is off), abort/end the active

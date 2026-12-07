@@ -704,9 +704,68 @@ export function getApiKeyAuthDisabledMessage(
   isDesktop = process.env.CLAUDE_CODE_ENTRYPOINT === 'claude-desktop' ||
     process.env.CLAUDE_CODE_ENTRYPOINT === 'claude-desktop-3p',
 ): string {
+  // Official 2.1.336 (#154): do not suggest `/login` to claude.ai when signed
+  // into an Enterprise Admin Console org.
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { isEnterpriseAdminConsoleSignIn } =
+      require('../../utils/auth.js') as typeof import('../../utils/auth.js')
+    if (isEnterpriseAdminConsoleSignIn()) {
+      return 'Your organization has disabled API key authentication · Contact your administrator to check your Enterprise Admin Console sign-in settings'
+    }
+  } catch {
+    // Optional auth lookup
+  }
   return isDesktop
     ? 'Your organization has disabled API key authentication · Sign in again with your claude.ai account'
     : 'Your organization has disabled API key authentication · Run /login to sign in with your claude.ai account'
+}
+
+/**
+ * Official 2.1.336 (#154 `iCe()`): format an authentication failure message,
+ * suppressing the `/login` prompt suggestion when signed into an Enterprise
+ * Admin Console organization.
+ */
+export function formatAuthErrorWithoutInapplicableLogin(
+  safeAuthMessage: string,
+  opts?: { isNonInteractive?: boolean; isEnterpriseAdminConsole?: boolean },
+): string {
+  const nonInteractive = opts?.isNonInteractive ?? getIsNonInteractiveSession()
+  let isAdminConsole = opts?.isEnterpriseAdminConsole
+  if (isAdminConsole === undefined) {
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const { isEnterpriseAdminConsoleSignIn } =
+        require('../../utils/auth.js') as typeof import('../../utils/auth.js')
+      isAdminConsole = isEnterpriseAdminConsoleSignIn()
+    } catch {
+      isAdminConsole = false
+    }
+  }
+  if (isAdminConsole) {
+    return `Authentication failed for your organization sign-in · ${API_ERROR_MESSAGE_PREFIX}: ${safeAuthMessage}`
+  }
+  return nonInteractive
+    ? `Failed to authenticate. ${API_ERROR_MESSAGE_PREFIX}: ${safeAuthMessage}`
+    : `Please run /login · ${API_ERROR_MESSAGE_PREFIX}: ${safeAuthMessage}`
+}
+
+/**
+ * Official 2.1.336 (#213): append AWS GovCloud FIPS Bedrock network guidance
+ * when running Bedrock in `us-gov-*` without a custom base URL.
+ */
+export function appendGovCloudBedrockFipsHintIfNeeded(
+  message: string,
+  region: string | undefined | null,
+  explicitBaseUrl?: string | null,
+): string {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const { formatGovCloudBedrockFipsHint, resolveOrganizationBedrockFipsUrl } =
+    require('../../utils/model/bedrock.js') as typeof import('../../utils/model/bedrock.js')
+  if (!region || !resolveOrganizationBedrockFipsUrl(region, explicitBaseUrl)) {
+    return message
+  }
+  return `${message}${formatGovCloudBedrockFipsHint(region)}`
 }
 
 export function isPromptTooLongErrorMessage(raw: string): boolean {
@@ -2654,9 +2713,7 @@ function buildAssistantMessageFromError(
     const safeAuthMessage = sanitizeGatewayErrorText(error.message)
     return createAssistantAPIErrorMessage({
       error: 'authentication_failed',
-      content: getIsNonInteractiveSession()
-        ? `Failed to authenticate. ${API_ERROR_MESSAGE_PREFIX}: ${safeAuthMessage}`
-        : `Please run /login · ${API_ERROR_MESSAGE_PREFIX}: ${safeAuthMessage}`,
+      content: formatAuthErrorWithoutInapplicableLogin(safeAuthMessage),
     })
   }
 

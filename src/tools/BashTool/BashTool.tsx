@@ -1952,15 +1952,32 @@ async function* runShellCommand({
   const shouldAutoBackground = !isBackgroundTasksDisabled && isAutobackgroundingAllowed(command);
   const isExplicitNonInteractiveBg =
     run_in_background === true && !isBackgroundTasksDisabled && getIsNonInteractiveSession();
+  // Official 2.1.336 (#138): honor BASH_DEFAULT_BACKGROUND_TIMEOUT_MS for
+  // background commands in Agent SDK and cloud/non-interactive sessions
+  // without altering foreground BASH_DEFAULT_TIMEOUT_MS.
+  const explicitEnvBgDefault = process.env.BASH_DEFAULT_BACKGROUND_TIMEOUT_MS?.trim();
+  const resolvedEnvBgTimeoutMs = explicitEnvBgDefault
+    ? (() => {
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const { getBashDefaultBackgroundTimeoutMs } =
+          require('src/utils/envUtils.js') as typeof import('src/utils/envUtils.js');
+        return getBashDefaultBackgroundTimeoutMs({
+          maxMs: DEFAULT_BG_TIMEOUT_MAX_MS,
+        });
+      })()
+    : undefined;
   const bgTimeoutMs = isExplicitNonInteractiveBg
     ? Math.min(
         timeout ??
+          resolvedEnvBgTimeoutMs ??
           resolveNonInteractiveBgTimeoutMs({
             isNonInteractive: true,
           }),
         DEFAULT_BG_TIMEOUT_MAX_MS,
       )
-    : undefined;
+    : run_in_background === true && !isBackgroundTasksDisabled && resolvedEnvBgTimeoutMs !== undefined
+      ? Math.min(timeout ?? resolvedEnvBgTimeoutMs, DEFAULT_BG_TIMEOUT_MAX_MS)
+      : undefined;
   const baseTimeoutMs = bgTimeoutMs ?? Math.min(timeout || getDefaultTimeoutMs(), getMaxTimeoutMs());
   const subagentCapMs = resolveSubagentAutoBackgroundCapMs({
     agentId,

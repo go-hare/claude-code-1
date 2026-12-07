@@ -235,6 +235,8 @@ type Props = {
   width?: number | string;
   cursorOffset?: number;
   borderless?: boolean;
+  /** Official 2.1.337 (#131/#401) `BT.isSearchLineUnpadded` — omit top padding when rendered flush. */
+  isSearchLineUnpadded?: boolean;
   autoFocus?: boolean;
   onKeyDown?: (event: KeyboardEvent) => void;
   onPaste?: (event: PasteEvent) => void;
@@ -248,10 +250,10 @@ type Props = {
   mask?: string;
 };
 
-/** Gold 289 Jy: an Input host when editable, otherwise a declared display cursor. */
+/** Gold 2.1.337 `BT` (#131/#401): single-line borderless SearchBox host. */
 export function SearchBox({
   query,
-  placeholder = 'Search…',
+  placeholder,
   isFocused: focusedProp,
   ref,
   onFocus,
@@ -260,6 +262,7 @@ export function SearchBox({
   width,
   cursorOffset,
   borderless = false,
+  isSearchLineUnpadded = false,
   autoFocus,
   onKeyDown,
   onPaste,
@@ -284,7 +287,8 @@ export function SearchBox({
 
   const hasKeyDown = onKeyDown !== undefined;
   const isScreenReader = useContext(AccessibilityContext);
-  const hasBorder = !borderless && !isScreenReader;
+  const showAccent = !borderless && !isScreenReader;
+  const resolvedPlaceholder = placeholder ?? (borderless ? 'Search…' : 'type to search');
   const inputRef = useRef<DOMElement | null>(null);
   const focused = useIsFocused(inputRef);
   const isFocused = focusedProp ?? (hasKeyDown && focused);
@@ -296,8 +300,9 @@ export function SearchBox({
     },
     [ref],
   );
-  const borderCols = hasBorder ? 2 : 0;
-  const borderRows = hasBorder ? 1 : 0;
+  // Gold 2.1.337 `BT`: single-line borderless field (no 3-row rounded box).
+  const borderCols = 0;
+  const borderRows = showAccent && !isSearchLineUnpadded ? 0 : 0;
   const displayPrefix = isScreenReader && prefix === '⌕' ? (displayQuery ? 'Search:' : null) : prefix;
   const prefixAndQuery = displayPrefix === null ? displayQuery : `${displayPrefix} ${displayQuery}`;
   const prefixOffset = displayPrefix === null ? 0 : displayPrefix.length + 1;
@@ -321,7 +326,7 @@ export function SearchBox({
     <Text dimColor={!isFocused}>
       {displayPrefix !== null ? (
         <>
-          <Text dimColor={prefixDim} color={prefixColor}>
+          <Text dimColor={prefixDim} color={prefixColor ?? (showAccent && isFocused ? 'suggestion' : undefined)}>
             {displayPrefix}
           </Text>{' '}
         </>
@@ -331,16 +336,16 @@ export function SearchBox({
           renderQuerySegments(displayQuery, highlights ?? [], dimRange, showPaintedCursor ? offset : -1, cursorChar)
         ) : showPaintedCursor ? (
           <>
-            {cursorChar ?? <Text inverse>{placeholder.charAt(0)}</Text>}
-            <Text dimColor>{cursorChar !== undefined ? placeholder : placeholder.slice(1)}</Text>
+            {cursorChar ?? <Text inverse>{resolvedPlaceholder.charAt(0)}</Text>}
+            <Text dimColor>{cursorChar !== undefined ? resolvedPlaceholder : resolvedPlaceholder.slice(1)}</Text>
           </>
         ) : (
-          <Text dimColor>{placeholder}</Text>
+          <Text dimColor>{resolvedPlaceholder}</Text>
         )
       ) : displayQuery ? (
         <Text>{displayQuery}</Text>
       ) : (
-        <Text>{placeholder}</Text>
+        <Text>{resolvedPlaceholder}</Text>
       )}
     </Text>
   );
@@ -373,16 +378,7 @@ export function SearchBox({
         }
       : undefined;
   return (
-    <Box
-      ref={hasKeyDown ? undefined : declaredCursor}
-      flexShrink={0}
-      borderStyle={hasBorder ? 'round' : undefined}
-      borderColor={isFocused ? 'suggestion' : undefined}
-      borderDimColor={!isFocused}
-      paddingX={hasBorder ? 1 : 0}
-      width={width}
-      onClick={handleClick}
-    >
+    <Box ref={hasKeyDown ? undefined : declaredCursor} flexShrink={0} paddingX={0} width={width} onClick={handleClick}>
       {hasKeyDown ? (
         <Input
           ref={setInputRef}

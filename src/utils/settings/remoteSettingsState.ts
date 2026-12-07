@@ -10,6 +10,7 @@ import {
   isGatewayAuthExpired,
   isGatewayAuthPinned,
 } from '../gatewayEnv.js'
+import { isPluginOnlyManagedSettings } from './dangerousManagedSettings.js'
 import { getBootstrapSessionHost, HostSlot } from '../sessionHost.js'
 import { createSignal, type Signal } from '../signal.js'
 import type { SettingsJson } from './types.js'
@@ -93,6 +94,8 @@ type RemoteSettingsRuntimeState = {
   eligibilityMemo: boolean | undefined
   loadEpoch: number
   loadStatusChanged: Signal<[]>
+  partlyAppliedManagedSources: string[]
+  skippedManagedSources: string[]
 }
 
 const remoteSettingsStateSlot = new HostSlot<RemoteSettingsRuntimeState>(
@@ -110,6 +113,8 @@ const remoteSettingsStateSlot = new HostSlot<RemoteSettingsRuntimeState>(
     eligibilityMemo: undefined,
     loadEpoch: 0,
     loadStatusChanged: createSignal<[]>(),
+    partlyAppliedManagedSources: [],
+    skippedManagedSources: [],
   }),
 )
 
@@ -616,8 +621,17 @@ export function resolveRemoteSettingsConsentOutcome(opts: {
   isInteractive: boolean
   hasOpenReview?: boolean
   hasDangerousSettingsChanged?: boolean
+  settings?: SettingsJson | null
   promptResult?: 'approved' | 'rejected' | 'deferred_no_consent_surface'
 }): RemoteSettingsConsentOutcome {
+  // Official 2.1.335 (#78): skip dangerous-settings consent dialog when the
+  // organization's managed settings only enable/configure plugins.
+  if (
+    opts.settings &&
+    isPluginOnlyManagedSettings(opts.settings as Record<string, unknown>)
+  ) {
+    return 'no_check_needed'
+  }
   if (!opts.hasDangerousSettingsChanged) {
     return 'no_check_needed'
   }
@@ -650,7 +664,7 @@ export function applyRemoteSettingsConsentFreeIfEligible(
   outcome: RemoteSettingsConsentOutcome
   persistedConsent: boolean
 } {
-  const outcome = resolveRemoteSettingsConsentOutcome(opts)
+  const outcome = resolveRemoteSettingsConsentOutcome({ ...opts, settings })
   if (
     outcome === 'approved' ||
     outcome === 'first_party_silent' ||
@@ -684,6 +698,301 @@ export function resetRemoteSettingsStateForTesting(): void {
   state.loadBackstopReleased = false
   state.eligibilityMemo = undefined
   state.loadEpoch = 0
+  state.partlyAppliedManagedSources = []
+  state.skippedManagedSources = []
+}
+
+/**
+ * Official 2.1.336 (#196 `bpl()` / `J_r()` in `chunk-whq6dad7.js@110501`):
+ * Track which local managed sources partly apply beside Enterprise Admin
+ * Console org settings vs which sources are truly skipped.
+ */
+export function getPartlyAppliedManagedSources(): string[] {
+  return [...getRemoteSettingsHostState().partlyAppliedManagedSources]
+}
+
+export function getSkippedManagedSources(): string[] {
+  const state = getRemoteSettingsHostState()
+  const partly = new Set(state.partlyAppliedManagedSources)
+  return state.skippedManagedSources.filter(src => !partly.has(src))
+}
+
+export function setManagedSourceClassification(opts: {
+  partlyApplied?: readonly string[]
+  skipped?: readonly string[]
+}): void {
+  const state = getRemoteSettingsHostState()
+  state.partlyAppliedManagedSources = [...(opts.partlyApplied ?? [])]
+  const partlySet = new Set(state.partlyAppliedManagedSources)
+  state.skippedManagedSources = (opts.skipped ?? []).filter(
+    src => !partlySet.has(src),
+  )
+}
+
+/**
+ * Official 2.1.336 (#126 `obr = ["hooks", "statusLine"]`):
+ * Enterprise Admin Console remote managed settings may include `hooks` and
+ * `statusLine`. When admitted/consented, keep them; otherwise strip `obr`.
+ */
+export const ADMIN_CONSOLE_EXECUTABLE_SETTINGS_KEYS = [
+  'hooks',
+  'statusLine',
+] as const
+
+export function applyAdminConsoleExecutableSettings(
+  payload: SettingsJson,
+  opts: { admitted: boolean },
+): SettingsJson {
+  if (opts.admitted) {
+    return { ...payload }
+  }
+  const stripped: Record<string, unknown> = { ...payload }
+  for (const key of ADMIN_CONSOLE_EXECUTABLE_SETTINGS_KEYS) {
+    delete stripped[key]
+  }
+  return stripped as SettingsJson
+}
+
+/**
+ * Official 2.1.336 (#127 `bze`, `Yit`, `Vuc`, `R5n`):
+ * Map Enterprise Admin Console 3P connection `base_url` to provider base-URL
+ * env vars (`ANTHROPIC_{BEDROCK,BEDROCK_MANTLE,VERTEX,FOUNDRY}_BASE_URL`),
+ * inject `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS = "1"` when a custom
+ * non-default provider URL is configured, and detect/clear conflicting local
+ * credential pins.
+ */
+export const ADMIN_CONSOLE_PROVIDER_BASE_URL_ENV_KEYS = {
+  bedrock: 'ANTHROPIC_BEDROCK_BASE_URL',
+  mantle: 'ANTHROPIC_BEDROCK_MANTLE_BASE_URL',
+  vertex: 'ANTHROPIC_VERTEX_BASE_URL',
+  foundry: 'ANTHROPIC_FOUNDRY_BASE_URL',
+} as const
+
+export type AdminConsole3PProvider =
+  keyof typeof ADMIN_CONSOLE_PROVIDER_BASE_URL_ENV_KEYS
+
+const DEFAULT_PROVIDER_SERVICE_HOST_PATTERNS: Record<
+  AdminConsole3PProvider,
+  RegExp
+> = {
+  bedrock: /^bedrock-runtime(?:-fips)?\.[a-z0-9-]+\.amazonaws\.com$/i,
+  mantle: /^bedrock-mantle\.[a-z0-9-]+\.api\.aws$/i,
+  vertex: /^[a-z0-9-]+-aiplatform\.googleapis\.com$/i,
+  foundry: /^[a-z0-9-]+\.services\.ai\.azure\.com$/i,
+}
+
+const CONFLICTING_LOCAL_CREDENTIAL_ENV_KEYS: Record<
+  AdminConsole3PProvider,
+  readonly string[]
+> = {
+  bedrock: [
+    'AWS_BEARER_TOKEN_BEDROCK',
+    'AWS_PROFILE',
+    'AWS_CONFIG_FILE',
+    'AWS_SHARED_CREDENTIALS_FILE',
+    'AWS_ACCESS_KEY_ID',
+    'AWS_SECRET_ACCESS_KEY',
+    'AWS_SESSION_TOKEN',
+  ],
+  mantle: [
+    'AWS_BEARER_TOKEN_BEDROCK',
+    'AWS_PROFILE',
+    'AWS_CONFIG_FILE',
+    'AWS_SHARED_CREDENTIALS_FILE',
+    'AWS_ACCESS_KEY_ID',
+    'AWS_SECRET_ACCESS_KEY',
+    'AWS_SESSION_TOKEN',
+  ],
+  vertex: ['GOOGLE_APPLICATION_CREDENTIALS'],
+  foundry: ['ANTHROPIC_FOUNDRY_API_KEY', 'ANTHROPIC_FOUNDRY_AUTH_TOKEN'],
+}
+
+export function isCustomAdminConsoleProviderBaseUrl(
+  provider: AdminConsole3PProvider,
+  baseUrl: string | undefined | null,
+): boolean {
+  const trimmed = baseUrl?.trim()
+  if (!trimmed) return false
+  try {
+    const parsed = new URL(trimmed)
+    return !DEFAULT_PROVIDER_SERVICE_HOST_PATTERNS[provider].test(
+      parsed.hostname,
+    )
+  } catch {
+    return true
+  }
+}
+
+export function resolveAdminConsoleProviderBaseUrlEnv(opts: {
+  provider: AdminConsole3PProvider
+  baseUrl?: string | null
+  userEnv?: Record<string, string | undefined>
+}): {
+  env: Record<string, string>
+  clearedLocalCredentialKeys: string[]
+  isCustomBaseUrl: boolean
+} {
+  const envKey = ADMIN_CONSOLE_PROVIDER_BASE_URL_ENV_KEYS[opts.provider]
+  const trimmed = opts.baseUrl?.trim()
+  if (!trimmed) {
+    return { env: {}, clearedLocalCredentialKeys: [], isCustomBaseUrl: false }
+  }
+  const isCustomBaseUrl = isCustomAdminConsoleProviderBaseUrl(
+    opts.provider,
+    trimmed,
+  )
+  const env: Record<string, string> = {
+    [envKey]: trimmed,
+    ...(isCustomBaseUrl && { CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS: '1' }),
+  }
+  const clearedLocalCredentialKeys: string[] = []
+  if (isCustomBaseUrl && opts.userEnv) {
+    const conflictSet = new Set(
+      CONFLICTING_LOCAL_CREDENTIAL_ENV_KEYS[opts.provider],
+    )
+    for (const [k, v] of Object.entries(opts.userEnv)) {
+      if (v && v.trim() !== '' && conflictSet.has(k.toUpperCase())) {
+        clearedLocalCredentialKeys.push(k)
+      }
+    }
+  }
+  return { env, clearedLocalCredentialKeys, isCustomBaseUrl }
+}
+
+/**
+ * Official 2.1.337 (#395 `Bo` / `machineBeneathPolicyOnly` in `chunk-k7ks53ad.js@117429`):
+ * Layer computer's local managed settings beneath Enterprise Admin Console org
+ * settings so local `permissions.allow`, `disabledMcpjsonServers`, and sandbox
+ * deny rules merge, while local `permissions.defaultMode`, `agent`,
+ * `allowedMcpServers`, `managedMcpServers`, `statusLine`, and `subagentStatusLine`
+ * are preserved unless the Enterprise Admin Console defines its own.
+ */
+export function layerMachineBeneathAdminConsolePolicy(
+  machinePolicy: SettingsJson | null | undefined,
+  adminConsolePolicy: SettingsJson | null | undefined,
+): SettingsJson {
+  if (!machinePolicy) return { ...(adminConsolePolicy ?? {}) }
+  if (!adminConsolePolicy) return { ...machinePolicy }
+
+  const merged: SettingsJson = { ...adminConsolePolicy }
+
+  // 1. Merge additive/restrictive lists (`kvc`)
+  const machinePerms = machinePolicy.permissions
+  const consolePerms = adminConsolePolicy.permissions
+  if (machinePerms || consolePerms) {
+    const mergedAllow = Array.from(
+      new Set([...(machinePerms?.allow ?? []), ...(consolePerms?.allow ?? [])]),
+    )
+    const mergedDeny = Array.from(
+      new Set([...(machinePerms?.deny ?? []), ...(consolePerms?.deny ?? [])]),
+    )
+    const mergedAsk = Array.from(
+      new Set([...(machinePerms?.ask ?? []), ...(consolePerms?.ask ?? [])]),
+    )
+    merged.permissions = {
+      ...machinePerms,
+      ...consolePerms,
+      ...(mergedAllow.length > 0 && { allow: mergedAllow }),
+      ...(mergedDeny.length > 0 && { deny: mergedDeny }),
+      ...(mergedAsk.length > 0 && { ask: mergedAsk }),
+      // Preserve machine defaultMode unless admin console specifies its own
+      defaultMode: consolePerms?.defaultMode ?? machinePerms?.defaultMode,
+    }
+  }
+
+  // Merge disabledMcpjsonServers
+  if (
+    machinePolicy.disabledMcpjsonServers ||
+    adminConsolePolicy.disabledMcpjsonServers
+  ) {
+    merged.disabledMcpjsonServers = Array.from(
+      new Set([
+        ...(machinePolicy.disabledMcpjsonServers ?? []),
+        ...(adminConsolePolicy.disabledMcpjsonServers ?? []),
+      ]),
+    )
+  }
+
+  // Merge sandbox deny lists
+  if (machinePolicy.sandbox || adminConsolePolicy.sandbox) {
+    const mFs = machinePolicy.sandbox?.filesystem
+    const cFs = adminConsolePolicy.sandbox?.filesystem
+    const mNet = machinePolicy.sandbox?.network
+    const cNet = adminConsolePolicy.sandbox?.network
+    merged.sandbox = {
+      ...machinePolicy.sandbox,
+      ...adminConsolePolicy.sandbox,
+      ...(mFs || cFs
+        ? {
+            filesystem: {
+              ...mFs,
+              ...cFs,
+              ...(mFs?.denyRead || cFs?.denyRead
+                ? {
+                    denyRead: Array.from(
+                      new Set([
+                        ...(mFs?.denyRead ?? []),
+                        ...(cFs?.denyRead ?? []),
+                      ]),
+                    ),
+                  }
+                : {}),
+              ...(mFs?.denyWrite || cFs?.denyWrite
+                ? {
+                    denyWrite: Array.from(
+                      new Set([
+                        ...(mFs?.denyWrite ?? []),
+                        ...(cFs?.denyWrite ?? []),
+                      ]),
+                    ),
+                  }
+                : {}),
+            },
+          }
+        : {}),
+      ...(mNet || cNet
+        ? {
+            network: {
+              ...mNet,
+              ...cNet,
+              ...(mNet?.deniedDomains || cNet?.deniedDomains
+                ? {
+                    deniedDomains: Array.from(
+                      new Set([
+                        ...(mNet?.deniedDomains ?? []),
+                        ...(cNet?.deniedDomains ?? []),
+                      ]),
+                    ),
+                  }
+                : {}),
+            },
+          }
+        : {}),
+    }
+  }
+
+  // 2. Fallback keys (`ui`): keep computer's managed value unless console defines its own
+  if (
+    merged.allowedMcpServers === undefined &&
+    machinePolicy.allowedMcpServers !== undefined
+  ) {
+    merged.allowedMcpServers = machinePolicy.allowedMcpServers
+  }
+  if (
+    merged.statusLine === undefined &&
+    machinePolicy.statusLine !== undefined
+  ) {
+    merged.statusLine = machinePolicy.statusLine
+  }
+  const mergedRec = merged as Record<string, unknown>
+  const machineRec = machinePolicy as Record<string, unknown>
+  for (const key of ['agent', 'subagentStatusLine', 'managedMcpServers']) {
+    if (mergedRec[key] === undefined && machineRec[key] !== undefined) {
+      mergedRec[key] = machineRec[key]
+    }
+  }
+
+  return merged
 }
 
 /**

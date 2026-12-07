@@ -179,6 +179,8 @@ async function countTokensWithFallback(
 }
 
 interface ContextCategory {
+  id?: string
+  kind?: 'deferred'
   name: string
   tokens: number
   color: keyof Theme
@@ -754,18 +756,23 @@ export async function countMcpToolTokens(
 
   // Check if tool search is enabled - if so, MCP tools are deferred
   // isSearchExtraToolsEnabled handles threshold calculation internally for TstAuto mode
-  const { isSearchExtraToolsEnabled } = await import('./searchExtraTools.js')
+  // Official 2.1.335 (#46): do NOT classify MCP tools as deferred when tool search
+  // was refused by the API endpoint (session latched off) or otherwise disabled.
+  const { isSearchExtraToolsEnabled, isToolSearchSessionLatchedOff } =
+    await import('./searchExtraTools.js')
   const { isDeferredTool, getNonDeferrableBuiltins } = await import(
     'src/tools/SearchExtraToolsTool/prompt.js'
   )
 
-  const isDeferred = await isSearchExtraToolsEnabled(
-    model,
-    tools,
-    getToolPermissionContext,
-    agentInfo?.activeAgents ?? [],
-    'analyzeMcp',
-  )
+  const isDeferred =
+    !isToolSearchSessionLatchedOff() &&
+    (await isSearchExtraToolsEnabled(
+      model,
+      tools,
+      getToolPermissionContext,
+      agentInfo?.activeAgents ?? [],
+      'analyzeMcp',
+    ))
 
   // Find MCP tools that have been used in messages (loaded via SearchExtraToolsTool)
   const loadedMcpToolNames = new Set<string>()
@@ -792,9 +799,12 @@ export async function countMcpToolTokens(
   // Build tool details with isLoaded flag.
   // Precompute nonDeferrableBuiltins once instead of calling getNonDeferrableBuiltins()
   // inside isDeferredTool(tool) for every MCP tool (#1433, 10k+ MCP tools).
+  // Official 2.1.335 (#46): when tool search is disabled/refused (`!isDeferred`),
+  // MCP tools are NOT deferred and are all counted as loaded under `mcp_tools`.
   const nonDeferrableBuiltins = new Set(getNonDeferrableBuiltins())
   for (const [i, tool] of mcpTools.entries()) {
     const isToolDeferred =
+      isDeferred &&
       tool.alwaysLoad !== true &&
       !nonDeferrableBuiltins.has(tool.name) &&
       (tool.isMcp === true || isDeferredTool(tool))
@@ -1176,6 +1186,7 @@ export async function analyzeContextUsage(
   // MCP tools after system tools
   if (mcpToolTokens > 0) {
     cats.push({
+      id: 'mcp_tools',
       name: 'MCP tools',
       tokens: mcpToolTokens,
       color: 'cyan_FOR_SUBAGENTS_ONLY',
@@ -1186,6 +1197,8 @@ export async function analyzeContextUsage(
   // These don't count toward context usage but we show them for visibility
   if (deferredToolTokens > 0) {
     cats.push({
+      id: 'mcp_tools_deferred',
+      kind: 'deferred',
       name: 'MCP tools (deferred)',
       tokens: deferredToolTokens,
       color: 'inactive',
@@ -1196,6 +1209,8 @@ export async function analyzeContextUsage(
   // Show deferred builtin tools (when tool search is enabled)
   if (deferredBuiltinTokens > 0) {
     cats.push({
+      id: 'system_tools_deferred',
+      kind: 'deferred',
       name: 'System tools (deferred)',
       tokens: deferredBuiltinTokens,
       color: 'inactive',

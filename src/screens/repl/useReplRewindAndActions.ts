@@ -632,10 +632,19 @@ export function useReplRewindAndActions(params: {
         }
 
         const postCompact = buildPartialPostCompactMessages(result, direction)
-        if (isFullscreenEnvEnabled() && direction === 'from') {
+        if (isFullscreenEnvEnabled()) {
           setMessages(old => {
-            const rawIdx = old.findIndex(m => m.uuid === message.uuid)
-            return [...old.slice(0, rawIdx === -1 ? 0 : rawIdx), ...postCompact]
+            if (direction === 'from') {
+              const rawIdx = old.findIndex(m => m.uuid === message.uuid)
+              return [
+                ...old.slice(0, rawIdx === -1 ? 0 : rawIdx),
+                ...postCompact,
+              ]
+            }
+            // Official 2.1.337 (#344): preserve pre-compaction messages in
+            // fullscreen virtual scrollback across compactions and resumes.
+            const kept = old.length > 500 ? old.slice(-500) : old
+            return [...kept, ...postCompact]
           })
         } else {
           setMessages(postCompact)

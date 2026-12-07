@@ -105,6 +105,68 @@ const useAntOrgWarningNotification: typeof import('../../hooks/notifs/useAntOrgW
     : () => {}
 /* eslint-enable custom-rules/no-process-env-top-level, @typescript-eslint/no-require-imports */
 
+/**
+ * Official 2.1.335/2.1.336 (#64, #189) `lower_auto_window`:
+ * Gate the one-time auto-compact / auto-default prompt so it never opens over
+ * a history search, replaced input row, or open menu/dialog, and stops retrying
+ * when `~/.claude.json` is read-only/reset or already answered in a sibling terminal.
+ */
+export const AUTO_COMPACT_PROMPT_MAX_ATTEMPTS = 3
+
+export function canOpenOneTimeAutoCompactPrompt(opts: {
+  isSearchingHistory: boolean
+  isInputRowReplaced: boolean
+  openDialogCount: number
+  answeredBy?: readonly string[]
+  promptId?: string
+  attemptCount?: number
+  maxAttempts?: number
+}): boolean {
+  if (
+    opts.isSearchingHistory ||
+    opts.isInputRowReplaced ||
+    opts.openDialogCount > 0
+  ) {
+    return false
+  }
+  if (opts.promptId && opts.answeredBy?.includes(opts.promptId)) {
+    return false
+  }
+  const maxAttempts = opts.maxAttempts ?? AUTO_COMPACT_PROMPT_MAX_ATTEMPTS
+  if (opts.attemptCount !== undefined && opts.attemptCount >= maxAttempts) {
+    return false
+  }
+  return true
+}
+
+/**
+ * Official 2.1.336 (#189): poll global config so when one concurrent terminal
+ * answers the one-time auto-compact prompt, sibling terminals automatically
+ * dismiss their open prompt.
+ */
+export function createAutoCompactPromptDismissalPoller(opts: {
+  promptId: string
+  readAnsweredBy: () => readonly string[] | undefined
+  onAnsweredInSibling: () => void
+  intervalMs?: number
+}): () => void {
+  const intervalMs = opts.intervalMs ?? 2000
+  let stopped = false
+  const check = () => {
+    if (stopped) return
+    if (opts.readAnsweredBy()?.includes(opts.promptId)) {
+      stopped = true
+      clearInterval(timer)
+      opts.onAnsweredInSibling()
+    }
+  }
+  const timer = setInterval(check, intervalMs)
+  return () => {
+    stopped = true
+    clearInterval(timer)
+  }
+}
+
 export function useReplStartupAndNotices(params: {
   store: Store<AppState>
   setAppState: SetAppState
@@ -132,6 +194,7 @@ export function useReplStartupAndNotices(params: {
   isLoading: boolean
   isWaitingForApproval: boolean
   isShowingLocalJSXCommand: boolean
+  isSearchingHistory?: boolean
   sessionStatus: import('@anthropic/ink').TabStatusKind
   waitingFor: string | undefined
   sessionWorking: boolean
@@ -545,16 +608,34 @@ export function useReplStartupAndNotices(params: {
     }
   }, [sessionStatus, waitingFor, sessionWorking, sessionWaitingFor])
 
-  // densable Gm(qSn,{currentMode},{queueBehind:!0})
+  // densable Gm(qSn,{currentMode},{queueBehind:!0}) + Official 2.1.335/2.1.336 (#64, #189):
+  // never open the one-time prompt over history search or an active dialog/menu.
   useEffect(() => {
     if (getIsRemoteMode()) return
+    if (
+      !canOpenOneTimeAutoCompactPrompt({
+        isSearchingHistory: Boolean(params.isSearchingHistory),
+        isInputRowReplaced: isShowingLocalJSXCommand || Boolean(topDialog),
+        openDialogCount: dialogStore.getState().open.length,
+      })
+    ) {
+      return
+    }
     void maybeRequestAutoDefaultNudge(
       requestDialog,
       () => store.getState().toolPermissionContext,
       store.setState,
       addNotification,
     )
-  }, [requestDialog, store, addNotification])
+  }, [
+    requestDialog,
+    store,
+    addNotification,
+    topDialog,
+    dialogStore,
+    isShowingLocalJSXCommand,
+    params.isSearchingHistory,
+  ])
 
   // densable msf / Vce — bg job needs-input producers
   useEffect(() => {

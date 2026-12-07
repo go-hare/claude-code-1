@@ -23,6 +23,7 @@ import {
 import { getShellOptionHardeningCommand } from '../Shell.js'
 import { windowsPathToPosixPath } from '../windowsPaths.js'
 import type { ShellProvider } from './shellProvider.js'
+import { wrapEvalForWindowsGitBashCwdTracking } from './windowsBashCommandSplit.js'
 
 /**
  * Official 2.1.323 #2024: delegate shell option hardening (bash extglob + zsh
@@ -156,7 +157,14 @@ export async function createBashShellProvider(
       // When sourcing a file with aliases, they won't be expanded in the same command line
       // because the shell parses the entire line before execution. Using eval after
       // sourcing causes a second parsing pass where aliases are now available for expansion.
-      commandParts.push(`eval ${quotedCommand}`)
+      // Official 2.1.335 (#73): wrap in `{ eval ...; }` on Windows Git Bash so
+      // `pwd -P >| $cwdFile` reliably captures the working folder after compound commands.
+      commandParts.push(
+        wrapEvalForWindowsGitBashCwdTracking(
+          `eval ${quotedCommand}`,
+          isWindows,
+        ),
+      )
       // Use `pwd -P` to get the physical path of the current working directory for consistency with `process.cwd()`
       commandParts.push(`pwd -P >| ${quote([shellCwdFilePath])}`)
       let commandString = commandParts.join(' && ')

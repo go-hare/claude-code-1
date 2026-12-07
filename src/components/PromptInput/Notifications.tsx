@@ -71,7 +71,12 @@ import type { Message } from '../../types/message.js';
 import { getIsRemoteMode, getLastApiCompletionTimestamp } from '../../bootstrap/state.js';
 import { summarizePromptCache } from '../../commands/cost/promptCacheTracker.js';
 import { useMemoryUsage } from '../../hooks/useMemoryUsage.js';
-import { getApiKeyHelperElapsedMs, getConfiguredApiKeyHelper, getSubscriptionType } from '../../utils/auth.js';
+import {
+  getApiKeyHelperElapsedMs,
+  getConfiguredApiKeyHelper,
+  getSubscriptionType,
+  isEnterpriseAdminConsoleSignIn,
+} from '../../utils/auth.js';
 import type { AutoUpdaterResult } from '../../utils/autoUpdater.js';
 import { getExternalEditor } from '../../utils/editor.js';
 import { isEnvTruthy } from '../../utils/envUtils.js';
@@ -196,11 +201,77 @@ function useReducedMotion(): boolean {
 }
 
 /**
- * densable `VX` — pause stacked plugin toasts ONLY on `paneHoldsToasts`
- * (never `diffPanelVisible`), and restore `pauseToasts(false)` on unmount.
+ * Official 2.1.337 (#391) `chunk-9kekh9m1.js@53300` (`rx = "\u2237"`):
+ * Proportion mark prefix for conversation warnings, errors, and notices so
+ * system/status rows are visually distinct from Claude's replies.
+ */
+export const PROPORTION_MARK = '\u2237';
+const SPOOFED_SYSTEM_PREFIX_RE =
+  /^[\u2058\u2059\u205B\u205C\u2234\u2235\u2237\u223A\u223B\u23FA\u25C9\u25CB\u25CE\u25CF]+\s*/u;
+
+export function prefixWithProportionMark(text: string): string {
+  return text.startsWith(`${PROPORTION_MARK} `) || text.startsWith(PROPORTION_MARK)
+    ? text
+    : `${PROPORTION_MARK} ${text}`;
+}
+
+export function stripSpoofedProportionMark(text: string): string {
+  return text.replace(SPOOFED_SYSTEM_PREFIX_RE, '');
+}
+
+/**
+ * Official 2.1.337 (#62): outside fullscreen, plugin toasts wait behind any
+ * active warning/error notice (and pause their countdown until shown).
+ */
+export function shouldDeferNonFullscreenPluginToast(opts: {
+  isFullscreen: boolean;
+  hasActiveWarning: boolean;
+}): boolean {
+  return !opts.isFullscreen && opts.hasActiveWarning;
+}
+
+/**
+ * Official 2.1.337 (#168) `member_spend_limit_warning_checks`: build the
+ * terminal warning text for Team/Enterprise members approaching their monthly
+ * spend limit (`allowed_warning`).
+ */
+export function formatMemberSpendLimitWarning(opts: {
+  subscriptionType: string | null | undefined;
+  status?: string | null;
+  extraUsageStatus?: string | null;
+  utilization?: number | null;
+}): string | null {
+  const isTeamOrEnterprise = opts.subscriptionType === 'team' || opts.subscriptionType === 'enterprise';
+  if (!isTeamOrEnterprise) return null;
+  if (opts.extraUsageStatus !== 'allowed_warning' && opts.status !== 'allowed_warning') {
+    return null;
+  }
+  const pct =
+    typeof opts.utilization === 'number' && Number.isFinite(opts.utilization)
+      ? `${Math.round(opts.utilization * (opts.utilization <= 1 ? 100 : 1))}% of `
+      : '';
+  return `Approaching your ${pct}monthly individual spend limit · /usage for details`;
+}
+
+/**
+ * densable `VX` + Official 2.1.337 (#62): pause stacked plugin toasts on
+ * `paneHoldsToasts` OR outside fullscreen while an active warning is visible,
+ * and restore `pauseToasts(false)` on unmount.
  */
 function useToastPause(): boolean {
-  const paused = useAppState(s => Boolean(s.paneHoldsToasts));
+  const panePaused = useAppState(s => Boolean(s.paneHoldsToasts));
+  const hasActiveWarning = useAppState(
+    s =>
+      (s.notifications.pinned?.length ?? 0) > 0 ||
+      s.notifications.current?.color === 'warning' ||
+      s.notifications.current?.color === 'error',
+  );
+  const paused =
+    panePaused ||
+    shouldDeferNonFullscreenPluginToast({
+      isFullscreen: isFullscreenEnvEnabled(),
+      hasActiveWarning,
+    });
   useEffect(() => {
     pauseToasts(paused);
     return () => {
@@ -412,14 +483,14 @@ function NotificationSegments({ segments }: { segments: NotificationSegment[] })
   });
 }
 
-/** densable `Ire` — single pinned notice with default `warning` color and `"⚠ "` prefix. */
+/** densable `Ire` + Official 2.1.337 (#391): single pinned notice with `∷ ` prefix. */
 function PinnedNotificationRow({ notice }: { notice: Notification }): ReactNode {
   const wrap = notice.wrap ? 'wrap' : 'truncate';
   const color = notice.color ?? 'warning';
   if ('jsx' in notice) {
     return (
       <Text color={color} wrap={wrap}>
-        {'⚠ '}
+        {`${PROPORTION_MARK} `}
         {notice.jsx}
       </Text>
     );
@@ -427,7 +498,7 @@ function PinnedNotificationRow({ notice }: { notice: Notification }): ReactNode 
   if ('segments' in notice && notice.segments) {
     return (
       <Text color={color} wrap={wrap}>
-        {'⚠ '}
+        {`${PROPORTION_MARK} `}
         <NotificationSegments segments={notice.segments} />
       </Text>
     );
@@ -435,7 +506,7 @@ function PinnedNotificationRow({ notice }: { notice: Notification }): ReactNode 
   if ('text' in notice) {
     return (
       <Text color={color} wrap={wrap}>
-        {'⚠ '}
+        {`${PROPORTION_MARK} `}
         {notice.text}
       </Text>
     );
@@ -590,6 +661,29 @@ export function Notifications({
   const isInOverageMode = claudeAiLimits.isUsingOverage;
   const subscriptionType = getSubscriptionType();
   const isTeamOrEnterprise = subscriptionType === 'team' || subscriptionType === 'enterprise';
+
+  // Official 2.1.337 (#168): warn Team and Enterprise members in the terminal
+  // when they approach their monthly individual spend limit (`allowed_warning`).
+  const spendLimitWarningText = formatMemberSpendLimitWarning({
+    subscriptionType,
+    status: claudeAiLimits.status,
+    extraUsageStatus:
+      (claudeAiLimits as { extraUsageStatus?: string | null }).extraUsageStatus ?? claudeAiLimits.overageStatus,
+    utilization: claudeAiLimits.utilization,
+  });
+  useEffect(() => {
+    if (spendLimitWarningText) {
+      addNotification({
+        key: 'rate-limit-warning',
+        text: spendLimitWarningText,
+        color: 'warning',
+        priority: 'high',
+        timeoutMs: 15_000,
+      });
+    } else {
+      removeNotification('rate-limit-warning');
+    }
+  }, [spendLimitWarningText, addNotification, removeNotification]);
 
   // Check if the external editor hint should be shown
   const editor = getExternalEditor();
@@ -856,6 +950,11 @@ function NotificationContent({
                 isRemote = isRemoteEnvEnabled();
               } catch {
                 // keep raw env fallback
+              }
+              // Official 2.1.336 (#154): do not suggest `/login` when signed into
+              // an Enterprise Admin Console organization.
+              if (isEnterpriseAdminConsoleSignIn()) {
+                return 'Organization sign-in active · contact your administrator';
               }
               return isRemote ? "Couldn't authenticate · try again" : 'Not logged in · run /login';
             })()}

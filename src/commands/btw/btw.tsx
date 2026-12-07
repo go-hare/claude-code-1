@@ -7,7 +7,7 @@ import { SpinnerGlyph } from '../../components/Spinner/SpinnerGlyph.js';
 import { FORK_GLYPH } from '../../constants/figures.js';
 import { getSystemPrompt } from '../../constants/prompts.js';
 import { useModalOrTerminalSize } from '../../context/modalContext.js';
-import { getSystemContext, getUserContext } from '../../context.js';
+import { getSystemContext, getUserContext, hasConsumedUserContext } from '../../context.js';
 import { useTerminalSize } from '../../hooks/useTerminalSize.js';
 import {
   Box,
@@ -586,9 +586,13 @@ export async function buildCacheSafeParams(
       forkContextMessages,
     };
   }
+  // Official 2.1.336 #198 (`chunk-kfy53y9n.js@1450` `EVs`/`ara`): when `/btw`
+  // runs right after resume before a main turn has consumed `userContext`, use
+  // read-ahead mode (TTL = 0ms) so the next main turn re-reads any edited
+  // `CLAUDE.md` files instead of reusing a latched pre-edit snapshot.
   const [rawSystemPrompt, userContext, systemContext] = await Promise.all([
     getSystemPrompt(context.options.tools, context.options.mainLoopModel, [], context.options.mcpClients),
-    getUserContext(),
+    hasConsumedUserContext() ? getUserContext() : getUserContext({ readAheadTtlMs: 0 }),
     getSystemContext(),
   ]);
   return {

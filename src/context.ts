@@ -96,6 +96,32 @@ type GitStatusPrefetchEntry = {
   cwd: string
 }
 
+type UserContextReadAheadState = {
+  standsUntil: number
+  startedWalk: boolean
+}
+
+/**
+ * Official 2.1.335 #44 (`chunk-872997pb.js` `B2r`):
+ * Disable ANSI color codes on startup `git status` even when `color.ui=always`.
+ */
+export const STARTUP_GIT_STATUS_ARGS = [
+  '-c',
+  'color.status=false',
+  '-c',
+  'color.ui=false',
+  '--no-optional-locks',
+  'status',
+  '--short',
+] as const
+
+/**
+ * Official 2.1.336 #142 (`chunk-m44z9t8x.js@32020` `jr = 300`):
+ * Short budget for subagents / `/clear` so slow `git status` never stalls 30s
+ * before the first request.
+ */
+export const GIT_STATUS_SHORT_WAIT_MS = 300
+
 /**
  * Official 2.1.328 (#527) `mrl` / `jxi`: share parsed `git status --short`
  * summary per `(cwd, head)` across startup callers so non-interactive `-p`
@@ -111,14 +137,26 @@ type ContextSessionState = {
   systemPromptInjection: string | null
   activeGhStandinTag: string | undefined
   pendingGitStatusPrefetch: GitStatusPrefetchEntry | null
+  /** Official 2.1.337 #314 (`chunk-872997pb.js@1654930`): last compaction git status snapshot. */
+  gitStatusReadAtCompaction: {
+    at: number
+    cwd: string
+    value?: string | null
+  } | null
   sharedGitStatusByKey: Map<string, SharedGitStatusSummary>
+  /** Official 2.1.336 #198 (`chunk-872997pb.js@1656500` `readAhead` / `standsUntil`). */
+  userContextReadAhead: UserContextReadAheadState | undefined
+  userContextConsumed: boolean
 }
 
 const contextSessionSlot = new RootSessionSlot<ContextSessionState>(() => ({
   systemPromptInjection: null,
   activeGhStandinTag: undefined,
   pendingGitStatusPrefetch: null,
+  gitStatusReadAtCompaction: null,
   sharedGitStatusByKey: new Map(),
+  userContextReadAhead: undefined,
+  userContextConsumed: false,
 }))
 
 function getContextSessionState(): ContextSessionState {
@@ -237,7 +275,7 @@ async function computeGitStatusUncached(): Promise<string | null> {
       typeof getDefaultBranchForDir === 'function'
         ? getDefaultBranchForDir(cwd)
         : getDefaultBranch(),
-      execFileNoThrow(gitExe(), ['--no-optional-locks', 'status', '--short'], {
+      execFileNoThrow(gitExe(), [...STARTUP_GIT_STATUS_ARGS], {
         preserveOutputOnError: false,
         useCwd: true,
         timeout: GIT_STATUS_TIMEOUT_MS,
@@ -248,7 +286,15 @@ async function computeGitStatusUncached(): Promise<string | null> {
       }),
       execFileNoThrow(
         gitExe(),
-        ['--no-optional-locks', 'log', '--oneline', '-n', '5'],
+        [
+          '-c',
+          'color.ui=false',
+          '--no-optional-locks',
+          'log',
+          '--oneline',
+          '-n',
+          '5',
+        ],
         {
           preserveOutputOnError: false,
           useCwd: true,
@@ -307,11 +353,64 @@ export function prefetchGitStatusForCompaction(
   getSystemContext.cache.clear?.()
   const state = getContextSessionState()
   const cwd = getCwd()
-  const promise = fetcher().catch(() => null)
+  const at = Date.now()
+  state.gitStatusReadAtCompaction = { at, cwd }
+  const promise = fetcher()
+    .then(value => {
+      if (state.gitStatusReadAtCompaction?.at === at) {
+        state.gitStatusReadAtCompaction = { at, cwd, value }
+      }
+      return value
+    })
+    .catch(() => null)
   state.pendingGitStatusPrefetch = {
     promise,
-    at: Date.now(),
+    at,
     cwd,
+  }
+}
+
+export function getGitStatusReadAtCompaction(): {
+  at: number
+  cwd: string
+  value?: string | null
+} | null {
+  return getContextSessionState().gitStatusReadAtCompaction
+}
+
+/**
+ * Official 2.1.336 #142 (`chunk-m44z9t8x.js@32020`):
+ * Race `getGitStatus()` against a short budget (default 300ms) so subagents
+ * and `/clear` never stall 30s waiting on a slow `git status` before the first
+ * request, falling back to `null` (or a fresh compaction snapshot) if slow.
+ */
+export async function getGitStatusWithBudget(
+  budgetMs: number = GIT_STATUS_SHORT_WAIT_MS,
+  fetcher: () => Promise<string | null> = getGitStatus,
+): Promise<string | null> {
+  const state = getContextSessionState()
+  const cwd = getCwd()
+  if (
+    state.gitStatusReadAtCompaction !== null &&
+    state.gitStatusReadAtCompaction.cwd === cwd &&
+    state.gitStatusReadAtCompaction.value !== undefined &&
+    Date.now() - state.gitStatusReadAtCompaction.at <=
+      GIT_STATUS_PREFETCH_TTL_MS
+  ) {
+    return state.gitStatusReadAtCompaction.value
+  }
+  if (budgetMs <= 0) return null
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      fetcher().catch(() => null),
+      new Promise<null>(resolve => {
+        timer = setTimeout(() => resolve(null), budgetMs)
+        timer.unref?.()
+      }),
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
   }
 }
 
@@ -320,7 +419,9 @@ export function getPendingGitStatusPrefetchForTesting(): GitStatusPrefetchEntry 
 }
 
 export function clearGitStatusPrefetchForTesting(): void {
-  getContextSessionState().pendingGitStatusPrefetch = null
+  const state = getContextSessionState()
+  state.pendingGitStatusPrefetch = null
+  state.gitStatusReadAtCompaction = null
 }
 
 export const getGitStatus = memoizePerRootSession(
@@ -336,6 +437,15 @@ export const getGitStatus = memoizePerRootSession(
       const entry = state.pendingGitStatusPrefetch
       state.pendingGitStatusPrefetch = null
       return entry.promise
+    }
+    if (
+      state.gitStatusReadAtCompaction !== null &&
+      state.gitStatusReadAtCompaction.cwd === cwd &&
+      state.gitStatusReadAtCompaction.value !== undefined &&
+      Date.now() - state.gitStatusReadAtCompaction.at <=
+        GIT_STATUS_PREFETCH_TTL_MS
+    ) {
+      return state.gitStatusReadAtCompaction.value
     }
     return computeGitStatusUncached()
   },
@@ -495,7 +605,7 @@ export async function applyPromptContextInstructionFiles(
 /**
  * This context is prepended to each conversation, and cached for the duration of the conversation.
  */
-export const getUserContext = memoizePerRootSession(
+const getUserContextMemoized = memoizePerRootSession(
   async (): Promise<{
     [k: string]: string
   }> => {
@@ -596,3 +706,83 @@ export const getUserContext = memoizePerRootSession(
   () =>
     `${getActiveSubconversation()?.originalCwd ?? getBootstrapSession().project.originalCwd}::${getCwd()}`,
 )
+
+/**
+ * Official 2.1.336 #198 (`chunk-872997pb.js@1656500` `Z2r`, `TKr`, `vKr`, `Eld`, `Cld`):
+ * Track `readAhead` (`{ standsUntil, startedWalk }`) so `/btw` right after
+ * resume calls `getUserContextReadAhead(0)` (TTL=0ms) without permanently
+ * latching `userContext`; the next real main turn sees `Date.now() > standsUntil`,
+ * invalidates `userContext` + `getMemoryFiles`, and re-reads edited `CLAUDE.md`.
+ */
+export function hasConsumedUserContext(): boolean {
+  const state = getContextSessionState()
+  return state.userContextConsumed && state.userContextReadAhead === undefined
+}
+
+export function expireUserContextReadAhead(): void {
+  const state = getContextSessionState()
+  if (state.userContextReadAhead !== undefined) {
+    state.userContextReadAhead = {
+      ...state.userContextReadAhead,
+      standsUntil: 0,
+    }
+  }
+}
+
+export function clearUserContextReadAhead(): void {
+  const state = getContextSessionState()
+  state.userContextReadAhead = undefined
+  state.userContextConsumed = false
+}
+
+export function getUserContextReadAheadStateForTesting():
+  | UserContextReadAheadState
+  | undefined {
+  return getContextSessionState().userContextReadAhead
+}
+
+export async function getUserContextReadAhead(
+  ttlMs: number = 0,
+): Promise<{ [k: string]: string }> {
+  return getUserContext({ readAheadTtlMs: ttlMs })
+}
+
+const getUserContextWrapper = (async (options?: {
+  readAheadTtlMs?: number
+}): Promise<{
+  [k: string]: string
+}> => {
+  const state = getContextSessionState()
+  if (options?.readAheadTtlMs !== undefined) {
+    const result = await getUserContextMemoized()
+    state.userContextReadAhead = {
+      standsUntil: Date.now() + options.readAheadTtlMs,
+      startedWalk: true,
+    }
+    return result
+  }
+  const readAhead = state.userContextReadAhead
+  state.userContextReadAhead = undefined
+  if (readAhead !== undefined && Date.now() > readAhead.standsUntil) {
+    getUserContextMemoized.cache.clear?.()
+    if (readAhead.startedWalk) {
+      getMemoryFiles.cache.clear?.()
+    }
+  }
+  state.userContextConsumed = true
+  return getUserContextMemoized()
+}) as SessionMemoized<
+  [options?: { readAheadTtlMs?: number }],
+  Promise<{ [k: string]: string }>
+>
+
+Object.defineProperty(getUserContextWrapper, 'cache', {
+  get: () => getUserContextMemoized.cache,
+  set: (next: Map<unknown, Promise<{ [k: string]: string }>>) => {
+    getUserContextMemoized.cache = next
+  },
+  configurable: true,
+  enumerable: true,
+})
+
+export const getUserContext = getUserContextWrapper

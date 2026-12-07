@@ -72,9 +72,13 @@ import {
   type ToolEndTurnSource,
 } from './endTurnFromToolResult.js'
 import {
+  filterRefusedMessagesForApi,
+  isAdvisorModelRejectionError,
+  isStreamMalformedError,
   isTruncatedAfterOutputRecovery,
   isWithheldMaxOutputTokens,
   resolveRefusalFallbackCandidate,
+  validateStreamedToolUseBlocks,
   yieldMissingToolResultBlocks,
 } from './queryHelpers.js'
 import type {
@@ -485,6 +489,7 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
     return undefined
   }
 
+  let advisorDisabledForTurn = false
   try {
     while (loopState.attemptWithFallback) {
       loopState.attemptWithFallback = false
@@ -602,8 +607,11 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
               }
             : undefined
 
+        // Official 2.1.337 #376: filter earlier refused exchanges by collected
+        // `refusedMessageId` so a previously flagged message does not block later turns.
+        const sanitizedCallMessages = filterRefusedMessagesForApi(callMessages)
         const modelCallArgs: CallModelParams = {
-          messages: prependUserContext(callMessages, userContext),
+          messages: prependUserContext(sanitizedCallMessages, userContext),
           systemPrompt: fullSystemPrompt,
           thinkingConfig: layeredThinkingConfig,
           tools: applyPluginToolListFilter(toolUseContext.options.tools),
@@ -766,7 +774,9 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
             queryTracking,
             effortValue: layeredEffortValue,
             sessionEffortKind: appState.sessionEffort?.kind,
-            advisorModel: appState.advisorModel,
+            advisorModel: advisorDisabledForTurn
+              ? undefined
+              : appState.advisorModel,
             continuesCutReply: maxOutputTokensRecoveryCount > 0,
             ...(resumeIncompleteThinking === true && {
               resumeIncompleteThinking: true,
@@ -1473,8 +1483,20 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
             ).filter(
               (content: { type: string }) => content.type === 'tool_use',
             ) as ToolUseBlock[]
-            if (msgToolUseBlocks.length > 0) {
-              toolUseBlocks.push(...msgToolUseBlocks)
+            // Official 2.1.337 #381: filter out corrupted/incomplete streamed tool_use
+            // blocks so tools never execute on damaged streamed input.
+            const {
+              valid: validToolUseBlocks,
+              corrupted: corruptedToolUseBlocks,
+            } = validateStreamedToolUseBlocks(msgToolUseBlocks)
+            if (corruptedToolUseBlocks.length > 0) {
+              logForDebugging(
+                `Skipping ${corruptedToolUseBlocks.length} corrupted streamed tool_use block(s)`,
+                { level: 'warn' },
+              )
+            }
+            if (validToolUseBlocks.length > 0) {
+              toolUseBlocks.push(...validToolUseBlocks)
               needsFollowUp = true
             }
 
@@ -1482,7 +1504,7 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
               streamingToolExecutor &&
               !toolUseContext.abortController.signal.aborted
             ) {
-              for (const toolBlock of msgToolUseBlocks) {
+              for (const toolBlock of validToolUseBlocks) {
                 streamingToolExecutor.addTool(toolBlock, assistantMessage)
               }
             }
@@ -1575,6 +1597,44 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
           }
         }
       } catch (innerError) {
+        // Official 2.1.337 #381: when the stream is malformed, discard any
+        // speculatively queued streaming tools immediately so incomplete tool calls do not run.
+        if (isStreamMalformedError(innerError) && streamingToolExecutor) {
+          streamingToolExecutor.discard()
+        }
+        // Official 2.1.337 #362 (`MXt`): when the API rejects the advisor's model,
+        // strip the advisor and retry cleanly without failing the conversation.
+        const activeAdvisorModel = toolUseContext.getAppState().advisorModel
+        if (
+          !advisorDisabledForTurn &&
+          isAdvisorModelRejectionError(innerError, activeAdvisorModel)
+        ) {
+          advisorDisabledForTurn = true
+          logForDebugging(
+            `Advisor model "${activeAdvisorModel}" rejected by API; retrying turn without advisor`,
+            { level: 'warn' },
+          )
+          logEvent('tengu_advisor_model_rejected_retry', {
+            querySource:
+              querySource as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+          })
+          if (streamingToolExecutor) {
+            streamingToolExecutor.discard()
+          }
+          yield* yieldMissingToolResultBlocks(
+            assistantMessages,
+            'Advisor model rejected; retrying without advisor',
+            collectAnsweredToolUseIds(toolResults, yieldedToolResultIds),
+          )
+          assistantMessages.length = 0
+          toolResults.length = 0
+          toolUseBlocks.length = 0
+          yieldedToolResultIds.clear()
+          needsFollowUp = false
+          loopState.backfillClones.length = 0
+          loopState.attemptWithFallback = true
+          continue
+        }
         if (
           innerError instanceof FallbackTriggeredError &&
           (innerError.fallbackModel || fallbackModel)

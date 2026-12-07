@@ -36,7 +36,14 @@ import { shouldSkipAnthropicAwsAuth, shouldSkipMantleAuth } from './residualFina
 import { SandboxManager } from './sandbox/sandbox-adapter.js';
 import { getSettingsWithAllErrors } from './settings/allErrors.js';
 import { getEnabledSettingSources, getSettingSourceDisplayNameCapitalized } from './settings/constants.js';
-import { getPolicySettingsOrigin, getSettingsForSource } from './settings/settings.js';
+import {
+  getInitialSettings,
+  getPartlyAppliedManagedSources,
+  getPolicySettingsOrigin,
+  getSettingsForSource,
+  getSkippedManagedSources,
+} from './settings/settings.js';
+import { describeHybridCollector, type HybridCollectorConfig } from './telemetry/hybridCollector.js';
 import type { ThemeName } from './theme.js';
 import { isHarborKiteEnabled } from './teleport/cloudPeerAccess.js';
 import { getOtelResourceAttributeStatus } from './telemetryAttributes.js';
@@ -497,11 +504,30 @@ export function buildSettingSourcesProperties(): Property[] {
     })
     .filter((name): name is string => name !== null);
 
+  const partlyApplied = getPartlyAppliedManagedSources();
+  const skippedSources = getSkippedManagedSources().filter(src => !partlyApplied.includes(src));
+
   return [
     {
       label: 'Setting sources',
       value: sourceNames,
     },
+    ...(partlyApplied.length > 0
+      ? [
+          {
+            label: 'Partly applied sources',
+            value: `${partlyApplied.join(', ')}: hooks, plugins, permission rules, and the default permission mode set there apply. Your organization's admin console settings also apply. A status line or list of allowed MCP servers set there applies only if the admin console doesn't set one. If the admin console sets a list of allowed MCP servers, allow rules for MCP tools set there don't apply. Additional directories and some other settings set there don't apply.`,
+          },
+        ]
+      : []),
+    ...(skippedSources.length > 0
+      ? [
+          {
+            label: 'Skipped sources',
+            value: skippedSources,
+          },
+        ]
+      : []),
     ...(() => {
       const clientData = describeLoadedClientDataStatus();
       return clientData !== undefined ? [{ label: 'Client data', value: clientData }] : [];
@@ -1008,6 +1034,79 @@ export async function loadGithubWebStatusProperty(): Promise<Property | null> {
   };
 }
 
+const SAFE_AWS_PROFILE_RE = /^[A-Za-z0-9._:/@-]{1,128}$/;
+
+/**
+ * Official 2.1.337 (#129) `shownAwsProfile`: redact control/unusual profile
+ * strings so `/status` safely displays `<name> (chosen by your organization)`.
+ */
+export function shownAwsProfile(profile: string | undefined): string | undefined {
+  if (!profile) return undefined;
+  const trimmed = profile.trim();
+  if (!trimmed || !SAFE_AWS_PROFILE_RE.test(trimmed)) return undefined;
+  return trimmed;
+}
+
+/**
+ * Official 2.1.337 (#85, #129) `chunk-ysc1teb9.js` (`GOr`): format `/status`
+ * rows for `Gateway sign-in` / `Organization sign-in`, managed `AWS profile`,
+ * and organization `Telemetry` (`describeHybridCollector`).
+ */
+export function buildHybridOrgStatusProperties(opts?: {
+  apiProvider?: ReturnType<typeof getAPIProvider>;
+  anthropicBaseUrl?: string;
+  hasOrgSignIn?: boolean;
+  gatewaySignInSummary?: string;
+  managedAwsProfile?: string;
+  hybridCollector?: HybridCollectorConfig | null;
+  env?: NodeJS.ProcessEnv;
+}): Property[] {
+  const env = opts?.env ?? process.env;
+  const apiProvider = opts?.apiProvider ?? getAPIProvider();
+  const anthropicBaseUrl = opts?.anthropicBaseUrl ?? env.ANTHROPIC_BASE_URL;
+  const properties: Property[] = [];
+
+  if (apiProvider === 'firstParty' && anthropicBaseUrl && opts?.hasOrgSignIn) {
+    properties.push({
+      label: 'Organization sign-in',
+      value:
+        "Fetches your organization's settings. Requests to your Anthropic base URL don't use this sign-in. Any credential they carry comes from this computer, such as ANTHROPIC_AUTH_TOKEN or ANTHROPIC_API_KEY. Another account chosen at /login replaces this sign-in.",
+    });
+  } else if (apiProvider === 'gateway' && opts?.hasOrgSignIn) {
+    properties.push({
+      label: 'Organization sign-in',
+      value:
+        "Saved, but not used while this computer is signed in to the gateway above. Claude Code uses that gateway and its settings. To use your organization's settings, run `claude auth logout` at your shell prompt. This command signs out of all accounts.",
+    });
+  }
+
+  if (opts?.gatewaySignInSummary) {
+    properties.push({
+      label: 'Gateway sign-in',
+      value: opts.gatewaySignInSummary,
+    });
+  }
+
+  const managedAwsProfile =
+    opts?.managedAwsProfile ?? (getSettingsForSource('policySettings')?.env?.AWS_PROFILE as string | undefined);
+  if (managedAwsProfile !== undefined && !env.AWS_BEARER_TOKEN_BEDROCK && !getInitialSettings()?.awsCredentialExport) {
+    properties.push({
+      label: 'AWS profile',
+      value: `${shownAwsProfile(managedAwsProfile) ?? 'name not shown'} (chosen by your organization)`,
+    });
+  }
+
+  const collector = opts?.hybridCollector ?? null;
+  if (collector !== null) {
+    properties.push({
+      label: 'Telemetry',
+      value: describeHybridCollector(collector, { env }),
+    });
+  }
+
+  return properties;
+}
+
 export function buildAPIProviderProperties(): Property[] {
   const apiProvider = getAPIProvider();
 
@@ -1236,6 +1335,21 @@ export function buildAPIProviderProperties(): Property[] {
       });
     }
   }
+
+  // Official 2.1.337 (#85, #129): Gateway/Organization sign-in, managed AWS profile, and Telemetry collector.
+  const policyEnv = getSettingsForSource('policySettings')?.env as Record<string, string | undefined> | undefined;
+  const otlpEndpoint = policyEnv?.OTEL_EXPORTER_OTLP_ENDPOINT;
+  const hybridCollector: HybridCollectorConfig | null =
+    otlpEndpoint && isEnvTruthy(policyEnv?.CLAUDE_CODE_ENABLE_TELEMETRY) ? { endpoint: otlpEndpoint } : null;
+  properties.push(
+    ...buildHybridOrgStatusProperties({
+      apiProvider,
+      anthropicBaseUrl: process.env.ANTHROPIC_BASE_URL,
+      hasOrgSignIn: Boolean(getOauthAccountInfo()?.organizationUuid) && isClaudeAISubscriber(),
+      managedAwsProfile: policyEnv?.AWS_PROFILE,
+      hybridCollector,
+    }),
+  );
 
   const proxyUrl = getProxyUrl();
   if (proxyUrl) {

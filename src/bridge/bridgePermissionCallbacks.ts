@@ -38,6 +38,12 @@ type BridgePermissionCallbacks = {
      * Claude in Chrome permission requests so claude.ai names the site.
      */
     chromeSite?: string,
+    /**
+     * Official 2.1.336 (#130): agent_id for in-process agent teammate permission
+     * prompts routed over Remote Control so answers resolve the teammate's
+     * permission queue without clearing main-thread turn state.
+     */
+    agentId?: string,
   ): void
   sendResponse(requestId: string, response: BridgePermissionResponse): void
   /** Cancel a pending control_request so the web app can dismiss its prompt. */
@@ -376,6 +382,73 @@ function parseBridgePermissionResponse(
   }
 
   return null
+}
+
+/**
+ * Official 2.1.336 (#130, `chunk-bd03k70m.js@387102`):
+ * Tracks in-process agent teammate `can_use_tool` permission requests routed
+ * over Remote Control (`requestId -> { agentId, resolve }`) so answering a
+ * teammate's permission prompt from Remote Control routes the `control_response`
+ * back to the teammate without falsely clearing the main thread's turn state.
+ */
+export class TeammateBridgePermissionTracker {
+  private readonly pending = new Map<
+    string,
+    {
+      agentId: string
+      expectedToolName?: string
+      resolve: (response: BridgePermissionResponse) => void
+    }
+  >()
+
+  register(
+    requestId: string,
+    agentId: string,
+    resolve: (response: BridgePermissionResponse) => void,
+    expectedToolName?: string,
+  ): () => void {
+    this.pending.set(requestId, { agentId, expectedToolName, resolve })
+    return () => {
+      this.pending.delete(requestId)
+    }
+  }
+
+  isTeammateRequest(requestId: string): boolean {
+    return this.pending.has(requestId)
+  }
+
+  getAgentId(requestId: string): string | undefined {
+    return this.pending.get(requestId)?.agentId
+  }
+
+  handleControlResponse(message: SDKControlResponse): boolean {
+    const requestId = message.response?.request_id
+    if (typeof requestId !== 'string') return false
+    const entry = this.pending.get(requestId)
+    if (!entry) return false
+    const parsed = parseBridgePermissionResponse(message)
+    if (!parsed) return false
+    if (
+      isBridgePermissionToolNameMismatch(
+        parsed.toolName,
+        entry.expectedToolName,
+        requestId,
+      )
+    ) {
+      return false
+    }
+    this.pending.delete(requestId)
+    entry.resolve(parsed)
+    return true
+  }
+
+  clear(): void {
+    this.pending.clear()
+  }
+
+  get size(): number {
+    return this.pending.size
+  }
 }
 
 export {

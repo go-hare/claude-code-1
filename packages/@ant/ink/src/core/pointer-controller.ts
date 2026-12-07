@@ -6,6 +6,7 @@ export type PointerCapture = {
   button: number
   col: number
   row: number
+  pressedAt?: number
 }
 
 export type ClickListener = (

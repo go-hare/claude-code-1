@@ -61,6 +61,10 @@ export const SHORT_NOTES_RELEASE_PROVIDERS = new Set<APIProvider>([
   'bedrock',
   'vertex',
   'foundry',
+  'gateway',
+  'mantle',
+  'anthropicAws',
+  'anthropicGoogleCloud',
 ])
 
 export type AgentSummaryModeDecision = {

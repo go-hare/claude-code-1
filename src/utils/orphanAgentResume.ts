@@ -33,6 +33,7 @@ import {
 } from '../constants/xml.js'
 import { asAgentId, toAgentId } from '../types/ids.js'
 import { notifyTaskNotification } from './adoptFailNotify.js'
+import { logForDebugging } from './debug.js'
 import { escapeXml, unescapeXmlEntities } from './xml.js'
 
 /** Official Agent tool wire names that mark launchedByAgentTool. */
@@ -532,6 +533,18 @@ type LeftoverOrphanSummaryMarkers = {
 }
 
 /**
+ * Official 2.1.335 #54 (`chunk-n8wmnt6j.js@207` `dys`, `chunk-anh03evd.js@5700` `Je`):
+ * Terminal Monitor event notifications emit `<event>[Monitor stopped|timed out|expired|WebSocket ...]</event>`
+ * with NO `<status>` tag. Matching them marks the Monitor task ID as notified
+ * so resumed sessions do not emit a false "Background shell command didn't finish".
+ */
+export const MONITOR_TERMINAL_EVENT_RE =
+  /^\[(?:Monitor (?:stopped|timed out|expired)|WebSocket (?:closed|error|upgrade rejected): |Dropped \d+-byte frame )/
+
+export const MONITOR_EVENT_NOTIFICATION_RE =
+  /^<task-notification>\n<task-id>([^<]+)<\/task-id>\n<summary>Monitor event: "[^<]*<\/summary>\n<event>(\[[^<\n]*\])<\/event>\n<\/task-notification>$/
+
+/**
  * densable co — gate both `<task-notification>` and `<status>`; KS each
  * `<task-id>`. `__orphan_summary_live__:` → liveExclusions (not notified);
  * `__orphan_summary__:kind` → notified + summarizedKinds.
@@ -539,10 +552,21 @@ type LeftoverOrphanSummaryMarkers = {
 function leftoverCo(
   text: string,
   notified: Set<string>,
+  shellTaskIds?: ReadonlyMap<string, unknown>,
 ): LeftoverOrphanSummaryMarkers {
   const o: LeftoverOrphanSummaryMarkers = {
     summarizedKinds: new Set(),
     liveExclusions: new Set(),
+  }
+  const monitorMatch = MONITOR_EVENT_NOTIFICATION_RE.exec(text.trim())
+  if (monitorMatch) {
+    const [, rawTaskId, eventBody = ''] = monitorMatch
+    if (rawTaskId !== undefined && MONITOR_TERMINAL_EVENT_RE.test(eventBody)) {
+      const id = unescapeXmlEntities(rawTaskId)
+      if (id && (!shellTaskIds || shellTaskIds.has(id))) {
+        notified.add(id)
+      }
+    }
   }
   if (
     !text.includes(`<${TASK_NOTIFICATION_TAG}>`) ||
@@ -1815,9 +1839,233 @@ export function buildOrphanWorkflowStoppedSummary(
   entry: OrphanWorkflowEntry,
 ): string {
   const resumeHint = entry.runId
-    ? ' To pick up where it left off, relaunch with Workflow({scriptPath, resumeFromRunId}) using the run id from the summary — completed agent() calls return cached.'
+    ? ' To pick up where it left off, relaunch with Workflow({scriptPath, resumeFromRunId}) using the run id from the summary and the same args, if it had any — agent() calls return cached results up to the first one that failed, no longer matches or never started.'
     : ''
   return `No completion record was found for it in the previous session. It may have been ${ORPHAN_WORKFLOW_STOPPED_PHRASE}, or it may have been running when the previous Claude Code process exited.${resumeHint}`
+}
+
+const WORKFLOW_RUN_ID_RE = /^[A-Za-z0-9._-]{1,128}$/
+
+export type OrphanedBackgroundTaskPendingEntry = {
+  task_id: string
+  task_type: string
+  description?: string
+  workflow_run_id?: string
+  agent_type?: string
+}
+
+/**
+ * Official 2.1.337 #324 (`chunk-nkdzmqz2.js@8900` `eWs`):
+ * Build the container-restart orphan recovery note for cloud and self-hosted
+ * sessions, naming resumable `local_workflow` runs (with `workflow_run_id`)
+ * instead of declaring them lost.
+ */
+export function buildContainerRestartOrphanNotice(
+  orphanedTasks: readonly OrphanedBackgroundTaskPendingEntry[],
+  hasTool: (toolName: string) => boolean,
+  options?: {
+    resumableAgentIds?: ReadonlySet<string>
+    autoResumingIds?: ReadonlySet<string>
+    excludedAgentIds?: readonly string[]
+    isDiskless?: boolean
+  },
+): string {
+  const resumableAgentIds = options?.resumableAgentIds
+  const autoResumingIds = options?.autoResumingIds
+  const excludedAgentIds = options?.excludedAgentIds ?? []
+  const isDiskless = options?.isDiskless ?? false
+
+  const autoResuming = orphanedTasks
+    .filter(t => autoResumingIds?.has(t.task_id))
+    .map(t => t.task_id)
+  const manuallyResumable = orphanedTasks
+    .filter(
+      t =>
+        !autoResumingIds?.has(t.task_id) &&
+        (t.agent_type === 'general-purpose' ||
+          resumableAgentIds?.has(t.task_id)),
+    )
+    .map(t => t.task_id)
+
+  const resumableWorkflows =
+    hasTool('Workflow') && !isDiskless
+      ? orphanedTasks.flatMap(({ task_type, task_id, workflow_run_id }) =>
+          task_type === 'local_workflow' &&
+          typeof workflow_run_id === 'string' &&
+          WORKFLOW_RUN_ID_RE.test(workflow_run_id)
+            ? [`task ${task_id} (run ${workflow_run_id})`]
+            : [],
+        )
+      : []
+
+  const workflowNote =
+    resumableWorkflows.length > 0
+      ? `These stopped workflows may be resumable: ${resumableWorkflows.join(', ')}. To pick up where one left off, relaunch with Workflow({scriptPath, resumeFromRunId}) using its run id and the same args, if it had any: agent() calls return cached results up to the first one that failed, no longer matches or never started. Files that its agents wrote may be gone: start it over if later steps need them.`
+      : ''
+
+  const noOtherNamed =
+    autoResuming.length === 0 &&
+    excludedAgentIds.length === 0 &&
+    resumableWorkflows.length === 0
+  const lostSentence = noOtherNamed
+    ? 'Every other stopped task listed here is lost: do not send a message to its id.'
+    : 'Every stopped task listed here that this note does not name is lost: do not send a message to its id.'
+
+  const resumeTypeNote = manuallyResumable.some(id =>
+    resumableAgentIds?.has(id),
+  )
+    ? ', as the agent type it ran as (if that type is not available right now the resume is refused: try it again, or start the agent again)'
+    : ', as a general-purpose agent with the same tools if its saved settings did not survive the restart'
+
+  const manualAgentsNote =
+    manuallyResumable.length > 0 && hasTool('SendMessage')
+      ? `${noOtherNamed ? 'Only these stopped agents' : 'Of the others, only these stopped agents'} can be resumed: ${manuallyResumable.join(', ')}. To resume one, send a message to its agent id (agent names no longer resolve after a restart) with the SendMessage tool instead of re-creating it: it continues from its saved transcript${resumeTypeNote}. If no transcript is found the resume fails; re-create the agent then. ${lostSentence}`
+      : ''
+
+  const excludedPrefix =
+    manualAgentsNote && excludedAgentIds.length > 0
+      ? `This note does not count these agents among the lost: ${excludedAgentIds.join(', ')}. `
+      : ''
+  const agentPart =
+    autoResuming.length === 0
+      ? `${excludedPrefix}${manualAgentsNote || (workflowNote ? lostSentence : '')}`
+      : `${excludedPrefix}Auto-resuming agents: ${autoResuming.join(', ')}. ${manualAgentsNote || lostSentence}`
+
+  return [workflowNote, agentPart].filter(Boolean).join(' ')
+}
+
+/**
+ * Official 2.1.337 #320 (`chunk-anh03evd.js@8922,29425-30300`):
+ * Deduplicate `/loop` and session-only scheduled tasks when a session is forked
+ * while its source session is still running.
+ */
+export type CopiedSessionCronCall = {
+  id: string
+  copiedFrom?: readonly string[]
+}
+
+export type LiveSessionDescriptor = {
+  sessionId: string
+  pid: number
+  parkedJobId?: string
+}
+
+export const COPIED_CRON_HANDOFF_POLL_INTERVAL_MS = 500
+export const COPIED_CRON_HANDOFF_MAX_POLLS = 30
+
+export function extractCopiedFromSessionIds(
+  message: {
+    sessionId?: string
+    sourceSessionId?: string
+    copiedFromSessionIds?: readonly string[]
+  },
+  currentSessionId: string,
+): string[] {
+  const out = new Set<string>()
+  if (message.sessionId && message.sessionId !== currentSessionId) {
+    out.add(message.sessionId)
+  }
+  if (message.sourceSessionId && message.sourceSessionId !== currentSessionId) {
+    out.add(message.sourceSessionId)
+  }
+  if (Array.isArray(message.copiedFromSessionIds)) {
+    for (const id of message.copiedFromSessionIds) {
+      if (id && id !== currentSessionId) {
+        out.add(id)
+      }
+    }
+  }
+  return [...out]
+}
+
+export function partitionCopiedSessionCrons<T extends CopiedSessionCronCall>(
+  calls: readonly T[],
+): { copied: T[]; own: T[] } {
+  const copied: T[] = []
+  const own: T[] = []
+  for (const call of calls) {
+    if (call.copiedFrom && call.copiedFrom.length > 0) {
+      copied.push(call)
+    } else {
+      own.push(call)
+    }
+  }
+  return { copied, own }
+}
+
+export async function deferCopiedSessionCrons<T extends CopiedSessionCronCall>(
+  copiedCalls: readonly T[],
+  opts: {
+    listLiveSessions: () => Promise<readonly LiveSessionDescriptor[]>
+    resurrect: (calls: T[]) => void | Promise<void>
+    currentPid?: number
+    pollIntervalMs?: number
+    maxPolls?: number
+    onBlockedNotice?: (count: number) => void
+  },
+): Promise<{ startedImmediately: T[]; deferredBlocked: T[] }> {
+  if (copiedCalls.length === 0) {
+    return { startedImmediately: [], deferredBlocked: [] }
+  }
+  const currentPid = opts.currentPid ?? process.pid
+  const pollIntervalMs =
+    opts.pollIntervalMs ?? COPIED_CRON_HANDOFF_POLL_INTERVAL_MS
+  const maxPolls = opts.maxPolls ?? COPIED_CRON_HANDOFF_MAX_POLLS
+
+  const getLiveSourceIds = async (): Promise<Set<string>> => {
+    const live = await opts.listLiveSessions()
+    return new Set(
+      live
+        .filter(s => s.pid !== currentPid && s.parkedJobId === undefined)
+        .map(s => s.sessionId),
+    )
+  }
+
+  const liveIds = await getLiveSourceIds()
+  const startedImmediately: T[] = []
+  let pending: T[] = []
+  for (const call of copiedCalls) {
+    const sourceAlive = (call.copiedFrom ?? []).some(id => liveIds.has(id))
+    if (sourceAlive) {
+      pending.push(call)
+    } else {
+      startedImmediately.push(call)
+    }
+  }
+  if (startedImmediately.length > 0) {
+    await opts.resurrect(startedImmediately)
+  }
+  if (pending.length > 0) {
+    opts.onBlockedNotice?.(pending.length)
+    logForDebugging(
+      `resume: ${pending.length} session cron(s) not started: the session they were copied from still runs. They start here if it ends within ${Math.round((maxPolls * pollIntervalMs) / 1000)} s`,
+    )
+    const remaining = [...pending]
+    void (async () => {
+      let current = remaining
+      for (let i = 0; i < maxPolls && current.length > 0; i++) {
+        await new Promise<void>(r => {
+          const t = setTimeout(r, pollIntervalMs)
+          t.unref?.()
+        })
+        const stillLive = await getLiveSourceIds()
+        const ready: T[] = []
+        const stillBlocked: T[] = []
+        for (const call of current) {
+          if ((call.copiedFrom ?? []).some(id => stillLive.has(id))) {
+            stillBlocked.push(call)
+          } else {
+            ready.push(call)
+          }
+        }
+        if (ready.length > 0) {
+          await opts.resurrect(ready)
+        }
+        current = stillBlocked
+      }
+    })()
+  }
+  return { startedImmediately, deferredBlocked: pending }
 }
 
 /**

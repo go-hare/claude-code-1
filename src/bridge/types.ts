@@ -265,6 +265,15 @@ export type SessionSpawnOpts = {
    * messages are skipped.
    */
   onFirstUserMessage?: (text: string) => void
+  /**
+   * Official 2.1.336 (#153): Called when the child emits a `system/session_title_changed`
+   * frame (including `given_by: 'session_start'` from `SessionStart` hooks).
+   */
+  onSessionTitleChanged?: (info: {
+    name: string
+    byUser: boolean
+    atStart: boolean
+  }) => void
 }
 
 export type SessionSpawner = {

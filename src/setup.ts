@@ -173,7 +173,14 @@ export async function setup(
     // (SessionStart in particular) can spawn and snapshot process.env.
     if (feature('UDS_INBOX')) {
       const { isRestrictedSession } = await import('./utils/restricted.js')
-      if (isRestrictedSession()) {
+      const { isReadOnlyHelperProcess } = await import(
+        './bootstrap/state/sessionLifecycle.js'
+      )
+      if (isReadOnlyHelperProcess()) {
+        logForDebugging(
+          '[uds-messaging] Skipped: IDE/Desktop read-only helper or config probe process',
+        )
+      } else if (isRestrictedSession()) {
         logForDebugging(
           messagingSocketPath === undefined
             ? '[uds-messaging] Skipped: restricted session'

@@ -12,6 +12,20 @@ import {
 import { isKairosCronEnabled } from 'src/tools/ScheduleCronTool/prompt.js'
 import type { Message } from '../types/message.js'
 import { getCwd } from '../utils/cwd.js'
+
+/**
+ * Official 2.1.337 #320: Prevent `/loop` and session-only scheduled tasks from
+ * firing twice when copied into a forked session whose source session is still live.
+ */
+export function shouldSkipCopiedSessionCronTask(
+  task: Pick<CronTask, 'id'> & { copiedFrom?: readonly string[] },
+  liveSourceSessionIds: ReadonlySet<string>,
+): boolean {
+  if (!task.copiedFrom || task.copiedFrom.length === 0) {
+    return false
+  }
+  return task.copiedFrom.some(id => liveSourceSessionIds.has(id))
+}
 import { getCronJitterConfig } from '../utils/cronJitterConfig.js'
 import { createCronScheduler } from '../utils/cronScheduler.js'
 import { removeCronTasks, type CronTask } from '../utils/cronTasks.js'

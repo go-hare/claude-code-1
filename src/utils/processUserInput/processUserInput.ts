@@ -148,6 +148,12 @@ export type ProcessUserInputBaseResult = {
    */
   forkDispatched?: boolean
   /**
+   * Official 2.1.335 #48 (`chunk-mtg8zkkn.js@52816`): true when a forked or
+   * foreground skill's own pass was cut short by abort so `/rewind` retains
+   * the stopped row and its edits.
+   */
+  ownPassCutShort?: boolean
+  /**
    * Official 2.1.328 (`vn` in chunk@306199530.js @67673): true when
    * prompt screening was cancelled under abort without a hook verdict.
    */
@@ -1126,14 +1132,23 @@ export async function processUserInput({
     }
   }
 
-  // Official 2.1.328 (`chunk@306199530.js:47500`): skip UserPromptSubmit /
-  // prompt.submit hooks for `mode === 'bash'`, non-querying non-held inputs,
-  // and already-dispatched forked slash commands.
+  // Official 2.1.328 (`chunk@306199530.js:47500`) + 2.1.335 #48 (`chunk-mtg8zkkn.js@52816`):
+  // skip UserPromptSubmit / prompt.submit hooks for `mode === 'bash'`,
+  // non-querying non-held inputs, and already-dispatched forked slash commands.
+  // When a `context: fork` skill's own pass is cut short under abort, keep its
+  // command row and mark `endedUnderAbort: true` so `/rewind` preserves it.
   if (
     (!result.shouldQuery && !wasShouldQuery) ||
     mode === 'bash' ||
     result.forkDispatched
   ) {
+    if (
+      result.forkDispatched &&
+      result.ownPassCutShort &&
+      context.abortController?.signal.aborted
+    ) {
+      return { ...result, endedUnderAbort: true }
+    }
     await deliverOwedAmbientAttachments(result, context, messages, querySource)
     return result
   }
@@ -1726,10 +1741,31 @@ async function processUserInputBase(
           context.options.commands,
         )
       }
+      // Official 2.1.336 #204: user-queued messages typed in the terminal while
+      // Claude is working preserve human origin (`!modelScheduledOrigin`), so
+      // `disable-model-invocation: true` skills remain allowed for terminal users.
       if (cmd && !cmd.disableModelInvocation) {
         effectiveSkipSlash = false
         slashInputForProcess = slashCandidate
       }
+    }
+  } else if (
+    !modelScheduledOrigin &&
+    skipSlashCommands &&
+    inputString !== null &&
+    origin?.kind === 'human' &&
+    inputString.trimStart().startsWith('/')
+  ) {
+    // Official 2.1.336 #204: when a terminal user queues a `/skill` while Claude
+    // is working, honor it even if the skill sets `disable-model-invocation: true`.
+    const slashCandidate = inputString.trimStart()
+    const parsed = parseSlashCommand(slashCandidate)
+    const cmd = parsed
+      ? findCommand(parsed.commandName, context.options.commands)
+      : undefined
+    if (cmd && cmd.disableModelInvocation === true) {
+      effectiveSkipSlash = false
+      slashInputForProcess = slashCandidate
     }
   }
 

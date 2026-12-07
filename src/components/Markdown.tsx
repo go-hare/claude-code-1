@@ -30,6 +30,8 @@ import { getBootstrapSessionHost, HostSlot } from '../utils/sessionHost.js';
 import { countCharInString } from '../utils/stringUtils.js';
 import type { ThemeName } from '../utils/theme.js';
 import { hasMatchingFunctionHook } from '../utils/plugins/functionHooks/state.js';
+import { formatClickableFileUrl } from '../utils/replDiffTab.js';
+import { OSC8_END, OSC8_START } from '../utils/hyperlink.js';
 import { getPluginCodeBlockSite } from './markdownCodeBlockSiteRegistry.js';
 import { MarkdownTable } from './MarkdownTable.js';
 
@@ -89,6 +91,16 @@ type Props = {
    * (Za `"summary"`). If never consumed, a leftover subtle row.
    */
   hint?: string;
+  /**
+   * Official 2.1.335 (#3) / 2.1.337 (#383): underline and link clickable file
+   * paths ONLY when click-to-view is available (`marksPaths: true`).
+   */
+  marksPaths?: boolean;
+  /**
+   * Official 2.1.335 (#24): streamed markdown rendering enables CSS/SCSS/Less/
+   * Stylus & `css\`` highlight guard so `${` template interpolations don't split.
+   */
+  streamed?: boolean;
 };
 
 type MarkdownHostCaches = {
@@ -121,6 +133,62 @@ const SYNTAX_HIGHLIGHT_CAP_NOTICE =
   'Syntax highlighting stops here. This message has more code than is highlighted at once.';
 
 const PLAINTEXT_LANGUAGES = new Set(['', 'plaintext', 'plain', 'text', 'txt']);
+
+/**
+ * Official 2.1.335 (#24, `chunk-9k55gewv.js` `Dr`/`Br`): languages and patterns
+ * whose streamed highlight passes must run through the full highlighter so CSS
+ * template literals (`css\`` with `${...}`) and CSS/SCSS/Less/Stylus blocks do
+ * not break lines across `${`.
+ */
+export const STREAMED_HIGHLIGHT_GUARD_RE = /^\n|\s$|css`|\$\{/;
+export const STREAMED_CSS_LANGUAGES = new Set<string | null>([null, '', 'css', 'less', 'scss', 'stylus']);
+
+export function shouldHighlightStreamedChunk(code: string, language?: string | null): boolean {
+  const normalized = language ? language.trim().toLowerCase() : null;
+  return STREAMED_HIGHLIGHT_GUARD_RE.test(code) || STREAMED_CSS_LANGUAGES.has(normalized);
+}
+
+/**
+ * Official 2.1.335 (#24, `chunk-4fh193js.js` `ht`/`noStrikeUntil`): guard GFM
+ * strikethrough (`~` / `~~`) immediately before inline code (`` `...` ``) so an
+ * unmatched leading `~` before backticks never swallows the opening backtick or
+ * corrupts inline-code tokenization.
+ */
+const TILDE_BEFORE_BACKTICK_RE = /(^|[^~\\])(~{1,2})(`[^`\n]+`)/g;
+
+export function guardTildeBeforeInlineCode(source: string): string {
+  if (!source.includes('~') || !source.includes('`')) return source;
+  return source.replace(
+    TILDE_BEFORE_BACKTICK_RE,
+    (full, prefix: string, tildes: string, code: string, offset: number) => {
+      // Only escape if there is NOT a matching closing tilde run on the same line after the code span
+      const afterStart = offset + full.length;
+      const lineEnd = source.indexOf('\n', afterStart);
+      const restOfLine = lineEnd === -1 ? source.slice(afterStart) : source.slice(afterStart, lineEnd);
+      const closeRe = tildes.length === 2 ? /~~(?!~)/ : /(?<!~)~(?!~)/;
+      if (closeRe.test(restOfLine)) return full;
+      return `${prefix}\\${tildes}${code}`;
+    },
+  );
+}
+
+// Official 2.1.335 (#3) / 2.1.337 (#383): clickable repo file path matcher for
+// `marksPaths` conditional underlining (outside OSC 8 / CSI sequences).
+const CLICKABLE_PATH_RE =
+  /(^|[\s([{"'])((?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,10}(?::(\d+)(?:-\d+)?)?)/g;
+
+export function applyClickablePathLinks(ansiText: string, cwd?: string): string {
+  if (!ansiText.includes('/')) return ansiText;
+  // Avoid touching text already inside an OSC 8 hyperlink
+  if (ansiText.includes(OSC8_START)) return ansiText;
+  return ansiText.replace(CLICKABLE_PATH_RE, (_full, prefix: string, matched: string, lineStr: string | undefined) => {
+    const colonIdx = matched.indexOf(':');
+    const relPath = colonIdx >= 0 ? matched.slice(0, colonIdx) : matched;
+    const line = lineStr ? Number(lineStr) : undefined;
+    const url = formatClickableFileUrl(relPath, line, cwd);
+    return `${prefix}${OSC8_START}${url}${OSC8_END}\x1b[4m${matched}\x1b[24m${OSC8_START}${OSC8_END}`;
+  });
+}
 
 export function wrapHighlightWithCacheAndBudget(
   rawHighlight: CliHighlight | null,
@@ -555,6 +623,8 @@ function MarkdownBody({
   tailWrap,
   capProseWidth,
   hint,
+  marksPaths = false,
+  streamed,
   rawHighlight,
 }: Props & { rawHighlight: CliHighlight | null }): React.ReactNode {
   const [theme] = useTheme();
@@ -567,13 +637,19 @@ function MarkdownBody({
 
   const elements = useMemo(() => {
     const rawSource = shouldStrip ? stripPromptXMLTags(children) : children;
-    const source = stripRawOsc8Sequences(rawSource);
+    const strippedOsc8 = stripRawOsc8Sequences(rawSource);
+    const source = promptMode ? strippedOsc8 : guardTildeBeforeInlineCode(strippedOsc8);
     const tokens = lexMarkdown(source, skipTokenCache !== true, promptMode);
-    // Official 2.1.328 (`Cr`/`qn` @307762583): allocate a fresh per-render
-    // highlight budget inside the content-dependent memo and pre-highlight all
-    // code fences in strict document order so nested blockquotes/tables/lists
-    // never exhaust the budget out of order or re-highlight on resize.
-    const highlight = wrapHighlightWithCacheAndBudget(rawHighlight, theme, skipHighlightCache);
+    // Official 2.1.328 (`Cr`/`qn` @307762583) + 2.1.335 (#24 `kf` streamed CSS guard):
+    const effectiveRawHighlight: CliHighlight | null =
+      rawHighlight !== null && streamed !== undefined && !isScreenReader
+        ? {
+            supportsLanguage: rawHighlight.supportsLanguage,
+            highlight: (code, opts) =>
+              shouldHighlightStreamedChunk(code, opts?.language) ? rawHighlight.highlight(code, opts) : code,
+          }
+        : rawHighlight;
+    const highlight = wrapHighlightWithCacheAndBudget(effectiveRawHighlight, theme, skipHighlightCache);
     prehighlightCodeTokens(tokens, theme, highlight);
     const elements: React.ReactNode[] = [];
     let nonTableContent = '';
@@ -600,9 +676,10 @@ function MarkdownBody({
     }
 
     function renderAnsiLeaf(text: string, wrap?: Props['tailWrap']): React.ReactNode {
+      const maybeLinked = marksPaths && !promptMode ? applyClickablePathLinks(text) : text;
       return (
         <Ansi dimColor={dimColor} wrap={wrap}>
-          {applyAnsiTextOverrides(text, italic, monochrome)}
+          {applyAnsiTextOverrides(maybeLinked, italic, monochrome)}
         </Ansi>
       );
     }
@@ -734,6 +811,8 @@ function MarkdownBody({
     shouldStrip,
     maxProseWidth,
     hint,
+    marksPaths,
+    streamed,
   ]);
 
   // gold oa: e(s,{flexDirection:"column",children:P}) — no gap.

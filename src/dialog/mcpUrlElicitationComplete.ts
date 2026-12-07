@@ -3,6 +3,11 @@
  * `notifications/elicitation/complete` must settle the open mailbox the same
  * way ElicitationDialog waiting + Retry does (`action: 'accept'`).
  */
+import {
+  clearHeldRequiresActionIfMatching,
+  getCurrentSessionState,
+  notifySessionStateChanged,
+} from '../utils/sessionState.js'
 import type { DialogStore } from './dialogStore.js'
 import {
   MCP_ELICITATION_KIND,
@@ -14,6 +19,9 @@ export function answerMcpUrlElicitationComplete(
   store: DialogStore,
   serverName: string,
   elicitationId: string,
+  options?: {
+    onElicitationSettled?: (elicitationId: string) => void
+  },
 ): boolean {
   const match = store.getState().open.find(entry => {
     if (
@@ -34,5 +42,16 @@ export function answerMcpUrlElicitationComplete(
   })
   if (!match) return false
   store.answer(match.id, { action: 'accept' })
+  // Official 2.1.335 (#50): clear pending elicitation action and return to `idle`
+  // if no other dialogs remain open and the session was parked in `requires_action`.
+  options?.onElicitationSettled?.(elicitationId)
+  clearHeldRequiresActionIfMatching(elicitationId)
+  const remainingOpen = store.getState().open.filter(e => e.id !== match.id)
+  if (
+    remainingOpen.length === 0 &&
+    getCurrentSessionState() === 'requires_action'
+  ) {
+    notifySessionStateChanged('idle')
+  }
   return true
 }

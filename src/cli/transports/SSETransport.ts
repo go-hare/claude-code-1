@@ -442,7 +442,9 @@ export class SSETransport implements Transport {
     const reader = body.getReader()
     const decoder = new TextDecoder()
     let buffer = ''
-    const MAX_BUFFER_BYTES = 1024 * 1024 // 1MB — SSE frames include event/data/id prefixes
+    // Official 2.1.336 (#146): large messages (e.g. with pictures) exceed 1MB;
+    // allow up to 32MB while still bounding unbounded memory growth.
+    const MAX_BUFFER_BYTES = 32 * 1024 * 1024
 
     try {
       while (true) {
@@ -454,6 +456,13 @@ export class SSETransport implements Transport {
           this.isClosingOrClosed()
         ) {
           return
+        }
+
+        // Official 2.1.336 (#146): raw bytes arriving prove the stream is still
+        // actively delivering a large frame on a slow connection — reset the
+        // liveness timer immediately instead of waiting for the closing \n\n.
+        if (value && value.byteLength > 0) {
+          this.resetLivenessTimer()
         }
 
         buffer += decoder.decode(value, STREAM_DECODE_OPTS)

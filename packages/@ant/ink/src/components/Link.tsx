@@ -1,6 +1,10 @@
 import type { ReactNode } from 'react';
 import React from 'react';
-import { getForcedHyperlinkSupport, supportsHyperlinks } from '../core/supports-hyperlinks.js';
+import {
+  getForcedHyperlinkSupport,
+  isAllowedOsc8HyperlinkUrl,
+  supportsHyperlinks,
+} from '../core/supports-hyperlinks.js';
 import Text from './Text.js';
 
 export type Props = {
@@ -15,9 +19,10 @@ export default function Link({ children, url, fallback, assumeSupport = false }:
   // Use children if provided, otherwise display the URL
   const content = children ?? url;
 
-  // densable Ot @197212343: `c ? tAe() ?? true : G_()`
+  // densable Ot @197212343 + 2.1.336 #132 `KKl`: `c ? tAe() ?? true : G_()`
   const forced = getForcedHyperlinkSupport();
-  const enabled = forced !== undefined ? forced : assumeSupport || supportsHyperlinks();
+  const enabled =
+    (forced !== undefined ? forced : assumeSupport || supportsHyperlinks()) && isAllowedOsc8HyperlinkUrl(url);
   if (enabled) {
     // Wrap in Text to ensure we're in a text context
     // (ink-link is a text element like ink-text)

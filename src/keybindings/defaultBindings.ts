@@ -272,9 +272,11 @@ export const DEFAULT_BINDINGS: KeybindingBlock[] = [
     },
   },
   {
-    // densable PaneField: only ctrl+x x close (Input/Select focused).
+    // densable PaneField (2.1.337 #384): PgUp/PgDn scroll while text field/select focused + ctrl+x x close.
     context: 'PaneField',
     bindings: {
+      pageup: 'pane:pageUp',
+      pagedown: 'pane:pageDown',
       'ctrl+x x': 'pane:close',
     },
   },

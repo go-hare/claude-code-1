@@ -1,29 +1,31 @@
 /**
- * densable 2.1.218 #4 — left-arrow empty-input gesture (odp / idp / sdp).
+ * Official 2.1.337 (#399, `chunk-vsrs4wsk.js@46331` `H$s`/`x$s`/`O$s`) —
+ * left-arrow empty-input gesture.
  *
- * Prevents accidental conversation background when the user just finished
- * editing (cleared input) and presses ← once. Second press within the arm
- * window fires; double-tap absorb suppresses bounce.
+ * Opens agent view on the FIRST press after emptying the prompt or navigating
+ * prompt history (the old 2s editing-quiet `arm` confirmation was removed in
+ * 2.1.337). Double-tap absorb (150ms repeat / 1000ms anchor) and attach-quiet
+ * confirmation remain active.
  */
 
-/** densable Dzs — arm window + notification timeout (ms) */
+import { getOauthAccountInfo, getClaudeAIOAuthTokens } from './auth.js'
+
+/** densable Dzs / T$s — arm window + notification timeout (ms) */
 export const LEFT_ARROW_ARM_WINDOW_MS = 3000
 
-/** densable: empty-after-edit gate window (ms) — recent clear requires confirm */
-export const LEFT_ARROW_EDITING_QUIET_MS = 2000
+/** @deprecated Removed in 2.1.337 (#399); retained as 0 for backward compat. */
+export const LEFT_ARROW_EDITING_QUIET_MS = 0
 
-/** densable Gt — double-tap / attach absorb window (ms) */
+/** densable Gt / er — double-tap / attach absorb window (ms) */
 export const LEFT_ARROW_ABSORB_MS = 1000
 
-/** densable wto — rapid repeat absorb window (ms) */
+/** densable wto / R$s — rapid repeat absorb window (ms) */
 export const LEFT_ARROW_REPEAT_ABSORB_MS = 150
 
-/** densable _3y / Tr — attach-quiet fire min after arm (ms) */
+/** densable _3y / os — attach-quiet fire min after arm (ms) */
 export const LEFT_ARROW_ATTACH_FIRE_MIN_MS = 150
 
 export type LeftArrowGestureState = {
-  editedEmptyAtMs: number
-  armedAtMs: number
   absorbAnchorMs: number
   lastQualifiedLeftPressMs: number
   attachConfirmArmedAtMs: number
@@ -32,17 +34,14 @@ export type LeftArrowGestureState = {
 
 export type LeftArrowGestureDecision =
   | 'fire'
-  | 'arm'
   | 'absorb'
   | 'reject'
   | 'attach-arm'
   | 'attach-absorb'
 
-/** densable Eto() */
+/** Official 2.1.337 `H$s()` */
 export function createLeftArrowGestureState(): LeftArrowGestureState {
   return {
-    editedEmptyAtMs: 0,
-    armedAtMs: 0,
     absorbAnchorMs: 0,
     lastQualifiedLeftPressMs: 0,
     attachConfirmArmedAtMs: 0,
@@ -51,28 +50,24 @@ export function createLeftArrowGestureState(): LeftArrowGestureState {
 }
 
 /**
- * densable vto(e, t, r, n, o=HPn(t), i=jpt())
- *
- * @param state gesture state
- * @param nowMs current time
- * @param soloKeypress densable Me.soloKeypress — false → reject (move cursor)
- * @param editingGuard densable b("tengu_left_arrow_editing_guard", true)
- * @param attachQuiet densable o / HPn — attach-quiet window (usually false)
- * @param monotonicFloor densable jpt() — timestamps must be ≥ floor when non-zero
+ * Official 2.1.337 `x$s(state, nowMs, soloKeypress, attachQuiet, monotonicFloor)` (#399):
+ * Fires immediately on first press after emptying prompt or moving through
+ * history. Accepts an optional legacy 4th boolean `editingGuard` (ignored) for
+ * callers using the older 6-arg signature.
  */
 export function decideLeftArrowEmptyGesture(
   state: LeftArrowGestureState,
   nowMs: number,
   soloKeypress: boolean,
-  editingGuard: boolean,
-  attachQuiet = false,
+  _editingGuardOrAttachQuiet?: boolean,
+  attachQuietParam?: boolean,
   monotonicFloor = 0,
 ): LeftArrowGestureDecision {
   if (soloKeypress !== true) return 'reject'
 
+  const attachQuiet = attachQuietParam !== undefined ? attachQuietParam : false
   const isLive = (ts: number): boolean => ts !== 0 && ts >= monotonicFloor
 
-  // densable attach-quiet branch
   if (attachQuiet) {
     if (
       isLive(state.absorbAnchorMs) &&
@@ -92,9 +87,6 @@ export function decideLeftArrowEmptyGesture(
     return 'attach-arm'
   }
 
-  // Guard off → always fire (no double-press)
-  if (!editingGuard) return 'fire'
-
   if (
     isLive(state.lastQualifiedLeftPressMs) &&
     nowMs - state.lastQualifiedLeftPressMs < LEFT_ARROW_REPEAT_ABSORB_MS
@@ -102,25 +94,15 @@ export function decideLeftArrowEmptyGesture(
     return 'absorb'
   }
   if (
-    isLive(state.armedAtMs) &&
-    nowMs - state.armedAtMs <= LEFT_ARROW_ARM_WINDOW_MS
-  ) {
-    return 'fire'
-  }
-  if (
     isLive(state.absorbAnchorMs) &&
     nowMs - state.absorbAnchorMs < LEFT_ARROW_ABSORB_MS
   ) {
     return 'absorb'
   }
-  // Recent empty-after-edit → arm (require second ←); else fire immediately
-  return isLive(state.editedEmptyAtMs) &&
-    nowMs - state.editedEmptyAtMs < LEFT_ARROW_EDITING_QUIET_MS
-    ? 'arm'
-    : 'fire'
+  return 'fire'
 }
 
-/** densable kto(e, t, r) — mutate gesture state after decision */
+/** Official 2.1.337 `O$s(state, decision, nowMs)` — mutate gesture state after decision */
 export function applyLeftArrowGestureDecision(
   state: LeftArrowGestureState,
   decision: LeftArrowGestureDecision,
@@ -128,15 +110,7 @@ export function applyLeftArrowGestureDecision(
 ): void {
   switch (decision) {
     case 'fire':
-      if (state.armedAtMs !== 0) state.editedEmptyAtMs = 0
-      state.armedAtMs = 0
       state.attachConfirmArmedAtMs = 0
-      state.absorbAnchorMs = nowMs
-      state.lastQualifiedLeftPressMs = nowMs
-      state.absorbLogged = false
-      return
-    case 'arm':
-      state.armedAtMs = nowMs
       state.absorbAnchorMs = nowMs
       state.lastQualifiedLeftPressMs = nowMs
       state.absorbLogged = false
@@ -160,12 +134,64 @@ export function applyLeftArrowGestureDecision(
   }
 }
 
-/** Stamp densable editedEmptyAtMs when input becomes empty after non-empty. */
+/**
+ * @deprecated Removed in 2.1.337 (#399): emptying the prompt no longer arms a
+ * second-press confirmation; left arrow opens agent view on the first press.
+ */
 export function noteLeftArrowInputEmptied(
-  state: LeftArrowGestureState,
-  nowMs: number = Date.now(),
+  _state: LeftArrowGestureState,
+  _nowMs?: number,
 ): void {
-  state.editedEmptyAtMs = nowMs
+  // Intentional no-op per 2.1.337 (#399).
+}
+
+/**
+ * Official 2.1.337 (#393, `chunk-16y0z3na.js@36137`): refuse backgrounding /
+ * moving a session via `←` or `/background` when `CLAUDE_CODE_OAUTH_TOKEN`
+ * (from shell) belongs to a different organization than the saved `/login`
+ * account.
+ */
+export function checkLeftArrowOAuthOrgConflict(options?: {
+  sessionId?: string
+  env?: Record<string, string | undefined>
+  envOrgUuid?: string
+  savedOrgUuid?: string
+}): string | null {
+  const env = options?.env ?? process.env
+  const hasEnvOAuthToken = Boolean(env.CLAUDE_CODE_OAUTH_TOKEN?.trim())
+  if (!hasEnvOAuthToken) return null
+
+  const activeOrg = (
+    options?.envOrgUuid ??
+    env.CLAUDE_CODE_OAUTH_TOKEN_ORG_UUID ??
+    env.ANTHROPIC_ORGANIZATION_UUID ??
+    ''
+  )
+    .trim()
+    .toLowerCase()
+
+  const savedOrg = (
+    options?.savedOrgUuid ??
+    getOauthAccountInfo()?.organizationUuid ??
+    (
+      getClaudeAIOAuthTokens() as
+        | { organizationUuid?: string }
+        | null
+        | undefined
+    )?.organizationUuid ??
+    ''
+  )
+    .trim()
+    .toLowerCase()
+
+  if (!savedOrg || !activeOrg || activeOrg === savedOrg) {
+    return null
+  }
+  const id = options?.sessionId ?? 'current'
+  return (
+    `Error: Session ${id} belongs to an account and organization that Claude Code isn't signed in to with /login here.\n` +
+    `To move it, start Claude Code without another sign-in (such as CLAUDE_CODE_OAUTH_TOKEN or a Console profile), sign in to that one with /login, then try again.`
+  )
 }
 
 export const LEFT_ARROW_CONFIRM_HINT = 'Press ← again'

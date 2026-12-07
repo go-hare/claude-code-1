@@ -5,7 +5,7 @@ const mcp = {
   name: 'mcp',
   description: 'Manage MCP servers',
   immediate: true,
-  argumentHint: '[reconnect|enable|disable [<server>|all]]',
+  argumentHint: '[reconnect|enable|disable (<server>|all)]',
   load: () => import('./mcp.js'),
 } satisfies Command
 

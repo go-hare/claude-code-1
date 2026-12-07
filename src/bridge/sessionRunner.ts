@@ -148,6 +148,40 @@ export function verifyBridgeSettingsBinding(
   return { ok: true }
 }
 
+/**
+ * Official 2.1.336 (#153, `chunk-z0n9ktwt.js@45480` `pi`):
+ * Parse a `system/session_title_changed` NDJSON line emitted by a child session,
+ * including `given_by === 'session_start'` from `SessionStart` hooks.
+ */
+export function parseSessionTitleChangedLine(
+  line: string,
+): { name: string; byUser: boolean; atStart: boolean } | undefined {
+  if (!line.includes('"session_title_changed"')) return undefined
+  let parsed: unknown
+  try {
+    parsed = jsonParse(line)
+  } catch {
+    return undefined
+  }
+  if (!parsed || typeof parsed !== 'object') return undefined
+  const u = parsed as Record<string, unknown>
+  if (
+    u.type === 'system' &&
+    u.subtype === 'session_title_changed' &&
+    typeof u.given_by === 'string' &&
+    typeof u.title === 'string'
+  ) {
+    const trimmed = u.title.trim()
+    if (!trimmed) return undefined
+    return {
+      name: trimmed,
+      byUser: u.given_by === 'user',
+      atStart: u.given_by === 'session_start',
+    }
+  }
+  return undefined
+}
+
 type SessionSpawnerDeps = {
   execPath: string
   /**
@@ -632,6 +666,15 @@ export function createSessionSpawner(deps: SessionSpawnerDeps): SessionSpawner {
                     )
                   }
                   // interrupt is turn-level; the child handles it internally (print.ts)
+                } else if (
+                  msg.type === 'system' &&
+                  msg.subtype === 'session_title_changed' &&
+                  opts.onSessionTitleChanged
+                ) {
+                  const titleInfo = parseSessionTitleChangedLine(line)
+                  if (titleInfo) {
+                    opts.onSessionTitleChanged(titleInfo)
+                  }
                 } else if (
                   msg.type === 'user' &&
                   !firstUserMessageSeen &&

@@ -19,6 +19,7 @@ import {
 } from 'src/utils/plugins/functionHooksModules.js'
 import { getShellConfig } from 'src/utils/Shell.js'
 import { SandboxManager } from 'src/utils/sandbox/sandbox-adapter.js'
+import { WINDOWS_GIT_BASH_PROMPT_HINT } from 'src/utils/shell/windowsBashCommandSplit.js'
 import { shouldUseSimpleSystemPrompt } from 'src/utils/simpleSystemPrompt.js'
 import { jsonStringify } from 'src/utils/slowOperations.js'
 import {
@@ -415,9 +416,21 @@ function getSimpleSandboxSection(): string {
         ]
       : []
 
+  const managedZeroNetworkNote: string[] =
+    SandboxManager.isSandboxNetworkCompletelyBlockedByManagedPolicy()
+      ? [
+          'Outbound network access is completely blocked by managed sandbox policy in this session (no allowed domains are configured and `allowed_domains` cannot widen network access). Do not run or ask to approve commands that require network access (such as `npm install`, `pip install`, `curl`, or `git fetch`), and do not retry them with `dangerouslyDisableSandbox: true`.',
+        ]
+      : []
+
+  const windowsGitBashNote: string[] =
+    getPlatform() === 'windows' ? [WINDOWS_GIT_BASH_PROMPT_HINT] : []
+
   const items: Array<string | string[]> = [
+    ...managedZeroNetworkNote,
     ...sandboxOverrideItems,
     ...linuxServerSandboxInstructions,
+    ...windowsGitBashNote,
     'For temporary files, always use the `$TMPDIR` environment variable. TMPDIR is automatically set to the correct sandbox-writable directory in sandbox mode. Do NOT use `/tmp` directly - use `$TMPDIR` instead.',
   ]
 
@@ -499,8 +512,11 @@ async function getLeanBashPrompt(): Promise<string> {
   const outputDisplayLine =
     'Command output is displayed to you, not reliably to the user.'
   const heredocNote = await getMacOsBash32HeredocNote()
+  const windowsGitBashHint =
+    getPlatform() === 'windows' ? WINDOWS_GIT_BASH_PROMPT_HINT : null
   return [
     'Executes a bash command and returns its output.',
+    ...(windowsGitBashHint ? ['', windowsGitBashHint] : []),
     ...(heredocNote ? ['', heredocNote] : []),
     '',
     workingDirLine,

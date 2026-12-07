@@ -7,14 +7,16 @@ import { getMcpConfigByName } from '../../services/mcp/config.js';
 import { useMcpReconnect, useMcpToggleEnabled } from '../../services/mcp/MCPConnectionManager.js';
 import { formatFailedMcpIssue } from '../../services/mcp/mcpConnectionIssue.js';
 import { describeMcpConfigFilePath, filterMcpPromptsByServer } from '../../services/mcp/utils.js';
-import { useAppState } from '../../state/AppState.js';
+import { useAppState, useAppStateStore } from '../../state/AppState.js';
 import { errorMessage } from '../../utils/errors.js';
 import { capitalize } from '../../utils/stringUtils.js';
 import { ConfigurableShortcutHint } from '../ConfigurableShortcutHint.js';
 import { Select } from '../CustomSelect/index.js';
 import { Spinner } from '../Spinner.js';
 import { CapabilitiesSection } from './CapabilitiesSection.js';
+import { ComputerUseFirstUseDialog, needsComputerUseFirstUseConsent } from './ComputerUseFirstUseDialog.js';
 import type { StdioServerInfo } from './types.js';
+import { evaluateLiveMcpServerActionGuard, runSerializedMcpServerAction } from './utils/liveServerActionGuard.js';
 import { handleReconnectError, handleReconnectResult } from './utils/reconnectHelpers.js';
 
 type Props = {
@@ -36,31 +38,54 @@ export function MCPStdioServerMenu({
 }: Props): React.ReactNode {
   const [theme] = useTheme();
   const mcp = useAppState(s => s.mcp);
+  const appStateStore = useAppStateStore();
   const reconnectMcpServer = useMcpReconnect();
   const toggleMcpServer = useMcpToggleEnabled();
   const [isReconnecting, setIsReconnecting] = useState(false);
   const [togglingAction, setTogglingAction] = useState<'enabling' | 'disabling' | null>(null);
+  const [showComputerUseFirstUse, setShowComputerUseFirstUse] = useState(false);
   const isTogglingRef = useRef(false);
+
+  const performToggle = React.useCallback(
+    async (action: 'enable' | 'disable') => {
+      if (isTogglingRef.current) return;
+      // Official 2.1.337 (#349): re-check live server state before toggling.
+      const guard = evaluateLiveMcpServerActionGuard(appStateStore.getState().mcp.clients, server.name, action);
+      if (!guard.proceed) {
+        onComplete(guard.message);
+        return;
+      }
+      isTogglingRef.current = true;
+      setTogglingAction(action === 'disable' ? 'disabling' : 'enabling');
+
+      try {
+        await runSerializedMcpServerAction(server.name, action, () => Promise.resolve(toggleMcpServer(server.name)));
+        // Return to the server list so user can continue managing other servers
+        onCancel();
+      } catch (err) {
+        onComplete(`Failed to ${action} MCP server '${server.name}': ${errorMessage(err)}`);
+      } finally {
+        isTogglingRef.current = false;
+        setTogglingAction(null);
+      }
+    },
+    [appStateStore, server.name, toggleMcpServer, onCancel, onComplete],
+  );
 
   const handleToggleEnabled = React.useCallback(async () => {
     // Official 2.1.326 #86: Ignore duplicate Enter while Enable/Disable is in flight.
     if (isTogglingRef.current) return;
-    isTogglingRef.current = true;
     const wasEnabled = server.client.type !== 'disabled';
-    setTogglingAction(wasEnabled ? 'disabling' : 'enabling');
+    const action: 'enable' | 'disable' = wasEnabled ? 'disable' : 'enable';
 
-    try {
-      await toggleMcpServer(server.name);
-      // Return to the server list so user can continue managing other servers
-      onCancel();
-    } catch (err) {
-      const action = wasEnabled ? 'disable' : 'enable';
-      onComplete(`Failed to ${action} MCP server '${server.name}': ${errorMessage(err)}`);
-    } finally {
-      isTogglingRef.current = false;
-      setTogglingAction(null);
+    // Official 2.1.335 (#80): On macOS, ask first with warnings before enabling computer use.
+    if (action === 'enable' && needsComputerUseFirstUseConsent(server.name)) {
+      setShowComputerUseFirstUse(true);
+      return;
     }
-  }, [server.client.type, server.name, toggleMcpServer, onCancel, onComplete]);
+
+    await performToggle(action);
+  }, [server.client.type, server.name, performToggle]);
 
   const capitalizedServerName = capitalize(String(server.name));
 
@@ -95,6 +120,19 @@ export function MCPStdioServerMenu({
     label: 'Back',
     value: 'back',
   });
+
+  if (showComputerUseFirstUse) {
+    return (
+      <ComputerUseFirstUseDialog
+        onAnswer={choice => {
+          setShowComputerUseFirstUse(false);
+          if (choice === 'turn_on') {
+            void performToggle('enable');
+          }
+        }}
+      />
+    );
+  }
 
   if (isReconnecting || togglingAction !== null) {
     const heading = isReconnecting ? 'Reconnecting to ' : togglingAction === 'enabling' ? 'Enabling ' : 'Disabling ';

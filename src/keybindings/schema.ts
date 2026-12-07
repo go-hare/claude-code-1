@@ -72,7 +72,7 @@ export const KEYBINDING_CONTEXT_DESCRIPTIONS: Record<
     "When a plugin's input field above the prompt has keyboard focus",
   AbovePromptSelect:
     "When a plugin's select above the prompt has keyboard focus",
-  Pane: "When a plugin's pane has keyboard focus",
+  Pane: "When a plugin's pane or a clicked file has keyboard focus",
   PaneField:
     "When an input field or select in a plugin's pane has keyboard focus",
   MessageSelector: 'When the message selector (rewind) is open',

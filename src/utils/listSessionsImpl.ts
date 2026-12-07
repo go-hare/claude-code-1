@@ -107,14 +107,17 @@ export function parseSessionInfoFromLite(
   // Keep customTitle and aiTitle distinct so resume/SDK do not treat an
   // AI tab title as a user /rename. Display summary still prefers the
   // user title, then the AI title.
-  const customTitle =
+  const rawCustomTitle =
     extractLastJsonStringField(tail, 'customTitle') ||
     extractLastJsonStringField(head, 'customTitle') ||
     undefined
-  const aiTitle =
+  const customTitle =
+    typeof rawCustomTitle === 'string' ? rawCustomTitle : undefined
+  const rawAiTitle =
     extractLastJsonStringField(tail, 'aiTitle') ||
     extractLastJsonStringField(head, 'aiTitle') ||
     undefined
+  const aiTitle = typeof rawAiTitle === 'string' ? rawAiTitle : undefined
   const firstPrompt = extractFirstPromptFromHead(head) || undefined
   // First entry's ISO timestamp → epoch ms. More reliable than
   // stat().birthtime which is unsupported on some filesystems.

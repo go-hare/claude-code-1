@@ -1,6 +1,7 @@
 export {
   canTrustOauthSubscriptionFields,
   detectActiveConsoleFallbackCredential,
+  ENTERPRISE_ADMIN_CONSOLE_SIGN_IN_NOTICE,
   formatAntProfileFallbackWarning,
   formatAntProfileOrganizationLabel,
   getAccountInformation,
@@ -20,6 +21,7 @@ export {
   isAnthropicAuthEnabled,
   isClaudeAISubscriber,
   isConsumerSubscriber,
+  isEnterpriseAdminConsoleSignIn,
   isEnterpriseSubscriber,
   isMaxSubscriber,
   isOverageProvisioningAllowed,
@@ -31,6 +33,7 @@ export {
   OVERAGE_PROVISIONING_BILLING_TYPES,
   oauthScopesAcceptedByValidate,
   resolveGracefulSubscriptionType,
+  setEnterpriseAdminConsoleSignInForTesting,
   shouldSkipPolicyLimitsForProMaxStartup,
 } from './auth/accountStatus.js'
 export {
@@ -89,8 +92,10 @@ export {
   getClaudeAIOAuthTokens,
   getClaudeAIOAuthTokensAsync,
   notifyAuthStateChanged,
+  type OAuthCasSaveOutcome,
   rollbackRefusedSignIn,
   saveOAuthTokensIfNeeded,
+  saveOAuthTokensWithCas,
   subscribeAuthStateChanged,
 } from './auth/oauthTokens.js'
 export {
@@ -99,6 +104,7 @@ export {
   getAllowedProviders,
   getNonOrigin403HintFromError,
   isNonOrigin403,
+  validateAllowedAdminConsoleOrg,
   validateAllowedProvider,
   validateForceLoginOrg,
 } from './auth/orgValidation.js'

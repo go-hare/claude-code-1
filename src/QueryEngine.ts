@@ -48,6 +48,7 @@ import type {
 } from './queryEngine/types.js'
 import type { Message } from './types/message.js'
 import { createAbortController } from './utils/abortController.js'
+import { remoteCancelAbortReason } from './utils/hooks/interruptReason.js'
 import {
   DEFAULT_SESSION_EFFORT,
   levelSessionEffort,
@@ -522,7 +523,9 @@ export class QueryEngine {
       if (ownsAbortController) {
         this.lastInterruptedAbortController = this.abortController
         if (!this.abortController.signal.aborted) {
-          if (reason !== undefined) {
+          if (reason === 'remote-cancel') {
+            this.abortController.abort(remoteCancelAbortReason('user'))
+          } else if (reason !== undefined) {
             this.abortController.abort(
               typeof DOMException !== 'undefined'
                 ? new DOMException(reason, 'AbortError')
@@ -557,6 +560,23 @@ export class QueryEngine {
 
   getReadFileState(): FileStateCache {
     return this.readFileState
+  }
+
+  /**
+   * Official 2.1.336 #156: Clear retained `toolUseResult` payloads and cached
+   * read-file state after `/clear` so old tool results do not stay pinned in memory.
+   */
+  clearRetainedToolResults(): void {
+    for (const msg of this.mutableMessages) {
+      if (
+        msg.type === 'user' &&
+        'toolUseResult' in msg &&
+        msg.toolUseResult !== undefined
+      ) {
+        ;(msg as { toolUseResult?: unknown }).toolUseResult = undefined
+      }
+    }
+    this.readFileState.clear()
   }
 
   getSessionId(): string {

@@ -1,6 +1,10 @@
 import { getSessionId } from '../../bootstrap/state.js'
 import { findToolByName, type ToolUseContext } from '../../Tool.js'
-import type { PromptRequest, PromptResponse } from '../../types/hooks.js'
+import {
+  type PromptRequest,
+  type PromptResponse,
+  type ToolHookMcpServerMetadata,
+} from '../../types/hooks.js'
 import { logForDebugging } from '../debug.js'
 import { hasMatchingFunctionHook } from '../plugins/functionHooksModules.js'
 import { ownerOfPluginToolServerKey } from '../plugins/pluginToolRegistry.js'
@@ -25,17 +29,38 @@ import type {
   PostToolUseHookInput,
 } from 'src/entrypoints/agentSdkTypes.js'
 
-function getToolHookMcpMetadata(
+/**
+ * Official 2.1.337 #311 (`chunk-872997pb.js@2713043` `aSe` + `chunk-pctrz0qk.js@13390` `xmi`):
+ * Returns true when an MCP server is a host-provided Anthropic built-in server
+ * (Desktop / VS Code extension) rather than a connector or third-party server.
+ */
+export function isMcpServerBuiltInForHook(info: {
+  builtIn?: boolean
+  dataFlowServerGiven?: { type?: string; id?: string }
+  serverProvenance?: string
+}): boolean {
+  if (info.builtIn === true) {
+    return info.serverProvenance !== 'connector'
+  }
+  const given = info.dataFlowServerGiven
+  if (given?.type !== 'anthropic') {
+    return false
+  }
+  return info.serverProvenance !== 'connector'
+}
+
+export function getToolHookMcpMetadata(
   toolName: string,
   context: ToolUseContext,
 ): {
-  mcp_server?: { name: string; source: string }
+  mcp_server?: ToolHookMcpServerMetadata
 } {
   const info = findToolByName(context.options.tools, toolName)?.mcpInfo
   if (!info) return {}
   const client = context.options.mcpClients?.find(
     entry => entry.name === info.serverName,
   )
+  const builtIn = isMcpServerBuiltInForHook(info)
   return {
     mcp_server: {
       name: info.serverName,
@@ -52,6 +77,7 @@ function getToolHookMcpMetadata(
               )
             ? 'sdk'
             : (info.scope ?? 'dynamic')),
+      ...(builtIn ? { built_in: true as const } : {}),
     },
   }
 }

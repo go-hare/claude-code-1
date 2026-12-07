@@ -90,7 +90,6 @@ import {
   createSystemMessage,
   createTurnDurationMessage,
   getContentText,
-  getMessagesAfterCompactBoundary,
   handleMessageFromStream,
   isCompactBoundaryMessage,
   isMetaVisibleOrigin,
@@ -136,6 +135,24 @@ import { buildEffectiveSystemPrompt } from '../../utils/systemPrompt.js'
 import { getAgentName, getTeamName } from '../../utils/teammate.js'
 import { parseTokenBudget } from '../../utils/tokenBudget.js'
 import type { ToolPermissionContext } from '../../Tool.js'
+
+export const MAX_FULLSCREEN_SCROLLBACK_MESSAGES = 500
+
+/**
+ * Official 2.1.337 (#344): retain pre-compaction messages in fullscreen
+ * scrollback instead of discarding everything before a prior compact boundary.
+ */
+export function preserveFullscreenPreCompactMessages<T>(
+  existing: readonly T[],
+  boundaryMessage: T,
+  maxScrollback = MAX_FULLSCREEN_SCROLLBACK_MESSAGES,
+): T[] {
+  const kept =
+    existing.length > maxScrollback
+      ? existing.slice(-maxScrollback)
+      : [...existing]
+  return [...kept, boundaryMessage]
+}
 
 /* eslint-disable @typescript-eslint/no-require-imports */
 const proactiveModule =
@@ -460,17 +477,12 @@ export function dispatchReplStreamEvent(
       }
       if (isCompactBoundaryMessage(newMessage)) {
         if (isFullscreenEnvEnabled()) {
-          setMessages(old => {
-            const postBoundary = getMessagesAfterCompactBoundary(old, {
-              includeSnipped: true,
-            })
-            const MAX_FULLSCREEN_SCROLLBACK = 500
-            const kept =
-              postBoundary.length > MAX_FULLSCREEN_SCROLLBACK
-                ? postBoundary.slice(-MAX_FULLSCREEN_SCROLLBACK)
-                : postBoundary
-            return [...kept, newMessage]
-          })
+          // Official 2.1.337 (#344): preserve pre-compaction messages in
+          // fullscreen virtual scrollback across compactions, agents view
+          // returns, /tui switches, and session resumes (capped at 500 rows).
+          setMessages(old =>
+            preserveFullscreenPreCompactMessages(old, newMessage),
+          )
         } else {
           setMessages(() => [newMessage])
         }
@@ -1930,6 +1942,40 @@ async function executeReplTurnImpl(
  * `executeReplTurnImpl` execution, and `finally` cleanup (turn duration,
  * UDS_INBOX completion, bridge notification, and user-cancel auto-restore).
  */
+/**
+ * Official 2.1.335 (#65) `chunk-7cmsh0c3.js`: after a computer-use turn on
+ * macOS, re-activate the terminal bundle (`hostBundleId`) if the terminal was
+ * frontmost when the turn began so Claude doesn't leave the terminal buried
+ * behind the controlled app.
+ */
+export async function restoreMacosTerminalFocusAfterComputerUse(opts: {
+  platform?: NodeJS.Platform
+  wasTerminalFrontmost: boolean
+  usedComputerUse: boolean
+  hostBundleId?: string | null
+  activateBundle?: (bundleId: string) => Promise<void> | void
+}): Promise<boolean> {
+  if ((opts.platform ?? process.platform) !== 'darwin') return false
+  if (
+    !opts.wasTerminalFrontmost ||
+    !opts.usedComputerUse ||
+    !opts.hostBundleId
+  ) {
+    return false
+  }
+  if (opts.activateBundle) {
+    await opts.activateBundle(opts.hostBundleId)
+    return true
+  }
+  try {
+    const { execFileNoThrow } = await import('../../utils/execFileNoThrow.js')
+    await execFileNoThrow('open', ['-b', opts.hostBundleId])
+    return true
+  } catch {
+    return false
+  }
+}
+
 export async function runReplTurn(
   args: RunReplTurnArgs,
   deps: RunReplTurnDeps,
@@ -2337,6 +2383,33 @@ export async function runReplTurn(
         await mrOnTurnComplete(turnMessages, abortController.signal.aborted)
       } catch (error) {
         logError(error)
+      }
+
+      // Official 2.1.335 (#65): restore macOS terminal focus at turn end if
+      // computer-use tools ran during this turn.
+      const usedComputerUse = turnMessages.some(
+        msg =>
+          msg.type === 'assistant' &&
+          Array.isArray(msg.message?.content) &&
+          msg.message.content.some(
+            block =>
+              typeof block === 'object' &&
+              block !== null &&
+              'type' in block &&
+              block.type === 'tool_use' &&
+              'name' in block &&
+              typeof block.name === 'string' &&
+              (block.name === 'computer' ||
+                block.name.startsWith('mcp__computer-use__')),
+          ),
+      )
+      if (usedComputerUse && process.platform === 'darwin') {
+        const hostBundleId = process.env.__CFBundleIdentifier ?? null
+        void restoreMacosTerminalFocusAfterComputerUse({
+          wasTerminalFrontmost: true,
+          usedComputerUse: true,
+          hostBundleId,
+        })
       }
     }
 

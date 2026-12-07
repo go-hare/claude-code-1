@@ -48,6 +48,7 @@ import {
   type OAuth401ForcedRefreshOutcome,
   type Pending401HandlerEntry,
   saveOAuthTokensIfNeeded,
+  saveOAuthTokensWithCas,
 } from './oauthTokens.js'
 import {
   isDiskFullError,
@@ -748,7 +749,8 @@ async function checkAndRefreshOAuthTokenIfNeededImpl(
     const lockedRefreshToken = lockedTokens.refreshToken
     refreshToken = lockedRefreshToken
     const initialAccessToken = lockedTokens.accessToken
-    const refreshedTokens = await refreshOAuthToken(lockedRefreshToken, {
+    const postedRefreshToken = lockedRefreshToken
+    const refreshedTokens = await refreshOAuthToken(postedRefreshToken, {
       // For Claude.ai subscribers, omit scopes so the default
       // CLAUDE_AI_OAUTH_SCOPES applies — this allows scope expansion
       // (e.g. adding user:file_upload) on refresh without re-login.
@@ -756,10 +758,14 @@ async function checkAndRefreshOAuthTokenIfNeededImpl(
         ? undefined
         : lockedTokens.scopes,
     })
-    if (isCompromised) {
-      logEvent('tengu_oauth_token_refresh_lock_compromised_post_post', {})
-    }
-    saveOAuthTokensIfNeeded(refreshedTokens)
+    // Official 2.1.337 (#332 `bOi`): compare-and-swap write guarded by
+    // `postedRefreshToken` and `isCompromised` so a slow token renewal never
+    // overwrites a newer `claude auth login`.
+    saveOAuthTokensWithCas({
+      isCompromised,
+      postedRefreshToken,
+      refreshedTokens,
+    })
 
     // Clear the cache after refreshing token
     getClaudeAIOAuthTokens.cache?.clear?.()

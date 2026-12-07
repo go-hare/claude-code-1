@@ -24,32 +24,45 @@ import {
 } from './validation.js';
 
 /**
- * Official 2.1.326 #323 (`AddedFolderTrustPrompt` / `Ecn`): prompts the user to
- * confirm trust before adding an untrusted folder via `/add-dir` or `--add-dir`.
+ * Official 2.1.326 #323 & 2.1.336 #216 (`AddedFolderTrustPrompt` / `oQt`):
+ * prompts the user to confirm trust before adding an untrusted folder via
+ * `/add-dir` or `--add-dir`. At startup (`atStartup: true`), answering No
+ * invokes `onLeaveOut` so the session starts without that directory, while
+ * pressing Esc invokes `onAnswer(false)` to exit.
  */
 export function AddedFolderTrustPrompt({
   folder,
+  atStartup = false,
   onAnswer,
+  onLeaveOut,
 }: {
   folder: UntrustedAddedFolder;
+  atStartup?: boolean;
   onAnswer: (trusted: boolean) => void;
+  onLeaveOut?: () => void;
 }): React.ReactNode {
   const doneRef = useRef(false);
   const [openedAt] = useState(() => Date.now());
   const isInputRefused = () => confirmSelectRefused(openedAt, CONFIRM_SELECT_ARM_MS, Date.now());
-  const answerOnce = (trusted: boolean) => {
+  const answerOnce = (trusted: boolean, leaveOut = false) => {
     if (doneRef.current) return;
     doneRef.current = true;
+    if (!trusted && leaveOut && onLeaveOut !== undefined) {
+      onLeaveOut();
+      return;
+    }
     onAnswer(trusted);
   };
+
+  const escLabel = atStartup ? 'Esc to exit' : 'Esc to cancel';
 
   return (
     <Dialog
       title="Adding a new directory:"
-      onCancel={() => answerOnce(false)}
+      onCancel={() => answerOnce(false, false)}
       color="warning"
       inputGuide={exitState =>
-        exitState.pending ? `Press ${exitState.keyName} again to exit` : 'Enter to confirm · Esc to cancel'
+        exitState.pending ? `Press ${exitState.keyName} again to exit` : `Enter to confirm · ${escLabel}`
       }
     >
       <Box flexDirection="column" gap={1}>
@@ -76,15 +89,15 @@ export function AddedFolderTrustPrompt({
           windowMs={CONFIRM_SELECT_ARM_MS}
           refuseInput={isInputRefused}
           onUpFromFirstItem={() => {}}
-          cancelLabel="No, cancel"
+          cancelLabel={atStartup && onLeaveOut ? 'No, start without this folder' : 'No, cancel'}
           confirmLabel="Yes, I trust this folder"
           onConfirm={() => {
             if (isInputRefused()) return;
-            answerOnce(true);
+            answerOnce(true, false);
           }}
           onCancel={() => {
             if (isInputRefused()) return;
-            answerOnce(false);
+            answerOnce(false, Boolean(atStartup && onLeaveOut));
           }}
         />
       </Box>

@@ -72,6 +72,7 @@ import {
   resolvePriorAssistantContext,
   resolveSeverityThresholds,
   resolveTenguAutoModeConfig,
+  shouldIncludePriorAssistantContextForHumanReplies,
 } from './autoModeFlags.js'
 import { fetchAutoModeGitStatus } from './autoModeGitStatus.js'
 import { fetchAutoModeRepoVisibility } from './autoModeRepoVisibility.js'
@@ -567,10 +568,12 @@ export function buildTranscriptEntries(messages: Message[]): TranscriptEntry[] {
       }
     } else if (msg.type === 'assistant') {
       const blocks: TranscriptBlock[] = []
-      // Official QPu `t` = priorAssistantContext: when enabled, include
-      // assistant text (excluding API-error / virtual / synthetic model lines)
-      // so the classifier sees the model's stated plan for this turn.
-      const includeAssistantText = resolvePriorAssistantContext().value
+      // Official QPu `t` + 2.1.337 (#387 `MHe`): include assistant prose before
+      // short human replies like "yes" across interactive, RC, and Team/Enterprise
+      // cloud sessions so the classifier sees Claude's question together with the reply.
+      const includeAssistantText =
+        resolvePriorAssistantContext().value ||
+        shouldIncludePriorAssistantContextForHumanReplies()
       const textParts: string[] = []
       for (const block of msg.message!.content ?? []) {
         if (typeof block === 'string') continue

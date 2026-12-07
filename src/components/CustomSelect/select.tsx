@@ -960,6 +960,13 @@ export type SelectProps<T> = {
   readonly refuseInput?: () => boolean;
 
   /**
+   * Official 2.1.337 (#343) `chunk-468v55tr.js` (`armAfterMs`): only delay
+   * accepting input on mount when explicitly requested (default `undefined` =
+   * accept immediately so menus/dialogs never drop early keypresses).
+   */
+  readonly armAfterMs?: number;
+
+  /**
    * densable g5 `hidePromptWhileDisabled` — `xt=!C&&!(S&&q)`.
    *
    * @default false
@@ -1230,6 +1237,16 @@ export function resolveSelectCancelAction(opts: {
   return 'cancel';
 }
 
+/**
+ * Official 2.1.337 (#343) `chunk-468v55tr.js`: returns true when input is armed.
+ * When `armAfterMs` is omitted (`undefined`), menus/dialogs arm immediately and
+ * never drop keys pressed just after opening.
+ */
+export function isSelectInputArmed(openedAt: number, armAfterMs: number | undefined, now = Date.now()): boolean {
+  if (armAfterMs === undefined || armAfterMs <= 0) return true;
+  return now - openedAt >= armAfterMs;
+}
+
 export function Select<T>({
   isDisabled = false,
   hideIndexes = false,
@@ -1255,7 +1272,8 @@ export function Select<T>({
   disableSelection = false,
   disablePrintableKeybindings = false,
   declineValue,
-  refuseInput,
+  refuseInput: refuseInputProp,
+  armAfterMs,
   hidePromptWhileDisabled = false,
   arrowNav = false,
   inlineDescriptions = false,
@@ -1271,6 +1289,11 @@ export function Select<T>({
   jumpsGoToNo = false,
   holdsFirstRow = false,
 }: SelectProps<T>): React.ReactNode {
+  const openedAtRef = useRef(Date.now());
+  const refuseInput =
+    refuseInputProp !== undefined || (armAfterMs !== undefined && armAfterMs > 0)
+      ? () => !isSelectInputArmed(openedAtRef.current, armAfterMs) || Boolean(refuseInputProp?.())
+      : undefined;
   // Image selection mode state
   const [imagesSelected, setImagesSelected] = useState(false);
   const [selectedImageIndex, setSelectedImageIndex] = useState(0);

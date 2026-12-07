@@ -796,3 +796,50 @@ export function shouldSkipPolicyLimitsForProMaxStartup(
   )
   return effectiveTier === 'pro' || effectiveTier === 'max'
 }
+
+/**
+ * Official 2.1.336 (#154 `P3i`, `chunk-3rwn4pz9.js@2970`):
+ * Standard notice describing an Enterprise Admin Console org sign-in.
+ */
+export const ENTERPRISE_ADMIN_CONSOLE_SIGN_IN_NOTICE =
+  "Signed in to the organization that your administrators manage in Anthropic's Enterprise Admin Console. This is an organization sign-in, not a claude.ai login."
+
+let enterpriseAdminConsoleSignInOverrideForTesting: boolean | undefined
+
+export function setEnterpriseAdminConsoleSignInForTesting(
+  value: boolean | undefined,
+): void {
+  enterpriseAdminConsoleSignInOverrideForTesting = value
+}
+
+/**
+ * Official 2.1.336 (#154 `iCe()`, `chunk-0tke9r7c.js@402368`):
+ * Returns true when the current session is signed into an organization managed
+ * in Anthropic's Enterprise Admin Console (hybrid / org gateway / Bedrock proxy
+ * IdP sign-in) rather than a consumer claude.ai login.
+ */
+export function isEnterpriseAdminConsoleSignIn(): boolean {
+  if (enterpriseAdminConsoleSignInOverrideForTesting !== undefined) {
+    return enterpriseAdminConsoleSignInOverrideForTesting
+  }
+  if (
+    process.env.CLAUDE_CODE_ENTERPRISE_ADMIN_CONSOLE_SIGN_IN === '1' ||
+    process.env.CLAUDE_CODE_ENTERPRISE_ADMIN_CONSOLE_SIGN_IN === 'true'
+  ) {
+    return true
+  }
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { getActiveGatewayIdpSession } =
+      require('../../services/oauth/gatewayIdp.js') as typeof import('../../services/oauth/gatewayIdp.js')
+    if (
+      getActiveGatewayIdpSession('firstParty') !== undefined ||
+      getActiveGatewayIdpSession('bedrock') !== undefined
+    ) {
+      return true
+    }
+  } catch {
+    // Optional module
+  }
+  return false
+}

@@ -260,6 +260,11 @@ export function supportsHyperlinks(
 
 // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control char guard for OSC 8 URLs
 const OSC8_UNSAFE_URL_RE = /[\x00-\x1f\x7f-\x9f]/
+const SAFE_HTTP_OSC8_RE =
+  /^https?:\/\/[^/?#@%\\\u3002\uff0e\uff61]+(?:[/?#][^\\]*)?$/i
+const SAFE_FILE_OSC8_RE =
+  /^file:\/\/\/(?!.*%(?:2[fF]|5[cC]))[^?#]*(?:#L\d+(?:-L?\d+)?)?$/
+const FILE_COLON_LINE_RE = /:\d+(?:-\d+)?(?:#|$)/
 
 function isSafeHttpUrl(url: string): boolean {
   return /^https?:\/\//i.test(url) && !OSC8_UNSAFE_URL_RE.test(url)
@@ -269,11 +274,44 @@ function isBgOrAttachedSession(env: EnvLike): boolean {
   return attacherCaps() !== null || env['CLAUDE_CODE_SESSION_KIND'] === 'bg'
 }
 
+function isClaudeDesktopTerminal(env: EnvLike = process.env): boolean {
+  const capsTerminal = (attacherCaps() as { terminal?: string } | null)
+    ?.terminal
+  const termProgram = capsTerminal ?? env['TERM_PROGRAM']
+  return (
+    termProgram === 'claude-desktop' ||
+    termProgram === 'ClaudeDesktop' ||
+    Boolean(env['CLAUDE_CODE_ENTRYPOINT'] === 'claude-desktop')
+  )
+}
+
 /**
- * Official 2.1.326 `Epn` (#213): whether stdout is a terminal capable of
- * ignoring or honoring OSC 8 hyperlinks safely on raw URLs (so URLs that wrap
- * across multiple lines remain clickable even in terminals Claude Code does
- * not explicitly recognize).
+ * Official 2.1.336 `KKl` (`#132`): validates OSC 8 URLs for Claude Code Desktop
+ * terminal (macOS/Linux) so clickable `file:///` paths (with optional `#L<n>`
+ * or `#L<n>-L?<m>`) and labelled `https://` links work safely while blocking
+ * encoded path separators (`%2f`, `%5c`) and Windows `file:///` quirks.
+ */
+export function isAllowedOsc8HyperlinkUrl(
+  url: string,
+  options?: { env?: EnvLike; platform?: NodeJS.Platform },
+): boolean {
+  if (OSC8_UNSAFE_URL_RE.test(url)) return false
+  const env = options?.env ?? process.env
+  const platform = options?.platform ?? process.platform
+  if (!isClaudeDesktopTerminal(env)) return true
+  if (SAFE_HTTP_OSC8_RE.test(url)) return true
+  return (
+    SAFE_FILE_OSC8_RE.test(url) &&
+    !FILE_COLON_LINE_RE.test(url) &&
+    platform !== 'win32'
+  )
+}
+
+/**
+ * Official 2.1.326 `Epn` / 2.1.336 `gto` (#132): whether stdout is a terminal
+ * capable of ignoring or honoring OSC 8 hyperlinks safely on raw URLs (so URLs
+ * that wrap across multiple lines remain clickable even in terminals Claude
+ * Code does not explicitly recognize, and in Claude Code Desktop's terminal).
  */
 export function mayWriteHyperlinksToStdout(
   options?: SupportsHyperlinksOptions & { isTTY?: boolean },
@@ -298,9 +336,24 @@ export function mayWriteHyperlinksToStdout(
 }
 
 /**
- * Official 2.1.326 `Fra` (#213): whether a bare http(s) URL may be wrapped in
- * OSC 8 even when `supportsHyperlinks()` is false, so wrapped URLs stay
- * clickable in unrecognized OSC 8 terminals.
+ * Official 2.1.336 `aen` (#132): whether a hyperlink URL may be written in this
+ * session (including attached background sessions whose client supports OSC 8).
+ */
+export function mayWriteHyperlinkInSession(
+  url: string,
+  options?: SupportsHyperlinksOptions & { isTTY?: boolean },
+): boolean {
+  const env = options?.env ?? process.env
+  return (
+    isSafeHttpUrl(url) &&
+    (isBgOrAttachedSession(env) || mayWriteHyperlinksToStdout(options))
+  )
+}
+
+/**
+ * Official 2.1.326 `Fra` / 2.1.336 `VKl` (#132): whether a bare http(s) URL may
+ * be wrapped in OSC 8 even when `supportsHyperlinks()` is false, so wrapped
+ * URLs stay clickable in unrecognized OSC 8 terminals.
  */
 export function mayWriteRawUrlHyperlink(
   url: string,

@@ -22,6 +22,8 @@ type SetAppState = (updater: (prev: AppState) => AppState) => void
 /** densable `Cft`. */
 export type TaskTranscript = {
   messages: readonly Message[]
+  /** Official 2.1.335 #61: initial prompt brief preserved for --no-session-persistence wake. */
+  brief?: readonly Message[]
   inProgressToolUseIDs: Set<string>
   toolWindowStartTime?: number
   turnStartTime?: number

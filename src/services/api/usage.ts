@@ -6,8 +6,10 @@ import {
   getOauthAccountInfo,
   hasProfileScope,
   isClaudeAISubscriber,
+  isEnterpriseAdminConsoleSignIn,
 } from '../../utils/auth.js'
 import { getGlobalConfig, saveGlobalConfig } from '../../utils/config.js'
+import { getGatewayAuth } from '../../utils/gatewayEnv.js'
 import { getAuthHeaders } from '../../utils/http.js'
 import { getClaudeCodeUserAgent } from '../../utils/userAgent.js'
 import { isOAuthTokenExpired } from '../oauth/client.js'
@@ -327,8 +329,38 @@ export function seedUtilizationFromOpenHeaders(
   }
 }
 
+/**
+ * Official 2.1.337 (#370 `chunk-zcwbv349.js@339510`, `chunk-1f9v7hfp.js@37866`):
+ * Enable `/usage` limit polling and spend-limit warnings for both direct
+ * Claude.ai subscribers AND Claude apps gateway sign-ins in Enterprise Admin
+ * Console organizations.
+ */
+export function isUsageLimitsEligibleForSession(opts?: {
+  isSubscriber?: boolean
+  hasProfile?: boolean
+  isEnterpriseAdminConsole?: boolean
+  hasGatewayAuth?: boolean
+}): boolean {
+  const isSub = opts?.isSubscriber ?? isClaudeAISubscriber()
+  const hasProf = opts?.hasProfile ?? hasProfileScope()
+  if (isSub && hasProf) return true
+  const isAdminConsole =
+    opts?.isEnterpriseAdminConsole ?? isEnterpriseAdminConsoleSignIn()
+  const hasGateway = opts?.hasGatewayAuth ?? getGatewayAuth() !== null
+  return isAdminConsole && hasGateway
+}
+
+export function shouldShowSpendLimitWarnings(opts?: {
+  isSubscriber?: boolean
+  hasProfile?: boolean
+  isEnterpriseAdminConsole?: boolean
+  hasGatewayAuth?: boolean
+}): boolean {
+  return isUsageLimitsEligibleForSession(opts)
+}
+
 export async function fetchUtilization(): Promise<Utilization | null> {
-  if (!isClaudeAISubscriber() || !hasProfileScope()) {
+  if (!isUsageLimitsEligibleForSession()) {
     return {}
   }
 
@@ -338,18 +370,25 @@ export async function fetchUtilization(): Promise<Utilization | null> {
     return null
   }
 
+  const gatewayAuth = getGatewayAuth()
   const authResult = getAuthHeaders()
-  if (authResult.error) {
+  if (authResult.error && !gatewayAuth) {
     throw new Error(`Auth error: ${authResult.error}`)
   }
 
-  const headers = {
+  const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     'User-Agent': getClaudeCodeUserAgent(),
-    ...authResult.headers,
+    ...(authResult.error ? {} : authResult.headers),
+    ...(gatewayAuth &&
+      authResult.error && { Authorization: `Bearer ${gatewayAuth.jwt}` }),
   }
 
-  const url = `${getOauthConfig().BASE_API_URL}/api/oauth/usage`
+  const baseUrl =
+    isEnterpriseAdminConsoleSignIn() && gatewayAuth
+      ? gatewayAuth.url.replace(/\/+$/, '')
+      : getOauthConfig().BASE_API_URL
+  const url = `${baseUrl}/api/oauth/usage`
 
   const response = await axios.get<Utilization>(url, {
     headers,

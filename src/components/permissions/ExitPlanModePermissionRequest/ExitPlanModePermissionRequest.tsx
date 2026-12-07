@@ -790,28 +790,25 @@ export function ExitPlanModePermissionRequest({
         workerBadge={workerBadge}
         requestSource={resolvedRequestSource}
       >
-        <Box flexDirection="column" paddingX={1} marginTop={1}>
-          <Text>Claude wants to exit plan mode</Text>
-          <Box marginTop={1}>
-            <Select
-              options={[
-                { label: 'Yes', value: 'yes' as const },
-                { label: 'No', value: 'no' as const },
-              ]}
-              onChange={handleEmptyPlanResponse}
-              onCancel={() => {
-                logEvent('tengu_plan_exit', {
-                  planLengthChars: 0,
-                  outcome: 'no' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-                  interviewPhaseEnabled: isPlanModeInterviewPhaseEnabled(),
-                  planStructureVariant,
-                });
-                onDone();
-                onReject();
-                toolUseConfirm.onReject();
-              }}
-            />
-          </Box>
+        <Box flexDirection="column" paddingX={1}>
+          <Select
+            options={[
+              { label: 'Yes', value: 'yes' as const },
+              { label: 'No', value: 'no' as const },
+            ]}
+            onChange={handleEmptyPlanResponse}
+            onCancel={() => {
+              logEvent('tengu_plan_exit', {
+                planLengthChars: 0,
+                outcome: 'no' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+                interviewPhaseEnabled: isPlanModeInterviewPhaseEnabled(),
+                planStructureVariant,
+              });
+              onDone();
+              onReject();
+              toolUseConfirm.onReject();
+            }}
+          />
         </Box>
       </PermissionDialog>
     );

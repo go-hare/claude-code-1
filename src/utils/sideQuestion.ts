@@ -141,20 +141,50 @@ export type SideQuestionRetryInfo = {
  * densable xhr: optional parentController, onRetry, threadHistory (default true).
  * On real (non-synthetic) success, appends to btw history when threadHistory.
  */
+/**
+ * Official 2.1.336 #163 (`chunk-a3yjhadp.js` `Bvr`):
+ * Resolve `CacheSafeParams` for `/btw` side questions, falling back to
+ * `buildFallbackParams()` when no cached main-turn params exist yet
+ * (e.g. immediately after `--resume` or `/clear` in Remote Control).
+ */
+export async function resolveSideQuestionCacheSafeParams(
+  cacheSafeParams: CacheSafeParams | undefined,
+  buildFallbackParams?: () => Promise<CacheSafeParams | undefined>,
+): Promise<CacheSafeParams | undefined> {
+  if (cacheSafeParams !== undefined) {
+    return cacheSafeParams
+  }
+  return await buildFallbackParams?.()
+}
+
 export async function runSideQuestion({
   question,
   cacheSafeParams,
+  buildFallbackParams,
   parentController,
   onRetry,
   threadHistory = true,
 }: {
   question: string
-  cacheSafeParams: CacheSafeParams
+  cacheSafeParams?: CacheSafeParams
+  /** Official 2.1.336 #163: synthesize fallback CacheSafeParams after --resume or /clear. */
+  buildFallbackParams?: () => Promise<CacheSafeParams | undefined>
   parentController?: AbortController
   onRetry?: (info: SideQuestionRetryInfo) => void
   /** densable o — when true, prefix prior Q&A pairs and append on success. */
   threadHistory?: boolean
 }): Promise<SideQuestionResult> {
+  const resolvedCacheSafeParams = await resolveSideQuestionCacheSafeParams(
+    cacheSafeParams,
+    buildFallbackParams,
+  )
+  if (!resolvedCacheSafeParams) {
+    return {
+      response: null,
+      usage: EMPTY_USAGE,
+    }
+  }
+  cacheSafeParams = resolvedCacheSafeParams
   // Wrap the question with instructions to answer without tools
   const wrappedQuestion = `<system-reminder>This is a side question from the user. You must answer this question directly in a single response.
 

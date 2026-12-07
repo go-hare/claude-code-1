@@ -115,6 +115,8 @@ export {
   executePostToolBatchHooks,
   executePermissionDeniedHooks,
   executePermissionRequestHooks,
+  getToolHookMcpMetadata,
+  isMcpServerBuiltInForHook,
 } from './hooks/hookToolEvents.js'
 
 export {
@@ -145,6 +147,9 @@ export type {
 export {
   executeNotificationHooks,
   executeStopFailureHooks,
+  executeInterruptHooks,
+  INTERRUPT_HOOK_FEATURE_FLAG,
+  INTERRUPT_HOOK_TIMEOUT_MS,
   executePreCompactHooks,
   executePostCompactHooks,
   executeSessionEndHooks,
@@ -168,3 +173,20 @@ export type {
   ElicitationHookResult,
   ElicitationResultHookResult,
 } from './hooks/hookLifecycleEvents.js'
+
+export {
+  NO_INTERRUPT_SENTINEL,
+  createInterruptAbortReason,
+  permissionDeniedInterruptLabel,
+  clientInterruptLabel,
+  systemPermissionDeniedAbortReason,
+  remoteRewindAbortReason,
+  remoteCancelAbortReason,
+  classifyInterruptAbortSignal,
+} from './hooks/interruptReason.js'
+export type {
+  InterruptHookSource,
+  InterruptHookReason,
+  InterruptHookVia,
+  InterruptDescriptor,
+} from './hooks/interruptReason.js'

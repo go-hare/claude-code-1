@@ -4,6 +4,7 @@ import { normalizeLanguageForSTT } from '../../hooks/useVoice.js'
 import { getShortcutDisplay } from '../../keybindings/shortcutFormat.js'
 import { logEvent } from '../../services/analytics/index.js'
 import type { LocalCommandCall } from '../../types/command.js'
+import { isEnterpriseAdminConsoleSignIn } from '../../utils/auth.js'
 import { getGlobalConfig, saveGlobalConfig } from '../../utils/config.js'
 import { settingsChangeDetector } from '../../utils/settings/changeDetector.js'
 import {
@@ -260,6 +261,15 @@ export const call: LocalCommandCall = async args => {
 
   // Check for API key (only for Anthropic backend — Doubao uses its own credentials)
   if (provider !== 'doubao' && !isVoiceStreamAvailable()) {
+    // Official 2.1.336 (#154): do not suggest `/login` when signed into an
+    // Enterprise Admin Console organization.
+    if (isEnterpriseAdminConsoleSignIn()) {
+      return {
+        type: 'text' as const,
+        value:
+          'Voice mode is not available with your Enterprise Admin Console organization sign-in.',
+      }
+    }
     return {
       type: 'text' as const,
       value:

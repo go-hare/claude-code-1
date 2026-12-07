@@ -19,7 +19,7 @@ import { listRoutines, type RoutineInfo } from '../../jobs/routines.js';
 import { listTemplates, type TemplateInfo } from '../../jobs/templates.js';
 import type { Command } from '../../types/command.js';
 import type { VimMode } from '../../types/textInputTypes.js';
-import { getAuthTokenSource } from '../../utils/auth.js';
+import { getAuthTokenSource, isEnterpriseAdminConsoleSignIn } from '../../utils/auth.js';
 import { getGlobalConfig, saveGlobalConfig } from '../../utils/config.js';
 import { getCwd } from '../../utils/cwd.js';
 import { getMainLoopModel, renderModelName } from '../../utils/model/model.js';
@@ -440,8 +440,8 @@ export function AgentViewApp({
   const [hoveredSuggestion, setHoveredSuggestion] = useState<string | null>(null);
   /** densable vo / Ki — tab toggles all-template browse when query is empty. */
   const [showAllAgents, setShowAllAgents] = useState(false);
-  /** densable Id = Yk().hasToken — snapshot once at mount. */
-  const hasCredentials = useMemo(() => getAuthTokenSource().hasToken, []);
+  /** densable Id = Yk().hasToken — snapshot once at mount; #154 suppresses /login under Enterprise Admin Console org sign-in. */
+  const hasCredentials = useMemo(() => getAuthTokenSource().hasToken || isEnterpriseAdminConsoleSignIn(), []);
 
   // Auto-focus dispatch when no sessions (skip if we're restoring position)
   useEffect(() => {

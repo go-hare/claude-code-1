@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { handleBgStart } from '../../cli/bg.js';
 import type { SessionEntry } from '../../cli/bg/engine.js';
 import { listAllJobs, type BgJobState } from '../../daemon/jobState.js';
+import { isEnvTruthy } from '../../utils/envUtils.js';
 import { listAllLiveSessions } from '../../utils/udsClient.js';
 import {
   buildAdoptedPeers,
@@ -549,12 +550,19 @@ export function useAgentViewData({
   }, [setRemoteWanted, simpleWantsRemote]);
 
   // Tab title: show awaiting-input count
+  // Official 2.1.336 (#175): honor CLAUDE_CODE_DISABLE_TERMINAL_TITLE when
+  // opening/viewing sessions from the Agents view.
   useEffect(() => {
+    if (isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_TERMINAL_TITLE)) {
+      return;
+    }
     const awaitingCount = sessions.filter(s => deriveBand(s) === 'blocked').length;
     const title = awaitingCount > 0 ? `Claude agents (${awaitingCount} awaiting)` : 'Claude agents';
     process.stdout.write(`\x1b]0;${title}\x07`);
     return () => {
-      process.stdout.write('\x1b]0;\x07');
+      if (!isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_TERMINAL_TITLE)) {
+        process.stdout.write('\x1b]0;\x07');
+      }
     };
   }, [sessions]);
 

@@ -116,6 +116,10 @@ import {
   logEvent,
 } from '../analytics/index.js'
 import {
+  serializeArtifactReadVersionsForCompact,
+  serializePathPinsForCompact,
+} from '../artifactAutoReact/conversationBoundary.js'
+import {
   getMaxOutputTokensForModel,
   queryModelWithStreaming,
 } from '../api/claude.js'
@@ -1149,9 +1153,26 @@ export function attachPreCompactArtifactReadVersions(
   appState: PreCompactArtifactAppState | undefined,
 ): void {
   if (agentId !== undefined || appState === undefined) return
-  const versions = collectPreCompactArtifactReadVersions(appState)
+  // Official 2.1.335 (#51 `Rye`/`Chs`/`Ahs`/`JKo`): embed serialized artifact
+  // read versions and path pins into compact_boundary metadata so resuming a
+  // compacted session still detects teammate edits before overwriting.
+  const serialized = serializeArtifactReadVersionsForCompact(appState)
+  const versions =
+    serialized && serialized.length > 0
+      ? serialized
+      : collectPreCompactArtifactReadVersions(appState)
   if (versions !== undefined) {
     boundaryMarker.compactMetadata.preCompactArtifactReadVersions = versions
+  }
+  if (!isEnvTruthy(process.env.CLAUDE_CODE_REMOTE)) {
+    try {
+      const pathHashes = serializePathPinsForCompact()
+      if (pathHashes.length > 0) {
+        boundaryMarker.compactMetadata.preCompactArtifactPathHashes = pathHashes
+      }
+    } catch {
+      // Artifact store optional in isolated unit tests
+    }
   }
 }
 

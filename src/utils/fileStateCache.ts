@@ -158,6 +158,8 @@ export class FileStateCache {
   private namedByCompactionPaths = new Set<string>()
   private everHeld = new Set<string>()
   private startOnly = new Set<string>()
+  /** Official 2.1.336 #193 (`chunk-jj3zjqs8.js@2151`): tracks slow/aborted in-flight reads to prevent duplicate I/O. */
+  private readsUnderWay = new Map<string, Promise<void>>()
 
   constructor(maxEntries: number, maxSizeBytes: number) {
     this.cache = new LRUCache<string, FileState>({
@@ -204,6 +206,22 @@ export class FileStateCache {
 
   markReadBeforeCompactionToCompareOnly(key: string): void {
     this.readsBeforeCompactionToCompareOnly.add(normalizeCacheKey(key))
+  }
+
+  /** Official 2.1.336 #193 (`chunk-jj3zjqs8.js@2151`): record an in-flight read promise for a path. */
+  noteReadUnderWay(key: string, promise: Promise<void>): void {
+    const normalized = normalizeCacheKey(key)
+    this.readsUnderWay.set(normalized, promise)
+    void promise.finally(() => {
+      if (this.readsUnderWay.get(normalized) === promise) {
+        this.readsUnderWay.delete(normalized)
+      }
+    })
+  }
+
+  /** Official 2.1.336 #193 (`chunk-jj3zjqs8.js@2151`): true while a slow/aborted read is still in flight. */
+  hasReadUnderWay(key: string): boolean {
+    return this.readsUnderWay.has(normalizeCacheKey(key))
   }
 
   holdsOnlyStartOf(key: string): boolean {
@@ -284,6 +302,7 @@ export class FileStateCache {
     this.readsBeforeCompaction = undefined
     this.readsBeforeCompactionToCompareOnly.clear()
     this.namedByCompactionPaths.clear()
+    this.readsUnderWay.clear()
   }
 
   /**

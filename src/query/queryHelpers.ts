@@ -790,3 +790,158 @@ export function isRequestEligibleForEmptyCompletionResend(
     return false
   }
 }
+
+/**
+ * Official 2.1.337 #376 (`chunk-872997pb.js@3328015`):
+ * Collect `refusedMessageId` from BOTH `assistant` and `user` entries (plus
+ * assistant messages whose `stop_reason === 'refusal'`) so an earlier flagged
+ * exchange does not continue blocking every subsequent turn in the session.
+ */
+export function collectRefusedMessageIds(
+  messages: readonly Message[],
+): Set<string> {
+  const refusedIds = new Set<string>()
+  for (const msg of messages) {
+    if (msg.type !== 'assistant' && msg.type !== 'user') continue
+    const tagged = msg as { refusedMessageId?: unknown }
+    if (
+      typeof tagged.refusedMessageId === 'string' &&
+      tagged.refusedMessageId.length > 0
+    ) {
+      refusedIds.add(tagged.refusedMessageId)
+    }
+    if (msg.type === 'assistant') {
+      const stopReason = (msg.message as { stop_reason?: unknown } | undefined)
+        ?.stop_reason
+      const messageId = (msg.message as { id?: unknown } | undefined)?.id
+      if (stopReason === 'refusal' && typeof messageId === 'string') {
+        refusedIds.add(messageId)
+      }
+    }
+  }
+  return refusedIds
+}
+
+/**
+ * Official 2.1.337 #376: Filter/neutralize earlier refused exchanges from the
+ * outbound API message list when matching a collected `refusedMessageId`.
+ * Returns the original array reference when no message needs filtering.
+ */
+export function filterRefusedMessagesForApi(
+  messages: readonly Message[],
+): Message[] {
+  const refusedIds = collectRefusedMessageIds(messages)
+  if (refusedIds.size === 0) {
+    return messages as Message[]
+  }
+  const filtered: Message[] = []
+  let changed = false
+  for (const msg of messages) {
+    if (msg.type === 'assistant') {
+      const msgId = (msg.message as { id?: unknown } | undefined)?.id
+      const tagged = (msg as { refusedMessageId?: unknown }).refusedMessageId
+      const isRefusalMsg =
+        (typeof msgId === 'string' && refusedIds.has(msgId)) ||
+        (typeof tagged === 'string' && refusedIds.has(tagged))
+      if (isRefusalMsg) {
+        changed = true
+        continue
+      }
+    } else if (msg.type === 'user') {
+      const tagged = (msg as { refusedMessageId?: unknown }).refusedMessageId
+      if (typeof tagged === 'string' && refusedIds.has(tagged)) {
+        changed = true
+        continue
+      }
+    }
+    filtered.push(msg)
+  }
+  return changed ? filtered : (messages as Message[])
+}
+
+/**
+ * Official 2.1.337 #362 (`chunk-872997pb.js@4943843,5002906` `MXt`):
+ * Detect API rejections caused by an invalid/unsupported advisor model so the
+ * turn can strip the advisor tool and retry cleanly instead of failing every message.
+ */
+export function isAdvisorModelRejectionError(
+  error: unknown,
+  advisorModel: string | undefined,
+): boolean {
+  if (!advisorModel) return false
+  const status =
+    typeof error === 'object' && error !== null && 'status' in error
+      ? (error as { status?: unknown }).status
+      : undefined
+  if (
+    status !== undefined &&
+    status !== 400 &&
+    status !== 404 &&
+    status !== 422
+  ) {
+    return false
+  }
+  const text = errorMessage(error).toLowerCase()
+  const modelLower = advisorModel.toLowerCase()
+  const mentionsAdvisor =
+    text.includes('advisor') ||
+    text.includes('advisor_202') ||
+    (text.includes(modelLower) &&
+      (text.includes('model') ||
+        text.includes('not_found') ||
+        text.includes('not found') ||
+        text.includes('unsupported') ||
+        text.includes('invalid')))
+  return mentionsAdvisor
+}
+
+/**
+ * Official 2.1.337 #381 (`chunk-872997pb.js@5060000`):
+ * Detect damaged/incomplete streamed `tool_use` blocks or malformed stream errors
+ * so tool calls never execute on corrupted/truncated input.
+ */
+export function isStreamMalformedError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false
+  if (error.name === 'StreamMalformedEventError') return true
+  const msg = error.message.toLowerCase()
+  return (
+    msg.includes('stream malformed') ||
+    msg.includes('content_block_closed_start') ||
+    msg.includes('input_json_delta_without_partial_json') ||
+    msg.includes('content_block_type_mismatch')
+  )
+}
+
+export function isCorruptedStreamedToolUseBlock(block: ToolUseBlock): boolean {
+  if (!block || block.type !== 'tool_use') return true
+  if (typeof block.name !== 'string' || block.name.trim() === '') return true
+  if (typeof block.id !== 'string' || block.id.trim() === '') return true
+  if (
+    block.input === null ||
+    block.input === undefined ||
+    typeof block.input !== 'object' ||
+    Array.isArray(block.input)
+  ) {
+    return true
+  }
+  const inputRecord = block.input as Record<string, unknown>
+  if (inputRecord.__malformed_stream_input === true) {
+    return true
+  }
+  return false
+}
+
+export function validateStreamedToolUseBlocks(
+  blocks: readonly ToolUseBlock[],
+): { valid: ToolUseBlock[]; corrupted: ToolUseBlock[] } {
+  const valid: ToolUseBlock[] = []
+  const corrupted: ToolUseBlock[] = []
+  for (const block of blocks) {
+    if (isCorruptedStreamedToolUseBlock(block)) {
+      corrupted.push(block)
+    } else {
+      valid.push(block)
+    }
+  }
+  return { valid, corrupted }
+}

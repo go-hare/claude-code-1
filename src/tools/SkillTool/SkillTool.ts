@@ -1184,6 +1184,56 @@ async function executeSkillCall(
   }
 }
 
+import { raceSkillWorkWithAbort } from 'src/skills/bundledSkills.js'
+import { AbortError } from 'src/utils/errors.js'
+
+/**
+ * Official 2.1.336 #167 (`chunk-k4y9mnay.js`):
+ * When applying a skill's `disallowedTools` (such as `claude-api`'s
+ * `Agent(web-fetch)`), preserve `Agent(web-fetch)` for forked subagents that
+ * rely on the `web-fetch` agent because direct `WebFetch` is not in `tools`.
+ */
+export function filterSkillDisallowedToolsForSubagent(
+  disallowedTools: readonly string[],
+  context: {
+    options?: {
+      tools?: readonly { name?: string }[]
+      agentDefinitions?: { activeAgents?: readonly { agentType?: string }[] }
+    }
+  },
+): string[] {
+  if (disallowedTools.length === 0) return []
+  const hasWebFetchAgent = Boolean(
+    context.options?.agentDefinitions?.activeAgents?.some(
+      a => a.agentType === 'web-fetch',
+    ),
+  )
+  const hasDirectWebFetchTool = Boolean(
+    context.options?.tools?.some(t => t.name === 'WebFetch'),
+  )
+  const needsWebFetchAgent = hasWebFetchAgent && !hasDirectWebFetchTool
+  if (!needsWebFetchAgent) return [...disallowedTools]
+  return disallowedTools.filter(rule => rule !== 'Agent(web-fetch)')
+}
+
+/**
+ * Official 2.1.337 #312 (`chunk-661zkt2s.js`, `chunk-bd03k70m.js@87257`):
+ * Determine whether a currently running skill may be moved to the background
+ * ("Run in background") on Desktop, cloud, or Remote Control (first-party only).
+ * Skills opt out with `background: false` in frontmatter.
+ */
+export function canRunSkillInBackgroundNow(
+  command: { background?: boolean },
+  opts: {
+    isFirstPartyProvider: boolean
+    isDesktopOrCloudOrRemoteControl: boolean
+  },
+): boolean {
+  if (command.background === false) return false
+  if (!opts.isFirstPartyProvider) return false
+  return opts.isDesktopOrCloudOrRemoteControl
+}
+
 export const SkillTool = buildTool({
   name: SKILL_TOOL_NAME,
   searchHint: 'invoke a slash-command skill',
@@ -1297,17 +1347,32 @@ export const SkillTool = buildTool({
           }
         }
 
+        // Official 2.1.336 #180 (`chunk-661zkt2s.js@29866`): race skill
+        // materialization and listing against the turn abort signal so Stop
+        // ends the turn immediately while skills are still loading.
+        const validateSignal = callCtx.signal
+        if (validateSignal?.aborted) {
+          throw new AbortError()
+        }
+
         // Official Nit/gpo: when SYNC_SKILLS is on, wait for denser materialization
         // of this skill name (if a producer registered a pending promise).
-        const materialization = await waitForSyncSkillMaterialization(
-          normalizedCommandName,
+        const materialization = await raceSkillWorkWithAbort(
+          waitForSyncSkillMaterialization(normalizedCommandName),
+          validateSignal,
         )
         const materializationFailReason = materialization.ok
           ? undefined
           : materialization.reason
 
         // Get available commands (including MCP skills)
-        const commands = await getAllCommands(deps)
+        const commands = await raceSkillWorkWithAbort(
+          getAllCommands(deps),
+          validateSignal,
+        )
+        if (validateSignal?.aborted) {
+          throw new AbortError()
+        }
 
         // Check if command exists
         const foundCommand = findCommand(normalizedCommandName, commands)

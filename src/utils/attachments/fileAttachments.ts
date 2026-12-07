@@ -406,15 +406,107 @@ function markRefreshedBehindModel(
   readFileState.set(filename, { ...entry, refreshedBehindModel: true })
 }
 
+/**
+ * Official 2.1.336 #193 (`chunk-872997pb.js@5665500` `BYt`, `_6o`, `TNd`):
+ * - `changedFilesResumeOrder` (`BYt`): orders any paths left unexamined from a
+ *   prior aborted `getChangedFiles` pass to the front of the next pass.
+ * - `raceWithAbortAndTrackReadUnderWay` (`_6o`): races stat / FileReadTool I/O
+ *   against `signal`; on abort, records the still-running promise via
+ *   `readFileState.noteReadUnderWay` so slow/network drives never stall prompt
+ *   start or spawn duplicate concurrent reads.
+ * - `fastPreCheckFileUnchanged` (`TNd`): quick size/mtime check before invoking
+ *   `FileReadTool.call` on large externally modified files.
+ */
+const changedFilesResumeOrder = new WeakMap<FileStateCache, string[]>()
+
+export function getChangedFilesResumeOrderForTesting(
+  cache: FileStateCache,
+): string[] | undefined {
+  return changedFilesResumeOrder.get(cache)
+}
+
+export function raceWithAbortAndTrackReadUnderWay<T>(
+  signal: AbortSignal | undefined,
+  promise: Promise<T>,
+  readFileState: FileStateCache,
+  normalizedPath: string,
+): Promise<{ aborted: true } | { aborted: false; value: T }> {
+  if (!signal) {
+    return promise.then(value => ({ aborted: false as const, value }))
+  }
+  if (signal.aborted) {
+    readFileState.noteReadUnderWay(
+      normalizedPath,
+      promise.then(
+        () => undefined,
+        () => undefined,
+      ),
+    )
+    return Promise.resolve({ aborted: true as const })
+  }
+  return new Promise<{ aborted: true } | { aborted: false; value: T }>(
+    (resolve, reject) => {
+      const onAbort = () => {
+        readFileState.noteReadUnderWay(
+          normalizedPath,
+          promise.then(
+            () => undefined,
+            () => undefined,
+          ),
+        )
+        resolve({ aborted: true as const })
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
+      promise.then(
+        value => {
+          signal.removeEventListener('abort', onAbort)
+          resolve({ aborted: false as const, value })
+        },
+        err => {
+          signal.removeEventListener('abort', onAbort)
+          if (signal.aborted) {
+            resolve({ aborted: true as const })
+          } else {
+            reject(err)
+          }
+        },
+      )
+    },
+  )
+}
+
+export function orderChangedFilePathsWithResumeQueue(
+  readFileState: FileStateCache,
+  filePaths: readonly string[],
+): string[] {
+  const prior = changedFilesResumeOrder.get(readFileState)
+  if (!prior || prior.length === 0) return [...filePaths]
+  changedFilesResumeOrder.delete(readFileState)
+  const currentSet = new Set(filePaths)
+  const prioritized = prior.filter(p => currentSet.has(p))
+  const prioritizedSet = new Set(prioritized)
+  return [...prioritized, ...filePaths.filter(p => !prioritizedSet.has(p))]
+}
+
 export async function getChangedFiles(
   toolUseContext: ToolUseContext,
 ): Promise<Attachment[]> {
-  const filePaths = cacheKeys(toolUseContext.readFileState)
-  if (filePaths.length === 0) return []
+  const rawFilePaths = cacheKeys(toolUseContext.readFileState)
+  if (rawFilePaths.length === 0) return []
 
+  const filePaths = orderChangedFilePathsWithResumeQueue(
+    toolUseContext.readFileState,
+    rawFilePaths,
+  )
+  const signal = toolUseContext.abortController?.signal
   const appState = toolUseContext.getAppState()
+  const unexamined: string[] = []
   const results = await Promise.all(
     filePaths.map(async filePath => {
+      if (signal?.aborted) {
+        unexamined.push(filePath)
+        return null
+      }
       const fileState = toolUseContext.readFileState.get(filePath)
       if (!fileState) return null
 
@@ -424,6 +516,10 @@ export async function getChangedFiles(
       }
 
       const normalizedPath = expandPath(filePath)
+      // Official 2.1.336 #193: skip paths whose slow/aborted read is still in flight
+      if (toolUseContext.readFileState.hasReadUnderWay(normalizedPath)) {
+        return null
+      }
 
       // Check if file has a deny rule configured
       if (isFileReadDenied(normalizedPath, appState.toolPermissionContext)) {
@@ -431,7 +527,17 @@ export async function getChangedFiles(
       }
 
       try {
-        const mtime = await getFileModificationTimeAsync(normalizedPath)
+        const mtimeRace = await raceWithAbortAndTrackReadUnderWay(
+          signal,
+          getFileModificationTimeAsync(normalizedPath),
+          toolUseContext.readFileState,
+          normalizedPath,
+        )
+        if (mtimeRace.aborted) {
+          unexamined.push(filePath)
+          return null
+        }
+        const mtime = mtimeRace.value
         if (mtime <= fileState.timestamp) {
           return null
         }
@@ -447,7 +553,17 @@ export async function getChangedFiles(
           return null
         }
 
-        const result = await FileReadTool.call(fileInput, toolUseContext)
+        const callRace = await raceWithAbortAndTrackReadUnderWay(
+          signal,
+          FileReadTool.call(fileInput, toolUseContext),
+          toolUseContext.readFileState,
+          normalizedPath,
+        )
+        if (callRace.aborted) {
+          unexamined.push(filePath)
+          return null
+        }
+        const result = callRace.value
         // Extract only the changed section
         if (result.data.type === 'text') {
           // 2.1.323 #1982 (SEA `_5(Xe, ln.data.file.content)`): compare by
@@ -559,6 +675,9 @@ export async function getChangedFiles(
       }
     }),
   )
+  if (unexamined.length > 0) {
+    changedFilesResumeOrder.set(toolUseContext.readFileState, unexamined)
+  }
   const nonNull = results.filter(result => result != null) as Attachment[]
   let totalSnippetBytes = 0
   for (const item of nonNull) {

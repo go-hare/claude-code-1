@@ -111,6 +111,18 @@ function findCommandByNameOrAlias(name: string, commands: Command[]): Command | 
 }
 
 /**
+ * Official 2.1.335 (#2, `chunk-bd03k70m.js` `ait`): whether pressing Enter
+ * without having arrowed to a suggestion should accept the highlighted
+ * argument completion instead of executing the user's typed text.
+ */
+export function shouldEnterTakeArgumentCompletion(
+  command: Pick<Command, 'type' | 'enterTakesArgumentCompletion'> | undefined,
+  input: string,
+): boolean {
+  return command?.enterTakesArgumentCompletion === true || (command?.type === 'prompt' && !/^\/\S+\s+$/.test(input));
+}
+
+/**
  * Official 2.1.331 `K8e` (@343260552) — run a command's `getArgumentCompletions`
  * callback on the current argument token and map results into typeahead items.
  */
@@ -1721,13 +1733,22 @@ export function useTypeahead({
           isCommandArgSuggestionMetadata(suggestion.metadata)
         ) {
           debouncedFetchFileSuggestions.cancel();
-          // Official 2.1.331 (@343347157): bare Enter on `/config ` opens the command directly
-          // rather than picking the first argument completion.
-          if (/^\/\S+\s+$/.test(input)) {
+          // Official 2.1.335 (#2, `ait` / `arrowedSuggestionId`):
+          // Enter runs the user's typed text unless the user explicitly arrowed
+          // onto this suggestion OR the command opts in via
+          // `enterTakesArgumentCompletion: true` (or prompt command with non-empty arg).
+          const spaceIdx = input.indexOf(' ');
+          const cmdName = spaceIdx > 1 ? input.slice(1, spaceIdx) : '';
+          const matchedCmd = cmdName ? findCommandByNameOrAlias(cmdName, commands) : undefined;
+          const userArrowedThis =
+            arrowedSuggestionIdRef.current !== null && arrowedSuggestionIdRef.current === suggestion.id;
+          if (/^\/\S+\s+$/.test(input) || (!userArrowedThis && !shouldEnterTakeArgumentCompletion(matchedCmd, input))) {
+            arrowedSuggestionIdRef.current = null;
             clearSuggestions();
             onSubmit(input, /* isSubmittingSlashCommand */ true);
             return;
           }
+          arrowedSuggestionIdRef.current = null;
           const { replacement, partial } = suggestion.metadata;
           onInputChange(replacement);
           setCursorOffset(replacement.length);
@@ -1895,21 +1916,40 @@ export function useTypeahead({
     dismissedForInputRef.current = input;
   }, [debouncedFetchFileSuggestions, debouncedFetchSlackChannels, clearSuggestions, input]);
 
+  // Official 2.1.335 (#2, `qRe`/`STo`): track whether the user explicitly
+  // arrowed to a suggestion so Enter only adopts argument completions when
+  // arrowed or when `shouldEnterTakeArgumentCompletion` is true.
+  const arrowedSuggestionIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    const currentId = suggestions[selectedSuggestion]?.id ?? null;
+    if (arrowedSuggestionIdRef.current !== null && arrowedSuggestionIdRef.current !== currentId) {
+      arrowedSuggestionIdRef.current = null;
+    }
+  }, [suggestions, selectedSuggestion]);
+
   // Handler for autocomplete:previous - selects previous suggestion
   const handleAutocompletePrevious = useCallback(() => {
-    setSuggestionsState(prev => ({
-      ...prev,
-      selectedSuggestion: prev.selectedSuggestion <= 0 ? suggestions.length - 1 : prev.selectedSuggestion - 1,
-    }));
-  }, [suggestions.length, setSuggestionsState]);
+    setSuggestionsState(prev => {
+      const nextIndex = prev.selectedSuggestion <= 0 ? suggestions.length - 1 : prev.selectedSuggestion - 1;
+      arrowedSuggestionIdRef.current = suggestions[nextIndex]?.id ?? null;
+      return {
+        ...prev,
+        selectedSuggestion: nextIndex,
+      };
+    });
+  }, [suggestions, setSuggestionsState]);
 
   // Handler for autocomplete:next - selects next suggestion
   const handleAutocompleteNext = useCallback(() => {
-    setSuggestionsState(prev => ({
-      ...prev,
-      selectedSuggestion: prev.selectedSuggestion >= suggestions.length - 1 ? 0 : prev.selectedSuggestion + 1,
-    }));
-  }, [suggestions.length, setSuggestionsState]);
+    setSuggestionsState(prev => {
+      const nextIndex = prev.selectedSuggestion >= suggestions.length - 1 ? 0 : prev.selectedSuggestion + 1;
+      arrowedSuggestionIdRef.current = suggestions[nextIndex]?.id ?? null;
+      return {
+        ...prev,
+        selectedSuggestion: nextIndex,
+      };
+    });
+  }, [suggestions, setSuggestionsState]);
 
   // Autocomplete context keybindings - only active when suggestions are visible
   const autocompleteHandlers = useMemo(

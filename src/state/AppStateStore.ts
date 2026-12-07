@@ -150,10 +150,16 @@ export type UIAppState = DeepImmutable<{
    */
   replTab: 'convo' | 'diff'
   /**
-   * densable `panelFileView` — file detail inside the diff tab.
+   * densable `panelFileView` — clicked file detail inside the side panel
+   * (2.1.335 #3 / 2.1.337 #375, #383).
    * Toggle/reset always clear this to null.
    */
-  panelFileView: { path: string } | null
+  panelFileView: {
+    path: string
+    line?: number
+    returnTo?: 'closed' | 'diff'
+    hasKeys?: boolean
+  } | null
   /**
    * densable `diffPanelVisible` (`ruo`/`auo`) — toast-hold latch while
    * the Obe panel is mounted. Distinct from `replTab`.
@@ -292,6 +298,7 @@ export type SessionAppState = DeepImmutable<{
   transcripts: {
     [taskId: string]: {
       messages: readonly Message[]
+      brief?: readonly Message[]
       inProgressToolUseIDs: Set<string>
       toolWindowStartTime?: number
       turnStartTime?: number

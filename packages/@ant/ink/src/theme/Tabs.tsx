@@ -11,10 +11,8 @@ import React, {
   useState,
   useSyncExternalStore,
 } from 'react';
-import { ClockContext } from '../components/ClockContext.js';
 import ScrollBox from '../components/ScrollBox.js';
 import type { DOMElement } from '../core/dom.js';
-import { type ClickEvent, MOUNT_SETTLE_MS } from '../core/events/click-event.js';
 import type { KeyboardEvent } from '../core/events/keyboard-event.js';
 import { isInTree } from '../core/focus.js';
 import measureElement from '../core/measure-element.js';
@@ -42,22 +40,6 @@ function useRegistrationCounter(): [boolean, () => () => void] {
     return () => setCount(n => n - 1);
   }, []);
   return [count > 0, register];
-}
-
-function useStrayTabClickGuard(): (event: ClickEvent) => boolean {
-  const clock = useContext(ClockContext);
-  const [mountedAt] = useState(() => clock?.now() ?? Date.now());
-  return useCallback(
-    (event: ClickEvent) => {
-      const now = clock?.now() ?? Date.now();
-      if (event.isWindowActivation || now - mountedAt < MOUNT_SETTLE_MS) {
-        event.dropAsStray();
-        return true;
-      }
-      return false;
-    },
-    [clock, mountedAt],
-  );
 }
 
 type TabsProps = {
@@ -419,7 +401,6 @@ type TabHeaderItemProps = {
 
 function TabHeaderItem({ title, isCurrent, headerFocused, color, onClick }: TabHeaderItemProps): React.ReactNode {
   const [hovered, setHovered] = useState(false);
-  const isStrayClick = useStrayTabClickGuard();
   const clickable = onClick !== undefined;
   const cursorRef = useDeclaredCursor({
     line: 0,
@@ -428,13 +409,9 @@ function TabHeaderItem({ title, isCurrent, headerFocused, color, onClick }: TabH
   });
   const noColor = chalk.level === 0;
   const hasColorCursor = Boolean(color && isCurrent && headerFocused && !noColor);
-  const handleClick =
-    onClick === undefined
-      ? undefined
-      : (event: ClickEvent) => {
-          if (isStrayClick(event)) return;
-          onClick();
-        };
+  // Official 2.1.337 (#347, #398, gold `chunk-4kwvr2c1.js` `ye`): tabs act on
+  // first click right after appearing AND on window-activation click.
+  const handleClick = onClick === undefined ? undefined : () => onClick();
 
   return (
     <Box

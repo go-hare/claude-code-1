@@ -32,7 +32,9 @@ import {
   shouldSuppressInterruptionMessage,
 } from '../utils/abortController.js'
 import { createAttachmentMessage } from '../utils/attachments.js'
+import { getPostCompactMcpToolsReminderAttachment } from '../utils/attachments/skillsAndMcp.js'
 import { getContextWindowForModel } from '../utils/context.js'
+import { isFullscreenEnvEnabled } from '../utils/fullscreen.js'
 import { logForDebugging } from '../utils/debug.js'
 import { errorMessage } from '../utils/errors.js'
 import { executeStopFailureHooks } from '../utils/hooks.js'
@@ -73,6 +75,210 @@ const reactiveCompact = feature('REACTIVE_COMPACT')
   ? (require('../services/compact/reactiveCompact.js') as typeof import('../services/compact/reactiveCompact.js'))
   : null
 /* eslint-enable @typescript-eslint/no-require-imports */
+
+/**
+ * Official 2.1.335 #70 (`chunk-mr07s9dm.js@158299` `Sb`, `Tb`, `Vu`, `Bi`):
+ * Identify when instruction files (`CLAUDE.md`) are the single largest part of
+ * a thrashing autocompact request (>= 1/3 of context window) and emit tailored
+ * guidance naming instruction files.
+ */
+const AUTOCOMPACT_THRASHING_PREFIX =
+  'Autocompact is thrashing: the context refilled to the limit within 3 turns of the previous compact, 3 times in a row.'
+
+export const AUTOCOMPACT_THRASHING_INSTRUCTIONS_ERROR = `${AUTOCOMPACT_THRASHING_PREFIX} Instruction files such as CLAUDE.md take up more of the context than anything else, and they are sent again after each compact. Shorten them, then send a new message. If it happens again, start a new session.`
+
+export const THRASH_LARGEST_PART_DIVISOR = 3
+
+function estimateStringTokens(text: string): number {
+  return Math.ceil(text.length / 4)
+}
+
+export function findLargestRequestPart(request: {
+  messages: readonly Message[]
+  systemPrompt?: SystemPrompt
+  userContext?: Record<string, string>
+  tools?: readonly { name?: string; description?: unknown }[]
+}): [string, number] | undefined {
+  const buckets = new Map<string, number>()
+  const add = (key: string, tokens: number) => {
+    if (tokens > 0) {
+      buckets.set(key, (buckets.get(key) ?? 0) + tokens)
+    }
+  }
+  if (request.systemPrompt) {
+    const sysText = Array.isArray(request.systemPrompt)
+      ? request.systemPrompt
+          .map(s => (typeof s === 'string' ? s : JSON.stringify(s)))
+          .join('\n')
+      : String(request.systemPrompt)
+    add('system_prompt', estimateStringTokens(sysText))
+  }
+  if (request.userContext) {
+    for (const [k, v] of Object.entries(request.userContext)) {
+      if (typeof v !== 'string') continue
+      if (k === 'claudeMd' || k.toLowerCase().includes('instruction')) {
+        add('attachment_instructions', estimateStringTokens(v))
+      } else {
+        add(`attachment_${k}`, estimateStringTokens(v))
+      }
+    }
+  }
+  if (request.tools) {
+    let toolChars = 0
+    for (const t of request.tools) {
+      toolChars +=
+        (t.name?.length ?? 0) +
+        (typeof t.description === 'string' ? t.description.length : 0)
+    }
+    add('tools', Math.ceil(toolChars / 4))
+  }
+  for (const msg of request.messages) {
+    if (msg.type === 'attachment') {
+      const attType = (msg.attachment as { type?: string }).type ?? 'unknown'
+      const key =
+        attType === 'nested_memory' ||
+        attType === 'claude_md' ||
+        attType === 'instructions'
+          ? 'attachment_instructions'
+          : `attachment_${attType}`
+      add(key, estimateStringTokens(JSON.stringify(msg.attachment)))
+    } else if (msg.type === 'assistant') {
+      add(
+        'assistant',
+        estimateStringTokens(JSON.stringify(msg.message?.content ?? '')),
+      )
+    } else if (msg.type === 'user') {
+      const content = msg.message?.content
+      if (msg.isCompactSummary) {
+        add('summary', estimateStringTokens(JSON.stringify(content ?? '')))
+      } else if (
+        Array.isArray(content) &&
+        content.some(
+          b => b && typeof b === 'object' && b.type === 'tool_result',
+        )
+      ) {
+        add('tool_result', estimateStringTokens(JSON.stringify(content)))
+      } else {
+        add('prompt', estimateStringTokens(JSON.stringify(content ?? '')))
+      }
+    }
+  }
+  let best: [string, number] | undefined
+  for (const entry of buckets.entries()) {
+    if (!best || entry[1] > best[1]) {
+      best = entry
+    }
+  }
+  return best
+}
+
+export function buildThrashStopError(params: {
+  messages: readonly Message[]
+  systemPrompt?: SystemPrompt
+  userContext?: Record<string, string>
+  tools?: readonly { name?: string; description?: unknown }[]
+  contextWindow: number
+  afterShrinkingFallback?: boolean
+}): { content: string; largestPart?: string } {
+  const largest = findLargestRequestPart(params)
+  if (!largest) {
+    return { content: AUTOCOMPACT_THRASHING_MESSAGE }
+  }
+  const [largestPart, largestTokens] = largest
+  if (
+    params.afterShrinkingFallback ||
+    largestTokens < params.contextWindow / THRASH_LARGEST_PART_DIVISOR
+  ) {
+    return { content: AUTOCOMPACT_THRASHING_MESSAGE }
+  }
+  logEvent('tengu_thrash_stop_largest_part', {
+    largest_part:
+      largestPart as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+  })
+  return {
+    content:
+      largestPart === 'attachment_instructions'
+        ? AUTOCOMPACT_THRASHING_INSTRUCTIONS_ERROR
+        : AUTOCOMPACT_THRASHING_MESSAGE,
+    largestPart,
+  }
+}
+
+/**
+ * Official 2.1.336 #135 (`chunk-mr07s9dm.js@219398` `zh` / `pc`):
+ * Emit a concise warning line when automatic compaction hits the circuit
+ * breaker and gives up.
+ */
+export const AUTO_COMPACT_GAVE_UP_PREFIX = 'Could not compact'
+export const AUTO_COMPACT_TRY_COMPACT_HINT = 'try /compact'
+export const AUTO_COMPACT_MEDIA_TOO_LARGE_HINT =
+  'attached media too large · /clear to start fresh'
+
+export function formatAutoCompactGaveUpMessage(params: {
+  consecutiveFailures: number | undefined
+  uncountedStopReached?: boolean
+  compactFailure?: { reason?: string; detail?: string }
+  querySource: QuerySource
+  agentId?: string
+  isInterrupted?: boolean
+  isNonInteractive?: boolean
+}): string | undefined {
+  const {
+    consecutiveFailures,
+    uncountedStopReached,
+    compactFailure,
+    querySource,
+    agentId,
+    isInterrupted,
+    isNonInteractive,
+  } = params
+  if (
+    (consecutiveFailures !== 3 && !uncountedStopReached) ||
+    isInterrupted ||
+    isNonInteractive ||
+    querySourceFamilyOf(querySource) !== 'main' ||
+    agentId !== undefined
+  ) {
+    return undefined
+  }
+  switch (compactFailure?.reason) {
+    case 'aborted':
+      return undefined
+    case 'exhausted':
+    case 'too_few_groups':
+      return `${AUTO_COMPACT_GAVE_UP_PREFIX} · ${AUTO_COMPACT_TRY_COMPACT_HINT}`
+    case 'media_unstrippable':
+      return `${AUTO_COMPACT_GAVE_UP_PREFIX} · ${AUTO_COMPACT_MEDIA_TOO_LARGE_HINT}`
+    case undefined:
+    case 'error':
+      return compactFailure?.detail
+        ? `${AUTO_COMPACT_GAVE_UP_PREFIX} · ${compactFailure.detail}`
+        : `${AUTO_COMPACT_GAVE_UP_PREFIX} · ${AUTO_COMPACT_TRY_COMPACT_HINT}`
+    default:
+      return `${AUTO_COMPACT_GAVE_UP_PREFIX} · ${AUTO_COMPACT_TRY_COMPACT_HINT}`
+  }
+}
+
+/**
+ * Official 2.1.336 #156 (`chunk-p2vgwb23.js@21352`):
+ * Outside fullscreen mode, drop retained `toolUseResult` UI payloads from
+ * pre-compaction messages so scrolled-off entries do not pin memory.
+ */
+export function stripPreCompactionToolUseResultsForNonFullscreen(
+  messages: readonly Message[],
+  isFullscreen: boolean = isFullscreenEnvEnabled(),
+): void {
+  if (isFullscreen) return
+  for (const msg of messages) {
+    if (
+      msg.type === 'user' &&
+      'toolUseResult' in msg &&
+      msg.toolUseResult !== undefined
+    ) {
+      ;(msg as { toolUseResult?: unknown }).toolUseResult = undefined
+    }
+  }
+}
 
 /**
  * Runs per-iteration message preprocessing before autocompact:
@@ -384,8 +590,18 @@ export async function* runProactiveCompactionPhase(deps: {
   }
 
   if (rapidRefillBreakerTripped) {
+    const thrashError = buildThrashStopError({
+      messages: messagesForQuery,
+      systemPrompt,
+      userContext,
+      tools: toolUseContext.options.tools,
+      contextWindow: getContextWindowForModel(
+        toolUseContext.options.mainLoopModel,
+        getSdkBetas(),
+      ),
+    })
     yield createAssistantAPIErrorMessage({
-      content: AUTOCOMPACT_THRASHING_MESSAGE,
+      content: thrashError.content,
       error: 'invalid_request',
       apiError: 'autocompact_thrashing',
     })
@@ -554,10 +770,24 @@ export async function* runProactiveCompactionPhase(deps: {
       consecutiveRapidRefills: consecutiveRapidRefills ?? 0,
     }
 
+    const preCompactMessagesSnapshot = messagesForQuery
     const postCompactMessages = buildPostCompactMessages(compactionResult)
+    // Official 2.1.337 #382: remind loaded MCP tools after compaction even on
+    // 3P providers or when telemetry/feature flags are disabled.
+    const mcpReminders = getPostCompactMcpToolsReminderAttachment(
+      toolUseContext.options.tools,
+      preCompactMessagesSnapshot,
+      postCompactMessages,
+    )
+    for (const att of mcpReminders) {
+      postCompactMessages.push(createAttachmentMessage(att))
+    }
     for (const message of postCompactMessages) {
       yield message
     }
+
+    // Official 2.1.336 #156: release old toolUseResult payloads outside fullscreen
+    stripPreCompactionToolUseResultsForNonFullscreen(preCompactMessagesSnapshot)
 
     messagesForQuery = postCompactMessages
     needsSystemPromptRebuild = true
@@ -574,9 +804,31 @@ export async function* runProactiveCompactionPhase(deps: {
       // Keep existing userContext if refresh fails
     }
   } else if (consecutiveFailures !== undefined) {
+    const prevFailures = tracking?.consecutiveFailures ?? 0
     tracking = {
       ...(tracking ?? { compacted: false, turnId: '', turnCounter: 0 }),
       consecutiveFailures,
+    }
+    // Official 2.1.336 #135: emit warning line once when automatic compaction gives up.
+    if (prevFailures < 3 && consecutiveFailures >= 3) {
+      const gaveUpLine = formatAutoCompactGaveUpMessage({
+        consecutiveFailures,
+        querySource,
+        agentId: toolUseContext.agentId,
+        isInterrupted: toolUseContext.abortController.signal.aborted,
+        isNonInteractive: toolUseContext.options.isNonInteractiveSession,
+      })
+      if (gaveUpLine) {
+        yield {
+          type: 'system' as const,
+          subtype: 'informational' as const,
+          content: gaveUpLine,
+          level: 'warning' as const,
+          isMeta: false as const,
+          timestamp: new Date().toISOString(),
+          uuid: queryDeps.uuid(),
+        } as unknown as Message
+      }
     }
   }
 
@@ -697,8 +949,18 @@ export async function* executeReactiveCompactAttempt(deps: {
       yield* leftoverDrainSpinnerModes()
       return { action: 'return', terminal: { reason: 'model_error' } }
     }
+    const reactiveThrashError = buildThrashStopError({
+      messages: messagesForQuery,
+      systemPrompt,
+      userContext,
+      tools: toolUseContext.options.tools,
+      contextWindow: getContextWindowForModel(
+        toolUseContext.options.mainLoopModel,
+        getSdkBetas(),
+      ),
+    })
     yield createAssistantAPIErrorMessage({
-      content: AUTOCOMPACT_THRASHING_MESSAGE,
+      content: reactiveThrashError.content,
       error: 'invalid_request',
       apiError: 'autocompact_thrashing',
     })

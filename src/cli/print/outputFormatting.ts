@@ -16,6 +16,7 @@ import { writeToStdout } from 'src/utils/process.js'
 import { logError } from 'src/utils/log.js'
 import { toError } from '../../utils/errors.js'
 import { logEvent } from 'src/services/analytics/index.js'
+import { applyAutoModeUncheckedResultError } from './wave337PrintRuntime.js'
 
 /**
  * Official densable — when CLAUDE_CODE_REMOTE + SYSTEM_PROMPT_GB_FEATURE, prefer
@@ -297,20 +298,25 @@ export function normalizeInformationalSdkMessage<
 export function enforceAutoModeNoCheckResultFailure<
   T extends Record<string, unknown>,
 >(message: T): T {
-  if (message.type !== 'result' || !hasAutoModeNoCheckDenial(message)) {
+  if (message.type !== 'result') {
     return message
+  }
+  // Official 2.1.337 (#396): apply `auto_mode_unchecked` error marking (`CO`).
+  const checked = applyAutoModeUncheckedResultError(message)
+  if (!hasAutoModeNoCheckDenial(checked)) {
+    return checked
   }
   if (
-    message.subtype === 'error_during_execution' &&
-    message.is_error === true
+    checked.subtype === 'error_during_execution' &&
+    checked.is_error === true
   ) {
-    return message
+    return checked
   }
-  const existingErrors = Array.isArray(message.errors)
-    ? message.errors
+  const existingErrors = Array.isArray(checked.errors)
+    ? checked.errors
     : undefined
   return {
-    ...message,
+    ...checked,
     subtype: 'error_during_execution',
     is_error: true,
     errors:

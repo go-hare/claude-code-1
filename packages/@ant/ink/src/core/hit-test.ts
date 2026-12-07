@@ -2,6 +2,7 @@ import type { DOMElement } from './dom.js'
 import { ClickEvent } from './events/click-event.js'
 import type { EventHandlerProps } from './events/event-handlers.js'
 import { MouseActionEvent } from './events/mouse-action-event.js'
+import { isInTree } from './focus.js'
 import { MAX_TREE_DEPTH, warnTreeDepthExceeded } from './maxTreeDepth.js'
 import { isEmptyCellAt, type Screen } from './screen.js'
 
@@ -96,10 +97,21 @@ export function hitTest(
   return hit ?? (g ? node : null)
 }
 
+function findFocusableAncestor(node: DOMElement): DOMElement | undefined {
+  let walk: DOMElement | undefined = node
+  while (walk && typeof walk.attributes['tabIndex'] !== 'number') {
+    walk = walk.parentNode
+  }
+  return walk
+}
+
 /**
  * densable `bvf` — bubble a pre-built ClickEvent. Resets `defaultAllowed`
  * per handler; a handler that calls `allowDefault()` does not count as
  * handled. `stopImmediatePropagation` returns `!defaultAllowed`.
+ * Official 2.1.337 (#398): on a window-activation click that was NOT dropped
+ * as stray, also focus the clicked focusable ancestor after bubbling so
+ * activating clicks on tabs, agent rows, and suggestions both focus and act.
  */
 export function bubbleClick(
   root: DOMElement,
@@ -116,16 +128,11 @@ export function bubbleClick(
 
   // Click-to-focus: find the closest focusable ancestor and focus it.
   // root is always ink-root, which owns the FocusManager.
-  // densable tv @193291404: skip handleClickFocus on window-activation clicks.
-  if (root.focusManager && !event.isWindowActivation) {
-    let focusTarget: DOMElement | undefined = target
-    while (focusTarget) {
-      if (typeof focusTarget.attributes['tabIndex'] === 'number') {
-        root.focusManager.handleClickFocus(focusTarget)
-        break
-      }
-      focusTarget = focusTarget.parentNode
-    }
+  const fm = root.focusManager
+  const focusable = findFocusableAncestor(target)
+  const prevActive = fm?.activeElement
+  if (focusable && !event.isWindowActivation) {
+    fm?.handleClickFocus(focusable)
   }
   let handled = false
   while (target) {
@@ -140,10 +147,22 @@ export function bubbleClick(
       }
       event.defaultAllowed = false
       handler(event)
-      if (event.didStopImmediatePropagation()) return !event.defaultAllowed
+      if (event.didStopImmediatePropagation()) {
+        handled = !event.defaultAllowed
+        break
+      }
       if (!event.defaultAllowed) handled = true
     }
     target = target.parentNode
+  }
+  if (
+    focusable &&
+    event.isWindowActivation &&
+    !event.droppedAsStray &&
+    fm?.activeElement === prevActive &&
+    !(prevActive && isInTree(focusable, prevActive))
+  ) {
+    fm?.handleClickFocus(focusable)
   }
   return handled
 }
