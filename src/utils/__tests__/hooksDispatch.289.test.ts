@@ -5,6 +5,7 @@ import { runInNewContext } from 'node:vm'
 import { constants as bufferConstants } from 'node:buffer'
 import stripAnsi from 'strip-ansi'
 import { getPlatform } from '../platform.js'
+import { isPluginRootContainmentError } from '../plugins/pathGuard.js'
 import { getBootstrapSessionHost, HostSlot } from '../sessionHost.js'
 import {
   enforceThroughFamilyOnlyHookResult,
@@ -143,6 +144,7 @@ function harness(
     HostSlot,
     getBootstrapSessionHost,
     getPlatform,
+    isPluginRootContainmentError,
     setTimeout,
     clearTimeout,
     startHookHeartbeat: () => undefined,

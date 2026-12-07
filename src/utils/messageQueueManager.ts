@@ -126,17 +126,116 @@ export function clearRepeatsUsageLimitAlert(cmd: QueuedCommand): QueuedCommand {
   return rest
 }
 
+/**
+ * Official 2.1.337 (#169 `hua` / `Htn` in `chunk-km3vfbmq.js@19039`):
+ * Returns whether `rateLimitType` blocks `model`. Account-wide windows
+ * (`five_hour`, `seven_day`, `overage`) block all models; model-specific
+ * windows (`seven_day_opus`, `seven_day_sonnet`) only block matching models so
+ * switching models via `/model` unblocks queued notifications at dequeue time.
+ */
+export function doesRateLimitTypeBlockModel(
+  rateLimitType: string | undefined,
+  model?: string,
+): boolean {
+  if (
+    rateLimitType === undefined ||
+    rateLimitType === 'five_hour' ||
+    rateLimitType === 'seven_day' ||
+    rateLimitType === 'overage'
+  ) {
+    return true
+  }
+  if (!model) {
+    return true
+  }
+  const lower = model.toLowerCase()
+  if (rateLimitType === 'seven_day_opus') {
+    return lower.includes('opus')
+  }
+  if (rateLimitType === 'seven_day_sonnet') {
+    return lower.includes('sonnet')
+  }
+  if (rateLimitType === 'seven_day_overage_included') {
+    return true
+  }
+  return false
+}
+
+type UsageLimitInspectMessage = {
+  type?: string
+  error?: unknown
+  isApiErrorMessage?: boolean
+  quotaLimits?: {
+    status?: string
+    rateLimitType?: string
+    resetsAt?: number
+  }
+  message?: { content?: unknown }
+}
+
+/**
+ * Official 2.1.337 (#169 `cy(o)` in `chunk-a3yjhadp.js@30043`):
+ * Returns true when the latest assistant message in `messages` already
+ * displayed a usage-limit banner / quota-limit error, so suppressing a
+ * notification avoids repeating an identical usage-limit alert.
+ */
+export function hasConversationDisplayedUsageLimitAlert(
+  messages: readonly UsageLimitInspectMessage[],
+): boolean {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i]
+    if (!msg || msg.type !== 'assistant') continue
+    if (msg.quotaLimits !== undefined) {
+      return true
+    }
+    if (msg.isApiErrorMessage === true && msg.error === 'rate_limit') {
+      return true
+    }
+    const content = msg.message?.content
+    const text =
+      typeof content === 'string'
+        ? content
+        : Array.isArray(content)
+          ? content
+              .map(block =>
+                block &&
+                typeof block === 'object' &&
+                'text' in block &&
+                typeof (block as { text?: unknown }).text === 'string'
+                  ? (block as { text: string }).text
+                  : '',
+              )
+              .join('\n')
+          : ''
+    if (
+      /hit your (?:.* )?limit|usage limit|rate limit reached|limit reached/i.test(
+        text,
+      )
+    ) {
+      return true
+    }
+    return false
+  }
+  return false
+}
+
 export function shouldSuppressNotificationAtUsageLimit(
   cmd: QueuedCommand,
   isAtUsageLimit: boolean,
 ): boolean {
   if (!isAtUsageLimit) return false
+  if (cmd.shouldQuery === false && !isRepeatsUsageLimitAlert(cmd)) {
+    return false
+  }
   return (
     cmd.mode === 'task-notification' || cmd.origin?.kind === 'task-notification'
   )
 }
 
-export function isSessionBlockedAtUsageLimit(): boolean {
+export function isSessionBlockedAtUsageLimit(opts?: {
+  model?: string
+  messages?: readonly UsageLimitInspectMessage[]
+}): boolean {
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const { currentLimits } =
@@ -150,10 +249,58 @@ export function isSessionBlockedAtUsageLimit(): boolean {
     ) {
       return false
     }
+    let effectiveModel = opts?.model
+    if (effectiveModel === undefined) {
+      try {
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const { getMainLoopModel } =
+          require('./model/model.js') as typeof import('./model/model.js')
+        effectiveModel = getMainLoopModel()
+      } catch {
+        // ignore model lookup failure
+      }
+    }
+    if (
+      !doesRateLimitTypeBlockModel(currentLimits.rateLimitType, effectiveModel)
+    ) {
+      return false
+    }
+    if (
+      opts?.messages !== undefined &&
+      !hasConversationDisplayedUsageLimitAlert(opts.messages)
+    ) {
+      return false
+    }
     return true
   } catch {
     return false
   }
+}
+
+/**
+ * Official 2.1.337 (#169 `gRr` + `_Rr` in `chunk-84g9fb67.js@333216`):
+ * Evaluate usage-limit suppression at dequeue/dispatch time rather than locking
+ * `shouldQuery: false` at enqueue time. Clears any stale suppression marker
+ * when the limit has cleared or the current model is unblocked.
+ */
+export function resolveCommandForUsageLimitDequeue(
+  cmd: QueuedCommand,
+  opts?: {
+    model?: string
+    messages?: readonly UsageLimitInspectMessage[]
+    isAtUsageLimit?: boolean
+  },
+): QueuedCommand {
+  const blocked =
+    opts?.isAtUsageLimit ??
+    isSessionBlockedAtUsageLimit({
+      model: opts?.model,
+      messages: opts?.messages,
+    })
+  const base = clearRepeatsUsageLimitAlert(cmd)
+  return shouldSuppressNotificationAtUsageLimit(base, blocked)
+    ? markRepeatsUsageLimitAlert(base)
+    : base
 }
 
 // ============================================================================
@@ -1074,15 +1221,12 @@ export class MessageQueueInstance {
         ? getTurnAttributionKey()
         : undefined)
     const stamped = withMainThreadAgentId(stripPeerCommandHopChain(queued))
-    const usageLimitChecked = shouldSuppressNotificationAtUsageLimit(
-      stamped,
-      isSessionBlockedAtUsageLimit(),
-    )
-      ? markRepeatsUsageLimitAlert(stamped)
-      : stamped
+    // Official 2.1.337 (#169): do NOT lock `shouldQuery: false` at enqueue
+    // time; usage-limit suppression is evaluated at dequeue/submit time so
+    // limit resets or `/model` switches unblock queued notifications.
     const baseEntry = attachQueueItemToken({
-      ...usageLimitChecked,
-      priority: usageLimitChecked.priority ?? 'later',
+      ...stamped,
+      priority: stamped.priority ?? 'later',
       ...(inheritedKey !== undefined
         ? { inheritedTurnAttributionKey: inheritedKey }
         : {}),

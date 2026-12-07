@@ -79,6 +79,8 @@ import { withStreamingVCR, withVCR } from '../vcr.js'
 import {
   createApiErrorAdapter,
   handleMidConvCreateError,
+  isAdvisorRefused,
+  markAdvisorRefused,
 } from './claude/apiErrorAdaptation.js'
 import {
   addCacheBreakpoints,
@@ -348,11 +350,38 @@ async function* queryModel(
     return
   }
 
-  const prepared = await prepareNormalizedMessagesAndTools(
+  let effectiveOptions =
+    !options.disableAdvisor && isAdvisorRefused(options.advisorModel)
+      ? {
+          ...options,
+          advisorModel: undefined,
+          disableAdvisor: true,
+        }
+      : options
+
+  let prepared = await prepareNormalizedMessagesAndTools(
     messages,
     tools,
-    options,
+    effectiveOptions,
   )
+
+  if (
+    !effectiveOptions.disableAdvisor &&
+    prepared.advisorModel &&
+    isAdvisorRefused(prepared.advisorModel)
+  ) {
+    effectiveOptions = {
+      ...effectiveOptions,
+      advisorModel: undefined,
+      disableAdvisor: true,
+    }
+    prepared = await prepareNormalizedMessagesAndTools(
+      messages,
+      tools,
+      effectiveOptions,
+    )
+  }
+  options = effectiveOptions
 
   // OpenAI-compatible provider: delegate to the OpenAI adapter layer
   // after shared preprocessing (message normalization, tool filtering,
@@ -1104,6 +1133,7 @@ async function* queryModel(
           releaseStreamResources,
         })
         if (retryAction === 'retry_without_advisor') {
+          markAdvisorRefused(prepared.advisorModel ?? options.advisorModel)
           yield* queryModelWithStreaming({
             messages,
             systemPrompt,

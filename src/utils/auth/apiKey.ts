@@ -409,6 +409,8 @@ export async function execHelperCommandWithHardTimeout(
     shell?: boolean
     args?: string[]
     cwd?: string
+    env?: Record<string, string | undefined>
+    extendEnv?: boolean
     forceKillAfterMs?: number
   },
 ): Promise<{
@@ -419,12 +421,23 @@ export async function execHelperCommandWithHardTimeout(
   stdout: string
   stderr: string
 }> {
-  const { timeoutMs, shell = true, args, cwd, forceKillAfterMs = 5_000 } = opts
+  const {
+    timeoutMs,
+    shell = true,
+    args,
+    cwd,
+    env,
+    extendEnv,
+    forceKillAfterMs = 5_000,
+  } = opts
+  const envOpts =
+    env !== undefined ? { env, extendEnv: extendEnv ?? false } : {}
   const subprocess =
     shell || !args
       ? execa(command, {
           shell: true,
           ...(cwd !== undefined ? { cwd } : {}),
+          ...envOpts,
           timeout: timeoutMs,
           killSignal: 'SIGTERM',
           forceKillAfterTimeout: forceKillAfterMs,
@@ -432,6 +445,7 @@ export async function execHelperCommandWithHardTimeout(
         })
       : execa(command, args, {
           ...(cwd !== undefined ? { cwd } : {}),
+          ...envOpts,
           timeout: timeoutMs,
           killSignal: 'SIGTERM',
           forceKillAfterTimeout: forceKillAfterMs,
@@ -537,8 +551,14 @@ async function _executeApiKeyHelper(
     }
   }
 
+  const { stripAdminConsoleBaseUrlFromSubprocessEnv } = await import(
+    '../managedEnv.js'
+  )
+  const helperEnv = stripAdminConsoleBaseUrlFromSubprocessEnv(process.env)
   const result = await execHelperCommandWithHardTimeout(apiKeyHelper, {
     shell: true,
+    env: helperEnv,
+    extendEnv: false,
     timeoutMs: 10 * 60 * 1000,
   })
   if (result.failed) {

@@ -1045,15 +1045,20 @@ export function runHeadlessStreaming<
     }
     streamCtx.shuttingDownForPrint = true
     cancelLoopWakeupsOnSignal('remote_cancel')
-    if (
-      streamCtx.abortController &&
-      !streamCtx.abortController.signal.aborted
-    ) {
-      // Official 2.1.335 (#18): hold SIGTERM shutdown briefly so active
-      // command tool_result + transcript flush can land cleanly.
+    const hasActiveTurn =
+      streamCtx.running || streamCtx.abortController !== undefined
+    if (hasActiveTurn) {
+      // Official 2.1.335 (#18): hold SIGTERM shutdown briefly whenever a turn
+      // is active — even if `abortController` was already aborted milliseconds
+      // earlier — so active command tool_result + transcript flush can land.
       armInterruptedResultShutdownHold()
       streamCtx.turnAbortedForShutdown = true
-      streamCtx.abortController.abort(createAbortErrorReason('remote-cancel'))
+      if (
+        streamCtx.abortController &&
+        !streamCtx.abortController.signal.aborted
+      ) {
+        streamCtx.abortController.abort(createAbortErrorReason('remote-cancel'))
+      }
     }
     void streamCtx.hostEngine.interrupt('remote-cancel')
     streamCtx.hostEngine.close()

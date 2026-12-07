@@ -46,7 +46,6 @@ import {
 import { updateSessionIngressAuthToken } from '../utils/sessionIngressAuth.js'
 import {
   getCurrentSessionState,
-  notifyInternalMetadataChanged,
   onSessionViewModeChanged,
   setSessionMetadataChangedListener,
   type RequiresActionDetails,
@@ -59,11 +58,11 @@ import {
 import {
   createTurnEndPendingHoldState,
   holdAtTurnEnd,
-  isHoldableControlRequest,
   keepsTurnEnded,
   noteScriptPromptsShown,
   noteStateReported,
   reportAfterTurnEnded,
+  shouldSkipIdleTouchOnHostExit,
   type PendingControlRequestEntry,
   type TurnEndPendingMetadataReporter,
 } from './turnEndPendingHold.js'
@@ -620,7 +619,7 @@ export async function initBridgeCore(
     transport?.reportState(nextState, details)
   }
   const unsubscribeViewModeSync = onSessionViewModeChanged(mode => {
-    notifyInternalMetadataChanged({ view_mode: mode })
+    transport?.reportMetadata?.({ view_mode: mode })
   })
   // Official 2.1.336 (#182): pulse bridge/transport liveness clock when short
   // mod tool calls run so cloud sessions do not time out mid-turn.
@@ -1688,14 +1687,22 @@ export async function initBridgeCore(
             data,
             recentPostedUUIDs,
             recentInboundUUIDs,
-            onInboundMessage,
+            onInboundMessage
+              ? msg => {
+                  turnEnded = false
+                  hasReceivedUserActivity = true
+                  onInboundMessage(msg)
+                }
+              : undefined,
             response => {
               const reqId = response.response?.request_id
-              if (
-                typeof reqId === 'string' &&
-                pendingHoldRequests.delete(reqId) &&
-                turnEnded
-              ) {
+              const hadElicitation = [...pendingHoldRequests.values()].some(
+                entry => entry.request.request.subtype === 'elicitation',
+              )
+              if (typeof reqId === 'string') {
+                pendingHoldRequests.delete(reqId)
+              }
+              if (turnEnded && !hadElicitation) {
                 reportAfterTurnEnded(
                   turnEndHoldState,
                   pendingHoldRequests,
@@ -1704,6 +1711,15 @@ export async function initBridgeCore(
                   reportBridgeState,
                   { metadata: pendingHoldMetadataReporter },
                 )
+              } else if (!turnEnded || hadElicitation) {
+                const remaining = [...pendingHoldRequests.values()].at(-1)
+                if (remaining) {
+                  reportBridgeState('requires_action', remaining.details)
+                } else {
+                  reportBridgeState(
+                    hadElicitation && turnEnded ? 'idle' : 'running',
+                  )
+                }
               }
               onPermissionResponse?.(response)
             },
@@ -2274,15 +2290,26 @@ export async function initBridgeCore(
         request: request as unknown as PendingControlRequestEntry['request'],
         details: buildPendingHoldDetails(request),
       }
-      if (isHoldableControlRequest(reqEntry.request)) {
+      const reqSubtype = reqEntry.request.request.subtype
+      const isPendingActionRequest =
+        reqSubtype === 'can_use_tool' ||
+        reqSubtype === 'request_user_dialog' ||
+        reqSubtype === 'elicitation'
+      if (isPendingActionRequest) {
         pendingHoldRequests.set(request.request_id, reqEntry)
       }
       // Official 2.1.337 (`chunk-rgr8rzm0.js`): only hold the ended turn if the
-      // turn had ALREADY ended and this is a real script/form/elicitation prompt.
+      // turn had ALREADY ended and this is a real script/form prompt.
       // Mid-turn prompts (especially normal can_use_tool) must NEVER flip holding
       // to true, or resolving them mid-turn would falsely report 'idle'.
-      if (!(turnEnded && keepsTurnEnded(turnEndHoldState, reqEntry.request))) {
+      if (
+        reqSubtype !== 'elicitation' &&
+        !(turnEnded && keepsTurnEnded(turnEndHoldState, reqEntry.request))
+      ) {
         turnEnded = false
+      }
+      if (isPendingActionRequest) {
+        reportBridgeState('requires_action', reqEntry.details)
       }
       const event: TransportMessage = {
         ...request,
@@ -2307,11 +2334,13 @@ export async function initBridgeCore(
       } as TransportMessage
       void transport.write(event as StdoutMessage)
       const reqId = response.response?.request_id
-      if (
-        typeof reqId === 'string' &&
-        pendingHoldRequests.delete(reqId) &&
-        turnEnded
-      ) {
+      const hadElicitation = [...pendingHoldRequests.values()].some(
+        entry => entry.request.request.subtype === 'elicitation',
+      )
+      if (typeof reqId === 'string') {
+        pendingHoldRequests.delete(reqId)
+      }
+      if (turnEnded && !hadElicitation) {
         reportAfterTurnEnded(
           turnEndHoldState,
           pendingHoldRequests,
@@ -2320,6 +2349,13 @@ export async function initBridgeCore(
           reportBridgeState,
           { metadata: pendingHoldMetadataReporter },
         )
+      } else if (!turnEnded || hadElicitation) {
+        const remaining = [...pendingHoldRequests.values()].at(-1)
+        if (remaining) {
+          reportBridgeState('requires_action', remaining.details)
+        } else {
+          reportBridgeState(hadElicitation && turnEnded ? 'idle' : 'running')
+        }
       }
       logForDebugging('[bridge:repl] Sent control_response')
     },
@@ -2336,7 +2372,11 @@ export async function initBridgeCore(
         session_id: currentSessionId,
       } as TransportMessage
       void transport.write(event as StdoutMessage)
-      if (pendingHoldRequests.delete(requestId) && turnEnded) {
+      const hadElicitation = [...pendingHoldRequests.values()].some(
+        entry => entry.request.request.subtype === 'elicitation',
+      )
+      pendingHoldRequests.delete(requestId)
+      if (turnEnded && !hadElicitation) {
         reportAfterTurnEnded(
           turnEndHoldState,
           pendingHoldRequests,
@@ -2345,6 +2385,13 @@ export async function initBridgeCore(
           reportBridgeState,
           { metadata: pendingHoldMetadataReporter },
         )
+      } else if (!turnEnded || hadElicitation) {
+        const remaining = [...pendingHoldRequests.values()].at(-1)
+        if (remaining) {
+          reportBridgeState('requires_action', remaining.details)
+        } else {
+          reportBridgeState(hadElicitation && turnEnded ? 'idle' : 'running')
+        }
       }
       logForDebugging(
         `[bridge:repl] Sent control_cancel_request request_id=${requestId}`,
@@ -2358,7 +2405,7 @@ export async function initBridgeCore(
         )
         return
       }
-      // Official 2.1.335 (#50): if an MCP form / dialog is still open at turn end,
+      // Official 2.1.335 (#50): if a script/form prompt is still open at turn end,
       // hold in `requires_action` instead of flipping straight to `idle`.
       const held = holdAtTurnEnd(
         turnEndHoldState,
@@ -2367,7 +2414,10 @@ export async function initBridgeCore(
         lastReportedBridgeState,
         reportBridgeState,
       )
-      if (!held) {
+      const hasElicitation = [...pendingHoldRequests.values()].some(
+        entry => entry.request.request.subtype === 'elicitation',
+      )
+      if (!held && !hasElicitation) {
         reportBridgeState('idle')
       }
       const resultMsg = {
@@ -2959,25 +3009,7 @@ async function startWorkPollLoop({
   )
 }
 
-/**
- * Official 2.1.336 (#151): skip redundant `idle` / result writes during
- * `host_exit` teardown when the RC session is already idle with no pending
- * prompts so claude.ai does not bump `updated_at` and move idle sessions to
- * the top of session lists.
- */
-export function shouldSkipIdleTouchOnHostExit(params: {
-  reason: string | undefined
-  currentState: SessionState
-  globalSessionState: SessionState
-  hasPendingHold: boolean
-}): boolean {
-  return (
-    params.reason === 'host_exit' &&
-    params.currentState === 'idle' &&
-    params.globalSessionState === 'idle' &&
-    !params.hasPendingHold
-  )
-}
+export { shouldSkipIdleTouchOnHostExit }
 
 /**
  * Official 2.1.337 (#322): archive/clean up an RC session if it was killed

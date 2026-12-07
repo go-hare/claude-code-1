@@ -146,6 +146,7 @@ export function useRemoteSession({
   // The viewer's own AppState.tasks is empty — tasks live in a different
   // process. task_started/task_notification reach us via the bridge WS.
   const runningTaskIdsRef = useRef(new Set<string>())
+  const teammatePermissionRequestIdsRef = useRef(new Set<string>())
   const writeTaskCount = useCallback(() => {
     const n = runningTaskIdsRef.current.size
     setAppState(prev =>
@@ -475,6 +476,24 @@ export function useRemoteSession({
           }),
         }
 
+        const isTeammatePrompt = Boolean(request.agent_id)
+        if (isTeammatePrompt) {
+          teammatePermissionRequestIdsRef.current.add(requestId)
+          if (request.tool_use_id) {
+            teammatePermissionRequestIdsRef.current.add(request.tool_use_id)
+          }
+        }
+        const clearTeammatePromptTracking = () => {
+          if (isTeammatePrompt) {
+            teammatePermissionRequestIdsRef.current.delete(requestId)
+            if (request.tool_use_id) {
+              teammatePermissionRequestIdsRef.current.delete(
+                request.tool_use_id,
+              )
+            }
+          }
+        }
+
         const toolUseConfirm: ToolUseConfirm = {
           assistantMessage: syntheticMessage,
           tool,
@@ -489,6 +508,7 @@ export function useRemoteSession({
             // No-op for remote — classifier runs on the container
           },
           onAbort() {
+            clearTeammatePromptTracking()
             const response: RemotePermissionResponse = {
               behavior: 'deny',
               message: 'User aborted',
@@ -501,6 +521,7 @@ export function useRemoteSession({
             )
           },
           onAllow(updatedInput, _permissionUpdates, _feedback) {
+            clearTeammatePromptTracking()
             const response: RemotePermissionResponse = {
               behavior: 'allow',
               updatedInput,
@@ -511,10 +532,14 @@ export function useRemoteSession({
               dialogStore,
               request.tool_use_id,
             )
-            // Resume loading indicator after approving
-            setIsLoading(true)
+            // Resume loading indicator after approving (main thread only;
+            // teammate prompts with `agent_id` must not flip main-thread loading).
+            if (!isTeammatePrompt) {
+              setIsLoading(true)
+            }
           },
           onReject(feedback?: string) {
+            clearTeammatePromptTracking()
             const response: RemotePermissionResponse = {
               behavior: 'deny',
               message: feedback ?? 'User denied permission',
@@ -537,20 +562,31 @@ export function useRemoteSession({
           dialogStore,
           toolUseConfirm,
         )
-        // Pause loading indicator while waiting for permission
-        setIsLoading(false)
+        // Pause loading indicator while waiting for permission (main thread only).
+        if (!isTeammatePrompt) {
+          setIsLoading(false)
+        }
       },
       onPermissionCancelled: (requestId, toolUseId) => {
         logForDebugging(
           `[useRemoteSession] Permission request cancelled: ${requestId}`,
         )
         const idToRemove = toolUseId ?? requestId
+        const wasTeammatePrompt =
+          teammatePermissionRequestIdsRef.current.delete(requestId) ||
+          (toolUseId !== undefined &&
+            teammatePermissionRequestIdsRef.current.delete(toolUseId))
+        if (toolUseId !== undefined) {
+          teammatePermissionRequestIdsRef.current.delete(toolUseId)
+        }
         dequeuePermissionConfirm(
           setToolUseConfirmQueue,
           dialogStore,
           idToRemove,
         )
-        setIsLoading(true)
+        if (!wasTeammatePrompt) {
+          setIsLoading(true)
+        }
       },
       // densable onUserDialogRequest / onUserDialogCancelled (EEf via Lt/Tt)
       onUserDialogRequest: (request, requestId) => {

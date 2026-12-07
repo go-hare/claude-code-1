@@ -1,15 +1,20 @@
-import { describe, expect, test } from 'bun:test'
+import axios from 'axios'
+import { describe, expect, spyOn, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import {
+  addClaudeAiHostedMarketplaceEntry,
+  CLAUDEAI_KNOWN_MARKETPLACES_FILE,
   CLAUDEAI_MARKETPLACES_CACHE_FILE,
   readClaudeAiHostedMarketplaceCache,
   resolveClaudeAiMarketplaceWithColdSync,
 } from '../../cli/handlers/plugins.js'
 import advisorCommand from '../../commands/advisor/index.js'
 import colorCommand from '../../commands/color/index.js'
-import effortCommand from '../../commands/effort/index.js'
+import effortCommand, {
+  getEffortArgumentCompletions,
+} from '../../commands/effort/index.js'
 import mcpCommand from '../../commands/mcp/index.js'
 import modelCommand from '../../commands/model/index.js'
 import { getPluginArgumentCompletions } from '../../commands/plugin/getPluginArgumentCompletions.js'
@@ -28,7 +33,18 @@ import {
   hasBackgroundAgentWaitingOnOwnCommandOrMonitor,
 } from '../../tasks/LocalAgentTask/LocalAgentTask.js'
 import type { LocalJSXCommandContext } from '../../types/command.js'
+import { executeSessionStartHooks } from '../../utils/hooks/hookSessionAndPromptEvents.js'
 import { createAheadOfRenderInputRouter } from '../../utils/plugins/functionHooks/runtimeWave337.js'
+import {
+  getLoadedFunctionHooksModules,
+  setLoadedFunctionHooksModules,
+} from '../../utils/plugins/functionHooksModules.js'
+import {
+  CLAUDEAI_MARKETPLACES_PARSER_VERSION,
+  getSyncedMarketplacesCachePath,
+  readSyncedMarketplacesCache,
+  syncClaudeAiMarketplacesCatalog,
+} from '../../utils/plugins/syncedPluginCloudSync.js'
 import {
   fetchCommandArgumentSuggestions,
   resolveCommandArgSelection,
@@ -602,5 +618,339 @@ describe('Domain D adversarial review fixes (2.1.335-2.1.337)', () => {
 
   test('P2: StructuredDiffList consolidated into single export with zero duplication', () => {
     expect(StructuredDiffListReexport).toBe(StructuredDiffListBase)
+  })
+
+  test('#52: syncClaudeAiMarketplacesCatalog fetches with ETag, atomically writes .marketplaces.json, handles 304/403, and hosted rows add without parseMarketplaceInput failure', async () => {
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'claudeai-mkt-full-'))
+    const tmpPluginsDir = mkdtempSync(join(tmpdir(), 'claudeai-plugins-dir-'))
+    const seenIfNoneMatch: Array<string | undefined> = []
+    let callNum = 0
+    const getSpy = spyOn(axios, 'get').mockImplementation(
+      async (_url, config) => {
+        callNum++
+        const headers = (config?.headers ?? {}) as Record<string, string>
+        seenIfNoneMatch.push(headers['If-None-Match'])
+        if (callNum === 1) {
+          return {
+            status: 200,
+            headers: { etag: '"etag-v1"' },
+            data: {
+              marketplaces: [
+                {
+                  id: 'mkt_hosted_42',
+                  name: 'acme-hosted',
+                  display_name: 'Acme Hosted Tools',
+                  scope: 'org',
+                  source: { source: 'claudeai' },
+                },
+                {
+                  name: 'acme-git',
+                  display_name: 'Acme Git',
+                  source: { source: 'github', repo: 'acme/git-plugins' },
+                },
+              ],
+            },
+          } as never
+        }
+        if (callNum === 2) {
+          return { status: 304, headers: {}, data: null } as never
+        }
+        return { status: 403, headers: {}, data: null } as never
+      },
+    )
+    try {
+      const ctx = {
+        base: 'https://api.anthropic.com',
+        orgUUID: 'org-test-1',
+        headers: {
+          Authorization: 'Bearer test',
+          'x-organization-uuid': 'org-test-1',
+        },
+      }
+      // 1. Initial sync writes <syncedRoot>/<bucket>/.marketplaces.json atomically
+      const changed1 = await syncClaudeAiMarketplacesCatalog({
+        syncedRoot: tmpRoot,
+        ctx,
+      })
+      expect(changed1).toBe(true)
+      expect(seenIfNoneMatch[0]).toBeUndefined()
+
+      const bucketDir = join(tmpRoot, 'org-test-1')
+      const diskRaw = JSON.parse(
+        readFileSync(getSyncedMarketplacesCachePath(bucketDir), 'utf-8'),
+      ) as { parserVersion: number; etag: string; rows: unknown[] }
+      expect(diskRaw.parserVersion).toBe(CLAUDEAI_MARKETPLACES_PARSER_VERSION)
+      expect(diskRaw.etag).toBe('"etag-v1"')
+      expect(diskRaw.rows).toHaveLength(2)
+
+      // 2. Second sync sends If-None-Match and honors 304 Not Modified without rewriting
+      const changed2 = await syncClaudeAiMarketplacesCatalog({
+        syncedRoot: tmpRoot,
+        ctx,
+      })
+      expect(changed2).toBe(false)
+      expect(seenIfNoneMatch[1]).toBe('"etag-v1"')
+
+      // 3. Hosted row without git source.url/source.repo resolves as hosted target (NOT source=name!)
+      const resolvedHosted = await resolveClaudeAiMarketplaceWithColdSync(
+        'Acme Hosted Tools',
+        { syncedRoot: tmpRoot },
+      )
+      expect(resolvedHosted.kind).toBe('ok')
+      if (resolvedHosted.kind === 'ok') {
+        expect(resolvedHosted.hosted).toEqual({
+          name: 'acme-hosted',
+          localName: 'claudeai-acme-hosted',
+          marketplaceId: 'mkt_hosted_42',
+          displayName: 'Acme Hosted Tools',
+          scope: 'org',
+          organizationUuid: 'org-test-1',
+        })
+        const firstAdd = await addClaudeAiHostedMarketplaceEntry(
+          resolvedHosted.hosted!,
+          { pluginsDir: tmpPluginsDir },
+        )
+        expect(firstAdd).toEqual({
+          name: 'claudeai-acme-hosted',
+          alreadyAdded: false,
+        })
+        const secondAdd = await addClaudeAiHostedMarketplaceEntry(
+          resolvedHosted.hosted!,
+          { pluginsDir: tmpPluginsDir },
+        )
+        expect(secondAdd).toEqual({
+          name: 'claudeai-acme-hosted',
+          alreadyAdded: true,
+        })
+        const registry = JSON.parse(
+          readFileSync(
+            join(tmpPluginsDir, CLAUDEAI_KNOWN_MARKETPLACES_FILE),
+            'utf-8',
+          ),
+        ) as Record<
+          string,
+          { source: { source: string; marketplaceId: string } }
+        >
+        expect(registry['claudeai-acme-hosted']?.source.source).toBe('claudeai')
+        expect(registry['claudeai-acme-hosted']?.source.marketplaceId).toBe(
+          'mkt_hosted_42',
+        )
+      }
+
+      // 4. Denied (403) clears stale .marketplaces.json cache
+      const changed3 = await syncClaudeAiMarketplacesCatalog({
+        syncedRoot: tmpRoot,
+        ctx,
+      })
+      expect(changed3).toBe(false)
+      expect(await readSyncedMarketplacesCache(bucketDir)).toBeNull()
+    } finally {
+      getSpy.mockRestore()
+      rmSync(tmpRoot, { recursive: true, force: true })
+      rmSync(tmpPluginsDir, { recursive: true, force: true })
+    }
+  })
+
+  test('#349: ManagePlugins renders processError visibly inside plugin-list view', () => {
+    const src = readFileSync(
+      join(process.cwd(), 'src/commands/plugin/ManagePlugins.tsx'),
+      'utf-8',
+    )
+    const listViewIdx = src.indexOf(
+      '// Plugin list view (main management interface)',
+    )
+    expect(listViewIdx).toBeGreaterThan(-1)
+    const listViewJsx = src.slice(listViewIdx)
+    expect(listViewJsx).toContain('{processError && (')
+    expect(listViewJsx).toContain('<Text color="error">{processError}</Text>')
+  })
+
+  test('#385: newPluginsOnly scopes mods session.start strictly to newly adopted mods, skips session-start latch, and mount baseline uses snapshotInstalledPluginIds', async () => {
+    const prevMods = [...getLoadedFunctionHooksModules()]
+    const calls: string[] = []
+    try {
+      setLoadedFunctionHooksModules([
+        {
+          name: 'existing-mod',
+          pluginStorageId: 'existing-mod@mkt',
+          patterns: ['session.start'],
+          hooks: [
+            {
+              pattern: 'session.start',
+              hook: async () => {
+                calls.push('existing-mod')
+                return {}
+              },
+            },
+          ],
+        },
+        {
+          name: 'new-mod',
+          pluginStorageId: 'new-mod@mkt',
+          patterns: ['session.start'],
+          hooks: [
+            {
+              pattern: 'session.start',
+              hook: async () => {
+                calls.push('new-mod')
+                return {}
+              },
+            },
+          ],
+        },
+      ])
+
+      for await (const _res of executeSessionStartHooks(
+        'startup',
+        'test-session-385',
+        undefined,
+        undefined,
+        undefined,
+        5000,
+        undefined,
+        undefined,
+        {
+          newPluginsOnly: {
+            owed: plugins => plugins.filter(p => p.pluginId === 'new-mod@mkt'),
+          },
+        },
+      )) {
+        // drain generator
+      }
+      expect(calls).toEqual(['new-mod'])
+    } finally {
+      setLoadedFunctionHooksModules(prevMods)
+    }
+
+    // Verify sessionStart.ts skips beginSessionStartLatch when newPluginsOnly is set
+    const sessionStartSrc = readFileSync(
+      join(process.cwd(), 'src/utils/sessionStart.ts'),
+      'utf-8',
+    )
+    expect(sessionStartSrc).toContain(
+      "if (source !== 'compact' && !newPluginsOnly)",
+    )
+
+    // Verify mount baseline in useReplSessionLifecycle.tsx uses snapshotInstalledPluginIds directly
+    const lifecycleSrc = readFileSync(
+      join(process.cwd(), 'src/screens/repl/useReplSessionLifecycle.tsx'),
+      'utf-8',
+    )
+    expect(lifecycleSrc).toContain(
+      'createInstalledPluginsAdoptionWatcher(snapshotInstalledPluginIds())',
+    )
+    expect(lifecycleSrc).not.toContain('loadedIds.length > 0 ? loadedIds')
+  })
+
+  test('#360: classifyBackgroundShellCommand handles env vars, chains, npx/bunx, npm --prefix, next dev, vite, and -w/--watch flags', () => {
+    // Dev servers & watchers -> 'serve_or_watch'
+    expect(classifyBackgroundShellCommand('PORT=3000 NODE_ENV=dev vite')).toBe(
+      'serve_or_watch',
+    )
+    expect(
+      classifyBackgroundShellCommand('cd apps/web && npm --prefix web run dev'),
+    ).toBe('serve_or_watch')
+    expect(classifyBackgroundShellCommand('npx next dev -p 3001')).toBe(
+      'serve_or_watch',
+    )
+    expect(classifyBackgroundShellCommand('bunx vite --host')).toBe(
+      'serve_or_watch',
+    )
+    expect(classifyBackgroundShellCommand('jest --watch')).toBe(
+      'serve_or_watch',
+    )
+    expect(classifyBackgroundShellCommand('vitest --watch')).toBe(
+      'serve_or_watch',
+    )
+    expect(classifyBackgroundShellCommand('tsc --watch')).toBe('serve_or_watch')
+    expect(classifyBackgroundShellCommand('tsc -w')).toBe('serve_or_watch')
+    expect(classifyBackgroundShellCommand('npm -w packages/web run dev')).toBe(
+      'serve_or_watch',
+    )
+    expect(
+      classifyBackgroundShellCommand('uvicorn app.main:app --reload'),
+    ).toBe('serve_or_watch')
+    expect(classifyBackgroundShellCommand('python3 -m http.server 8000')).toBe(
+      'serve_or_watch',
+    )
+
+    // Non-watcher finite commands -> 'other'
+    expect(classifyBackgroundShellCommand('npm -w packages/web test')).toBe(
+      'other',
+    )
+    expect(classifyBackgroundShellCommand('bun test')).toBe('other')
+    expect(classifyBackgroundShellCommand('npm run build')).toBe('other')
+    expect(classifyBackgroundShellCommand('tsc --noEmit')).toBe('other')
+    expect(classifyBackgroundShellCommand('git status')).toBe('other')
+  })
+
+  test('#2: /effort completions filter by active model via getSupportedEffortLevels and /marketplace alias completes marketplace actions & names', async () => {
+    // claude-sonnet-4-6 supports low/medium/high/max (NOT xhigh)
+    const sonnetItems = await getEffortArgumentCompletions(
+      '',
+      'claude-sonnet-4-6',
+    )
+    const sonnetValues = sonnetItems.map(i => i.value)
+    expect(sonnetValues).toContain('low')
+    expect(sonnetValues).toContain('high')
+    expect(sonnetValues).toContain('max')
+    expect(sonnetValues).toContain('auto')
+    expect(sonnetValues).not.toContain('xhigh')
+
+    // claude-opus-4-7 supports xhigh
+    const opus47Items = await getEffortArgumentCompletions(
+      '',
+      'claude-opus-4-7',
+    )
+    expect(opus47Items.map(i => i.value)).toContain('xhigh')
+    expect(opus47Items.map(i => i.value)).toContain('auto')
+
+    // /marketplace alias completes marketplace actions on empty args
+    const marketplaceActions = await getPluginArgumentCompletions('', {
+      invokedAs: 'marketplace',
+    })
+    expect(marketplaceActions.map(i => i.value)).toEqual([
+      'add',
+      'remove',
+      'update',
+      'list',
+    ])
+    const marketplacePrefix = await getPluginArgumentCompletions('rem', {
+      invokedAs: 'marketplace',
+    })
+    expect(marketplacePrefix.map(i => i.value)).toEqual(['remove'])
+  })
+
+  test('#374 & #383: paneSite/abovePromptSite activate ahead-of-render keys and REPL/Sidebar wire immediate ctrl+x x + esc leave hint', () => {
+    const paneSiteSrc = readFileSync(
+      join(process.cwd(), 'src/components/pluginRaster/paneSite.tsx'),
+      'utf-8',
+    )
+    expect(paneSiteSrc).toContain(
+      'usePluginBandKeys(paneKeysBag, { isActive: true })',
+    )
+
+    const abovePromptSrc = readFileSync(
+      join(process.cwd(), 'src/components/pluginRaster/abovePromptSite.tsx'),
+      'utf-8',
+    )
+    expect(abovePromptSrc).toContain(
+      'usePluginBandKeys(bandKeysBag, { isActive: true })',
+    )
+
+    const replSrc = readFileSync(
+      join(process.cwd(), 'src/screens/REPL.tsx'),
+      'utf-8',
+    )
+    expect(replSrc).toContain(
+      "useKeybinding('pane:close', closePanelFileView, {",
+    )
+    expect(replSrc).toContain("context: 'Chat',")
+
+    const sidebarSrc = readFileSync(
+      join(process.cwd(), 'src/components/diff/ReplDiffSidebarController.tsx'),
+      'utf-8',
+    )
+    expect(sidebarSrc).toContain('esc leave · ctrl+x x close')
   })
 })

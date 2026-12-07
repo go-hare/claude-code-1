@@ -37,6 +37,7 @@ import type { HookCommand } from '../settings/types.js'
 import { getCachedPowerShellPath } from '../shell/powershellDetection.js'
 import { buildPowerShellArgs } from '../shell/powershellProvider.js'
 import { DEFAULT_HOOK_SHELL } from '../shell/shellProvider.js'
+import { isWindowsBashCommandOverlength } from '../shell/windowsBashCommandSplit.js'
 import { wrapSpawn } from '../ShellCommand.js'
 import { jsonParse, jsonStringify } from '../slowOperations.js'
 import { getPinnedStorageV5 } from '../storageV5/index.js'
@@ -382,6 +383,80 @@ export function rewriteShellPluginPlaceholders(
   return out
 }
 
+/** Official 2.1.337 (#13 `ves`): refused overlength Windows Git Bash hook command. */
+export const WINDOWS_HOOK_OVERLENGTH_MESSAGE =
+  "Claude Code did not run this command: it, or one of its arguments, is too long to pass on Windows, which may cut it so that only its start runs. Move it into a script file and run that, or, if a plugin supplies it, ask the plugin's author to. The user needs to do this; Claude should not change the hook."
+
+/** Official 2.1.337 (#13 `eQ` minus `PreCompact`/`PermissionRequest`): events that fail closed on overlength refusal. */
+const OVERLENGTH_BLOCKING_HOOK_EVENTS = new Set<string>([
+  'PreToolUse',
+  'PostToolUse',
+  'PostToolUseFailure',
+  'Stop',
+  'SubagentStop',
+  'StopFailure',
+  'TaskCompleted',
+  'TeammateIdle',
+  'PermissionDenied',
+  'PreModelSwitch',
+  'UserPromptSubmit',
+  'UserPromptExpansion',
+  'ConfigChange',
+  'Elicitation',
+  'ElicitationResult',
+  'PostToolBatch',
+  'TaskCreated',
+])
+
+/**
+ * Official 2.1.337 (#13 `kQo` in `chunk-872997pb.js@5917557`):
+ * Build the structured hook result when a Windows Git Bash hook command exceeds
+ * the argv safety budget (`isWindowsBashCommandOverlength` / `tengu_merry_orbit`).
+ */
+export function buildWindowsOverlengthHookResult(
+  hook: HookCommand & { type: 'command' },
+  hookEvent: HookEvent | 'StatusLine' | 'FileSuggestion',
+  forceSyncExecution?: boolean,
+): HookCommandResult {
+  const msg = WINDOWS_HOOK_OVERLENGTH_MESSAGE
+  logForDebugging(`${hookEvent} hook not run: ${msg}`)
+  const isAsync =
+    (hook.async === true || hook.asyncRewake === true) &&
+    forceSyncExecution !== true
+  if (
+    hook.onFailure === 'continue' ||
+    isAsync ||
+    hookEvent === 'PermissionRequest' ||
+    hookEvent === 'PreCompact' ||
+    !OVERLENGTH_BLOCKING_HOOK_EVENTS.has(hookEvent)
+  ) {
+    return {
+      stdout: '',
+      stderr: msg,
+      output: msg,
+      status: 1,
+      spawnFailed: true,
+    }
+  }
+  const stdout =
+    hookEvent === 'UserPromptSubmit' || hookEvent === 'UserPromptExpansion'
+      ? jsonStringify({
+          decision: 'block',
+          reason: msg,
+          hookSpecificOutput: {
+            hookEventName: hookEvent,
+            suppressOriginalPrompt: true,
+          },
+        })
+      : ''
+  return {
+    stdout,
+    stderr: msg,
+    output: msg,
+    status: 2,
+  }
+}
+
 export async function execCommandHook(
   hook: HookCommand & { type: 'command' },
   hookEvent: HookEvent | 'StatusLine' | 'FileSuggestion',
@@ -479,19 +554,21 @@ export async function execCommandHook(
         `Command: ${hook.command}`,
     )
   }
-  if (pluginRoot) {
-    // Official 2.1.335 #4: in cloud sessions (`CLAUDE_CODE_REMOTE`), plugin hooks
-    // must not traverse outside `CLAUDE_PLUGIN_ROOT` via `../`. Failing here
-    // surfaces a hook error and allows gating hooks (e.g. `onFailure: 'block'`)
-    // to block commands rather than executing escaped scripts.
-    if (isEnvTruthy(process.env.CLAUDE_CODE_REMOTE)) {
-      assertPluginHookCommandContained(pluginRoot, command)
-      if (execArgs) {
-        for (const arg of execArgs) {
-          assertPluginHookCommandContained(pluginRoot, arg)
-        }
+  // Official 2.1.335 #4: in cloud sessions (`CLAUDE_CODE_REMOTE`), plugin and
+  // skill hooks must not traverse outside `CLAUDE_PLUGIN_ROOT` via `../`.
+  // Failing here surfaces a PluginRootContainmentError and allows gating hooks
+  // (e.g. `PreToolUse` / `onFailure: 'block'`) to block commands rather than
+  // executing escaped scripts.
+  const containmentRoot = pluginRoot ?? skillRoot
+  if (containmentRoot && isEnvTruthy(process.env.CLAUDE_CODE_REMOTE)) {
+    assertPluginHookCommandContained(containmentRoot, command)
+    if (execArgs) {
+      for (const arg of execArgs) {
+        assertPluginHookCommandContained(containmentRoot, arg)
       }
     }
+  }
+  if (pluginRoot) {
     // Plugin directory gone (orphan GC race, concurrent session deleted it):
     // throw so callers yield a non-blocking error. Running would fail — and
     // `python3 <missing>.py` exits 2, the hook protocol's "block" code, which
@@ -905,6 +982,16 @@ export async function execCommandHook(
       ? await wrapHookCommandSandboxed(finalCommand)
       : finalCommand
     const resolvedShell = resolveBashShell()
+    // Official 2.1.337 (#13 `han` / `kQo` in `chunk-872997pb.js@5789874`):
+    // Refuse overlength Windows Git Bash hook commands before spawn so MSYS2
+    // cannot silently truncate the command and execute only its prefix.
+    if (isWindows && isWindowsBashCommandOverlength(commandToRun)) {
+      return buildWindowsOverlengthHookResult(
+        hook,
+        hookEvent,
+        forceSyncExecution,
+      )
+    }
     // Official 2.1.333 (#305): Windows Git Bash fast start — bypass launcher
     // and outer shell when background probes confirm equivalence.
     let spawnShell: string | boolean = resolvedShell

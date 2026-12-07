@@ -134,6 +134,10 @@ type SessionStateHostState = {
   /** Official 2.1.335 (#53): focus view mode persisted across cloud/RC wake & restart. */
   viewMode: SessionViewMode
   viewModeListeners: Set<(mode: SessionViewMode) => void>
+  /** Official 2.1.335 (#41, `chunk-3tpnt3ec.js` `Ver`): critical-path waits & user decisions. */
+  userDecisionsPending: number
+  userDecisionPendingListeners: Set<(pending: boolean) => void>
+  criticalPathWaitKeys: Set<string>
 }
 
 export type SessionViewMode = 'focus' | 'default'
@@ -164,6 +168,9 @@ const sessionStateHostSlot = new HostSlot<SessionStateHostState>(() => {
     currentMetadata: {},
     viewMode: 'default',
     viewModeListeners: new Set(),
+    userDecisionsPending: 0,
+    userDecisionPendingListeners: new Set(),
+    criticalPathWaitKeys: new Set(),
   }
   return hostState
 })
@@ -190,9 +197,89 @@ export function isWaitingOnUser(): boolean {
   return getSessionStateHost().nestedChainIdleTracker.waitingOnUser
 }
 
-/** Official setMainLoopRefcount densable. */
+/** Official setMainLoopRefcount densable (+ #41 orphan critical-path sweep). */
 export function setMainLoopRefcount(n: number): void {
-  getSessionStateHost().nestedChainIdleTracker.setMainLoopRefcount(n)
+  const hostState = getSessionStateHost()
+  if (n === 0 && hostState.criticalPathWaitKeys.size > 0) {
+    for (const key of [...hostState.criticalPathWaitKeys]) {
+      hostState.criticalPathWaitKeys.delete(key)
+      hostState.nestedChainIdleTracker.notifyNestedPromptUnblocking(key)
+    }
+  }
+  hostState.nestedChainIdleTracker.setMainLoopRefcount(n)
+}
+
+/** Official 2.1.335 (#41, `Ver.beginUserDecision`): mark a plugin user-decision wait active. */
+export function beginUserDecision(): void {
+  const hostState = getSessionStateHost()
+  hostState.userDecisionsPending += 1
+  if (hostState.userDecisionsPending === 1) {
+    for (const listener of [...hostState.userDecisionPendingListeners]) {
+      try {
+        listener(true)
+      } catch {
+        // ignore listener errors
+      }
+    }
+  }
+}
+
+/** Official 2.1.335 (#41, `Ver.endUserDecision`): release a plugin user-decision wait. */
+export function endUserDecision(): void {
+  const hostState = getSessionStateHost()
+  if (hostState.userDecisionsPending === 0) return
+  hostState.userDecisionsPending -= 1
+  if (hostState.userDecisionsPending === 0) {
+    for (const listener of [...hostState.userDecisionPendingListeners]) {
+      try {
+        listener(false)
+      } catch {
+        // ignore listener errors
+      }
+    }
+  }
+}
+
+/** Official 2.1.335 (#41, `Ver.userDecisionPending`). */
+export function isUserDecisionPending(): boolean {
+  return getSessionStateHost().userDecisionsPending > 0
+}
+
+/** Official 2.1.335 (#41, `Ver.userDecisionPendingChanged`). */
+export function onUserDecisionPendingChanged(
+  listener: (pending: boolean) => void,
+): () => void {
+  const listeners = getSessionStateHost().userDecisionPendingListeners
+  listeners.add(listener)
+  return () => {
+    listeners.delete(listener)
+  }
+}
+
+/**
+ * Official 2.1.335 (#41, `Ver.notifyCriticalPathWaitBlocking`):
+ * Register a plugin critical-path wait (`ui.ask` / `ui.pane(wait: true)`) on
+ * the real `nestedChainIdleTracker` so `waitingOnUser` fires immediately and
+ * queued IDE/Desktop turns unblock instead of stalling.
+ */
+export function notifyCriticalPathWaitBlocking(key: string): void {
+  const hostState = getSessionStateHost()
+  hostState.criticalPathWaitKeys.add(key)
+  hostState.nestedChainIdleTracker.notifyNestedPromptBlocking(key)
+}
+
+/** Official 2.1.335 (#41, `Ver.notifyCriticalPathWaitUnblocking`). */
+export function notifyCriticalPathWaitUnblocking(key: string): void {
+  const hostState = getSessionStateHost()
+  hostState.nestedChainIdleTracker.notifyNestedPromptUnblocking(key)
+  if (hostState.nestedChainIdleTracker.nestedBlockedChains[key] === undefined) {
+    hostState.criticalPathWaitKeys.delete(key)
+  }
+}
+
+/** Official 2.1.335 (#41): inspect active critical-path wait keys on real sessionState. */
+export function getCriticalPathWaitKeys(): readonly string[] {
+  return [...getSessionStateHost().criticalPathWaitKeys]
 }
 
 /** Official notifyNestedPromptBlocking densable. */
@@ -790,12 +877,18 @@ export function getSessionViewMode(): SessionViewMode {
   return getEffectiveViewMode()
 }
 
-export function setSessionViewMode(mode: SessionViewMode): void {
+export function setSessionViewMode(
+  mode: SessionViewMode,
+  options?: { forceNotify?: boolean },
+): void {
   const hostState = getSessionStateHost()
   const prevEffective = getEffectiveViewMode()
   applySessionViewMode(mode)
   const nextEffective = getEffectiveViewMode()
-  const changed = hostState.viewMode !== mode || prevEffective !== nextEffective
+  const changed =
+    options?.forceNotify === true ||
+    hostState.viewMode !== mode ||
+    prevEffective !== nextEffective
   hostState.viewMode = nextEffective
   if (!changed) return
   for (const listener of [...hostState.viewModeListeners]) {
@@ -871,5 +964,8 @@ export function resetSessionStateForTests(): void {
   hostState.currentMetadata = {}
   hostState.viewMode = 'default'
   hostState.viewModeListeners.clear()
+  hostState.userDecisionsPending = 0
+  hostState.userDecisionPendingListeners.clear()
+  hostState.criticalPathWaitKeys.clear()
   hostState.nestedChainIdleTracker.reset()
 }

@@ -1,6 +1,16 @@
 import { afterEach, describe, expect, test } from 'bun:test'
+import { createHash } from 'crypto'
 import { APIError } from '@anthropic-ai/sdk'
 import { rootCertificates } from 'tls'
+import {
+  getMainLoopModelOverride,
+  setMainLoopModelOverride,
+} from '../../../bootstrap/state.js'
+import {
+  resolveResumedScratchpadDir,
+  resolveRosyMittenMode,
+  shortSessionFolderName,
+} from '../../../bootstrap/state/sessionLifecycle.js'
 import {
   DESKTOP_UNSUPPORTED_PLATFORM_ERROR,
   isDesktopSupportedPlatform,
@@ -8,9 +18,15 @@ import {
 import {
   buildThrashStopError as buildBridgeThrashStopError,
   formatAutoCompactGaveUpMessage as formatBridgeGaveUpMessage,
+  runProactiveCompactionPhase,
 } from '../../../query/compactBridge.js'
 import {
+  DEFAULT_BUILTIN_ARTIFACT_PLAIN_STYLE,
+  DEFAULT_BUILTIN_ARTIFACT_STYLE,
+  isFullHtmlDocument,
   prepareHtmlForRepublish,
+  stripClosingBodyAndHtml,
+  unwrapPublishedHtmlSkeleton,
   wrapPublishedHtmlSkeleton,
 } from '../../../tools/ArtifactTool/skeletonUnwrap.js'
 import { createCliExecutor } from '../../../utils/computerUse/executor.js'
@@ -18,12 +34,19 @@ import {
   getComputerUseAllowedApps,
   setComputerUseAllowedAppsReader,
 } from '../../../utils/computerUse/hostAdapter.js'
+import {
+  ASSISTIVE_CONTROL_BUNDLE_IDS,
+  DWELL_CONTROL_BUNDLE_ID,
+  getDwellCheckBundleIds,
+} from '../../../utils/computerUse/macosSafety.js'
+import { registerSession } from '../../../utils/concurrentSessions.js'
 import { matchesOrgUuidPin } from '../../../utils/forceLoginOrg.js'
 import {
   apply3PDefaultFallbacks,
   clearMantleProbeCacheForTests,
   defaultMantleProbeModel,
 } from '../../../utils/model/mantleFallback.js'
+import { getDefaultMainLoopModelSetting } from '../../../utils/model/model.js'
 import {
   isWindowsLocalVolumePath,
   isWindowsRemoteOrUnsafeNtDevicePath,
@@ -36,6 +59,7 @@ import {
 import {
   formatWindowsBashTooLongRefusal,
   isWindowsBashCommandOverlength,
+  planWindowsBashCommandSplit,
 } from '../../../utils/shell/windowsBashCommandSplit.js'
 import { parseAndNormalizePemBundle } from '../../../utils/tlsCaCerts.js'
 import {
@@ -53,11 +77,22 @@ import {
   type GatewayIdpTokenSet,
   getActiveGatewayIdpBearerToken,
   getActiveGatewayIdpSession,
+  maybeRefreshGatewayIdpSession,
+  refreshGatewayIdpOn401,
+  refreshGatewayIdpSession,
   saveGatewayIdpSession,
   setGatewayIdpSecureStoreForTesting,
 } from '../../oauth/gatewayIdp.js'
-import { isAdvisorRejection400Error } from '../claude/apiErrorAdaptation.js'
-import { getAnthropicClient } from '../client.js'
+import {
+  clearAdvisorRefusalForTests,
+  isAdvisorRefused,
+  isAdvisorRejection400Error,
+  markAdvisorRefused,
+} from '../claude/apiErrorAdaptation.js'
+import { handleRetryError } from '../claude/nonStreamingFallback.js'
+import { AdvisorRejectionError } from '../claude/types.js'
+import { getAnthropicClient, getClientTargetUrl } from '../client.js'
+import { CannotRetryError } from '../withRetry.js'
 
 // MACRO.VERSION is only injected in dev/build.
 ;(
@@ -72,6 +107,8 @@ afterEach(() => {
   setGatewayIdpSecureStoreForTesting(undefined)
   setComputerUseAllowedAppsReader(undefined)
   setManagedSourceClassification({ partlyApplied: [], skipped: [] })
+  setMainLoopModelOverride(undefined)
+  clearAdvisorRefusalForTests()
 })
 
 describe('Domain A 2.1.335–2.1.337 P0/P1/P2 behavioral regression suite', () => {
@@ -184,7 +221,7 @@ describe('Domain A 2.1.335–2.1.337 P0/P1/P2 behavioral regression suite', () =
 
     // Edited <style> is NOT unwrapped — preserved intact
     const editedStyle = canonical.replace(
-      'html,body{margin:0;padding:0;min-height:100%}',
+      DEFAULT_BUILTIN_ARTIFACT_PLAIN_STYLE,
       'body{background:#111;color:#fff}',
     )
     const editedPrep = prepareHtmlForRepublish(editedStyle)
@@ -646,5 +683,610 @@ describe('Domain A 2.1.335–2.1.337 P0/P1/P2 behavioral regression suite', () =
     setManagedSourceClassification({ partlyApplied: [], skipped: [] })
     expect(getPartlyAppliedManagedSources()).toEqual([])
     expect(getSkippedManagedSources()).toEqual([])
+  })
+
+  test('#364 deep: Mantle getDefaultMainLoopModelSetting reads ANTHROPIC_DEFAULT_OPUS_MODEL, apply3PDefaultFallbacks sets mainLoopModelOverride & hasHardFailure', async () => {
+    const prevUseMantle = process.env.CLAUDE_CODE_USE_MANTLE
+    const prevDefaultOpus = process.env.ANTHROPIC_DEFAULT_OPUS_MODEL
+    const prevDefaultModel = process.env.ANTHROPIC_DEFAULT_MODEL
+    const prevUserType = process.env.USER_TYPE
+    try {
+      process.env.CLAUDE_CODE_USE_MANTLE = '1'
+      process.env.ANTHROPIC_DEFAULT_OPUS_MODEL = 'claude-opus-4-6'
+      delete process.env.ANTHROPIC_DEFAULT_MODEL
+      delete process.env.USER_TYPE
+      expect(getDefaultMainLoopModelSetting()).toBe('claude-opus-4-6')
+    } finally {
+      if (prevUseMantle === undefined) delete process.env.CLAUDE_CODE_USE_MANTLE
+      else process.env.CLAUDE_CODE_USE_MANTLE = prevUseMantle
+      if (prevDefaultOpus === undefined)
+        delete process.env.ANTHROPIC_DEFAULT_OPUS_MODEL
+      else process.env.ANTHROPIC_DEFAULT_OPUS_MODEL = prevDefaultOpus
+      if (prevDefaultModel === undefined)
+        delete process.env.ANTHROPIC_DEFAULT_MODEL
+      else process.env.ANTHROPIC_DEFAULT_MODEL = prevDefaultModel
+      if (prevUserType === undefined) delete process.env.USER_TYPE
+      else process.env.USER_TYPE = prevUserType
+    }
+
+    const envFallback: NodeJS.ProcessEnv = {}
+    const fb = await apply3PDefaultFallbacks({
+      requestedModel: 'default',
+      headless: true,
+      provider: 'mantle',
+      env: envFallback,
+      probeModel: async id =>
+        id === 'claude-opus-4-6' ? 'accessible' : 'refuted',
+    })
+    expect(fb.hasHardFailure).toBe(false)
+    expect(fb.mantleOverride).toBe('claude-opus-4-6')
+    expect(getMainLoopModelOverride()).toBe('claude-opus-4-6')
+
+    setMainLoopModelOverride(undefined)
+    clearMantleProbeCacheForTests()
+    const exhausted = await apply3PDefaultFallbacks({
+      requestedModel: 'default',
+      headless: true,
+      provider: 'mantle',
+      env: {},
+      probeModel: async () => 'refuted',
+    })
+    expect(exhausted.hasHardFailure).toBe(true)
+    expect(exhausted.mantleOverride).toBeUndefined()
+    expect(exhausted.lines.length).toBeGreaterThan(0)
+  })
+
+  test('#5/#331 deep: Gateway IdP OIDC refresh_token single-flight, 401 recovery, id_token JWT exp, non-sticky negative miss, and Bedrock/firstParty target URLs', async () => {
+    let persisted: Record<string, unknown> = {}
+    let invalidateCalls = 0
+    const store: GatewayIdpSecureStore = {
+      read: () => ({ ...persisted }),
+      update: data => {
+        persisted = { ...data }
+        return { success: true }
+      },
+      invalidateCache: () => {
+        invalidateCalls += 1
+      },
+    }
+    setGatewayIdpSecureStoreForTesting(store)
+
+    // Negative miss must NOT permanently cache empty result
+    expect(getActiveGatewayIdpSession('firstParty')).toBeUndefined()
+
+    const nowSec = Math.floor(Date.now() / 1000)
+    const makeJwt = (expSec: number, email: string) =>
+      `${Buffer.from('{"alg":"RS256"}').toString('base64url')}.${Buffer.from(
+        JSON.stringify({ exp: expSec, email }),
+      ).toString('base64url')}.sig`
+
+    const expiringIdToken = makeJwt(nowSec + 30, 'alice@acme.test')
+    const refreshedIdToken = makeJwt(nowSec + 3600, 'alice@acme.test')
+
+    const conn = createGatewayIdpConnection({
+      provider: 'firstParty',
+      url: 'https://org-gw.acme.test',
+      oidc: {
+        clientId: 'cli-app',
+        authorizationEndpoint: 'https://idp.acme.test/authorize',
+        tokenEndpoint: 'https://idp.acme.test/token',
+        bearerTokenType: 'id_token',
+      },
+    })
+    await saveGatewayIdpSession(
+      conn,
+      {
+        accessToken: 'at-old',
+        idToken: expiringIdToken,
+        refreshToken: 'rt-1',
+        expiresAtMs: (nowSec + 30) * 1000,
+      },
+      store,
+    )
+    expect(invalidateCalls).toBeGreaterThanOrEqual(1)
+
+    // After external write into store, session is immediately visible
+    clearActiveGatewayIdpSessionsForTesting()
+    expect(getActiveGatewayIdpSession('firstParty')?.connection.url).toBe(
+      'https://org-gw.acme.test',
+    )
+    expect(getClientTargetUrl('firstParty', undefined)).toBe(
+      'https://org-gw.acme.test',
+    )
+
+    // Single-flight dedup on proactive refresh
+    let refreshPostCount = 0
+    const mockRefreshFetch = (async (
+      _url: RequestInfo | URL,
+      init?: RequestInit,
+    ): Promise<Response> => {
+      refreshPostCount += 1
+      const params = new URLSearchParams(String(init?.body ?? ''))
+      expect(params.get('grant_type')).toBe('refresh_token')
+      expect(params.get('refresh_token')).toBe('rt-1')
+      await new Promise(resolve => setTimeout(resolve, 15))
+      return new Response(
+        JSON.stringify({
+          access_token: 'at-new',
+          id_token: refreshedIdToken,
+          refresh_token: 'rt-2',
+          expires_in: 60, // intentionally different from id_token exp (3600s)
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    }) as typeof globalThis.fetch
+
+    const [r1, r2] = await Promise.all([
+      maybeRefreshGatewayIdpSession('firstParty', {
+        fetch: mockRefreshFetch,
+        storage: store,
+      }),
+      maybeRefreshGatewayIdpSession('firstParty', {
+        fetch: mockRefreshFetch,
+        storage: store,
+      }),
+    ])
+    expect(refreshPostCount).toBe(1)
+    expect(r1).toBe(refreshedIdToken)
+    expect(r2).toBe(refreshedIdToken)
+    // id_token JWT exp claim wins over expires_in
+    expect(getActiveGatewayIdpSession('firstParty')?.tokens.expiresAtMs).toBe(
+      (nowSec + 3600) * 1000,
+    )
+
+    // Reactive 401 forces refresh even when token still has > 2 min TTL
+    const token401 = makeJwt(nowSec + 7200, 'alice@acme.test')
+    const recovered = await refreshGatewayIdpOn401(
+      'firstParty',
+      refreshedIdToken,
+      {
+        storage: store,
+        fetch: (async () =>
+          new Response(
+            JSON.stringify({
+              access_token: 'at-401',
+              id_token: token401,
+              refresh_token: 'rt-3',
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )) as unknown as typeof globalThis.fetch,
+      },
+    )
+    expect(recovered).toBe(token401)
+    expect(getActiveGatewayIdpBearerToken('firstParty')).toBe(token401)
+
+    // Bedrock proxy IdP baseURL wired into getClientTargetUrl & BedrockClient
+    const bedrockConn = createGatewayIdpConnection({
+      provider: 'bedrock',
+      url: 'https://bedrock-proxy.acme.test',
+      oidc: {
+        clientId: 'bedrock-cli',
+        authorizationEndpoint: 'https://idp.acme.test/authorize',
+        tokenEndpoint: 'https://idp.acme.test/token',
+      },
+    })
+    await saveGatewayIdpSession(
+      bedrockConn,
+      {
+        accessToken: 'bedrock-idp-jwt',
+        expiresAtMs: Date.now() + 3_600_000,
+      },
+      store,
+    )
+    const prevUseBedrock = process.env.CLAUDE_CODE_USE_BEDROCK
+    const prevBedrockUrl = process.env.ANTHROPIC_BEDROCK_BASE_URL
+    const prevAwsBearer = process.env.AWS_BEARER_TOKEN_BEDROCK
+    try {
+      process.env.CLAUDE_CODE_USE_BEDROCK = '1'
+      delete process.env.ANTHROPIC_BEDROCK_BASE_URL
+      delete process.env.AWS_BEARER_TOKEN_BEDROCK
+      expect(getClientTargetUrl('bedrock', undefined)).toBe(
+        'https://bedrock-proxy.acme.test',
+      )
+      const bedrockClient = (await getAnthropicClient({
+        maxRetries: 0,
+      })) as unknown as { baseURL?: string }
+      expect(bedrockClient.baseURL).toBe('https://bedrock-proxy.acme.test')
+    } finally {
+      if (prevUseBedrock === undefined)
+        delete process.env.CLAUDE_CODE_USE_BEDROCK
+      else process.env.CLAUDE_CODE_USE_BEDROCK = prevUseBedrock
+      if (prevBedrockUrl === undefined)
+        delete process.env.ANTHROPIC_BEDROCK_BASE_URL
+      else process.env.ANTHROPIC_BEDROCK_BASE_URL = prevBedrockUrl
+      if (prevAwsBearer === undefined)
+        delete process.env.AWS_BEARER_TOKEN_BEDROCK
+      else process.env.AWS_BEARER_TOKEN_BEDROCK = prevAwsBearer
+    }
+    // Silence unused import lint while verifying direct export
+    expect(typeof refreshGatewayIdpSession).toBe('function')
+  })
+
+  test('#362 deep: Advisor 404/model-ID matching, per-host refusal latching, and nonStreamingFallback rethrows AdvisorRejectionError', async () => {
+    const mkErr = (status: number, message: string) =>
+      new APIError(
+        status,
+        { type: 'error', error: { type: 'invalid_request_error', message } },
+        message,
+        new Headers(),
+      )
+
+    // 404 mentioning active advisor model ID matches; unrelated 404 does not
+    expect(
+      isAdvisorRejection400Error(
+        mkErr(404, 'model: claude-opus-4-7 not found'),
+        'claude-opus-4-7',
+      ),
+    ).toBe(true)
+    expect(
+      isAdvisorRejection400Error(
+        mkErr(404, 'model: claude-sonnet-4-6 not found'),
+        'claude-opus-4-7',
+      ),
+    ).toBe(false)
+    expect(
+      isAdvisorRejection400Error(
+        mkErr(400, 'claude-opus-4-7 is not available in your region'),
+        'claude-opus-4-7',
+      ),
+    ).toBe(true)
+
+    // Per-model refusal latching
+    expect(isAdvisorRefused('claude-opus-4-7')).toBe(false)
+    markAdvisorRefused('claude-opus-4-7')
+    expect(isAdvisorRefused('claude-opus-4-7')).toBe(true)
+    expect(isAdvisorRefused('claude-opus-4-6')).toBe(false)
+    // Host-wide refusal latches all advisor models
+    markAdvisorRefused()
+    expect(isAdvisorRefused('claude-opus-4-6')).toBe(true)
+    clearAdvisorRefusalForTests()
+    expect(isAdvisorRefused('claude-opus-4-7')).toBe(false)
+
+    // nonStreamingFallback rethrows AdvisorRejectionError instead of swallowing it
+    const prevApiKey = process.env.ANTHROPIC_API_KEY
+    process.env.ANTHROPIC_API_KEY = 'sk-ant-test-key'
+    try {
+      const err404 = mkErr(404, 'streaming endpoint not found')
+      const gen = handleRetryError({
+        errorFromRetry: new CannotRetryError(err404, {
+          model: 'claude-sonnet-4-6',
+          thinkingConfig: { type: 'disabled' },
+        }),
+        messages: [],
+        tools: [],
+        thinkingConfig: { type: 'disabled' },
+        signal: new AbortController().signal,
+        options: {
+          model: 'claude-sonnet-4-6',
+          querySource: 'repl_main_thread',
+          fetchOverride: (async () =>
+            new Response(
+              JSON.stringify({
+                type: 'error',
+                error: {
+                  type: 'invalid_request_error',
+                  message: 'the advisor tool is not available',
+                },
+              }),
+              { status: 400, headers: { 'content-type': 'application/json' } },
+            )) as unknown as typeof globalThis.fetch,
+        } as never,
+        prepared: {
+          resolvedModel: 'claude-sonnet-4-6',
+          advisorModel: 'claude-opus-4-7',
+          filteredTools: [],
+        } as never,
+        anthropicCtx: { isFastMode: false } as never,
+        adaptation: { messagesForAPI: [] } as never,
+        runtime: {
+          didFallBackToNonStreaming: false,
+          attemptNumber: 1,
+          maxOutputTokens: 1024,
+        } as never,
+        paramsFromContext: () => ({
+          model: 'claude-sonnet-4-6',
+          max_tokens: 1024,
+          messages: [],
+        }),
+        onThinkingDisplayApiError: err => {
+          if (isAdvisorRejection400Error(err, 'claude-opus-4-7')) {
+            throw new AdvisorRejectionError(err)
+          }
+          return undefined
+        },
+        releaseStreamResources: () => {},
+      })
+      await expect(gen.next()).rejects.toBeInstanceOf(AdvisorRejectionError)
+    } finally {
+      if (prevApiKey === undefined) delete process.env.ANTHROPIC_API_KEY
+      else process.env.ANTHROPIC_API_KEY = prevApiKey
+    }
+  })
+
+  test('#341 deep: registerSession skips read-only helper & config-probe processes', async () => {
+    const prevProbe = process.env.CLAUDE_CODE_CONFIG_PROBE
+    try {
+      process.env.CLAUDE_CODE_CONFIG_PROBE = '1'
+      expect(await registerSession()).toBe(false)
+    } finally {
+      if (prevProbe === undefined) delete process.env.CLAUDE_CODE_CONFIG_PROBE
+      else process.env.CLAUDE_CODE_CONFIG_PROBE = prevProbe
+    }
+  })
+
+  test('#172 deep: shortSessionFolderName matches official 12-decimal-digit b8t, rosy_mitten string modes, and Ta() precedence', () => {
+    const sid = 'A1B2C3D4-E5F6-7890-ABCD-EF1234567890'
+    const digest = createHash('sha256').update(sid.toLowerCase()).digest()
+    const expected = String(digest.readBigUInt64BE(0) % 10n ** 12n).padStart(
+      12,
+      '0',
+    )
+    expect(shortSessionFolderName(sid)).toBe(expected)
+    expect(shortSessionFolderName(sid.toLowerCase())).toBe(expected)
+    expect(shortSessionFolderName(sid)).toMatch(/^\d{12}$/)
+
+    expect(resolveRosyMittenMode('off', false)).toBe('off')
+    expect(resolveRosyMittenMode('keep', false)).toBe('keep')
+    expect(resolveRosyMittenMode('on', false)).toBe('on')
+    expect(resolveRosyMittenMode('on2', true)).toBe('keep')
+    expect(resolveRosyMittenMode('all', true)).toBe('on')
+
+    const legacyDir = `/tmp/claude-501/proj/${sid}/scratchpad`
+    const shortParent = `/tmp/claude-501/s/${expected}`
+    const shortLeaf = `${shortParent}/scratchpad`
+
+    // Existing legacy path beats short parent folder (official Ta precedence)
+    expect(
+      resolveResumedScratchpadDir({
+        baseTempDir: '/tmp/claude-501',
+        sanitizedCwd: 'proj',
+        sessionId: sid,
+        shortScratchpadMode: 'on',
+        pathExists: p => p === legacyDir || p === shortParent,
+      }),
+    ).toBe(legacyDir)
+
+    // Existing parent s/<12-digits> folder (even without scratchpad leaf) keeps short path
+    expect(
+      resolveResumedScratchpadDir({
+        baseTempDir: '/tmp/claude-501',
+        sanitizedCwd: 'proj',
+        sessionId: sid,
+        shortScratchpadMode: 'keep',
+        pathExists: p => p === shortParent,
+      }),
+    ).toBe(shortLeaf)
+
+    // 'keep' mode does not switch a brand-new session to short path
+    expect(
+      resolveResumedScratchpadDir({
+        baseTempDir: '/tmp/claude-501',
+        sanitizedCwd: 'proj',
+        sessionId: sid,
+        shortScratchpadMode: 'keep',
+        pathExists: () => false,
+      }),
+    ).toBe(legacyDir)
+  })
+
+  test('#23 deep: official Ha/Ua styles, nested edited doc no double-wrapping, and non-hoisted trailing comments preserved', () => {
+    expect(DEFAULT_BUILTIN_ARTIFACT_STYLE).toContain(
+      'env(safe-area-inset-top,0px)',
+    )
+    expect(DEFAULT_BUILTIN_ARTIFACT_PLAIN_STYLE).toContain(
+      ':root{color-scheme:light}',
+    )
+
+    // Cover wraps with Ua; plain wraps with Ha; both unwrap cleanly
+    const coverDoc = wrapPublishedHtmlSkeleton('<p>cover</p>', { cover: true })
+    expect(coverDoc).toContain(DEFAULT_BUILTIN_ARTIFACT_STYLE)
+    expect(unwrapPublishedHtmlSkeleton(coverDoc).unwrapped).toBe(true)
+
+    const plainDoc = wrapPublishedHtmlSkeleton('<p>plain</p>', { cover: false })
+    expect(plainDoc).toContain(DEFAULT_BUILTIN_ARTIFACT_PLAIN_STYLE)
+    expect(unwrapPublishedHtmlSkeleton(plainDoc).unwrapped).toBe(true)
+
+    // Nested edited inner document: outer unwraps, inner stays intact & isFullHtmlDocument prevents double-wrapping
+    const innerEdited = plainDoc.replace(
+      DEFAULT_BUILTIN_ARTIFACT_PLAIN_STYLE,
+      'body{background:#222}',
+    )
+    const nested = wrapPublishedHtmlSkeleton(innerEdited, { cover: true })
+    const prep = prepareHtmlForRepublish(nested)
+    expect(prep.unwrapped).toBe(true)
+    expect(prep.preservedEditsReason).toBe('edited_style')
+    expect(isFullHtmlDocument(prep.body)).toBe(true)
+    expect(prep.body).toBe(innerEdited)
+
+    // stripClosingBodyAndHtml strips known hoisted frame comments, preserves user comments
+    const withHoisted = '<p>hi</p>\n</body></html><!-- frame-runtime -->'
+    const hoistedRes = stripClosingBodyAndHtml(withHoisted, 0)
+    expect(hoistedRes?.commentsDropped).toBe(true)
+
+    const withUserComment = '<p>hi</p>\n</body></html><!-- user footer -->'
+    expect(stripClosingBodyAndHtml(withUserComment, 0)).toBeNull()
+  })
+
+  test('#212/#74 deep: Darwin >= 27 drops AssistiveControl, mouseDown & drag enforce Dwell + verifyWindowAtPressPoint', async () => {
+    expect(getDwellCheckBundleIds(26)).toEqual([
+      DWELL_CONTROL_BUNDLE_ID,
+      ...ASSISTIVE_CONTROL_BUNDLE_IDS,
+    ])
+    expect(getDwellCheckBundleIds(27)).toEqual([DWELL_CONTROL_BUNDLE_ID])
+
+    let pressedCount = 0
+    const mockInput = {
+      moveMouse: async () => {},
+      mouseButton: async () => {
+        pressedCount += 1
+      },
+      mouseLocation: async () => ({ x: 100, y: 120 }),
+      mouseScroll: async () => {},
+      key: async () => {},
+      keys: async () => {},
+      typeText: async () => {},
+      getFrontmostAppInfo: () => ({
+        bundleId: 'com.apple.Terminal',
+        appName: 'Terminal',
+      }),
+    }
+
+    // mouseDown refuses when Dwell is active
+    const dwellExec = createCliExecutor({
+      getMouseAnimationEnabled: () => false,
+      getHideBeforeActionEnabled: () => false,
+      getInput: () => mockInput as never,
+      checkDwellEnabled: async () => 'dwell_active',
+    })
+    await expect(dwellExec.mouseDown()).rejects.toThrow(/Dwell/)
+    expect(pressedCount).toBe(0)
+
+    // mouseDown and drag refuse when a notification or waiting terminal session is at press point
+    const waitingExec = createCliExecutor({
+      getMouseAnimationEnabled: () => false,
+      getHideBeforeActionEnabled: () => false,
+      getInput: () => mockInput as never,
+      checkDwellEnabled: async () => 'off',
+      windowNumberAtPoint: () => 42,
+      windowOwner: async () => ({
+        bundleId: 'com.apple.Terminal',
+        displayName: 'Terminal',
+      }),
+      getAllowedApps: () => [
+        {
+          bundleId: 'com.apple.Terminal',
+          displayName: 'Terminal',
+          tier: 'click',
+        },
+      ],
+      findWaitingSession: async () => ({
+        pid: process.pid,
+        status: 'waiting',
+        name: 'my-waiting-session',
+      }),
+    })
+    await expect(waitingExec.mouseDown()).rejects.toThrow(/waiting/)
+    await expect(
+      waitingExec.drag({ x: 100, y: 120 }, { x: 200, y: 220 }),
+    ).rejects.toThrow(/waiting/)
+    expect(pressedCount).toBe(0)
+  })
+
+  test('#13 deep: planWindowsBashCommandSplit checks setup margin on prelude+cwd, not full split script', () => {
+    const hugeCommand = `'echo ${'a'.repeat(40_000)}'`
+    const smallSetupPlan = planWindowsBashCommandSplit({
+      quotedCommand: hugeCommand,
+      preludeParts: ['export FOO=1'],
+      cwdTrackingPart: 'pwd -P >| /tmp/cwd',
+    })
+    expect(smallSetupPlan.kind).toBe('refused')
+    if (smallSetupPlan.kind === 'refused') {
+      expect(smallSetupPlan.reason).toBe('too_long')
+      expect(smallSetupPlan.message).not.toContain('the set-up that it runs')
+    }
+
+    const hugeSetupPlan = planWindowsBashCommandSplit({
+      quotedCommand: hugeCommand,
+      preludeParts: [`export BIG=${'b'.repeat(40_000)}`],
+      cwdTrackingPart: 'pwd -P >| /tmp/cwd',
+    })
+    expect(hugeSetupPlan.kind).toBe('refused')
+    if (hugeSetupPlan.kind === 'refused') {
+      expect(hugeSetupPlan.message).toContain('the set-up that it runs')
+    }
+  })
+
+  test('#135 deep: runProactiveCompactionPhase preserves consecutiveUncountedFailures across turns and fires gave-up notice on 3rd', async () => {
+    let tracking:
+      | {
+          compacted: boolean
+          turnId: string
+          turnCounter: number
+          consecutiveFailures?: number
+          consecutiveUncountedFailures?: number
+        }
+      | undefined
+    const emittedNotices: string[] = []
+
+    const runTurn = async (uncountedCount: number) => {
+      const gen = runProactiveCompactionPhase({
+        messages: [],
+        messagesForQuery: [],
+        systemPrompt: [] as never,
+        userContext: {},
+        systemContext: {},
+        toolUseContext: {
+          agentId: undefined,
+          abortController: new AbortController(),
+          options: {
+            mainLoopModel: 'claude-sonnet-4-6',
+            tools: [],
+            isNonInteractiveSession: false,
+          },
+          getAppState: () => ({
+            toolPermissionContext: { mode: 'default' },
+          }),
+        } as never,
+        querySource: 'repl_main_thread',
+        queryDeps: {
+          uuid: () => 'uuid-1',
+          autocompact: async (
+            _msgs: unknown,
+            _ctx: unknown,
+            _cacheSafe: unknown,
+            _qs: unknown,
+            prevTracking?: {
+              consecutiveFailures?: number
+              consecutiveUncountedFailures?: number
+            },
+          ) => {
+            const nextUncounted =
+              (prevTracking?.consecutiveUncountedFailures ?? 0) + 1
+            expect(nextUncounted).toBe(uncountedCount)
+            return {
+              wasCompacted: false,
+              consecutiveFailures: prevTracking?.consecutiveFailures ?? 0,
+              consecutiveUncountedFailures: nextUncounted,
+              ...(nextUncounted === 3 ? { uncountedStopReached: true } : {}),
+              compactFailure: { reason: 'error' as const, detail: 'transient' },
+            }
+          },
+        } as never,
+        tracking,
+        snipTokensFreed: 0,
+        taskBudgetTotal: undefined,
+        taskBudgetRemaining: undefined,
+        hasAttemptedReactiveCompact: false,
+        queryChainIdForAnalytics: 'chain-1' as never,
+        queryDepth: 0,
+        leftoverDrainSpinnerModes: function* () {},
+      })
+      while (true) {
+        const next = await gen.next()
+        if (next.done) {
+          if (next.value.action === 'continue') {
+            tracking = next.value.tracking
+          }
+          break
+        }
+        const ev = next.value as { type?: string; content?: string }
+        if (ev.type === 'system' && typeof ev.content === 'string') {
+          emittedNotices.push(ev.content)
+        }
+      }
+    }
+
+    await runTurn(1)
+    expect(tracking?.consecutiveUncountedFailures).toBe(1)
+    expect(emittedNotices).toHaveLength(0)
+
+    await runTurn(2)
+    expect(tracking?.consecutiveUncountedFailures).toBe(2)
+    expect(emittedNotices).toHaveLength(0)
+
+    await runTurn(3)
+    expect(tracking?.consecutiveUncountedFailures).toBe(3)
+    expect(emittedNotices).toHaveLength(1)
+    expect(emittedNotices[0]).toContain('transient')
   })
 })

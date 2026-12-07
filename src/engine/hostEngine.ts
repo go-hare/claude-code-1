@@ -17,11 +17,21 @@
  */
 
 import { randomUUID } from 'crypto'
+import { createAbortErrorReason } from '../utils/abortController.js'
 import { logForDebugging } from '../utils/debug.js'
 import {
   notifyCommandLifecycle,
   type CommandLifecycleState,
 } from '../utils/commandLifecycle.js'
+import {
+  clientInterruptLabel,
+  createInterruptAbortReason,
+  type InterruptHookSource,
+  remoteCancelAbortReason,
+  remoteRewindAbortReason,
+  systemPermissionDeniedAbortReason,
+  userPermissionDeniedAbortReason,
+} from '../utils/hooks/interruptReason.js'
 import { SettingsSchema } from '../utils/settings/types.js'
 import { Stream } from '../utils/stream.js'
 import {
@@ -43,7 +53,7 @@ export type HostTurnIntent = {
 
 export type HostEngineIntent =
   | ({ type: 'turn' } & HostTurnIntent)
-  | { type: 'interrupt'; reason?: string }
+  | { type: 'interrupt'; reason?: string; source?: InterruptHookSource }
   | { type: 'set_model'; model?: string | null }
   | { type: 'set_permission_mode'; mode: string }
   | {
@@ -139,7 +149,10 @@ export type HostEngineControls = {
   /** densable close / Ye */
   close: () => void
   /** densable interrupt — abort in-flight; return still_queued uuids */
-  interrupt: (reason?: string) => Promise<{ still_queued: string[] }>
+  interrupt: (
+    reason?: string,
+    source?: InterruptHookSource,
+  ) => Promise<{ still_queued: string[] }>
   setModel: (model: string | null | undefined) => Promise<void>
   setPermissionMode: (mode: string) => Promise<void>
   setMaxThinkingTokens: (max: number | null | undefined) => Promise<void>
@@ -302,6 +315,7 @@ export function createHostEngine<TPrepared = HostTurnIntent>(
     preparing: false,
     requested: false,
     reason: undefined as string | undefined,
+    source: undefined as InterruptHookSource | undefined,
   }
   let ae = false
   let tearingDown = false
@@ -364,20 +378,56 @@ export function createHostEngine<TPrepared = HostTurnIntent>(
     H.done()
   }
 
-  function abortActiveTurn(reason?: string): void {
+  function resolveHostInterruptAbortReason(
+    reason?: string,
+    source?: InterruptHookSource,
+  ): DOMException | Error | undefined {
+    if (reason === undefined) return undefined
+    if (reason === 'shutdown') {
+      return createAbortErrorReason('shutdown')
+    }
+    if (reason === 'remote-cancel') {
+      return remoteCancelAbortReason(source ?? 'user')
+    }
+    if (reason === 'remote-rewind') {
+      return remoteRewindAbortReason()
+    }
+    if (reason === 'send-now') {
+      return createInterruptAbortReason(
+        'remote-cancel',
+        clientInterruptLabel({ source: source ?? 'user', isSendNow: true }),
+      )
+    }
+    if (reason === 'permission-denied') {
+      return systemPermissionDeniedAbortReason()
+    }
+    if (reason === 'permission-denied-client') {
+      return systemPermissionDeniedAbortReason('client')
+    }
+    if (reason === 'user-permission-denied-terminal') {
+      return userPermissionDeniedAbortReason('terminal')
+    }
+    if (reason === 'user-permission-denied-client') {
+      return userPermissionDeniedAbortReason('client')
+    }
+    return createAbortErrorReason(reason)
+  }
+
+  function abortActiveTurn(
+    reason?: string,
+    source?: InterruptHookSource,
+  ): void {
     if (q && !q.signal.aborted) {
-      if (reason !== undefined) {
-        q.abort(
-          typeof DOMException !== 'undefined'
-            ? new DOMException(reason, 'AbortError')
-            : new Error(reason),
-        )
+      const abortReason = resolveHostInterruptAbortReason(reason, source)
+      if (abortReason !== undefined) {
+        q.abort(abortReason)
       } else {
         q.abort()
       }
     } else if (prepareInterrupt.preparing) {
       prepareInterrupt.requested = true
       prepareInterrupt.reason = reason
+      prepareInterrupt.source = source
     }
   }
 
@@ -399,7 +449,7 @@ export function createHostEngine<TPrepared = HostTurnIntent>(
         break
       }
       case 'interrupt': {
-        abortActiveTurn(intent.reason)
+        abortActiveTurn(intent.reason, intent.source)
         break
       }
       case 'set_model': {
@@ -494,6 +544,7 @@ export function createHostEngine<TPrepared = HostTurnIntent>(
       prepareInterrupt.preparing = true
       prepareInterrupt.requested = false
       prepareInterrupt.reason = undefined
+      prepareInterrupt.source = undefined
       try {
         if (options.prepareTurn) {
           prepared = await options.prepareTurn(Ze)
@@ -503,6 +554,7 @@ export function createHostEngine<TPrepared = HostTurnIntent>(
       } catch (err) {
         prepareInterrupt.requested = false
         prepareInterrupt.reason = undefined
+        prepareInterrupt.source = undefined
         // Official 2.1.328 HGt (chunk@306199530.js @72400-73000):
         // emit cancelled lifecycle and yield an error_during_execution result
         // with terminal_reason 'turn_setup_failed' BEFORE continuing so
@@ -542,14 +594,16 @@ export function createHostEngine<TPrepared = HostTurnIntent>(
       q = yt
       if (prepareInterrupt.requested) {
         const interruptReason = prepareInterrupt.reason
+        const interruptSource = prepareInterrupt.source
         prepareInterrupt.requested = false
         prepareInterrupt.reason = undefined
-        if (interruptReason !== undefined) {
-          yt.abort(
-            typeof DOMException !== 'undefined'
-              ? new DOMException(interruptReason, 'AbortError')
-              : new Error(interruptReason),
-          )
+        prepareInterrupt.source = undefined
+        const abortReason = resolveHostInterruptAbortReason(
+          interruptReason,
+          interruptSource,
+        )
+        if (abortReason !== undefined) {
+          yt.abort(abortReason)
         } else {
           yt.abort()
         }
@@ -784,6 +838,7 @@ export function createHostEngine<TPrepared = HostTurnIntent>(
     prepareInterrupt.preparing = false
     prepareInterrupt.requested = false
     prepareInterrupt.reason = undefined
+    prepareInterrupt.source = undefined
     // densable: cancel in-flight; discard remaining L
     if (N !== null) {
       emitLifecycle(N, 'cancelled')
@@ -833,8 +888,8 @@ export function createHostEngine<TPrepared = HostTurnIntent>(
       }
     },
     close: Ye,
-    interrupt: async reason => {
-      Ke({ type: 'interrupt', reason })
+    interrupt: async (reason, source) => {
+      Ke({ type: 'interrupt', reason, source })
       const queuedTurns = prepareInterrupt.preparing ? L.slice(1) : L
       return {
         still_queued: queuedTurns.flatMap(Ze =>

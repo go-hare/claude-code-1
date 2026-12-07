@@ -407,6 +407,17 @@ async function runAwsAuthRefresh(): Promise<boolean> {
   }
 }
 
+function getSanitizedCredentialHelperEnv(): Record<string, string | undefined> {
+  try {
+    const { stripAdminConsoleBaseUrlFromSubprocessEnv } =
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      require('../managedEnv.js') as typeof import('../managedEnv.js')
+    return stripAdminConsoleBaseUrlFromSubprocessEnv(process.env)
+  } catch {
+    return { ...process.env }
+  }
+}
+
 function refreshAwsAuth(
   awsAuthRefresh: string,
   signal?: AbortSignal,
@@ -420,6 +431,7 @@ function refreshAwsAuth(
     const refreshProc = exec(awsAuthRefresh, {
       // Hide the console window on Windows so SSO browser spawn is not noisy
       windowsHide: true,
+      env: getSanitizedCredentialHelperEnv() as NodeJS.ProcessEnv,
     })
     const guard = new AuthRefreshProcessGuard(refreshProc, {
       timeoutMs: AWS_AUTH_REFRESH_TIMEOUT_MS,
@@ -510,6 +522,8 @@ async function getAwsCredsFromCredentialExport(): Promise<AwsResolvedCredentials
     logForDebugging('Running AWS credential export command')
     const result = await execa(awsCredentialExport, {
       shell: true,
+      env: getSanitizedCredentialHelperEnv(),
+      extendEnv: false,
       timeout: AWS_CREDENTIAL_EXPORT_TIMEOUT_MS,
       reject: false,
     })
@@ -1093,6 +1107,7 @@ function refreshGcpAuth(
   return new Promise(resolve => {
     const refreshProc = exec(gcpAuthRefresh, {
       windowsHide: true,
+      env: getSanitizedCredentialHelperEnv() as NodeJS.ProcessEnv,
     })
     const guard = new AuthRefreshProcessGuard(refreshProc, {
       timeoutMs: GCP_AUTH_REFRESH_TIMEOUT_MS,

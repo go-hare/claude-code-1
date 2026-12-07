@@ -1451,6 +1451,18 @@ export function classifyTurnTailWithApiErrors(
   let lastMessageIdx = -1
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i]!
+    if (
+      m.type === 'system' &&
+      (m as { subtype?: unknown }).subtype === 'turn_stopped_durable'
+    ) {
+      // Official 2.1.335 (#26): a durable stop row at the newest conversational
+      // tail means the turn was deliberately stopped — classify as complete
+      // (`none`) and do not synthesize a continuation message after it.
+      return {
+        state: { kind: 'none' },
+        skippedApiErrorRow: skippedApiErrors[0],
+      }
+    }
     if (m.type === 'system' || m.type === 'progress') continue
     if (
       m.type === 'assistant' &&
@@ -1580,6 +1592,12 @@ export function detectTurnInterruption(
   let lastMessageIdx = -1
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i]!
+    if (
+      m.type === 'system' &&
+      (m as { subtype?: unknown }).subtype === 'turn_stopped_durable'
+    ) {
+      return { kind: 'none' }
+    }
     if (m.type === 'system' || m.type === 'progress') continue
     if (isQueuedBackgroundNoticeMessage(m)) {
       skippedTrailingBgNotice = true

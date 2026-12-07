@@ -1691,11 +1691,14 @@ export async function gracefulShutdown(
   // Local also keeps sessionEndHooks budget: max(5s, hooks+3.5s, drain+1.5s).
   const isCleanExit = exitCode === 0
   const drainBudgetMs = getStdoutDrainBudgetMs(undefined, isCleanExit)
+  const cleanupBudgetMs = getEffectiveCleanupDrainTimeoutMs()
   const FAILSAFE_DRAIN_HEADROOM_MS = 1500 // densable P8y
+  const FAILSAFE_CLEANUP_HEADROOM_MS = 2500
   const baseFailsafeMs = Math.max(
     5000,
     sessionEndBoundMs + 3500,
     drainBudgetMs + FAILSAFE_DRAIN_HEADROOM_MS,
+    cleanupBudgetMs + FAILSAFE_CLEANUP_HEADROOM_MS,
   )
   armShutdownFailsafe(baseFailsafeMs, exitCode)
 
@@ -1716,7 +1719,6 @@ export async function gracefulShutdown(
     // best-effort — do not block shutdown on PR-link flush failures
   }
   let cleanupTimeoutId: ReturnType<typeof setTimeout> | undefined
-  const cleanupBudgetMs = getEffectiveCleanupDrainTimeoutMs()
   try {
     const cleanupPromise = (async () => {
       try {

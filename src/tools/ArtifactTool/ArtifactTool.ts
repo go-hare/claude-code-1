@@ -80,6 +80,7 @@ import {
   modelQuotedClip,
 } from './mapToolResultSentences.js'
 import {
+  isFullHtmlDocument,
   prepareHtmlForRepublish,
   wrapPublishedHtmlSkeleton,
 } from './skeletonUnwrap.js'
@@ -3813,12 +3814,15 @@ async function callUpload(
     let preparedHtml = html
     if (parsedUrl !== null) {
       const prep = prepareHtmlForRepublish(html)
-      preparedHtml = prep.unwrapped
-        ? wrapPublishedHtmlSkeleton(prep.body, {
-            lang: prep.lang,
-            cover: prep.cover,
-          })
-        : prep.body
+      // Do not double-wrap when unwrapping an outer skeleton revealed an inner
+      // full HTML document (e.g. inner depth stopped on edited_style/edited_head/edited_body_attrs).
+      preparedHtml =
+        prep.unwrapped && !isFullHtmlDocument(prep.body)
+          ? wrapPublishedHtmlSkeleton(prep.body, {
+              lang: prep.lang,
+              cover: prep.cover,
+            })
+          : prep.body
     }
     const result = await uploadArtifact({
       html: preparedHtml,

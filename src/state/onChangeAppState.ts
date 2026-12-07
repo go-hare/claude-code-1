@@ -206,11 +206,15 @@ export function listRunningBackgroundTasksForInternalMetadata(
 }
 
 function backgroundTasksMembershipChanged(
-  prev: Array<{ task_id: string }>,
-  next: Array<{ task_id: string }>,
+  prev: Array<{ task_id: string; workflow_run_id?: string }>,
+  next: Array<{ task_id: string; workflow_run_id?: string }>,
 ): boolean {
   if (prev.length !== next.length) return true
-  return next.some((t, i) => t.task_id !== prev[i]?.task_id)
+  return next.some(
+    (t, i) =>
+      t.task_id !== prev[i]?.task_id ||
+      t.workflow_run_id !== prev[i]?.workflow_run_id,
+  )
 }
 
 // ---------------------------------------------------------------------------
@@ -709,6 +713,21 @@ export function onChangeAppState({
   if (newState.mainLoopModel !== oldState.mainLoopModel) {
     setMainLoopModelOverride(newState.mainLoopModel)
     syncBgRespawnFlag('--model', ['-m'], newState.mainLoopModel)
+    notifySessionMetadataChanged({
+      model:
+        newState.mainLoopModelForSession ??
+        newState.mainLoopModel ??
+        getMainLoopModel(),
+    })
+  } else if (
+    newState.mainLoopModelForSession !== oldState.mainLoopModelForSession
+  ) {
+    notifySessionMetadataChanged({
+      model:
+        newState.mainLoopModelForSession ??
+        newState.mainLoopModel ??
+        getMainLoopModel(),
+    })
   }
 
   // Official 2.1.328 `gIr` (chunk@305200639.js): when sessionEffort changes,

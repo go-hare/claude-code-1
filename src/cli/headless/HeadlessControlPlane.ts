@@ -560,9 +560,17 @@ export class HeadlessControlPlane {
       ) => void
     },
   ): void {
-    // Snapshot the current model before applying — we need to detect
-    // model switches so we can inject breadcrumbs and notify listeners.
+    // Snapshot the current model and viewMode before applying — we need to
+    // detect model switches and focus view flips so listeners fire cleanly.
     const prevModel = getMainLoopModel()
+    const {
+      getSessionViewMode,
+      notifySessionMetadataChanged,
+      setSessionViewMode,
+    } =
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      require('src/utils/sessionState.js') as typeof import('src/utils/sessionState.js')
+    const prevViewMode = getSessionViewMode()
 
     // Merge the provided settings into the in-memory flag settings
     const existing = (getFlagSettingsInline() ?? {}) as Record<string, unknown>
@@ -596,15 +604,23 @@ export class HeadlessControlPlane {
     // before listeners run.
     settingsChangeDetector.notifyChange('flagSettings')
 
+    // Official 2.1.335 (#53, `chunk-p4hhz1mn.js` `if ("viewMode" in e) hAo()`):
+    // notify viewMode listeners so cloud `apply_flag_settings` persists
+    // `internal_metadata.view_mode`.
+    if ('viewMode' in incoming || 'viewMode' in validation.merged) {
+      const nextViewMode =
+        validation.merged.viewMode === 'focus' ? 'focus' : 'default'
+      setSessionViewMode(nextViewMode, {
+        forceNotify: prevViewMode !== nextViewMode,
+      })
+    }
+
     // If the model changed, inject breadcrumbs so the model sees the
     // mid-conversation switch, and notify metadata listeners (CCR).
     const newModel = getMainLoopModel()
     if (newModel !== prevModel) {
       opts.setActiveUserSpecifiedModel(newModel)
       const modelArg = incoming.model ? String(incoming.model) : 'default'
-      const { notifySessionMetadataChanged } =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('src/utils/sessionState.js') as typeof import('src/utils/sessionState.js')
       notifySessionMetadataChanged({ model: newModel })
       opts.injectModelSwitchBreadcrumbs(modelArg, newModel)
     }

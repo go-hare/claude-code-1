@@ -424,17 +424,35 @@ export type GatewayIdpSecureStore = {
     success: boolean
     warning?: string
   }
+  invalidateCache?: () => void
 }
 
 const SECURE_STORAGE_GATEWAY_IDP_KEY = 'hybridGatewayIdpSessions'
 
+/** Official 2.1.337 (`chunk-az2bdnmg.js` `q = 120000`): proactive refresh window (2 min). */
+export const GATEWAY_IDP_REFRESH_LEEWAY_MS = 120_000
+
+/** Official 2.1.337 (`chunk-az2bdnmg.js` `F = 10000`): minimum remaining TTL to reuse existing token. */
+const GATEWAY_IDP_MIN_USABLE_TTL_MS = 10_000
+
+export type GatewayIdpRefreshFailureReason =
+  | 'not_signed_in'
+  | 'sign_in_again'
+  | 'refused'
+  | 'renewal_refused'
+  | 'refresh_failed'
+
+export type GatewayIdpRefreshResult =
+  | { ok: true; bearer: string; expiresAtMs: number }
+  | { ok: false; reason: GatewayIdpRefreshFailureReason }
+
 const gatewayIdpSessionSlot = new HostSlot<{
   byProvider: Map<GatewayIdpProviderKind, StoredGatewayIdpSession>
-  loadedProviders: Set<GatewayIdpProviderKind>
+  inFlightRefresh: Map<GatewayIdpProviderKind, Promise<GatewayIdpRefreshResult>>
   storageOverride: GatewayIdpSecureStore | undefined
 }>(() => ({
   byProvider: new Map(),
-  loadedProviders: new Set(),
+  inFlightRefresh: new Map(),
   storageOverride: undefined,
 }))
 
@@ -443,7 +461,8 @@ export function setGatewayIdpSecureStoreForTesting(
 ): void {
   const slot = gatewayIdpSessionSlot.of(getBootstrapSessionHost())
   slot.storageOverride = store
-  slot.loadedProviders.clear()
+  slot.byProvider.clear()
+  slot.inFlightRefresh.clear()
 }
 
 function getGatewayIdpSecureStore(): GatewayIdpSecureStore {
@@ -457,6 +476,7 @@ function getGatewayIdpSecureStore(): GatewayIdpSecureStore {
       (secureStorage.read() as Record<string, unknown> | null | undefined) ??
       null,
     update: data => secureStorage.update(data),
+    invalidateCache: () => secureStorage.invalidateCache?.(),
   }
 }
 
@@ -486,6 +506,66 @@ function isStoredGatewayIdpSession(
   )
     return false
   return true
+}
+
+function extractJwtExpMs(token: string | undefined): number | undefined {
+  if (!token) return undefined
+  const parts = token.split('.')
+  if (parts.length < 2 || !parts[1]) return undefined
+  try {
+    const json = Buffer.from(parts[1], 'base64url').toString('utf8')
+    const claims = JSON.parse(json) as Record<string, unknown>
+    if (
+      typeof claims.exp === 'number' &&
+      Number.isFinite(claims.exp) &&
+      claims.exp > 0
+    ) {
+      return claims.exp * 1000
+    }
+  } catch {
+    // Non-JWT or malformed token
+  }
+  return undefined
+}
+
+function resolveGatewayIdpTokenExpiryMs(
+  oidc: GatewayIdpOidcConfig,
+  payload: {
+    access_token?: unknown
+    id_token?: unknown
+    expires_in?: unknown
+  },
+  nowMs: number,
+): number {
+  const idToken =
+    typeof payload.id_token === 'string' ? payload.id_token : undefined
+  const accessToken =
+    typeof payload.access_token === 'string' ? payload.access_token : undefined
+  if (oidc.bearerTokenType === 'id_token') {
+    const idExpMs = extractJwtExpMs(idToken)
+    if (idExpMs !== undefined) {
+      return idExpMs
+    }
+  }
+  if (
+    typeof payload.expires_in === 'number' &&
+    Number.isFinite(payload.expires_in) &&
+    payload.expires_in > 0
+  ) {
+    return nowMs + payload.expires_in * 1000
+  }
+  const accessExpMs = extractJwtExpMs(accessToken)
+  if (accessExpMs !== undefined) {
+    return accessExpMs
+  }
+  return nowMs + 3600 * 1000
+}
+
+function selectSessionBearer(session: StoredGatewayIdpSession): string {
+  return session.connection.oidc.bearerTokenType === 'id_token' &&
+    session.tokens.idToken
+    ? session.tokens.idToken
+    : session.tokens.accessToken
 }
 
 function extractSignedInAsFromIdToken(
@@ -564,7 +644,10 @@ export function resolveConfiguredGatewayIdpConnection():
   }
 }
 
-async function discoverOidcEndpoints(oidc: GatewayIdpOidcConfig): Promise<{
+async function discoverOidcEndpoints(
+  oidc: GatewayIdpOidcConfig,
+  fetchImpl: typeof globalThis.fetch = fetch,
+): Promise<{
   authorizationEndpoint: string
   tokenEndpoint: string
 }> {
@@ -583,7 +666,7 @@ async function discoverOidcEndpoints(oidc: GatewayIdpOidcConfig): Promise<{
   const wellKnownUrl = `${oidc.issuer.replace(/\/+$/, '')}/.well-known/openid-configuration`
   let res: Response
   try {
-    res = await fetch(wellKnownUrl, {
+    res = await fetchImpl(wellKnownUrl, {
       headers: { Accept: 'application/json' },
     })
   } catch (err) {
@@ -743,10 +826,12 @@ export async function startGatewayIdpLoopbackSignIn(
         "Your organization's identity provider did not return an access token.",
       )
     }
-    const expiresInSec =
-      typeof payload.expires_in === 'number' && payload.expires_in > 0
-        ? payload.expires_in
-        : 3600
+    const nowMs = Date.now()
+    const expiresAtMs = resolveGatewayIdpTokenExpiryMs(
+      connection.oidc,
+      payload,
+      nowMs,
+    )
     return {
       accessToken: payload.access_token,
       ...(typeof payload.id_token === 'string' && {
@@ -755,7 +840,7 @@ export async function startGatewayIdpLoopbackSignIn(
       ...(typeof payload.refresh_token === 'string' && {
         refreshToken: payload.refresh_token,
       }),
-      expiresAtMs: Date.now() + expiresInSec * 1000,
+      expiresAtMs,
       ...(typeof payload.scope === 'string' && { scope: payload.scope }),
     } satisfies GatewayIdpTokenSet
   })
@@ -805,6 +890,7 @@ export async function saveGatewayIdpSession(
   let saved = false
   let warning: string | undefined
   try {
+    store.invalidateCache?.()
     const existing = store.read() ?? {}
     const prevRaw = existing[SECURE_STORAGE_GATEWAY_IDP_KEY]
     const prevSessions =
@@ -859,7 +945,33 @@ export function setActiveGatewayIdpSession(
 ): void {
   const slot = gatewayIdpSessionSlot.of(getBootstrapSessionHost())
   slot.byProvider.set(connection.provider, { connection, tokens })
-  slot.loadedProviders.add(connection.provider)
+}
+
+function readStoredGatewayIdpSession(
+  provider: GatewayIdpProviderKind,
+  opts?: { invalidate?: boolean; storage?: GatewayIdpSecureStore },
+): StoredGatewayIdpSession | undefined {
+  try {
+    const store = opts?.storage ?? getGatewayIdpSecureStore()
+    if (opts?.invalidate) {
+      store.invalidateCache?.()
+    }
+    const data = store.read()
+    const rawMap = data?.[SECURE_STORAGE_GATEWAY_IDP_KEY]
+    if (
+      typeof rawMap === 'object' &&
+      rawMap !== null &&
+      !Array.isArray(rawMap)
+    ) {
+      const candidate = (rawMap as Record<string, unknown>)[provider]
+      if (isStoredGatewayIdpSession(candidate)) {
+        return candidate
+      }
+    }
+  } catch {
+    // Ignore secure storage read errors
+  }
+  return undefined
 }
 
 export function getActiveGatewayIdpSession(
@@ -868,26 +980,10 @@ export function getActiveGatewayIdpSession(
   const slot = gatewayIdpSessionSlot.of(getBootstrapSessionHost())
   const cached = slot.byProvider.get(provider)
   if (cached) return cached
-  if (!slot.loadedProviders.has(provider)) {
-    slot.loadedProviders.add(provider)
-    try {
-      const store = getGatewayIdpSecureStore()
-      const data = store.read()
-      const rawMap = data?.[SECURE_STORAGE_GATEWAY_IDP_KEY]
-      if (
-        typeof rawMap === 'object' &&
-        rawMap !== null &&
-        !Array.isArray(rawMap)
-      ) {
-        const candidate = (rawMap as Record<string, unknown>)[provider]
-        if (isStoredGatewayIdpSession(candidate)) {
-          slot.byProvider.set(provider, candidate)
-          return candidate
-        }
-      }
-    } catch {
-      // Ignore secure storage read errors
-    }
+  const stored = readStoredGatewayIdpSession(provider)
+  if (stored) {
+    slot.byProvider.set(provider, stored)
+    return stored
   }
   return undefined
 }
@@ -899,14 +995,273 @@ export function getActiveGatewayIdpBearerToken(
   const session = getActiveGatewayIdpSession(provider)
   if (!session) return undefined
   if (session.tokens.expiresAtMs <= nowMs) return undefined
-  return session.connection.oidc.bearerTokenType === 'id_token' &&
-    session.tokens.idToken
-    ? session.tokens.idToken
-    : session.tokens.accessToken
+  return selectSessionBearer(session)
+}
+
+function fallbackUsableResult(
+  session: StoredGatewayIdpSession | undefined,
+  refusedToken: string | undefined,
+  nowMs: number,
+): GatewayIdpRefreshResult {
+  if (!session) {
+    return { ok: false, reason: 'not_signed_in' }
+  }
+  const bearer = selectSessionBearer(session)
+  if (
+    bearer !== refusedToken &&
+    session.tokens.expiresAtMs - nowMs > GATEWAY_IDP_MIN_USABLE_TTL_MS
+  ) {
+    return { ok: true, bearer, expiresAtMs: session.tokens.expiresAtMs }
+  }
+  return { ok: false, reason: 'refresh_failed' }
+}
+
+/**
+ * Official 2.1.337 (`chunk-az2bdnmg.js` `CZl`/`re`):
+ * Refresh an active Gateway IdP session via OIDC `refresh_token` grant with
+ * per-provider single-flight deduplication and cross-process storage reload.
+ */
+export async function refreshGatewayIdpSession(
+  provider: GatewayIdpProviderKind,
+  opts: {
+    refusedToken?: string
+    nowMs?: number
+    fetch?: typeof globalThis.fetch
+    storage?: GatewayIdpSecureStore
+  } = {},
+): Promise<GatewayIdpRefreshResult> {
+  const slot = gatewayIdpSessionSlot.of(getBootstrapSessionHost())
+  const existingInFlight = slot.inFlightRefresh.get(provider)
+  if (existingInFlight) {
+    return existingInFlight
+  }
+
+  const run = (async (): Promise<GatewayIdpRefreshResult> => {
+    const nowMs = opts.nowMs ?? Date.now()
+    const stored = readStoredGatewayIdpSession(provider, {
+      invalidate: true,
+      storage: opts.storage,
+    })
+    const session = stored ?? slot.byProvider.get(provider)
+    if (!session) {
+      return { ok: false, reason: 'not_signed_in' }
+    }
+    if (stored) {
+      slot.byProvider.set(provider, stored)
+    }
+
+    const currentBearer = selectSessionBearer(session)
+    if (
+      currentBearer !== opts.refusedToken &&
+      session.tokens.expiresAtMs - nowMs > GATEWAY_IDP_REFRESH_LEEWAY_MS
+    ) {
+      return {
+        ok: true,
+        bearer: currentBearer,
+        expiresAtMs: session.tokens.expiresAtMs,
+      }
+    }
+
+    const refreshToken = session.tokens.refreshToken
+    if (!refreshToken) {
+      const usable = fallbackUsableResult(session, undefined, nowMs)
+      if (!usable.ok) {
+        return { ok: false, reason: 'sign_in_again' }
+      }
+      if (opts.refusedToken && currentBearer === opts.refusedToken) {
+        return { ok: false, reason: 'refused' }
+      }
+      return usable
+    }
+
+    const fetchImpl = opts.fetch ?? fetch
+    let tokenEndpoint: string
+    try {
+      if (session.connection.oidc.tokenEndpoint) {
+        tokenEndpoint = session.connection.oidc.tokenEndpoint
+      } else {
+        const discovered = await discoverOidcEndpoints(
+          session.connection.oidc,
+          fetchImpl,
+        )
+        tokenEndpoint = discovered.tokenEndpoint
+      }
+    } catch {
+      return fallbackUsableResult(session, opts.refusedToken, nowMs)
+    }
+
+    const body = new URLSearchParams({
+      grant_type: 'refresh_token',
+      client_id: session.connection.oidc.clientId,
+      refresh_token: refreshToken,
+    })
+    const scopes = resolveGatewayIdpScopes(session.connection.oidc)
+    if (scopes.length > 0) {
+      body.set('scope', scopes.join(' '))
+    }
+
+    let tokenRes: Response
+    try {
+      tokenRes = await fetchImpl(tokenEndpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Accept: 'application/json',
+        },
+        body: body.toString(),
+      })
+    } catch {
+      return fallbackUsableResult(session, opts.refusedToken, nowMs)
+    }
+
+    if (!tokenRes.ok) {
+      let errorCode: string | undefined
+      try {
+        const errPayload = (await tokenRes.json()) as { error?: unknown }
+        if (typeof errPayload.error === 'string') {
+          errorCode = errPayload.error
+        }
+      } catch {
+        // Non-JSON error body
+      }
+      if (errorCode === 'invalid_grant') {
+        return { ok: false, reason: 'sign_in_again' }
+      }
+      const fallback = fallbackUsableResult(session, opts.refusedToken, nowMs)
+      if (!fallback.ok && tokenRes.status >= 400 && tokenRes.status < 500) {
+        return { ok: false, reason: 'renewal_refused' }
+      }
+      return fallback
+    }
+
+    let payload: {
+      access_token?: unknown
+      id_token?: unknown
+      refresh_token?: unknown
+      expires_in?: unknown
+      scope?: unknown
+    }
+    try {
+      payload = (await tokenRes.json()) as typeof payload
+    } catch {
+      return fallbackUsableResult(session, opts.refusedToken, nowMs)
+    }
+
+    const nextAccessToken =
+      typeof payload.access_token === 'string' && payload.access_token
+        ? payload.access_token
+        : session.tokens.accessToken
+    const nextIdToken =
+      typeof payload.id_token === 'string' && payload.id_token
+        ? payload.id_token
+        : session.tokens.idToken
+    if (
+      session.connection.oidc.bearerTokenType === 'id_token' &&
+      !nextIdToken
+    ) {
+      const fallback = fallbackUsableResult(session, opts.refusedToken, nowMs)
+      return fallback.ok ? fallback : { ok: false, reason: 'sign_in_again' }
+    }
+
+    const refreshedNowMs = opts.nowMs ?? Date.now()
+    const nextExpiresAtMs = resolveGatewayIdpTokenExpiryMs(
+      session.connection.oidc,
+      {
+        access_token: nextAccessToken,
+        id_token: nextIdToken,
+        expires_in: payload.expires_in,
+      },
+      refreshedNowMs,
+    )
+    const nextTokens: GatewayIdpTokenSet = {
+      ...session.tokens,
+      accessToken: nextAccessToken,
+      ...(nextIdToken !== undefined ? { idToken: nextIdToken } : {}),
+      refreshToken:
+        typeof payload.refresh_token === 'string' && payload.refresh_token
+          ? payload.refresh_token
+          : refreshToken,
+      expiresAtMs: nextExpiresAtMs,
+      ...(typeof payload.scope === 'string' ? { scope: payload.scope } : {}),
+    }
+
+    const nextSession: StoredGatewayIdpSession = {
+      connection: session.connection,
+      tokens: nextTokens,
+    }
+    const nextBearer = selectSessionBearer(nextSession)
+    try {
+      await saveGatewayIdpSession(session.connection, nextTokens, opts.storage)
+    } catch {
+      // Even if secure storage save fails transiently, keep refreshed token in memory
+      setActiveGatewayIdpSession(session.connection, nextTokens)
+    }
+    return {
+      ok: true,
+      bearer: nextBearer,
+      expiresAtMs: nextExpiresAtMs,
+    }
+  })()
+
+  slot.inFlightRefresh.set(provider, run)
+  try {
+    return await run
+  } finally {
+    if (slot.inFlightRefresh.get(provider) === run) {
+      slot.inFlightRefresh.delete(provider)
+    }
+  }
+}
+
+/**
+ * Proactive pre-expiry refresh for Gateway IdP sessions (`client.ts` entry).
+ */
+export async function maybeRefreshGatewayIdpSession(
+  provider: GatewayIdpProviderKind,
+  opts: {
+    nowMs?: number
+    fetch?: typeof globalThis.fetch
+    storage?: GatewayIdpSecureStore
+  } = {},
+): Promise<string | undefined> {
+  const nowMs = opts.nowMs ?? Date.now()
+  const session = getActiveGatewayIdpSession(provider)
+  if (!session) return undefined
+  if (session.tokens.expiresAtMs - nowMs > GATEWAY_IDP_REFRESH_LEEWAY_MS) {
+    return selectSessionBearer(session)
+  }
+  const res = await refreshGatewayIdpSession(provider, opts)
+  if (res.ok) {
+    return res.bearer
+  }
+  return getActiveGatewayIdpBearerToken(provider, nowMs)
+}
+
+/**
+ * Official 2.1.337 (`chunk-az2bdnmg.js` `gPc`):
+ * Reactive 401 refresh forcing renewal when the gateway rejected `failedToken`.
+ */
+export async function refreshGatewayIdpOn401(
+  provider: GatewayIdpProviderKind,
+  failedToken: string,
+  opts: {
+    nowMs?: number
+    fetch?: typeof globalThis.fetch
+    storage?: GatewayIdpSecureStore
+  } = {},
+): Promise<string | undefined> {
+  const res = await refreshGatewayIdpSession(provider, {
+    ...opts,
+    refusedToken: failedToken,
+  })
+  if (res.ok && res.bearer !== failedToken) {
+    return res.bearer
+  }
+  return undefined
 }
 
 export function clearActiveGatewayIdpSessionsForTesting(): void {
   const slot = gatewayIdpSessionSlot.of(getBootstrapSessionHost())
   slot.byProvider.clear()
-  slot.loadedProviders.clear()
+  slot.inFlightRefresh.clear()
 }

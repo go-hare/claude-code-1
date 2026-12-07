@@ -8,7 +8,12 @@ import {
 import { getSessionId } from '../bootstrap/state.js'
 import type { QuerySource } from '../constants/querySource.js'
 import type { CanUseToolFn } from '../hooks/useCanUseTool.js'
-import { isAdvisorRejection400Error } from '../services/api/claude/apiErrorAdaptation.js'
+import {
+  isAdvisorRefused,
+  isAdvisorRejection400Error,
+  markAdvisorRefused,
+} from '../services/api/claude/apiErrorAdaptation.js'
+import { AdvisorRejectionError } from '../services/api/claude/types.js'
 import { isResumedUsageMessageDelta } from '../services/api/claude/streamResumption.js'
 import { isPromptTooLongMessage } from '../services/api/errors.js'
 import { FallbackTriggeredError } from '../services/api/withRetry.js'
@@ -775,10 +780,14 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
             queryTracking,
             effortValue: layeredEffortValue,
             sessionEffortKind: appState.sessionEffort?.kind,
-            advisorModel: advisorDisabledForTurn
-              ? undefined
-              : appState.advisorModel,
-            ...(advisorDisabledForTurn && { disableAdvisor: true }),
+            advisorModel:
+              advisorDisabledForTurn || isAdvisorRefused(appState.advisorModel)
+                ? undefined
+                : appState.advisorModel,
+            ...((advisorDisabledForTurn ||
+              isAdvisorRefused(appState.advisorModel)) && {
+              disableAdvisor: true,
+            }),
             continuesCutReply: maxOutputTokensRecoveryCount > 0,
             ...(resumeIncompleteThinking === true && {
               resumeIncompleteThinking: true,
@@ -1605,14 +1614,16 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
           streamingToolExecutor.discard()
         }
         // Official 2.1.337 #362 (`MXt`): when the API rejects the advisor's model,
-        // strip the advisor and retry cleanly without failing the conversation.
+        // latch refusal, strip the advisor, and retry cleanly without failing the conversation.
         const activeAdvisorModel = toolUseContext.getAppState().advisorModel
         if (
           !advisorDisabledForTurn &&
-          (isAdvisorModelRejectionError(innerError, activeAdvisorModel) ||
-            isAdvisorRejection400Error(innerError))
+          (innerError instanceof AdvisorRejectionError ||
+            isAdvisorModelRejectionError(innerError, activeAdvisorModel) ||
+            isAdvisorRejection400Error(innerError, activeAdvisorModel))
         ) {
           advisorDisabledForTurn = true
+          markAdvisorRefused(activeAdvisorModel)
           logForDebugging(
             `Advisor model "${activeAdvisorModel}" rejected by API; retrying turn without advisor`,
             { level: 'warn' },

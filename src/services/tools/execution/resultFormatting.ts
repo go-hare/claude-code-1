@@ -163,7 +163,14 @@ export function formatHostDisconnectedToolHint(
     canAnswerAskUserQuestion?: boolean
   },
 ): string {
-  if (!options.wasSeenEarlier && !options.hostDisconnected) {
+  if (!options.wasSeenEarlier) {
+    if (
+      toolName === ASK_USER_QUESTION_TOOL_NAME &&
+      options.hostDisconnected === true &&
+      options.canAnswerAskUserQuestion === false
+    ) {
+      return `. ${toolName} cannot run because nobody in this session can answer it. Continue without it; if you need the user's decision, ask in your response text instead.`
+    }
     return ''
   }
   const earlierClause = 'was available earlier in this conversation'

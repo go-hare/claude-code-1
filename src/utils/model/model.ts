@@ -299,9 +299,13 @@ export function getDefaultMainLoopModelSetting(): ModelName | ModelAlias {
     } else if (isTeamPremiumSubscriber()) {
       setting = getDefaultOpusModel() + (isOpus1mMergeEnabled() ? '[1m]' : '')
     } else {
-      // densable aw — Bedrock/Vertex default opus unless sonnet-only catalog.
+      // densable aw — Bedrock/Vertex/Mantle default opus unless sonnet-only catalog.
       const provider = getAPIProvider()
-      if (provider === 'bedrock' || provider === 'vertex') {
+      if (
+        provider === 'bedrock' ||
+        provider === 'vertex' ||
+        provider === 'mantle'
+      ) {
         const sonnetOnly =
           resolveCatalogFamilyModelString(
             'sonnet',

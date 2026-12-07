@@ -835,7 +835,10 @@ export function PluginAbovePromptSite({
     }),
     [focusables, focused, ring, abovePromptHandlers, selectBagHandlers, bandSelect, bandInput],
   );
-  usePluginBandKeys(bandKeysBag, { isActive: ringActive });
+  // Official 2.1.337 (#374): keep the ahead-of-render listener active so keys
+  // typed right after entering the band before React commits `ringActive === true`
+  // are delivered immediately; `pluginBandKeys` short-circuits when `!bag.isAhead()`.
+  usePluginBandKeys(bandKeysBag, { isActive: true });
   // densable `sb(fr.intercept,{isActive:Os})` — Select intercept also prepends alone.
   useInput(
     (input, key, event) => {

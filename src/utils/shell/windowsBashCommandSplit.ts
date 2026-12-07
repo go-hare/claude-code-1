@@ -296,25 +296,36 @@ export function planWindowsBashCommandSplit(opts: {
   scrubCredentialEnv?: boolean
   hasStartupFiles?: boolean
 }): WindowsBashSplitPlan {
+  const setupLine = [...opts.preludeParts, opts.cwdTrackingPart].join(' && ')
+  const setUpFillsWindowsLine = !fitsWindowsBashSetupMargin(setupLine)
   if (opts.hasShellPrefix) {
     return {
       kind: 'refused',
       reason: 'shell_prefix',
-      message: formatWindowsBashTooLongRefusal('shell_prefix'),
+      message: formatWindowsBashTooLongRefusal(
+        'shell_prefix',
+        setUpFillsWindowsLine,
+      ),
     }
   }
   if (opts.scrubCredentialEnv) {
     return {
       kind: 'refused',
       reason: 'credential_scrub',
-      message: formatWindowsBashTooLongRefusal('credential_scrub'),
+      message: formatWindowsBashTooLongRefusal(
+        'credential_scrub',
+        setUpFillsWindowsLine,
+      ),
     }
   }
   if (opts.hasStartupFiles) {
     return {
       kind: 'refused',
       reason: 'startup_files',
-      message: formatWindowsBashTooLongRefusal('startup_files'),
+      message: formatWindowsBashTooLongRefusal(
+        'startup_files',
+        setUpFillsWindowsLine,
+      ),
     }
   }
   const script = [
@@ -332,7 +343,7 @@ export function planWindowsBashCommandSplit(opts: {
       reason: 'too_long',
       message: formatWindowsBashTooLongRefusal(
         'too_long',
-        !fitsWindowsBashSetupMargin(script),
+        setUpFillsWindowsLine,
       ),
     }
   }

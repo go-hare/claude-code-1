@@ -47,10 +47,14 @@ import type {
   SubmitMessageOptions,
 } from './queryEngine/types.js'
 import type { Message } from './types/message.js'
-import { createAbortController } from './utils/abortController.js'
+import {
+  createAbortController,
+  createAbortErrorReason,
+} from './utils/abortController.js'
 import {
   clientInterruptLabel,
   createInterruptAbortReason,
+  type InterruptHookSource,
   remoteCancelAbortReason,
   remoteRewindAbortReason,
   systemPermissionDeniedAbortReason,
@@ -526,7 +530,10 @@ export class QueryEngine {
     return this.hostEngine.pendingTurnCount()
   }
 
-  interrupt(reason?: string): Promise<{ still_queued: string[] }> {
+  interrupt(
+    reason?: string,
+    source?: InterruptHookSource,
+  ): Promise<{ still_queued: string[] }> {
     return this.runInBoundSession(() => {
       const ownsAbortController =
         this.abortController !== this.config.abortController
@@ -537,15 +544,22 @@ export class QueryEngine {
       if (ownsAbortController) {
         this.lastInterruptedAbortController = this.abortController
         if (!this.abortController.signal.aborted) {
-          if (reason === 'remote-cancel') {
-            this.abortController.abort(remoteCancelAbortReason('user'))
+          if (reason === 'shutdown') {
+            this.abortController.abort(createAbortErrorReason('shutdown'))
+          } else if (reason === 'remote-cancel') {
+            this.abortController.abort(
+              remoteCancelAbortReason(source ?? 'user'),
+            )
           } else if (reason === 'remote-rewind') {
             this.abortController.abort(remoteRewindAbortReason())
           } else if (reason === 'send-now') {
             this.abortController.abort(
               createInterruptAbortReason(
                 'remote-cancel',
-                clientInterruptLabel({ source: 'user', isSendNow: true }),
+                clientInterruptLabel({
+                  source: source ?? 'user',
+                  isSendNow: true,
+                }),
               ),
             )
           } else if (reason === 'permission-denied') {
@@ -573,7 +587,7 @@ export class QueryEngine {
           }
         }
       }
-      return this.hostEngine.interrupt(reason)
+      return this.hostEngine.interrupt(reason, source)
     })
   }
 

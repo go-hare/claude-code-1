@@ -489,14 +489,36 @@ export const getGitStatus = memoizePerRootSession(
   () => getCwd(),
 )
 
+const getSystemContextSlot = new RootSessionSlot(
+  () => new Map<unknown, Promise<{ [k: string]: string }>>(),
+)
+
 /**
  * This context is prepended to each conversation, and cached per-cwd (worktree)
  * for the duration of the conversation.
+ *
+ * Official 2.1.336 #142: discriminate subagent / short-budget calls in the memo
+ * key (`${cwd}::short` vs `${cwd}`) so a 300ms subagent timeout never poisons a
+ * concurrent main-session call (and vice versa), and guard cache eviction with
+ * identity comparison (`cache.get(cacheKey) === currentPromise`) so a stale
+ * timed-out call never evicts a newer entry.
  */
-export const getSystemContext = memoizePerRootSession(
-  async (): Promise<{
-    [k: string]: string
-  }> => {
+const getSystemContextImpl = ((): Promise<{ [k: string]: string }> => {
+  const state = getContextSessionState()
+  const useShortBudget =
+    state.useShortGitStatusBudgetOnce || Boolean(getAgentContext()?.agentId)
+  const cwd = getCwd()
+  const cacheKey = useShortBudget ? `${cwd}::short` : cwd
+  const cache = getSystemContextSlot.of(getBootstrapSession())
+  if (cache.has(cacheKey)) {
+    return cache.get(cacheKey)!
+  }
+  if (state.useShortGitStatusBudgetOnce) {
+    state.useShortGitStatusBudgetOnce = false
+  }
+
+  let currentPromise: Promise<{ [k: string]: string }> | undefined
+  currentPromise = (async (): Promise<{ [k: string]: string }> => {
     const startTime = Date.now()
     logForDiagnosticsNoPII('info', 'system_context_started')
 
@@ -524,11 +546,6 @@ export const getSystemContext = memoizePerRootSession(
     } catch {
       // keep raw env fallback
     }
-    const cacheKey = getCwd()
-    const state = getContextSessionState()
-    const useShortBudget =
-      state.useShortGitStatusBudgetOnce || Boolean(getAgentContext()?.agentId)
-    state.useShortGitStatusBudgetOnce = false
     let gitStatusTimedOut = false
     let gitStatus: string | null = null
     if (!isRemote && !excludeDynamicContext && shouldIncludeGitInstructions()) {
@@ -545,9 +562,10 @@ export const getSystemContext = memoizePerRootSession(
 
     // Official 2.1.336 #142: do NOT permanently memoize an empty system context
     // when the 300ms short budget timed out, so subsequent turns can pick up
-    // `gitStatus` once the underlying git probe completes.
-    if (gitStatusTimedOut) {
-      getSystemContext.cache.delete(cacheKey)
+    // `gitStatus` once the underlying git probe completes. Guard deletion by
+    // promise identity so a stale timed-out call never evicts a newer call.
+    if (gitStatusTimedOut && cache.get(cacheKey) === currentPromise) {
+      cache.delete(cacheKey)
     }
 
     // Include system prompt injection if set (for cache breaking, ant-only)
@@ -584,9 +602,26 @@ export const getSystemContext = memoizePerRootSession(
           }
         : {}),
     }
+  })()
+  cache.set(cacheKey, currentPromise)
+  return currentPromise
+}) as SessionMemoized<[], Promise<{ [k: string]: string }>>
+
+Object.defineProperty(getSystemContextImpl, 'cache', {
+  get: () => getSystemContextSlot.of(getBootstrapSession()),
+  set: (next: Map<unknown, Promise<{ [k: string]: string }>>) => {
+    const current = getSystemContextSlot.of(getBootstrapSession())
+    if (current === next) return
+    current.clear()
+    for (const [k, v] of next.entries()) {
+      current.set(k, v)
+    }
   },
-  () => getCwd(),
-)
+  configurable: true,
+  enumerable: true,
+})
+
+export const getSystemContext = getSystemContextImpl
 
 export type PromptContextBlock = {
   name: string
@@ -774,7 +809,11 @@ const getUserContextMemoized = memoizePerRootSession(
  */
 export function hasConsumedUserContext(): boolean {
   const state = getContextSessionState()
-  return state.userContextConsumed && state.userContextReadAhead === undefined
+  return (
+    state.userContextConsumed &&
+    state.userContextReadAhead === undefined &&
+    getUserContextMemoized.cache.size > 0
+  )
 }
 
 export function expireUserContextReadAhead(): void {

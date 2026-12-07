@@ -20,6 +20,11 @@ import {
   unregisterPermissionCallback,
 } from '../../hooks/useSwarmPermissionPoller.js'
 import {
+  filterBridgeAlwaysAllowUpdates,
+  shouldSuppressAlwaysAllowRule,
+} from '../../bridge/bridgePermissionCallbacks.js'
+import { redactSecrets } from '../../services/teamMemorySync/secretScanner.js'
+import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
 } from '../../services/analytics/index.js'
@@ -109,7 +114,11 @@ import {
   persistPermissionUpdates,
 } from '../permissions/PermissionUpdate.js'
 import type { PermissionUpdate } from '../permissions/PermissionUpdateSchema.js'
-import { hasPermissionsToUseTool } from '../permissions/permissions.js'
+import type { PermissionDecisionReason } from '../permissions/PermissionResult.js'
+import {
+  hasPermissionsToUseTool,
+  stripWholeToolGrantsForAsk,
+} from '../permissions/permissions.js'
 import { restoreDangerousPermissions } from '../permissions/permissionSetup.js'
 import { emitTaskTerminatedSdk } from '../sdkEventQueue.js'
 import { getBootstrapSessionHost, HostSlot } from '../sessionHost.js'
@@ -509,6 +518,26 @@ export function createInProcessCanUseTool(
           once: true,
         })
 
+        const hasNonClassifierApprovableSafetyCheck = (
+          reason: PermissionDecisionReason | undefined,
+        ): boolean => {
+          if (!reason) return false
+          if (reason.type === 'safetyCheck') {
+            return reason.classifierApprovable === false
+          }
+          if (reason.type === 'subcommandResults') {
+            for (const sub of reason.reasons.values()) {
+              if (
+                'decisionReason' in sub &&
+                hasNonClassifierApprovableSafetyCheck(sub.decisionReason)
+              ) {
+                return true
+              }
+            }
+          }
+          return false
+        }
+
         // Official 2.1.336 #130 (`chunk-35ayxpvf.js@4651`): forward teammate
         // permission prompt to Remote Control with `agent_id` alongside local UI.
         if (bridgeCallbacks && bridgeRequestId) {
@@ -518,15 +547,20 @@ export function createInProcessCanUseTool(
             input as Record<string, unknown>,
             toolUseID,
           )
+          const suppressAlwaysAllowOnSend = shouldSuppressAlwaysAllowRule(
+            toolUseContext,
+            (tool as Tool).suppressesAlwaysAllowRule?.(input) === true ||
+              result.suppressAlwaysAllowRule === true,
+          )
           bridgeCallbacks.sendRequest(
             bridgeRequestId,
             remoteReq.tool_name,
             remoteReq.input,
             remoteReq.tool_use_id,
-            description,
+            redactSecrets(description),
             result.suggestions,
             result.blockedPath,
-            result.suppressAlwaysAllowRule || undefined,
+            suppressAlwaysAllowOnSend || undefined,
             undefined,
             remoteReq.agent_id,
           )
@@ -546,14 +580,42 @@ export function createInProcessCanUseTool(
                 removeLeaderToolUseConfirm(toolUseID)
               }
               if (response.behavior === 'allow') {
-                if (response.updatedPermissions?.length) {
-                  applyLeaderPermissionUpdates(response.updatedPermissions)
-                }
                 const finalInput =
                   response.updatedInput &&
                   Object.keys(response.updatedInput).length > 0
                     ? response.updatedInput
                     : input
+                if (response.updatedPermissions?.length) {
+                  const shouldStrip = shouldSuppressAlwaysAllowRule(
+                    toolUseContext,
+                    (tool as Tool).suppressesAlwaysAllowRule?.(finalInput) ===
+                      true || result.suppressAlwaysAllowRule === true,
+                  )
+                  const filtered = filterBridgeAlwaysAllowUpdates(
+                    response.updatedPermissions,
+                    {
+                      suppressAlwaysAllowRule: shouldStrip,
+                      hasNonClassifierApprovableSafetyCheck:
+                        hasNonClassifierApprovableSafetyCheck(
+                          result.decisionReason,
+                        ),
+                      allowedSuggestions: result.suggestions,
+                    },
+                  )
+                  const withoutWholeTool = shouldStrip
+                    ? stripWholeToolGrantsForAsk(
+                        filtered,
+                        tool as Tool,
+                        toolUseContext.getAppState().toolPermissionContext,
+                      )
+                    : filtered
+                  const safeUpdates = withoutWholeTool.filter(
+                    u => u.type !== 'setMode',
+                  )
+                  if (safeUpdates.length > 0) {
+                    applyLeaderPermissionUpdates(safeUpdates)
+                  }
+                }
                 resolve({
                   behavior: 'allow',
                   updatedInput: finalInput,

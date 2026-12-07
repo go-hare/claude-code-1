@@ -3269,6 +3269,13 @@ export function ManagePlugins({
         </Box>
       )}
 
+      {/* Error message (#349: surface MCP toggle guard refusals and plugin toggle errors in plugin-list) */}
+      {processError && (
+        <Box marginTop={1} marginLeft={1}>
+          <Text color="error">{processError}</Text>
+        </Box>
+      )}
+
       {/* Help text */}
       <Box marginTop={1} marginLeft={1}>
         <Text dimColor italic>

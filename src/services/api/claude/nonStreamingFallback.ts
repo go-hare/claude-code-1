@@ -1392,7 +1392,10 @@ export async function* handleRetryError(deps: {
 
       return 'continue_to_success'
     } catch (fallbackError) {
-      if (fallbackError instanceof FallbackTriggeredError) {
+      if (
+        fallbackError instanceof FallbackTriggeredError ||
+        fallbackError instanceof AdvisorRejectionError
+      ) {
         throw fallbackError
       }
 

@@ -459,6 +459,7 @@ export async function* runProactiveCompactionPhase(deps: {
   let { compactionResult } = autocompactOutcome
   const {
     consecutiveFailures,
+    consecutiveUncountedFailures,
     uncountedStopReached,
     consecutiveRapidRefills,
     rapidRefillBreakerTripped,
@@ -653,6 +654,7 @@ export async function* runProactiveCompactionPhase(deps: {
       turnId: queryDeps.uuid(),
       turnCounter: 0,
       consecutiveFailures: 0,
+      consecutiveUncountedFailures: 0,
       consecutiveRapidRefills: consecutiveRapidRefills ?? 0,
     }
 
@@ -689,21 +691,32 @@ export async function* runProactiveCompactionPhase(deps: {
     } catch {
       // Keep existing userContext if refresh fails
     }
-  } else if (consecutiveFailures !== undefined || uncountedStopReached) {
+  } else if (
+    consecutiveFailures !== undefined ||
+    consecutiveUncountedFailures !== undefined ||
+    uncountedStopReached
+  ) {
     const prevFailures = tracking?.consecutiveFailures ?? 0
     const nextFailures = consecutiveFailures ?? prevFailures
+    const prevUncountedFailures = tracking?.consecutiveUncountedFailures ?? 0
+    const nextUncountedFailures =
+      consecutiveUncountedFailures ?? prevUncountedFailures
     tracking = {
       ...(tracking ?? { compacted: false, turnId: '', turnCounter: 0 }),
       consecutiveFailures: nextFailures,
+      consecutiveUncountedFailures: nextUncountedFailures,
     }
+    const effectiveUncountedStopReached =
+      uncountedStopReached === true ||
+      (prevUncountedFailures < 3 && nextUncountedFailures >= 3)
     // Official 2.1.336 #135: emit warning line once when automatic compaction gives up.
     if (
       (prevFailures < 3 && nextFailures >= 3) ||
-      uncountedStopReached === true
+      effectiveUncountedStopReached
     ) {
       const gaveUpLine = formatAutoCompactGaveUpMessage({
         consecutiveFailures: nextFailures,
-        uncountedStopReached,
+        uncountedStopReached: effectiveUncountedStopReached,
         compactFailure,
         querySource,
         agentId: toolUseContext.agentId,

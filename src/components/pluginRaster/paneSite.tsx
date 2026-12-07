@@ -773,7 +773,10 @@ function PluginPaneSiteBody({
     }),
     [paneFocusables, paneRing, paneSelect, paneInput, paneHeld],
   );
-  usePluginBandKeys(paneKeysBag, { isActive: paneHeld });
+  // Official 2.1.337 (#374, `chunk-bd03k70m.js@286810` `Hwe`): keep the
+  // ahead-of-render listener active even before React commits `paneHeld === true`;
+  // `pluginBandKeys` short-circuits immediately when `!bag.isAhead()`.
+  usePluginBandKeys(paneKeysBag, { isActive: true });
   // densable iee/mEe: pixel scroll via yEe scrollBy when maxOffset>0;
   // aee We focus-cycle only when the pane is not scrollable.
   const panePixelActive = paneHeld && paneMaxOffset > 0;

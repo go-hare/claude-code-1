@@ -965,10 +965,13 @@ async function* queryLoop(
       // Handle streaming abort before anything else
       if (toolUseContext.abortController.signal.aborted) {
         // Official 2.1.335 #11: fire non-blocking Interrupt hook surviving turn abort
-        void executeInterruptHooks(
-          toolUseContext.abortController.signal,
-          toolUseContext,
-        )
+        // on the main session turn only (never for subagents / teammates / forked skills).
+        if (toolUseContext.agentId == null) {
+          void executeInterruptHooks(
+            toolUseContext.abortController.signal,
+            toolUseContext,
+          )
+        }
         return yield* handleStreamingAbort({
           streamingToolExecutor,
           withheldSameModelRefusal,
@@ -1871,10 +1874,13 @@ async function* queryLoop(
 
       if (toolUseContext.abortController.signal.aborted) {
         // Official 2.1.335 #11: fire non-blocking Interrupt hook surviving turn abort
-        void executeInterruptHooks(
-          toolUseContext.abortController.signal,
-          updatedToolUseContext,
-        )
+        // on the main session turn only (never for subagents / teammates / forked skills).
+        if (updatedToolUseContext.agentId == null) {
+          void executeInterruptHooks(
+            toolUseContext.abortController.signal,
+            updatedToolUseContext,
+          )
+        }
         return yield* handleAbortedToolsExit({
           toolUseContext,
           turnCount,

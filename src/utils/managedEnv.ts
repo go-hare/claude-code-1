@@ -414,12 +414,29 @@ export function stripAdminConsoleBaseUrlFromSubprocessEnv(
   opts?: {
     isAdminConsoleBaseUrl?: boolean
     sessionIngressUrl?: string
+    policyEnv?: Record<string, string>
   },
 ): Record<string, string | undefined> {
   const out: Record<string, string | undefined> = { ...env }
   const shouldStrip =
     opts?.isAdminConsoleBaseUrl ??
     (() => {
+      try {
+        const policyEnv =
+          opts?.policyEnv ?? getSettingsForSource('policySettings')?.env
+        if (
+          typeof policyEnv?.ANTHROPIC_BASE_URL === 'string' &&
+          policyEnv.ANTHROPIC_BASE_URL.length > 0 &&
+          (out.ANTHROPIC_BASE_URL === policyEnv.ANTHROPIC_BASE_URL ||
+            (out.ANTHROPIC_BASE_URL === undefined &&
+              (out.ANTHROPIC_UNIX_SOCKET !== undefined ||
+                out.CLAUDE_CODE_OAUTH_TOKEN !== undefined)))
+        ) {
+          return true
+        }
+      } catch {
+        // ignore settings read errors
+      }
       try {
         // eslint-disable-next-line @typescript-eslint/no-require-imports
         const { isEnterpriseAdminConsoleSignIn } =

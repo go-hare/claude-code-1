@@ -141,25 +141,32 @@ describe('Domain C Wave 337 P0/P1/P2 behavioral regressions', () => {
     )
     expect(midTurnTransitions).toEqual([])
 
-    // Script/form prompt (`repl_` / `toolu_cc_`) and `elicitation` ARE holdable
+    // Script/form prompts (`repl_` / `toolu_cc_` on `can_use_tool` / `request_user_dialog`) ARE holdable;
+    // `elicitation` is handled separately via hasPendingElicitation, NOT isHoldableControlRequest (official `p(t)`).
     expect(isScriptOrFormToolUseId('repl_form_1')).toBe(true)
     expect(isScriptOrFormToolUseId('toolu_cc_form_2')).toBe(true)
-    const mcpForm: PendingControlRequestEntry = {
+    expect(
+      isHoldableControlRequest({
+        request: { subtype: 'elicitation', tool_use_id: 'repl_elic_1' },
+      }),
+    ).toBe(false)
+    const scriptForm: PendingControlRequestEntry = {
       request: {
         request: {
-          subtype: 'elicitation',
-          tool_use_id: 'tu-elic-9',
+          subtype: 'request_user_dialog',
+          tool_use_id: 'toolu_cc_form_9',
         },
       },
       details: {
-        tool_name: 'mcp_elicitation',
-        action_description: 'Fill MCP form',
-        tool_use_id: 'tu-elic-9',
-        request_id: 'req-elic-9',
+        tool_name: 'user_dialog',
+        action_description: 'Fill script form',
+        tool_use_id: 'toolu_cc_form_9',
+        request_id: 'req-form-9',
       },
     }
+    expect(isHoldableControlRequest(scriptForm.request)).toBe(true)
     const pending = new Map<string, PendingControlRequestEntry>([
-      ['req-elic-9', mcpForm],
+      ['req-form-9', scriptForm],
     ])
 
     // Mid-turn before sendResult (holding === false): resolving does NOT emit 'idle'
@@ -172,7 +179,7 @@ describe('Domain C Wave 337 P0/P1/P2 behavioral regressions', () => {
     )
     expect(midTurnTransitions).toEqual([])
 
-    // Turn ends while MCP form is still open -> holds in requires_action
+    // Turn ends while script form is still open -> holds in requires_action
     const postTurnTransitions: string[] = []
     const held = holdAtTurnEnd(
       holdState,
@@ -185,8 +192,8 @@ describe('Domain C Wave 337 P0/P1/P2 behavioral regressions', () => {
     expect(holdState.holding).toBe(true)
     expect(postTurnTransitions).toEqual(['requires_action'])
 
-    // Resolving the held MCP form AFTER turn end transitions to 'idle'
-    pending.delete('req-elic-9')
+    // Resolving the held script form AFTER turn end transitions to 'idle'
+    pending.delete('req-form-9')
     reportAfterTurnEnded(
       holdState,
       pending,
@@ -346,10 +353,14 @@ describe('Domain C Wave 337 P0/P1/P2 behavioral regressions', () => {
     ]
     writeFileSync(filePath, `${rows.map(r => JSON.stringify(r)).join('\n')}\n`)
     const loaded = await loadTranscriptFile(filePath)
-    expect(loaded.rewindCut).toEqual({
+    expect(loaded.rewindCut).toMatchObject({
       anchorUuid: a1,
-      cutRow: u2,
       clearedToEmpty: false,
+      cutRow: {
+        uuid: u2,
+        type: 'user',
+        message: { role: 'user', content: 'cut prompt' },
+      },
     })
     expect(getLoadedRewindCut(filePath)).toEqual(loaded.rewindCut)
 
@@ -365,7 +376,7 @@ describe('Domain C Wave 337 P0/P1/P2 behavioral regressions', () => {
     expect(matched).toEqual({
       rewound: true,
       targetMessageUuid: u2,
-      resolution: 'cut_already_made',
+      prefillText: 'cut prompt',
       precedingAssistantUuid: a1,
     })
     // Consumed once matched
@@ -686,7 +697,9 @@ describe('Domain C Wave 337 P0/P1/P2 behavioral regressions', () => {
       join(import.meta.dir, '../../services/mcp/auth/provider.ts'),
       'utf8',
     )
-    expect(providerSrc).toContain('signInEra: this._signInEra')
+    expect(providerSrc).toContain(
+      'signInEra: signInEraOverride ?? this._signInEra',
+    )
     expect(
       providerSrc.indexOf('this._unrefreshedTokens.marginSeconds(tokenData)'),
     ).toBeLessThan(

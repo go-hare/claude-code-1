@@ -13,6 +13,12 @@
 import { logForDebugging } from '../../debug.js'
 import { RootSessionSlot, getBootstrapSession } from '../../sessionHost.js'
 import {
+  beginUserDecision as beginSessionUserDecision,
+  endUserDecision as endSessionUserDecision,
+  notifyCriticalPathWaitBlocking as notifySessionCriticalPathWaitBlocking,
+  notifyCriticalPathWaitUnblocking as notifySessionCriticalPathWaitUnblocking,
+} from '../../sessionState.js'
+import {
   functionHookPatternMatches,
   parseFunctionHookPattern,
 } from './constants.js'
@@ -98,6 +104,7 @@ export class PluginCriticalPathCoordinator {
   chainExcessLogged = false
   refusedLeads = new WeakSet<object>()
   writtenSlim = new WeakSet<object>()
+  private readonly forwardToSessionState: boolean
 
   onWaitingOnUserChanged?: (waiting: boolean) => void
   onUserDecisionPendingChanged?: (pending: boolean) => void
@@ -107,8 +114,15 @@ export class PluginCriticalPathCoordinator {
     meta: Record<string, unknown>,
   ) => void
 
+  constructor(options?: { forwardToSessionState?: boolean }) {
+    this.forwardToSessionState = options?.forwardToSessionState === true
+  }
+
   beginUserDecision(): void {
     this.userDecisionsPending += 1
+    if (this.forwardToSessionState) {
+      beginSessionUserDecision()
+    }
     if (this.userDecisionsPending === 1) {
       this.onUserDecisionPendingChanged?.(true)
     }
@@ -118,6 +132,9 @@ export class PluginCriticalPathCoordinator {
   endUserDecision(): void {
     if (this.userDecisionsPending === 0) return
     this.userDecisionsPending -= 1
+    if (this.forwardToSessionState) {
+      endSessionUserDecision()
+    }
     if (this.userDecisionsPending === 0) {
       this.onUserDecisionPendingChanged?.(false)
     }
@@ -213,6 +230,9 @@ export class PluginCriticalPathCoordinator {
   notifyCriticalPathWaitBlocking(key: string): boolean {
     if (this.registerBlockedChain(key, false)) {
       this.criticalPathWaitKeys[key] = true
+      if (this.forwardToSessionState) {
+        notifySessionCriticalPathWaitBlocking(key)
+      }
       this.emitLog('info', CRITICAL_PATH_WAIT_REGISTERED_EVENT, {
         nested_blocked_chain_count: this.nestedBlockedChainCount,
         main_loop_refcount: this.mainLoopRefcount,
@@ -227,6 +247,9 @@ export class PluginCriticalPathCoordinator {
     this.notifyNestedPromptUnblocking(key)
     if (this.nestedBlockedChains[key] === undefined) {
       delete this.criticalPathWaitKeys[key]
+    }
+    if (this.forwardToSessionState) {
+      notifySessionCriticalPathWaitUnblocking(key)
     }
   }
 
@@ -522,7 +545,9 @@ type Wave337Runtime = {
 function createInitialWave337Runtime(): Wave337Runtime {
   return {
     sessionStartFrames: new Map(),
-    criticalPath: new PluginCriticalPathCoordinator(),
+    criticalPath: new PluginCriticalPathCoordinator({
+      forwardToSessionState: true,
+    }),
     toolActivityHeartbeat: undefined,
     isScrolledBack: undefined,
     scrolledBackListeners: new Set(),

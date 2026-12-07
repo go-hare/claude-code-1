@@ -112,6 +112,48 @@ import {
   ToolSearchRefusalError,
 } from './types.js'
 import { ADVISOR_BETA_HEADER } from 'src/constants/betas.js'
+import {
+  getBootstrapSessionHost,
+  HostSlot,
+} from '../../../utils/sessionHost.js'
+
+const advisorRefusalSlot = new HostSlot<{
+  hostRefused: boolean
+  refusedModels: Set<string>
+}>(() => ({
+  hostRefused: false,
+  refusedModels: new Set<string>(),
+}))
+
+/**
+ * Official 2.1.337 (#362 `wEd`/`kEd` in `chunk-872997pb.js@5002640`):
+ * Latch advisor refusal per session host so once an advisor model or the
+ * advisor tool/beta is rejected by the API, subsequent turns skip it without
+ * failing every turn.
+ */
+export function markAdvisorRefused(model?: string): void {
+  const slot = advisorRefusalSlot.of(getBootstrapSessionHost())
+  const trimmed = model?.trim().toLowerCase()
+  if (!trimmed) {
+    slot.hostRefused = true
+    return
+  }
+  slot.refusedModels.add(trimmed)
+}
+
+export function isAdvisorRefused(model?: string): boolean {
+  const slot = advisorRefusalSlot.of(getBootstrapSessionHost())
+  if (slot.hostRefused) return true
+  const trimmed = model?.trim().toLowerCase()
+  if (!trimmed) return false
+  return slot.refusedModels.has(trimmed)
+}
+
+export function clearAdvisorRefusalForTests(): void {
+  const slot = advisorRefusalSlot.of(getBootstrapSessionHost())
+  slot.hostRefused = false
+  slot.refusedModels.clear()
+}
 
 /**
  * Betas that must be sticky-rejected across retries and subsequent turns in
@@ -319,36 +361,66 @@ function extractProbeMessages(
 }
 
 /**
- * Official 2.1.337 (#362 `kDt` in `chunk-872997pb.js@3077531`): detect HTTP 400
- * and 422 errors caused by an unsupported or rejected advisor model/tool so the
- * request can be retried once with `disableAdvisor: true` (stripping
+ * Official 2.1.337 (#362 `kDt` in `chunk-872997pb.js@3077531`): detect HTTP 400,
+ * 422, and 404 errors caused by an unsupported or rejected advisor model/tool
+ * so the request can be retried once with `disableAdvisor: true` (stripping
  * `advisor_20260301` and its beta header).
  */
-export function isAdvisorRejection400Error(error: unknown): boolean {
+export function isAdvisorRejection400Error(
+  error: unknown,
+  advisorModel?: string,
+): boolean {
   if (
     !(error instanceof APIError) ||
-    (error.status !== 400 && error.status !== 422)
+    (error.status !== 400 && error.status !== 422 && error.status !== 404)
   ) {
     return false
   }
   const msg = error.message ?? ''
   const lower = msg.toLowerCase()
+  const normalizedAdvisor = advisorModel?.trim().toLowerCase()
+  const mentionsAdvisorModel =
+    normalizedAdvisor !== undefined &&
+    normalizedAdvisor.length > 0 &&
+    lower.includes(normalizedAdvisor)
+
+  if (error.status === 404) {
+    return mentionsAdvisorModel
+  }
+
   const isAdvisorToolOrBetaError =
     lower.includes('advisor_20260301') ||
     lower.includes('advisor-tool-2026-03-01') ||
     lower.includes('the advisor tool is not available') ||
     lower.includes('cannot be used as an advisor') ||
     /tools\.\d+\.(?:advisor_\d+\.)?model: /i.test(msg)
+  const isRejectionPhrase =
+    lower.includes('not found') ||
+    lower.includes('not available') ||
+    lower.includes('not supported') ||
+    lower.includes('invalid') ||
+    lower.includes('unavailable') ||
+    lower.includes('cannot be used')
   if (error.status === 422) {
-    return isAdvisorToolOrBetaError
+    return (
+      isAdvisorToolOrBetaError || (mentionsAdvisorModel && isRejectionPhrase)
+    )
   }
   return (
     isAdvisorToolOrBetaError ||
+    (mentionsAdvisorModel && isRejectionPhrase) ||
     ((lower.includes('advisor tool') || lower.includes('advisor model')) &&
-      (lower.includes('not supported') ||
-        lower.includes('invalid') ||
-        lower.includes('unavailable') ||
-        lower.includes('cannot be used')))
+      isRejectionPhrase)
+  )
+}
+
+function isHostWideAdvisorRefusal(error: unknown): boolean {
+  if (!(error instanceof APIError)) return false
+  const lower = (error.message ?? '').toLowerCase()
+  return (
+    lower.includes('not available for this organization') ||
+    lower.includes('advisor-tool-2026-03-01') ||
+    lower.includes('the advisor tool is not available')
   )
 }
 
@@ -959,17 +1031,23 @@ export function createApiErrorAdapter(deps: {
     }
 
     // Official 2.1.337 (#362): if the API rejects the advisor model/tool with
-    // HTTP 400, strip advisor tool & beta and retry once with `disableAdvisor: true`
-    // before falling into ToolSearchRefusalError or terminal error formatting.
+    // HTTP 400/422/404, latch refusal, strip advisor tool & beta, and retry
+    // once with `disableAdvisor: true` before falling into ToolSearchRefusalError
+    // or terminal error formatting.
     if (
       !options.disableAdvisor &&
       !options._advisorRejectionRetried &&
       (advisorModel !== undefined ||
         state.betas.includes(ADVISOR_BETA_HEADER)) &&
-      isAdvisorRejection400Error(error)
+      isAdvisorRejection400Error(error, advisorModel)
     ) {
+      if (isHostWideAdvisorRefusal(error)) {
+        markAdvisorRefused()
+      } else {
+        markAdvisorRefused(advisorModel)
+      }
       logForDebugging(
-        `[AdvisorTool] HTTP 400 advisor rejection for model ${options.model}; retrying without advisor tool or beta`,
+        `[AdvisorTool] HTTP ${(error as APIError).status} advisor rejection for model ${options.model}; retrying without advisor tool or beta`,
         { level: 'warn' },
       )
       throw new AdvisorRejectionError(error)

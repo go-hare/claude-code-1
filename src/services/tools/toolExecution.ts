@@ -268,10 +268,6 @@ export async function* runToolUse(
       ) ||
       formatHostDisconnectedToolHint(toolName, {
         wasSeenEarlier,
-        hostDisconnected:
-          isPrintInputClosed() ||
-          (toolUseContext.options.isNonInteractiveSession &&
-            toolName === 'AskUserQuestion'),
         canAnswerAskUserQuestion:
           !toolUseContext.options.isNonInteractiveSession &&
           !isPrintInputClosed(),

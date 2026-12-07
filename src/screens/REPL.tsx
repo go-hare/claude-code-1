@@ -487,26 +487,31 @@ function REPLInner({
     };
   }, [store]);
 
-  // Official 2.1.337 (#383): `Pane` keybindings for clicked-file side panel
-  // (`ctrl+x x` closes the clicked-file view; `ctrl+x tab` toggles keyboard focus).
+  // Official 2.1.337 (#383): `Pane` + `Chat` keybindings for clicked-file side
+  // panel so `ctrl+x x` closes immediately on initial open (before `ctrl+x tab`)
+  // as well as while focused, and `ctrl+x tab` toggles keyboard focus.
   const panelFileView = useAppState(s => s.panelFileView);
-  useKeybinding(
-    'pane:close',
-    () => {
-      if (!panelFileView) return false;
-      store.setState(prev => {
-        if (!prev.panelFileView) return prev;
-        const returnToDiff = prev.panelFileView.returnTo === 'diff';
-        return {
-          ...prev,
-          panelFileView: null,
-          replTab: returnToDiff ? 'diff' : 'convo',
-          diffPanelVisible: returnToDiff,
-        };
-      });
-    },
-    { context: 'Pane', isActive: panelFileView !== null },
-  );
+  const closePanelFileView = useCallback(() => {
+    if (!panelFileView) return false;
+    store.setState(prev => {
+      if (!prev.panelFileView) return prev;
+      const returnToDiff = prev.panelFileView.returnTo === 'diff';
+      return {
+        ...prev,
+        panelFileView: null,
+        replTab: returnToDiff ? 'diff' : 'convo',
+        diffPanelVisible: returnToDiff,
+      };
+    });
+  }, [panelFileView, store]);
+  useKeybinding('pane:close', closePanelFileView, {
+    context: 'Pane',
+    isActive: panelFileView !== null,
+  });
+  useKeybinding('pane:close', closePanelFileView, {
+    context: 'Chat',
+    isActive: panelFileView !== null && !(panelFileView.hasKeys ?? false),
+  });
   useKeybinding(
     'abovePrompt:focus',
     () => {

@@ -40,6 +40,7 @@ import { isLoopbackHttpUrl, isXaaEnabled } from '../xaaIdpLogin.js'
 import {
   globalServedSignIns,
   invalidateMcpCredentialsInStorage,
+  nextSignInEra,
   persistMcpStepUpScopeToStorage,
   readMcpCredentialStore,
   saveMcpClientInfoToStorage,
@@ -120,18 +121,26 @@ export function wrapFetchWithStepUpDetection(
       response.status === 401 ||
         (response.status === 403 && parsed.error === 'insufficient_scope'),
     )
-    if (!new Headers(init?.headers).has('authorization')) {
+    const authHeader = new Headers(init?.headers).get('authorization')
+    if (!authHeader) {
       return response
     }
+    const bearerToken = /^Bearer\s+(.+)$/i.exec(authHeader)?.[1]
+    // Official 2.1.335 (#55, `chunk-p7yghtz5.js` `Yzo`/`sendAgainRenewed`):
+    // Record refused / forbidden access tokens BEFORE refresh so short-lived
+    // (e.g. 5-minute) tokens escalate to the full 300s fallback margin.
     // densable Trn / ysn: 403 + insufficient_scope + scope= → markStepUpPending; 401 → clearStepUpPending.
-    if (
-      response.status === 403 &&
-      parsed.error === 'insufficient_scope' &&
-      parsed.scope
-    ) {
-      provider.markStepUpPending(parsed.scope)
+    if (response.status === 403) {
+      if (parsed.error === 'insufficient_scope' && parsed.scope) {
+        provider.markStepUpPending(parsed.scope)
+      } else if (bearerToken && parsed.error !== 'insufficient_scope') {
+        provider._unrefreshedTokens.noteForbidden(bearerToken)
+      }
     } else if (response.status === 401) {
       provider.clearStepUpPending()
+      if (bearerToken) {
+        provider._unrefreshedTokens.noteRefused(bearerToken)
+      }
     }
     return response
   }
@@ -159,7 +168,7 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
   readonly _unrefreshedTokens = new UnrefreshedTokenMarginTracker()
   /** Official 2.1.337 (#337): per-provider served sign-ins tracker for concurrent session preservation. */
   readonly servedSignIns = new ServedSignInsTracker()
-  private _signInEra = Date.now()
+  private _signInEra = nextSignInEra()
   private onAuthorizationUrlCallback?: (url: string) => void
   private skipBrowserOpen: boolean
   /** densable `lOt.sawAuthChallenge` — Trn stamps 401/403. */
@@ -402,11 +411,27 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
     })
   }
 
+  get signInEra(): number {
+    return this._signInEra
+  }
+
+  /**
+   * Official 2.1.337 (#337): advance `_signInEra` when starting a fresh OAuth
+   * sign-in / registration cycle so `saveTokens()` for the new sign-in is not
+   * blocked by an earlier `invalidateCredentials()`, while stale background
+   * refreshes holding the previous era are still blocked.
+   */
+  beginNewSignInFlow(): number {
+    this._signInEra = nextSignInEra()
+    return this._signInEra
+  }
+
   async saveClientInformation(
     clientInformation: OAuthClientInformationFull & { issuer?: string },
     context?: OAuthProviderContext,
   ): Promise<void> {
     return this.runInProviderSession(async () => {
+      this.beginNewSignInFlow()
       saveMcpClientInfoToStorage({
         serverName: this.serverName,
         serverConfig: this.serverConfig,
@@ -670,15 +695,17 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
   async saveTokens(
     tokens: OAuthTokensWithIssuer,
     context?: OAuthProviderContext,
+    options?: { signInEra?: number },
   ): Promise<void> {
     return this.runInProviderSession(() =>
-      this._saveTokensImpl(tokens, context),
+      this._saveTokensImpl(tokens, context, options?.signInEra),
     )
   }
 
   private async _saveTokensImpl(
     tokens: OAuthTokensWithIssuer,
     context?: OAuthProviderContext,
+    signInEraOverride?: number,
   ): Promise<void> {
     if (dialedWithoutOAuth.get(this.serverName) === this.serverConfig.url) {
       dialedWithoutOAuth.delete(this.serverName)
@@ -700,7 +727,7 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
       context,
       metadataIssuer: this._metadata?.issuer,
       expectedIssuer: this._expectedIssuer,
-      signInEra: this._signInEra,
+      signInEra: signInEraOverride ?? this._signInEra,
     })
     this._lastServedAccessToken = tokens.access_token
     if (tokens.refresh_token !== undefined) {
@@ -710,6 +737,9 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
 
   async redirectToAuthorization(authorizationUrl: URL): Promise<void> {
     return this.runInProviderSession(async () => {
+      // Official 2.1.337 (#337): starting a fresh authorization flow advances
+      // `_signInEra` past any prior `invalidateCredentials()` clear timestamp.
+      this.beginNewSignInFlow()
       // Official 2.1.328 (chunk@334972328.js@57320): apply configured oauth.scopes
       // or curated metadata scope override, append offline_access when supported
       // (kyl), and strip duplicate/Entra-incompatible prompt=consent (Eyl).
@@ -876,6 +906,7 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
   async saveCodeVerifier(codeVerifier: string): Promise<void> {
     return this.runInProviderSession(async () => {
       logMCPDebug(this.serverName, `Saving code verifier`)
+      this.beginNewSignInFlow()
       this._codeVerifier = codeVerifier
     })
   }
@@ -1170,6 +1201,7 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
       )
     }
 
+    const refreshEra = this._signInEra
     for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
       // densable `i` — client used for this refresh attempt; catch compares
       // storage clientId against this, not a re-read (concurrent re-register).
@@ -1271,7 +1303,9 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
             ...newTokens,
             ...(metadata.issuer ? { issuer: metadata.issuer } : {}),
           }
-          await this.saveTokens(stampedTokens)
+          await this.saveTokens(stampedTokens, undefined, {
+            signInEra: refreshEra,
+          })
           emitRefreshEvent('success')
           if (wasTransient) {
             emitMcpAuthRecovered(this.serverName, this.serverConfig)

@@ -5,6 +5,7 @@
  */
 
 import type { BedrockMantleClientOptions } from '@anthropic-ai/bedrock-sdk'
+import { setMainLoopModelOverride } from '../../bootstrap/state.js'
 import { logForDebugging } from '../debug.js'
 import { getAWSRegion, isEnvTruthy } from '../envUtils.js'
 import { apiKeyFromAuthorizationHeader } from '../residualFinalEnvGates.js'
@@ -397,6 +398,7 @@ export type Apply3PDefaultFallbacksOptions = {
 
 export type Apply3PDefaultFallbacksResult = {
   lines: string[]
+  hasHardFailure: boolean
   mantleOverride?: string
 }
 
@@ -412,19 +414,19 @@ export async function apply3PDefaultFallbacks(
   const env = opts.env ?? process.env
   const provider = opts.provider ?? getAPIProvider()
   if (provider !== 'mantle') {
-    return { lines: [] }
+    return { lines: [], hasHardFailure: false }
   }
   if (isEnvTruthy(env.CLAUDE_CODE_SKIP_MANTLE_AUTH)) {
-    return { lines: [] }
+    return { lines: [], hasHardFailure: false }
   }
   const requested = opts.requestedModel?.trim().toLowerCase()
   const isDefaultRequest =
     requested === undefined || requested === '' || requested === 'default'
   if (opts.headless && !isDefaultRequest) {
-    return { lines: [] }
+    return { lines: [], hasHardFailure: false }
   }
   if (env.ANTHROPIC_DEFAULT_OPUS_MODEL?.trim()) {
-    return { lines: [] }
+    return { lines: [], hasHardFailure: false }
   }
 
   const probeModel =
@@ -446,6 +448,7 @@ export async function apply3PDefaultFallbacks(
   })
 
   const lines: string[] = []
+  let hasHardFailure = false
   let mantleOverride: string | undefined
   for (const res of results) {
     if (res.kind === 'fallback') {
@@ -455,14 +458,18 @@ export async function apply3PDefaultFallbacks(
       } else {
         env[res.envVar] = res.fallbackMantleId
       }
+      if (isDefaultRequest) {
+        setMainLoopModelOverride(res.fallbackMantleId)
+      }
       lines.push(
         `${res.defaultName} is not enabled on Amazon Bedrock (Mantle); using ${res.fallbackName} (${res.fallbackMantleId}) instead.`,
       )
     } else if (res.kind === 'exhausted') {
+      hasHardFailure = true
       lines.push(
         `None of the Opus models (${res.triedNames.join(', ')}) are enabled on Amazon Bedrock (Mantle).`,
       )
     }
   }
-  return { lines, mantleOverride }
+  return { lines, hasHardFailure, mantleOverride }
 }

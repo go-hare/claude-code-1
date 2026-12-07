@@ -271,12 +271,10 @@ export function useReplSessionLifecycle(params: {
   // Snapshot baseline synchronously before effects/startup hooks can race.
   const pluginAdoptionWatcherRef = useRef<ReturnType<typeof createInstalledPluginsAdoptionWatcher> | null>(null);
   if (pluginAdoptionWatcherRef.current === null) {
-    const loadedPlugins = store.getState().plugins;
-    const loadedIds = [...loadedPlugins.enabled, ...loadedPlugins.disabled]
-      .filter(p => !p.isBuiltin && typeof p.source === 'string' && p.source.length > 0)
-      .map(p => p.source);
-    const baseline = loadedIds.length > 0 ? loadedIds : snapshotInstalledPluginIds();
-    pluginAdoptionWatcherRef.current = createInstalledPluginsAdoptionWatcher(baseline);
+    // Official 2.1.337 (#385): snapshot baseline from the same global
+    // `installed_plugins.json` domain polled by `watcher.pollNewPlugins()` so
+    // plugins scoped to other projects never false-trigger on mount.
+    pluginAdoptionWatcherRef.current = createInstalledPluginsAdoptionWatcher(snapshotInstalledPluginIds());
   }
   const adoptPollingInFlightRef = useRef(false);
   const adoptionContextRef = useRef({

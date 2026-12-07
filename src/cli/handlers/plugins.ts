@@ -4,7 +4,15 @@
  */
 /* eslint-disable custom-rules/no-process-exit -- CLI subcommand handlers intentionally exit */
 import figures from 'figures'
-import { readdir, readFile, stat } from 'fs/promises'
+import {
+  mkdir,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from 'fs/promises'
 import { basename, dirname, join, resolve, sep } from 'path'
 import { setUseCoworkPlugins } from '../../bootstrap/state.js'
 import {
@@ -64,6 +72,7 @@ import {
   saveMarketplaceToSettings,
   settingsSourceFromMarketplaceScope,
 } from '../../utils/plugins/marketplaceManager.js'
+import { getPluginsDirectory } from '../../utils/plugins/pluginDirectories.js'
 import { getSyncedPluginsRoot } from '../../utils/plugins/syncedPluginHydrate.js'
 import { getPinnedStorageV5 } from '../../utils/storageV5/index.js'
 import { loadPluginMcpServers } from '../../utils/plugins/mcpPluginIntegration.js'
@@ -1033,7 +1042,20 @@ export type ClaudeAiHostedMarketplace = {
   name: string
   displayName?: string
   source: string
+  marketplaceId?: string
+  scope?: string
+  organizationUuid?: string
+  isClaudeAiHosted?: boolean
   tierUnavailable?: boolean
+}
+
+export type ClaudeAiHostedMarketplaceTarget = {
+  name: string
+  localName: string
+  marketplaceId?: string
+  displayName?: string
+  scope?: string
+  organizationUuid?: string
 }
 
 export type ClaudeAiMarketplaceCacheState = {
@@ -1043,8 +1065,42 @@ export type ClaudeAiMarketplaceCacheState = {
 /** Official 2.1.337 (`chunk-5xf9g5cx.js` `aEo`) hosted marketplace catalog filename under `plugins/synced/`. */
 export const CLAUDEAI_MARKETPLACES_CACHE_FILE = '.marketplaces.json'
 
+/** Official 2.1.337 (`chunk-872997pb.js` `mQr`) claude.ai hosted marketplace registry filename. */
+export const CLAUDEAI_KNOWN_MARKETPLACES_FILE =
+  'known_marketplaces_claudeai.json'
+
+const CLAUDEAI_MARKETPLACE_LOCAL_PREFIX = 'claudeai-'
+
+/** Official 2.1.337 (`chunk-872997pb.js` `uba`): normalize a hosted marketplace name to `claudeai-<slug>`. */
+export function formatClaudeAiHostedLocalName(name: string): string {
+  const trimmed = name.trim()
+  if (trimmed.toLowerCase().startsWith(CLAUDEAI_MARKETPLACE_LOCAL_PREFIX)) {
+    const rest = trimmed
+      .slice(CLAUDEAI_MARKETPLACE_LOCAL_PREFIX.length)
+      .normalize('NFKD')
+      .replace(/\p{M}+/gu, '')
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .replace(/-{2,}/g, '-')
+      .replace(/^-+|-+$/g, '')
+    if (rest.length > 0) {
+      return `${CLAUDEAI_MARKETPLACE_LOCAL_PREFIX}${rest}`.slice(0, 128)
+    }
+  }
+  const slug = trimmed
+    .normalize('NFKD')
+    .replace(/\p{M}+/gu, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/-{2,}/g, '-')
+    .slice(0, 128 - CLAUDEAI_MARKETPLACE_LOCAL_PREFIX.length)
+    .replace(/^-+|-+$/g, '')
+  return slug ? `${CLAUDEAI_MARKETPLACE_LOCAL_PREFIX}${slug}` : trimmed
+}
+
 function extractHostedMarketplaceEntry(
   raw: unknown,
+  bucketOrgUuid?: string,
 ): ClaudeAiHostedMarketplace | null {
   if (typeof raw !== 'object' || raw === null) return null
   const row = raw as Record<string, unknown>
@@ -1056,11 +1112,30 @@ function extractHostedMarketplaceEntry(
       : typeof row.displayName === 'string'
         ? row.displayName.trim()
         : undefined
+  const marketplaceId =
+    typeof row.id === 'string' && row.id.trim().length > 0
+      ? row.id.trim()
+      : typeof row.marketplaceId === 'string' &&
+          row.marketplaceId.trim().length > 0
+        ? row.marketplaceId.trim()
+        : undefined
+  const scope =
+    typeof row.scope === 'string' && row.scope.trim().length > 0
+      ? row.scope.trim()
+      : undefined
+  const organizationUuid =
+    typeof row.organizationUuid === 'string' &&
+    row.organizationUuid.trim().length > 0
+      ? row.organizationUuid.trim()
+      : typeof row.organization_uuid === 'string' &&
+          row.organization_uuid.trim().length > 0
+        ? row.organization_uuid.trim()
+        : bucketOrgUuid
   const srcObj =
     typeof row.source === 'object' && row.source !== null
       ? (row.source as Record<string, unknown>)
       : null
-  const source =
+  const explicitExternalSource =
     typeof row.source === 'string' && row.source.trim().length > 0
       ? row.source.trim()
       : srcObj && typeof srcObj.url === 'string' && srcObj.url.trim().length > 0
@@ -1069,11 +1144,17 @@ function extractHostedMarketplaceEntry(
             typeof srcObj.repo === 'string' &&
             srcObj.repo.trim().length > 0
           ? srcObj.repo.trim()
-          : name
+          : null
+  const isClaudeAiHosted =
+    srcObj?.source === 'claudeai' || explicitExternalSource === null
   return {
     name,
     ...(displayNameRaw ? { displayName: displayNameRaw } : {}),
-    source,
+    source: explicitExternalSource ?? '',
+    ...(marketplaceId ? { marketplaceId } : {}),
+    ...(scope ? { scope } : {}),
+    ...(organizationUuid ? { organizationUuid } : {}),
+    ...(isClaudeAiHosted ? { isClaudeAiHosted: true } : {}),
     ...(row.tierUnavailable === true ? { tierUnavailable: true } : {}),
   }
 }
@@ -1087,23 +1168,30 @@ function extractHostedMarketplaceEntry(
 export async function readClaudeAiHostedMarketplaceCache(
   syncedRoot: string = getSyncedPluginsRoot(),
 ): Promise<ClaudeAiMarketplaceCacheState> {
-  const candidateFiles = [join(syncedRoot, CLAUDEAI_MARKETPLACES_CACHE_FILE)]
+  const candidateFiles: Array<{ filePath: string; bucketOrgUuid?: string }> = [
+    { filePath: join(syncedRoot, CLAUDEAI_MARKETPLACES_CACHE_FILE) },
+  ]
   const entries = await readdir(syncedRoot, { withFileTypes: true }).catch(
     () => [],
   )
   for (const entry of entries) {
     if (entry.isDirectory()) {
-      candidateFiles.push(
-        join(syncedRoot, entry.name, CLAUDEAI_MARKETPLACES_CACHE_FILE),
-      )
+      candidateFiles.push({
+        filePath: join(
+          syncedRoot,
+          entry.name,
+          CLAUDEAI_MARKETPLACES_CACHE_FILE,
+        ),
+        bucketOrgUuid: entry.name,
+      })
     }
   }
 
   let foundCatalogFile = false
   const hosted: ClaudeAiHostedMarketplace[] = []
-  const seenNames = new Set<string>()
+  const seenKeys = new Set<string>()
 
-  for (const filePath of candidateFiles) {
+  for (const { filePath, bucketOrgUuid } of candidateFiles) {
     const rawText = await readFile(filePath, 'utf-8').catch(() => null)
     if (rawText === null) continue
     let parsed: unknown
@@ -1121,11 +1209,14 @@ export async function readClaudeAiHostedMarketplaceCache(
         ? rec.hosted
         : []
     for (const item of rawList) {
-      const normalized = extractHostedMarketplaceEntry(item)
+      const normalized = extractHostedMarketplaceEntry(item, bucketOrgUuid)
       if (!normalized) continue
-      const key = normalized.name.toLowerCase()
-      if (seenNames.has(key)) continue
-      seenNames.add(key)
+      const key =
+        normalized.isClaudeAiHosted && normalized.marketplaceId
+          ? `id:${normalized.marketplaceId}`
+          : `name:${normalized.name.toLowerCase()}`
+      if (seenKeys.has(key)) continue
+      seenKeys.add(key)
       hosted.push(normalized)
     }
   }
@@ -1148,8 +1239,17 @@ export async function resolveClaudeAiMarketplaceWithColdSync(
     triggerSync?: () => Promise<void>
   },
 ): Promise<
-  | { kind: 'ok'; source: string; syncedOnDemand: boolean }
-  | { kind: 'error'; code: 'tier_unavailable' | 'not_listed'; message: string }
+  | {
+      kind: 'ok'
+      source: string
+      syncedOnDemand: boolean
+      hosted?: ClaudeAiHostedMarketplaceTarget
+    }
+  | {
+      kind: 'error'
+      code: 'tier_unavailable' | 'not_listed' | 'ambiguous_name'
+      message: string
+    }
 > {
   const readCache =
     deps?.readCache ??
@@ -1161,19 +1261,45 @@ export async function resolveClaudeAiMarketplaceWithColdSync(
         '../../utils/plugins/syncedPluginCloudSync.js'
       ).catch(() => null)
       if (mod) {
+        await mod
+          .syncClaudeAiMarketplacesCatalog({
+            ...(deps?.syncedRoot ? { syncedRoot: deps.syncedRoot } : {}),
+            forceRefresh: true,
+          })
+          .catch(() => {})
         await mod.syncCloudSyncedPlugins().catch(() => {})
       }
     })
 
   const lookup = (cache: ClaudeAiMarketplaceCacheState) => {
     if (cache === null) return { kind: 'none' as const }
-    const needle = requestedName.toLowerCase()
+    const needle = requestedName.trim().toLowerCase()
     const exactHit = cache.hosted.find(
-      item => item.name.toLowerCase() === needle,
+      item =>
+        item.name.toLowerCase() === needle ||
+        (item.isClaudeAiHosted === true &&
+          formatClaudeAiHostedLocalName(item.name).toLowerCase() === needle),
     )
-    const hit =
-      exactHit ??
-      cache.hosted.find(item => item.displayName?.toLowerCase() === needle)
+    if (exactHit) {
+      if (exactHit.tierUnavailable) {
+        return { kind: 'tier_unavailable' as const, hit: exactHit }
+      }
+      return { kind: 'ok' as const, hit: exactHit }
+    }
+    const displayHits = cache.hosted.filter(
+      item => item.displayName?.toLowerCase() === needle,
+    )
+    if (displayHits.length > 1) {
+      return {
+        kind: 'ambiguous' as const,
+        localNames: displayHits.map(item =>
+          item.isClaudeAiHosted
+            ? formatClaudeAiHostedLocalName(item.name)
+            : item.name,
+        ),
+      }
+    }
+    const hit = displayHits[0]
     if (!hit) return { kind: 'none' as const }
     if (hit.tierUnavailable) return { kind: 'tier_unavailable' as const, hit }
     return { kind: 'ok' as const, hit }
@@ -1189,7 +1315,35 @@ export async function resolveClaudeAiMarketplaceWithColdSync(
     match = lookup(cache)
   }
   if (match.kind === 'ok') {
+    if (match.hit.isClaudeAiHosted || match.hit.source.trim().length === 0) {
+      return {
+        kind: 'ok',
+        source: match.hit.source,
+        syncedOnDemand,
+        hosted: {
+          name: match.hit.name,
+          localName: formatClaudeAiHostedLocalName(match.hit.name),
+          ...(match.hit.marketplaceId
+            ? { marketplaceId: match.hit.marketplaceId }
+            : {}),
+          ...(match.hit.displayName
+            ? { displayName: match.hit.displayName }
+            : {}),
+          ...(match.hit.scope ? { scope: match.hit.scope } : {}),
+          ...(match.hit.organizationUuid
+            ? { organizationUuid: match.hit.organizationUuid }
+            : {}),
+        },
+      }
+    }
     return { kind: 'ok', source: match.hit.source, syncedOnDemand }
+  }
+  if (match.kind === 'ambiguous') {
+    return {
+      kind: 'error',
+      code: 'ambiguous_name',
+      message: `claude.ai hosts more than one marketplace called "${requestedName}" for this account — add it by its unique name instead: ${match.localNames.join(', ')} (claude plugin marketplace list)`,
+    }
   }
   if (match.kind === 'tier_unavailable') {
     return {
@@ -1203,6 +1357,75 @@ export async function resolveClaudeAiMarketplaceWithColdSync(
     code: 'not_listed',
     message: `Marketplace "${requestedName}" was not found in your claude.ai account.`,
   }
+}
+
+/**
+ * Official 2.1.337 (`chunk-872997pb.js` `old` / `ghe` / `ojn`):
+ * Persist a claude.ai hosted marketplace entry into
+ * `<pluginsDir>/known_marketplaces_claudeai.json` atomically.
+ */
+export async function addClaudeAiHostedMarketplaceEntry(
+  target: ClaudeAiHostedMarketplaceTarget,
+  options?: { pluginsDir?: string },
+): Promise<{ name: string; alreadyAdded: boolean }> {
+  const pluginsDir = options?.pluginsDir ?? getPluginsDirectory()
+  const registryPath = join(pluginsDir, CLAUDEAI_KNOWN_MARKETPLACES_FILE)
+  await mkdir(pluginsDir, { recursive: true })
+  let current: Record<string, Record<string, unknown>> = {}
+  const existingText = await readFile(registryPath, 'utf8').catch(() => null)
+  if (existingText !== null) {
+    try {
+      const parsed = JSON.parse(existingText) as unknown
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        current = parsed as Record<string, Record<string, unknown>>
+      }
+    } catch {
+      current = {}
+    }
+  }
+  const localName =
+    target.localName || formatClaudeAiHostedLocalName(target.name)
+  for (const [existingName, existingEntry] of Object.entries(current)) {
+    const existingSource = existingEntry?.source as
+      | Record<string, unknown>
+      | undefined
+    if (
+      (target.marketplaceId &&
+        existingSource?.marketplaceId === target.marketplaceId) ||
+      existingName.toLowerCase() === localName.toLowerCase()
+    ) {
+      return { name: existingName, alreadyAdded: true }
+    }
+  }
+  const next: Record<string, Record<string, unknown>> = {
+    ...current,
+    [localName]: {
+      source: {
+        source: 'claudeai',
+        ...(target.marketplaceId
+          ? { marketplaceId: target.marketplaceId }
+          : {}),
+        ...(target.organizationUuid
+          ? { organizationUuid: target.organizationUuid }
+          : {}),
+        ...(target.scope ? { scope: target.scope } : {}),
+      },
+      ...(target.displayName && target.displayName !== localName
+        ? { displayName: target.displayName }
+        : {}),
+      ...(target.scope ? { scope: target.scope } : {}),
+      lastUpdated: new Date().toISOString(),
+    },
+  }
+  const tmpPath = `${registryPath}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 10)}`
+  try {
+    await writeFile(tmpPath, JSON.stringify(next, null, 2), 'utf8')
+    await rename(tmpPath, registryPath)
+  } catch (err) {
+    await rm(tmpPath, { force: true }).catch(() => {})
+    throw err
+  }
+  return { name: localName, alreadyAdded: false }
 }
 
 export async function marketplaceAddHandler(
@@ -1251,13 +1474,49 @@ export async function marketplaceAddHandler(
           formatCliError("--claudeai can't be combined with --from-link"),
         )
       }
-      // #52 (2.1.335): Cold-cache on-demand sync fallback for `--claudeai` right
-      // after first sign-in so users don't have to start two sessions before
-      // `claude plugin marketplace add --claudeai <name>` succeeds.
+      // #52 (2.1.335/2.1.337): Cold-cache on-demand sync fallback for `--claudeai`
+      // right after first sign-in, plus direct hosted marketplace registration for
+      // official `.marketplaces.json` rows (`{ id, name, display_name }` without a git URL/repo).
       const resolvedFromClaudeAi =
         await resolveClaudeAiMarketplaceWithColdSync(source)
       if (resolvedFromClaudeAi.kind === 'error') {
         return cliError(formatCliError(resolvedFromClaudeAi.message))
+      }
+      if (resolvedFromClaudeAi.hosted) {
+        const { name, alreadyAdded } = await addClaudeAiHostedMarketplaceEntry(
+          resolvedFromClaudeAi.hosted,
+        )
+        clearAllCaches()
+        logEvent('tengu_marketplace_added', {
+          source_type:
+            'claudeai' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+        })
+        if (options.json) {
+          return cliOk(
+            jsonStringify({
+              command: 'marketplace-add',
+              outcome: 'ok',
+              name,
+              source: 'claudeai',
+              added: !alreadyAdded,
+            }),
+          )
+        }
+        const label = resolvedFromClaudeAi.hosted.displayName
+          ? `${resolvedFromClaudeAi.hosted.displayName} (${name})`
+          : name
+        const line = alreadyAdded
+          ? re(
+              formatCliSuccess(
+                `Marketplace '${label}' is already added (hosted on claude.ai)`,
+              ),
+            )
+          : re(
+              formatCliActionSuccess(
+                `Successfully added marketplace: ${label} — hosted on claude.ai`,
+              ),
+            )
+        return cliOk(line)
       }
       source = resolvedFromClaudeAi.source
     }

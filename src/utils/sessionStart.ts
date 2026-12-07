@@ -227,10 +227,12 @@ export async function processSessionStartHooks(
   if (orphaned?.aborted) {
     return []
   }
-  // densable ipr — Unn awaits this latch unless the uuid is ahead of
-  // session start. Compact is not a session (re)start.
+  // densable ipr / Official 2.1.337 (#385 `chunk-872997pb.js@2216793`):
+  // `if (o !== "compact" && !Se) Xqr()` — compact is not a session (re)start,
+  // and mid-session live plugin adoption (`newPluginsOnly`) must NOT arm the
+  // session-start latch and stall concurrent prompt submissions.
   let sessionStart: { complete: () => void } | undefined
-  if (source !== 'compact') {
+  if (source !== 'compact' && !newPluginsOnly) {
     try {
       /* eslint-disable @typescript-eslint/no-require-imports */
       const { beginSessionStartLatch } =

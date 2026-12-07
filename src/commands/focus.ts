@@ -56,8 +56,8 @@ const focus = {
               if (!prev.briefTranscript) return prev
               return { ...prev, briefTranscript: false }
             })
+            setSessionViewMode('default', { forceNotify: true })
             setSessionBriefTranscript(false)
-            setSessionViewMode('default')
             clearFocusModeTips()
             onDone(`Focus view disabled. ${FULLSCREEN_HINT}`, {
               display: 'system',
@@ -73,8 +73,10 @@ const focus = {
           if (prev.briefTranscript === next) return prev
           return { ...prev, briefTranscript: next }
         })
+        setSessionViewMode(next ? 'focus' : 'default', {
+          forceNotify: appBrief !== next,
+        })
         setSessionBriefTranscript(next)
-        setSessionViewMode(next ? 'focus' : 'default')
         clearFocusModeTips()
         onDone(next ? 'Focus view enabled' : 'Focus view disabled', {
           display: 'system',

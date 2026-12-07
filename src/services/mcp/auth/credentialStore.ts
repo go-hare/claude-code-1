@@ -625,6 +625,19 @@ export class ServedSignInsTracker {
   }
 }
 
+let lastSignInEra = 0
+
+/**
+ * Official 2.1.337 (#337): strictly monotonic sign-in era timestamp so a new
+ * OAuth flow started after `invalidateCredentials()` always gets an era
+ * strictly greater than the recorded clear timestamp even within the same ms.
+ */
+export function nextSignInEra(): number {
+  const now = Date.now()
+  lastSignInEra = now > lastSignInEra ? now : lastSignInEra + 1
+  return lastSignInEra
+}
+
 export const globalServedSignIns = new ServedSignInsTracker()
 
 export function saveMcpTokensToStorage({
@@ -752,7 +765,7 @@ export function invalidateMcpCredentialsInStorage(
   switch (scope) {
     case 'all':
       delete existingData.mcpOAuth[serverKey]
-      globalServedSignIns.recordClear(serverKey, Date.now())
+      globalServedSignIns.recordClear(serverKey, nextSignInEra())
       break
     case 'client':
       tokenData.clientId = undefined
@@ -763,7 +776,7 @@ export function invalidateMcpCredentialsInStorage(
       tokenData.refreshToken = undefined
       tokenData.expiresAt = 0
       tokenData.receivedAt = undefined
-      globalServedSignIns.recordClear(serverKey, Date.now())
+      globalServedSignIns.recordClear(serverKey, nextSignInEra())
       break
     case 'discovery':
       tokenData.discoveryState = undefined

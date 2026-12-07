@@ -516,11 +516,14 @@ export function usePromptPasteAndTruncation({
             keepsFullTextRef.current = true;
           }
           trackAndSetInput(expanded);
+          cursorOffsetRef.current = nextCursor;
           setCursorOffset(nextCursor);
+          const nextRef = { ...pastedContentsRef.current };
+          delete nextRef[prevCollapsedPasteId];
+          pastedContentsRef.current = nextRef;
           setPastedContents(prev => {
             const next = { ...prev };
             delete next[prevCollapsedPasteId];
-            pastedContentsRef.current = next;
             return next;
           });
           return;
@@ -577,12 +580,14 @@ export function usePromptPasteAndTruncation({
       }
     },
     [
+      mode,
       showExpandPasteHint,
       clearExpandPasteHint,
       input.length,
       onModeChange,
       pastedContentsRef,
       liveInputRef,
+      cursorOffsetRef,
       maxVisibleLines,
       keepsFullTextRef,
       trackAndSetInput,

@@ -392,7 +392,7 @@ export async function runMcpAddWeb(
     const c = cfg as { eligible?: boolean; ineligibleReason?: string }
     return (
       c.ineligibleReason === 'connected' ||
-      (c.eligible === true && c.ineligibleReason === undefined)
+      (c.eligible !== false && c.ineligibleReason === undefined)
     )
   }
   const existingConnected = matchingEntries.find(([, cfg]) =>

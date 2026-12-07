@@ -17,6 +17,7 @@ import {
   getSessionId,
   onSessionSwitch,
 } from '../bootstrap/state.js'
+import { isReadOnlyHelperProcess } from '../bootstrap/state/sessionLifecycle.js'
 import { registerCleanup } from './cleanupRegistry.js'
 import { logForDebugging } from './debug.js'
 import { isDisklessActive, logDisklessWriteSkipped } from './disklessGuards.js'
@@ -242,6 +243,9 @@ export const BG_NO_TERMINAL_INSTALL_GITHUB_APP_MSG =
  */
 export async function registerSession(storageV5?: unknown): Promise<boolean> {
   if (getAgentId() != null) return false
+  // Official 2.1.337 (#341 `n_`): IDE/Desktop read-only helper & config-probe
+  // processes must not register in `/list-agents` / `claude ps`.
+  if (isReadOnlyHelperProcess()) return false
 
   const v5 = asPidStorageV5(storageV5)
   const dir = getSessionsDir()
@@ -680,6 +684,11 @@ export type LiveSessionRecord = {
   features?: string[]
   /** densable 2.1.238 #28 — unclaimed pre-warm spare. */
   spare?: boolean
+  /** Official 2.1.337 (#212): session activity status (`busy` / `idle` / `waiting`). */
+  status?: SessionStatus
+  cwd?: string
+  hostSessionId?: string
+  unwatched?: boolean
 }
 
 export async function listLiveSessionRecords(): Promise<LiveSessionRecord[]> {
@@ -750,6 +759,16 @@ export async function listLiveSessionRecords(): Promise<LiveSessionRecord[]> {
       const features = Array.isArray(data.features)
         ? data.features.filter((f): f is string => typeof f === 'string')
         : undefined
+      const status =
+        data.status === 'busy' ||
+        data.status === 'idle' ||
+        data.status === 'waiting'
+          ? data.status
+          : undefined
+      const cwd = typeof data.cwd === 'string' ? data.cwd : undefined
+      const hostSessionId =
+        typeof data.hostSessionId === 'string' ? data.hostSessionId : undefined
+      const unwatched = data.unwatched === true ? true : undefined
       live.push({
         pid,
         sessionId,
@@ -763,6 +782,10 @@ export async function listLiveSessionRecords(): Promise<LiveSessionRecord[]> {
         messagingSocketPath,
         features,
         ...(data.spare === true ? { spare: true } : {}),
+        ...(status !== undefined ? { status } : {}),
+        ...(cwd !== undefined ? { cwd } : {}),
+        ...(hostSessionId !== undefined ? { hostSessionId } : {}),
+        ...(unwatched !== undefined ? { unwatched } : {}),
       })
     } catch (e) {
       logForDebugging(

@@ -364,12 +364,32 @@ export function formatHostDisconnectedToolError(
 }
 
 // ---------------------------------------------------------------------------
-// Official 2.1.336 (#172, `chunk-h7wxhhz9.js` `b8t`/`Ta` + `tengu_rosy_mitten`):
-// Preserve macOS scratchpad directory across resumed sessions.
+// Official 2.1.337 (#172, `chunk-05b24ytg.js` `b8t` + `chunk-h7wxhhz9.js` `VSo`/`Ta` + `tengu_rosy_mitten`):
+// Preserve scratchpad directory across resumed sessions with 12-decimal-digit short hash.
 // ---------------------------------------------------------------------------
 
 export function shortSessionFolderName(sessionId: string): string {
-  return createHash('sha256').update(sessionId).digest('hex').slice(0, 12)
+  const digest = createHash('sha256').update(sessionId.toLowerCase()).digest()
+  return String(digest.readBigUInt64BE(0) % 10n ** 12n).padStart(12, '0')
+}
+
+export type RosyMittenMode = 'off' | 'keep' | 'on'
+
+export function resolveRosyMittenMode(
+  rawFlagValue: string | undefined,
+  isRemote: boolean = Boolean(process.env.CLAUDE_CODE_REMOTE),
+): RosyMittenMode {
+  switch (rawFlagValue) {
+    case 'all':
+      return 'on'
+    case 'on':
+    case 'on2':
+      return isRemote ? 'keep' : 'on'
+    case 'keep':
+      return 'keep'
+    default:
+      return 'off'
+  }
 }
 
 export function resolveResumedScratchpadDir(params: {
@@ -377,6 +397,7 @@ export function resolveResumedScratchpadDir(params: {
   sanitizedCwd: string
   sessionId: string
   useShortHash?: boolean
+  shortScratchpadMode?: RosyMittenMode
   pathExists?: (p: string) => boolean
 }): string {
   const exists = params.pathExists ?? existsSync
@@ -386,17 +407,27 @@ export function resolveResumedScratchpadDir(params: {
     params.sessionId,
     'scratchpad',
   )
-  const shortPath = joinPath(
+  const mode: RosyMittenMode =
+    params.shortScratchpadMode ?? (params.useShortHash ? 'on' : 'off')
+  if (mode === 'off') {
+    return legacyPath
+  }
+  // Official 2.1.337 `Ta(e, o)`: existing legacy path takes precedence (`ho(o) !== 'nothing'`).
+  if (exists(legacyPath)) {
+    return legacyPath
+  }
+  const shortSessionDir = joinPath(
     params.baseTempDir,
     's',
     shortSessionFolderName(params.sessionId),
-    'scratchpad',
   )
-  // If resuming a session whose scratchpad already exists at either location,
-  // preserve the existing directory instead of pointing to a fresh empty one.
-  if (exists(shortPath)) return shortPath
-  if (exists(legacyPath)) return legacyPath
-  return params.useShortHash ? shortPath : legacyPath
+  const shortPath = joinPath(shortSessionDir, 'scratchpad')
+  // Official `Ta(e, o)`: check the parent `s/<12-digits>` session folder (not just
+  // the `scratchpad` leaf subdir) so resumed sessions keep their short folder.
+  if (exists(shortSessionDir) || exists(shortPath)) {
+    return shortPath
+  }
+  return mode === 'on' ? shortPath : legacyPath
 }
 
 // ---------------------------------------------------------------------------

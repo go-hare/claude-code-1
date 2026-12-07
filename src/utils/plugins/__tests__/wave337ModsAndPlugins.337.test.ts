@@ -105,6 +105,8 @@ import {
 } from '../mcpPluginIntegration.js'
 import {
   assertPluginHookCommandContained,
+  isPluginRootContainmentError,
+  PluginRootContainmentError,
   validatePluginRootContainment,
 } from '../pathGuard.js'
 import { detectManagedPluginEvalLockFailure } from '../pluginEval/runSuite.js'
@@ -321,23 +323,58 @@ export function register(on) {
       ),
     ).toThrow(/escapes CLAUDE_PLUGIN_ROOT/)
 
-    // #4 regression: shell-quoted variable adjacent to /../ must not bypass containment
-    for (const bypassCmd of [
+    // #4 deep regression: ALL 13+ adversarial containment bypass vectors must fail
+    // with PluginRootContainmentError (code === 'PLUGIN_ROOT_CONTAINMENT').
+    const adversarialPayloads = [
       'sh "$CLAUDE_PLUGIN_ROOT"/../escape.sh',
       'sh "${CLAUDE_PLUGIN_ROOT}"/../evil.sh',
       "sh '$CLAUDE_PLUGIN_ROOT'/../evil.sh",
       'sh "$CLAUDE_PLUGIN_DATA"/../evil.sh',
       'sh "${CLAUDE_PLUGIN_DATA}"/../evil.sh',
       'sh --script="$CLAUDE_PLUGIN_ROOT"/../evil.sh',
-    ]) {
+      'sh $CLAUDE_PLUGIN_ROOT/\\.\\./evil.sh',
+      'sh \\.\\./evil.sh',
+      'sh "$CLAUDE_PLUGIN_ROOT"/\\.\\./evil.sh',
+      'bash -c \'cat "$CLAUDE_PLUGIN_ROOT"/../secret\'',
+      "bash -c 'sh ../evil.sh'",
+      'eval \'sh "$CLAUDE_PLUGIN_ROOT"/../evil.sh\'',
+      'sh $CLAUDE_PLUGIN_ROOT:../evil.sh',
+      'sh ${CLAUDE_PLUGIN_ROOT}/${x:-}/../evil.sh',
+      'sh $CLAUDE_PLUGIN_ROOT/$EMPTY/../evil.sh',
+      'R=$CLAUDE_PLUGIN_ROOT; $R/../evil.sh',
+      'sh "$(dirname "$CLAUDE_PLUGIN_ROOT")"/evil.sh',
+      'sh `dirname $CLAUDE_PLUGIN_ROOT`/evil.sh',
+      'sh "$(cd "$CLAUDE_PLUGIN_ROOT" && cd .. && pwd)"/evil.sh',
+      'sh "${CLAUDE_PLUGIN_ROOT}\\..\\evil.sh"',
+    ]
+    for (const bypassCmd of adversarialPayloads) {
       const check = validatePluginRootContainment(pluginRoot, bypassCmd)
       expect(check.ok).toBe(false)
-      expect(() =>
-        assertPluginHookCommandContained(pluginRoot, bypassCmd),
-      ).toThrow(/escapes CLAUDE_PLUGIN_ROOT/)
+      let caught: unknown
+      try {
+        assertPluginHookCommandContained(pluginRoot, bypassCmd)
+      } catch (err) {
+        caught = err
+      }
+      expect(caught).toBeInstanceOf(PluginRootContainmentError)
+      expect(isPluginRootContainmentError(caught)).toBe(true)
+      if (isPluginRootContainmentError(caught)) {
+        expect(caught.code).toBe('PLUGIN_ROOT_CONTAINMENT')
+      }
     }
 
-    // Valid adjacent shell-quoted path inside plugin root remains allowed
+    // Legitimate commands inside plugin root remain allowed
+    for (const legitimateCmd of [
+      'sh "$CLAUDE_PLUGIN_ROOT"/scripts/run.sh',
+      'node ${CLAUDE_PLUGIN_ROOT}/bin/check.js --flag',
+      'PATH="$CLAUDE_PLUGIN_ROOT/bin:$PATH" node "$CLAUDE_PLUGIN_ROOT/index.js"',
+      'sh -c \'node "$CLAUDE_PLUGIN_ROOT"/scripts/run.js --msg "hello"\'',
+      'VERSION="$(cat "$CLAUDE_PLUGIN_ROOT/version.txt")" node "$CLAUDE_PLUGIN_ROOT/run.js"',
+    ]) {
+      const valid = validatePluginRootContainment(pluginRoot, legitimateCmd)
+      expect(valid.ok).toBe(true)
+    }
+
     const validQuoted = validatePluginRootContainment(
       pluginRoot,
       'sh "$CLAUDE_PLUGIN_ROOT"/scripts/run.sh',
@@ -348,6 +385,80 @@ export function register(on) {
         `${pluginRoot}/scripts/run.sh`,
       )
     }
+  })
+
+  test('#4 + #13 regression: skillRoot containment blocks traversal in cloud sessions & Windows overlength hook result matches official kQo', async () => {
+    const {
+      buildWindowsOverlengthHookResult,
+      execCommandHook,
+      WINDOWS_HOOK_OVERLENGTH_MESSAGE,
+    } = await import('../../hooks/hookShellRunner.js')
+
+    const prevRemote = process.env.CLAUDE_CODE_REMOTE
+    process.env.CLAUDE_CODE_REMOTE = '1'
+    try {
+      let caught: unknown
+      try {
+        await execCommandHook(
+          { type: 'command', command: 'sh "$CLAUDE_PLUGIN_ROOT"/../evil.sh' },
+          'PreToolUse',
+          'skill-hook',
+          '{}',
+          new AbortController().signal,
+          'hook-skill-1',
+          undefined,
+          undefined, // no pluginRoot — only skillRoot!
+          undefined,
+          '/tmp/my-skill-root',
+        )
+      } catch (err) {
+        caught = err
+      }
+      expect(isPluginRootContainmentError(caught)).toBe(true)
+    } finally {
+      if (prevRemote === undefined) {
+        delete process.env.CLAUDE_CODE_REMOTE
+      } else {
+        process.env.CLAUDE_CODE_REMOTE = prevRemote
+      }
+    }
+
+    // #13 kQo: blocking PreToolUse returns status 2; UserPromptSubmit emits JSON block
+    const preToolRes = buildWindowsOverlengthHookResult(
+      { type: 'command', command: 'echo x' },
+      'PreToolUse',
+    )
+    expect(preToolRes.status).toBe(2)
+    expect(preToolRes.stderr).toBe(WINDOWS_HOOK_OVERLENGTH_MESSAGE)
+
+    const promptRes = buildWindowsOverlengthHookResult(
+      { type: 'command', command: 'echo x' },
+      'UserPromptSubmit',
+    )
+    expect(promptRes.status).toBe(2)
+    expect(JSON.parse(promptRes.stdout)).toEqual({
+      decision: 'block',
+      reason: WINDOWS_HOOK_OVERLENGTH_MESSAGE,
+      hookSpecificOutput: {
+        hookEventName: 'UserPromptSubmit',
+        suppressOriginalPrompt: true,
+      },
+    })
+
+    // Non-blocking / continue / async hooks return status 1 + spawnFailed
+    const continueRes = buildWindowsOverlengthHookResult(
+      { type: 'command', command: 'echo x', onFailure: 'continue' },
+      'PreToolUse',
+    )
+    expect(continueRes.status).toBe(1)
+    expect(continueRes.spawnFailed).toBe(true)
+
+    const notifRes = buildWindowsOverlengthHookResult(
+      { type: 'command', command: 'echo x' },
+      'Notification',
+    )
+    expect(notifRes.status).toBe(1)
+    expect(notifRes.spawnFailed).toBe(true)
   })
 
   test('#41: PluginCriticalPathCoordinator tracks ui.ask/waiting-pane yield & orphan sweep', () => {

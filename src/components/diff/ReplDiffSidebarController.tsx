@@ -181,7 +181,7 @@ function PanelFileViewPane({
           {displayPath}
           {targetLine !== undefined ? `:${targetLine}` : ''}
         </Text>
-        <Text dimColor>{hasKeys ? 'ctrl+x tab leave · ctrl+x x close' : 'ctrl+x tab focus'}</Text>
+        <Text dimColor>{hasKeys ? 'esc leave · ctrl+x x close' : 'ctrl+x tab focus · ctrl+x x close'}</Text>
       </Box>
       <Box flexDirection="column" flexGrow={1} minHeight={0}>
         {loadState.kind === 'loading' ? (

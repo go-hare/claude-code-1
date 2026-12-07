@@ -117,19 +117,46 @@ async function getInstallablePluginCompletions(): Promise<
   }
 }
 
+async function getKnownMarketplaceCompletions(
+  prefix: string,
+): Promise<PluginArgumentCompletion[]> {
+  try {
+    const marketplaces = await loadKnownMarketplacesConfigSafe()
+    const items: PluginArgumentCompletion[] = Object.entries(marketplaces)
+      .map(([name, entry]) => ({
+        value: name,
+        description: getMarketplaceSourceDisplay(entry.source),
+        isFinal: true,
+      }))
+      .sort((a, b) => a.value.localeCompare(b.value))
+    return rankCompletions(items, prefix)
+  } catch {
+    return []
+  }
+}
+
 /**
  * Official 2.1.337 (#2, `chunk-gdcq7dn0.js` `getPluginArgumentCompletions`):
- * Tab argument completions for `/plugin` subcommands, installed plugins,
- * installable marketplace plugins, and known marketplaces.
+ * Tab argument completions for `/plugin` (and `/marketplace` alias) subcommands,
+ * installed plugins, installable marketplace plugins, and known marketplaces.
  */
 export async function getPluginArgumentCompletions(
   args: string,
+  options?: { invokedAs?: string },
 ): Promise<PluginArgumentCompletion[]> {
   const raw = args ?? ''
   const tokens = raw.split(/\s+/).filter(Boolean)
   const endsWithSpace = raw === '' || /\s$/.test(raw)
   const prefix = endsWithSpace ? '' : (tokens.at(-1) ?? '')
-  const preceding = endsWithSpace ? tokens : tokens.slice(0, -1)
+  const rawPreceding = endsWithSpace ? tokens : tokens.slice(0, -1)
+  const invokedAsMarketplace =
+    options?.invokedAs?.toLowerCase() === 'marketplace'
+  const preceding =
+    invokedAsMarketplace &&
+    rawPreceding[0]?.toLowerCase() !== 'marketplace' &&
+    rawPreceding[0]?.toLowerCase() !== 'market'
+      ? ['marketplace', ...rawPreceding]
+      : rawPreceding
 
   if (preceding.length === 0) {
     return rankCompletions(TOP_LEVEL_COMPLETIONS, prefix)
@@ -180,6 +207,11 @@ export async function getPluginArgumentCompletions(
       case 'marketplace':
       case 'market':
         return rankCompletions(MARKETPLACE_ACTION_COMPLETIONS, prefix)
+      // `/marketplace remove <name>` / `/marketplace update <name>` alias invocations
+      case 'remove':
+      case 'rm':
+      case 'update':
+        return getKnownMarketplaceCompletions(prefix)
       default:
         return []
     }
@@ -214,19 +246,7 @@ export async function getPluginArgumentCompletions(
   ) {
     const action = preceding[1]?.toLowerCase()
     if (action === 'remove' || action === 'rm' || action === 'update') {
-      try {
-        const marketplaces = await loadKnownMarketplacesConfigSafe()
-        const items: PluginArgumentCompletion[] = Object.entries(marketplaces)
-          .map(([name, entry]) => ({
-            value: name,
-            description: getMarketplaceSourceDisplay(entry.source),
-            isFinal: true,
-          }))
-          .sort((a, b) => a.value.localeCompare(b.value))
-        return rankCompletions(items, prefix)
-      } catch {
-        return []
-      }
+      return getKnownMarketplaceCompletions(prefix)
     }
   }
 

@@ -1277,9 +1277,11 @@ export async function runDefaultAction(params: {
     await initializeGrowthBook()
   }
 
-  // Official 2.1.337 (#364, `chunk-dmbbd5b1.js@13675`): run Bedrock Mantle 3P
-  // default model fallbacks during interactive/headless startup when the model
-  // is unset or `default` so unavailable Opus defaults fall back cleanly.
+  // Official 2.1.337 (#364, `chunk-dmbbd5b1.js@13675`, `chunk-9ssbqhzn.js`):
+  // run Bedrock Mantle 3P default model fallbacks during interactive/headless
+  // startup when the model is unset or `default` so unavailable Opus defaults
+  // fall back cleanly and apply to the active main-loop model.
+  let mantleFallbackOverride: string | undefined
   if (getAPIProvider() === 'mantle') {
     const requestedModelNorm = options.model?.trim().toLowerCase()
     if (!requestedModelNorm || requestedModelNorm === 'default') {
@@ -1292,8 +1294,13 @@ export async function runDefaultAction(params: {
           headless: getIsNonInteractiveSession(),
           provider: 'mantle',
         })
+        if (fallbackRes.mantleOverride) {
+          mantleFallbackOverride = fallbackRes.mantleOverride
+          setMainLoopModelOverride(fallbackRes.mantleOverride)
+        }
         for (const line of fallbackRes.lines) {
           logForDebugging(`[mantle-fallback] ${line}`)
+          process.stderr.write(`${line}\n`)
         }
       } catch {
         // Optional 3P fallback probe
@@ -1486,6 +1493,9 @@ export async function runDefaultAction(params: {
     mainThreadAgentDefinition.model !== 'inherit'
   ) {
     effectiveModel = parseUserSpecifiedModel(mainThreadAgentDefinition.model)
+  }
+  if (!effectiveModel && mantleFallbackOverride) {
+    effectiveModel = mantleFallbackOverride
   }
 
   setMainLoopModelOverride(effectiveModel)

@@ -631,17 +631,16 @@ export async function runLateLoadedPluginSessionStartHooks(options?: {
   const sessionId = options?.sessionId ?? getSessionId()
   const state = lateLoadedSessionStartBySession.get(sessionId)
   if (!state?.startSource) return []
-  const newlyCovered: string[] = []
-  for (const id of options?.newPluginIds ?? []) {
-    if (!state.pluginsCovered.has(id)) {
-      state.pluginsCovered.add(id)
-      newlyCovered.push(id)
-    }
-  }
+  const requestedNewIds =
+    options?.newPluginIds !== undefined
+      ? new Set(
+          options.newPluginIds.filter(id => !state.pluginsCovered.has(id)),
+        )
+      : undefined
   if (
     options?.newPluginIds !== undefined &&
     options.newPluginIds.length > 0 &&
-    newlyCovered.length === 0
+    requestedNewIds?.size === 0
   ) {
     return []
   }
@@ -658,7 +657,12 @@ export async function runLateLoadedPluginSessionStartHooks(options?: {
     {
       newPluginsOnly: {
         owed: plugins =>
-          plugins.filter(p => !state.pluginsCovered.has(p.pluginId)),
+          plugins.filter(
+            p =>
+              !state.pluginsCovered.has(p.pluginId) &&
+              (requestedNewIds === undefined ||
+                requestedNewIds.has(p.pluginId)),
+          ),
       },
       onMatched: matched => {
         for (const p of matched) state.pluginsCovered.add(p.pluginId)
@@ -675,14 +679,15 @@ export async function runLateLoadedPluginSessionStartHooks(options?: {
       results.push(res)
     }
   }
+  if (requestedNewIds) {
+    for (const id of requestedNewIds) state.pluginsCovered.add(id)
+  }
   return results
 }
 
 /**
  * densable `hn`. Unique English:
  * `session.start: raised for ${name} (loaded later)`.
- * Official 2.1.334 (#431): allow mods on `session.start` to hear late-load
- * dispatches even if they already heard an earlier `session.start`.
  * Never export minify `hn`.
  */
 function raiseSessionStartForLaterLoadedModules(
@@ -691,7 +696,6 @@ function raiseSessionStartForLaterLoadedModules(
   payload: SessionStartLateLoadPayload,
   signal?: AbortSignal,
   orphaned?: AbortSignal,
-  allowRepeat = false,
 ): void {
   if (signal?.aborted || orphaned?.aborted) return
   const effectiveSignal =
@@ -700,7 +704,7 @@ function raiseSessionStartForLaterLoadedModules(
       : (signal ?? orphaned)
   for (const mod of mods) {
     if (signal?.aborted || orphaned?.aborted) return
-    if (!allowRepeat && seen.has(mod)) continue
+    if (seen.has(mod)) continue
     seen.add(mod)
     if (!hasMatchingFunctionHook('session.start', undefined, [mod])) continue
     logForDebugging(`session.start: raised for ${mod.name} (loaded later)`)
@@ -736,10 +740,9 @@ function armLaterLoadedSessionStart(
   payload: SessionStartLateLoadPayload,
   signal?: AbortSignal,
   orphaned?: AbortSignal,
-  allowRepeat = false,
 ): void {
   const seen = new WeakSet<LoadedFunctionHooksModule>(
-    allowRepeat ? [] : getLoadedFunctionHooksModules(),
+    getLoadedFunctionHooksModules(),
   )
   setLaterLoadedSessionStart(mods =>
     raiseSessionStartForLaterLoadedModules(
@@ -748,7 +751,6 @@ function armLaterLoadedSessionStart(
       payload,
       signal,
       orphaned,
-      allowRepeat,
     ),
   )
 }
@@ -823,50 +825,94 @@ export async function* executeSessionStartHooks(
       const isInteractive = !getIsNonInteractiveSession()
       const cwd = getCwd()
       const surface = isInteractive ? 'terminal' : null
-      // densable leftover `yn` — WeakSet snapshot + Azn.set, then session.start.
-      // Official 2.1.334 (#431): allow repeat dispatch for late-loaded plugins
-      // so mods listening on SessionStart / session.start can hear it twice.
-      armLaterLoadedSessionStart(
-        { surface, isInteractive },
-        signal,
-        orphaned,
-        sessionStartOptions?.newPluginsOnly !== undefined,
-      )
-      if (hasMatchingFunctionHook('session.start')) {
-        logForDebugging(
-          `session.start: raised (surface ${surface ?? 'none'}, ${isInteractive ? 'interactive' : 'not interactive'})`,
+      const newPluginsOnly = sessionStartOptions?.newPluginsOnly
+      let ranSessionStartMod = false
+      if (newPluginsOnly !== undefined) {
+        // Official 2.1.337 (#385): incremental plugin adoption / late-load MUST
+        // NOT re-arm `armLaterLoadedSessionStart` or re-fire `session.start` for
+        // already-loaded mods — dispatch ONLY to newly adopted mods matching `owed`.
+        const loadedMods = getLoadedFunctionHooksModules()
+        const owedIdentities = newPluginsOnly.owed(
+          loadedMods.map(mod => ({
+            pluginId: mod.pluginStorageId ?? mod.name,
+            pluginName: mod.name,
+          })),
         )
-        try {
-          await runFunctionHookChain(
-            'session.start',
-            {
-              cwd,
-              surface,
-              isInteractive,
-            },
-            async () => ({ cwd }),
-            undefined,
-            undefined,
-            effectiveSignal ? { signal: effectiveSignal } : undefined,
-          )
-        } catch (err) {
-          logForDebugging(`session.start: failed: ${errorMessage(err)}`, {
-            level: 'error',
-          })
-        }
-        if (getPluginRegisteredCommands().length > 0) {
-          const { clearCommandMemoizationCaches } = await import(
-            '../../commands.js'
-          )
-          clearCommandMemoizationCaches()
-          try {
-            const { notifySkillsInvalidated } = await import(
-              '../skills/skillChangeDetector.js'
-            )
-            notifySkillsInvalidated()
-          } catch {
-            // optional in isolated tests
+        const owedKeys = new Set(
+          owedIdentities.map(entry => entry.pluginId.toLowerCase()),
+        )
+        for (const mod of loadedMods) {
+          const modId = (mod.pluginStorageId ?? mod.name).toLowerCase()
+          if (!owedKeys.has(modId)) continue
+          if (!hasMatchingFunctionHook('session.start', undefined, [mod])) {
+            continue
           }
+          ranSessionStartMod = true
+          logForDebugging(
+            `session.start: raised for ${mod.name} (new plugin adopted; surface ${surface ?? 'none'}, ${isInteractive ? 'interactive' : 'not interactive'})`,
+          )
+          try {
+            await runFunctionHookChain(
+              'session.start',
+              {
+                cwd,
+                surface,
+                isInteractive,
+              },
+              async () => ({ cwd }),
+              mod.name,
+              undefined,
+              effectiveSignal ? { signal: effectiveSignal } : undefined,
+            )
+          } catch (err) {
+            logForDebugging(
+              `session.start: failed for ${mod.name}: ${errorMessage(err)}`,
+              {
+                level: 'error',
+              },
+            )
+          }
+        }
+      } else {
+        // densable leftover `yn` — WeakSet snapshot + Azn.set, then session.start.
+        armLaterLoadedSessionStart({ surface, isInteractive }, signal, orphaned)
+        if (hasMatchingFunctionHook('session.start')) {
+          ranSessionStartMod = true
+          logForDebugging(
+            `session.start: raised (surface ${surface ?? 'none'}, ${isInteractive ? 'interactive' : 'not interactive'})`,
+          )
+          try {
+            await runFunctionHookChain(
+              'session.start',
+              {
+                cwd,
+                surface,
+                isInteractive,
+              },
+              async () => ({ cwd }),
+              undefined,
+              undefined,
+              effectiveSignal ? { signal: effectiveSignal } : undefined,
+            )
+          } catch (err) {
+            logForDebugging(`session.start: failed: ${errorMessage(err)}`, {
+              level: 'error',
+            })
+          }
+        }
+      }
+      if (ranSessionStartMod && getPluginRegisteredCommands().length > 0) {
+        const { clearCommandMemoizationCaches } = await import(
+          '../../commands.js'
+        )
+        clearCommandMemoizationCaches()
+        try {
+          const { notifySkillsInvalidated } = await import(
+            '../skills/skillChangeDetector.js'
+          )
+          notifySkillsInvalidated()
+        } catch {
+          // optional in isolated tests
         }
       }
     }

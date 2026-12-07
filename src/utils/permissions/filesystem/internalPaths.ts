@@ -9,8 +9,14 @@ import {
   getSessionId,
   memoryToggledOff,
 } from '../../../bootstrap/state.js'
-import { resolveResumedScratchpadDir } from '../../../bootstrap/state/sessionLifecycle.js'
-import { checkStatsigFeatureGate_CACHED_MAY_BE_STALE } from '../../../services/analytics/growthbook.js'
+import {
+  resolveResumedScratchpadDir,
+  resolveRosyMittenMode,
+} from '../../../bootstrap/state/sessionLifecycle.js'
+import {
+  checkStatsigFeatureGate_CACHED_MAY_BE_STALE,
+  getFeatureValue_CACHED_MAY_BE_STALE,
+} from '../../../services/analytics/growthbook.js'
 import { getCwd } from '../../cwd.js'
 import { assertTempDirAllowedInDiskless } from '../../disklessGuards.js'
 import { getClaudeConfigHomeDir } from '../../envUtils.js'
@@ -343,13 +349,16 @@ export function getScratchpadDir(sessionId: string = getSessionId()): string {
     sanitizePath(getOriginalCwd()),
     baseTempDir,
   )
+  const rosyMittenFlag = getFeatureValue_CACHED_MAY_BE_STALE(
+    'tengu_rosy_mitten',
+    'off',
+  )
+  const shortScratchpadMode = resolveRosyMittenMode(rosyMittenFlag)
   const dir = resolveResumedScratchpadDir({
     baseTempDir,
     sanitizedCwd,
     sessionId,
-    useShortHash:
-      getPlatform() === 'macos' &&
-      checkStatsigFeatureGate_CACHED_MAY_BE_STALE('tengu_rosy_mitten'),
+    shortScratchpadMode,
   })
   scratchpadDirBySessionId.set(cacheKey, dir)
   return dir

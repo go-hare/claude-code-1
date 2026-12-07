@@ -197,8 +197,11 @@ async function executeInterruptHooksImpl(
   if (descriptor === undefined) {
     return
   }
+  const agentCtx = getAgentContext()
   if (
-    isDelegatedObservation(getAgentContext()) ||
+    toolUseContext.agentId != null ||
+    agentCtx?.agentId != null ||
+    isDelegatedObservation(agentCtx) ||
     toolUseContext.options.settingsHooksOff === true
   ) {
     return

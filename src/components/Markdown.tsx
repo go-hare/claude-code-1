@@ -147,48 +147,128 @@ const SYNTAX_HIGHLIGHT_CAP_NOTICE =
 const PLAINTEXT_LANGUAGES = new Set(['', 'plaintext', 'plain', 'text', 'txt']);
 
 /**
- * Official 2.1.335 (#24, `chunk-9k55gewv.js` `Dr`/`Br`): languages and patterns
- * whose streamed highlight passes must run through the full highlighter so CSS
- * template literals (`css\`` with `${...}`) and CSS/SCSS/Less/Stylus blocks do
- * not break lines across `${`.
+ * Official 2.1.335/2.1.337 (#24, `chunk-3gka3mxk.js@209617` & `chunk-9k55gewv.js`):
+ * highlight all normal streamed code blocks (`ts`, `tsx`, `js`, `python`, `rust`,
+ * `go`, `bash`, `json`, `css`, etc.), guarding only incomplete CSS template
+ * literals (`css\`` with an unclosed backtick or unclosed `${...}` interpolation)
+ * so JS/TS `subLanguage: "css"` does not break mid-stream.
  */
-export const STREAMED_HIGHLIGHT_GUARD_RE = /^\n|\s$|css`|\$\{/;
+export const STREAMED_HIGHLIGHT_GUARD_RE = /css`|\$\{/;
 export const STREAMED_CSS_LANGUAGES = new Set<string | null>([null, '', 'css', 'less', 'scss', 'stylus']);
+
+function hasIncompleteCssTemplateLiteral(code: string): boolean {
+  if (!code.includes('css`')) return false;
+  const openRe = /\bcss`/g;
+  let match = openRe.exec(code);
+  while (match !== null) {
+    let i = match.index + match[0].length;
+    let braceDepth = 0;
+    let closed = false;
+    while (i < code.length) {
+      const ch = code[i];
+      if (ch === '\\') {
+        i += 2;
+        continue;
+      }
+      if (ch === '$' && code[i + 1] === '{') {
+        braceDepth++;
+        i += 2;
+        continue;
+      }
+      if (ch === '}' && braceDepth > 0) {
+        braceDepth--;
+        i++;
+        continue;
+      }
+      if (ch === '`' && braceDepth === 0) {
+        closed = true;
+        i++;
+        break;
+      }
+      i++;
+    }
+    if (!closed || braceDepth > 0) {
+      return true;
+    }
+    openRe.lastIndex = i;
+    match = openRe.exec(code);
+  }
+  return false;
+}
 
 export function shouldHighlightStreamedChunk(code: string, language?: string | null): boolean {
   const normalized = language ? language.trim().toLowerCase() : null;
-  return STREAMED_HIGHLIGHT_GUARD_RE.test(code) || STREAMED_CSS_LANGUAGES.has(normalized);
+  if (normalized !== null && STREAMED_CSS_LANGUAGES.has(normalized)) {
+    return true;
+  }
+  return !hasIncompleteCssTemplateLiteral(code);
 }
 
 /**
  * Official 2.1.335 (#24, `chunk-4fh193js.js` `ht`/`noStrikeUntil`): guard GFM
  * strikethrough (`~` / `~~`) immediately before inline code (`` `...` ``) so an
- * unmatched leading `~` before backticks never swallows the opening backtick or
- * corrupts inline-code tokenization.
+ * unmatched leading `~` or `~~` before backticks never swallows the opening
+ * backtick or corrupts inline-code tokenization. Fenced code blocks (```` ``` ````
+ * and `~~~`) are never mutated.
  */
 const TILDE_BEFORE_BACKTICK_RE = /(^|[^~\\])(~{1,2})(`[^`\n]+`)/g;
+const OPEN_FENCE_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
 
 export function guardTildeBeforeInlineCode(source: string): string {
   if (!source.includes('~') || !source.includes('`')) return source;
-  return source.replace(
-    TILDE_BEFORE_BACKTICK_RE,
-    (full, prefix: string, tildes: string, code: string, offset: number) => {
-      // Only escape if there is NOT a matching closing tilde run on the same line after the code span
-      const afterStart = offset + full.length;
-      const lineEnd = source.indexOf('\n', afterStart);
-      const restOfLine = lineEnd === -1 ? source.slice(afterStart) : source.slice(afterStart, lineEnd);
-      const closeRe = tildes.length === 2 ? /~~(?!~)/ : /(?<!~)~(?!~)/;
-      if (closeRe.test(restOfLine)) return full;
-      return `${prefix}\\${tildes}${code}`;
-    },
-  );
+  const lines = source.split('\n');
+  let openFenceChar: '`' | '~' | null = null;
+  let openFenceLen = 0;
+  let mutated = false;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (openFenceChar !== null) {
+      const closeRe = new RegExp(`^ {0,3}${openFenceChar}{${openFenceLen},}[ \\t]*$`);
+      if (closeRe.test(line)) {
+        openFenceChar = null;
+        openFenceLen = 0;
+      }
+      continue;
+    }
+    const fenceMatch = OPEN_FENCE_RE.exec(line);
+    if (fenceMatch) {
+      const marker = fenceMatch[1]!;
+      const info = fenceMatch[2] ?? '';
+      // CommonMark: backtick fence info string cannot contain backticks (otherwise it's inline code).
+      if (marker[0] === '~' || !info.includes('`')) {
+        openFenceChar = marker[0] as '`' | '~';
+        openFenceLen = marker.length;
+        continue;
+      }
+    }
+    if (!line.includes('~') || !line.includes('`')) continue;
+    const nextLine = line.replace(
+      TILDE_BEFORE_BACKTICK_RE,
+      (full, prefix: string, tildes: string, code: string, offset: number) => {
+        const afterStart = offset + full.length;
+        const restOfLine = line.slice(afterStart);
+        const closeRe = tildes.length === 2 ? /~~(?!~)/ : /(?<!~)~(?!~)/;
+        if (closeRe.test(restOfLine)) return full;
+        const escapedTildes = tildes.length === 2 ? '\\~\\~' : '\\~';
+        return `${prefix}${escapedTildes}${code}`;
+      },
+    );
+    if (nextLine !== line) {
+      lines[i] = nextLine;
+      mutated = true;
+    }
+  }
+
+  return mutated ? lines.join('\n') : source;
 }
 
 // Official 2.1.335 (#3) / 2.1.337 (#383): ANSI-escape-aware clickable repo file
 // path matcher for `marksPaths` conditional underlining. Skips ONLY segments
 // already inside an OSC 8 hyperlink while still matching paths wrapped in SGR
-// color escapes (e.g. inline code `\x1b[34msrc/screens/REPL.tsx:467\x1b[39m`).
-const CLICKABLE_PATH_TOKEN_RE = /(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,10}(?::(\d+)(?:-\d+)?)?/g;
+// color escapes (e.g. inline code `\x1b[34msrc/screens/REPL.tsx:467\x1b[39m`)
+// and scoped directory segments like `packages/@ant/ink/src/core/ink.tsx:4001`.
+const CLICKABLE_PATH_TOKEN_RE = /(?:@?[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,10}(?::(\d+)(?:-\d+)?)?/g;
 const CLICKABLE_PATH_BOUNDARY_RE = /^[\s([{"']$/;
 // Matches OSC 8 hyperlink open/close (group 1 = URL; empty URL closes link) or
 // any other ANSI CSI / OSC escape sequence so SGR codes never break boundaries.

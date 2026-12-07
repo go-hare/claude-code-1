@@ -10,6 +10,7 @@ import { createAttachmentMessage } from '../attachments.js'
 import { createCombinedAbortSignal } from '../combinedAbortSignal.js'
 import { logForDebugging } from '../debug.js'
 import { errorMessage } from '../errors.js'
+import { isPluginRootContainmentError } from '../plugins/pathGuard.js'
 import { execAgentHook } from './execAgentHook.js'
 import { execHttpHook } from './execHttpHook.js'
 import { execMcpToolHook } from './execMcpToolHook.js'
@@ -989,8 +990,7 @@ export async function* runSingleMatchedHook({
     cleanup?.()
 
     const errorMessage = error instanceof Error ? error.message : String(error)
-    const isContainmentError =
-      error instanceof Error && error.message.includes('CLAUDE_PLUGIN_ROOT')
+    const isContainmentError = isPluginRootContainmentError(error)
     emitHookResponse({
       hookId,
       hookName,

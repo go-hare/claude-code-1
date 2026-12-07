@@ -12,11 +12,35 @@
  *   translation via Carbon `TISCopyCurrentKeyboardLayoutInputSource` +
  *   `UCKeyTranslate` so Cmd+V/C/S never falls back to keycode 0 (Cmd+A).
  */
-import { homedir } from 'os'
+import { homedir, release } from 'os'
 import { getDeniedCategoryForApp } from '@ant/computer-use-mcp'
 import { execFileNoThrowWithCwd } from '../execFileNoThrow.js'
 
 export const NOTIFICATION_CENTER_BUNDLE_ID = 'com.apple.notificationcenterui'
+export const DWELL_CONTROL_BUNDLE_ID = 'com.apple.DwellControl'
+export const ASSISTIVE_CONTROL_BUNDLE_IDS = [
+  'com.apple.inputmethod.AssistiveControl',
+  'com.apple.AssistiveControl',
+] as const
+
+/**
+ * Official 2.1.337 (`chunk-7cmsh0c3.js@1845` `Ke = 27`):
+ * Only probe `AssistiveControl` bundle IDs on macOS Darwin major < 27.
+ */
+export const ASSISTIVE_CONTROL_MAX_DARWIN_MAJOR = 27
+
+export function parseDarwinMajorVersion(osRelease: string = release()): number {
+  const major = Number.parseInt(osRelease.split('.')[0] ?? '0', 10)
+  return Number.isFinite(major) && major > 0 ? major : 0
+}
+
+export function getDwellCheckBundleIds(
+  darwinMajor: number = parseDarwinMajorVersion(),
+): string[] {
+  return darwinMajor >= ASSISTIVE_CONTROL_MAX_DARWIN_MAJOR
+    ? [DWELL_CONTROL_BUNDLE_ID]
+    : [DWELL_CONTROL_BUNDLE_ID, ...ASSISTIVE_CONTROL_BUNDLE_IDS]
+}
 
 // ---------------------------------------------------------------------------
 // #74: macOS Dwell / Accessibility Keyboard check

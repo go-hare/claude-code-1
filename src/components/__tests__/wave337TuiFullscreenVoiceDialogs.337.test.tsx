@@ -192,20 +192,83 @@ describe('Wave 2D (2.1.335-2.1.337) TUI, Fullscreen, Markdown, Diff, Typeahead, 
       { checkExists: false },
     );
     expect(insideOsc8).toBe('\x1b]8;;https://example.com\x07src/screens/REPL.tsx:467\x1b]8;;\x07');
+
+    // #383: @-scoped workspace paths (e.g. packages/@ant/ink/src/core/ink.tsx:4001) are clickable
+    const scopedPath = applyClickablePathLinks(
+      'See packages/@ant/ink/src/core/ink.tsx:4001 for layout details.',
+      '/workspace',
+      { checkExists: false },
+    );
+    expect(scopedPath).toContain('file:///workspace/packages/@ant/ink/src/core/ink.tsx?in=%2Fworkspace#L4001');
+    expect(scopedPath).toContain('\x1b[4mpackages/@ant/ink/src/core/ink.tsx:4001\x1b[24m');
+
+    // #3/#383: canClickToView returns false when diff panel is disabled or owned by a plugin
+    expect(
+      canClickToView({
+        fullscreen: true,
+        columns: 140,
+        isThinClient: false,
+        isMainFocused: true,
+        hasGitRepo: true,
+        isVscodeTerminal: false,
+        diffPanelEnabled: false,
+        diffSidebarOwnedByPlugin: false,
+      }),
+    ).toBe(false);
+    expect(
+      canClickToView({
+        fullscreen: true,
+        columns: 140,
+        isThinClient: false,
+        isMainFocused: true,
+        hasGitRepo: true,
+        isVscodeTerminal: false,
+        diffPanelEnabled: true,
+        diffSidebarOwnedByPlugin: true,
+      }),
+    ).toBe(false);
+    expect(
+      canClickToView({
+        fullscreen: true,
+        columns: 140,
+        isThinClient: false,
+        isMainFocused: true,
+        hasGitRepo: true,
+        isVscodeTerminal: false,
+        diffPanelEnabled: true,
+        diffSidebarOwnedByPlugin: false,
+      }),
+    ).toBe(true);
   });
 
-  test('#24: CSS/SCSS/Less/Stylus & css` streamed highlight guard + GFM ~-before-backtick fix', () => {
-    // shouldHighlightStreamedChunk returns true when a chunk matches the CSS/styled-template guard
+  test('#24: streamed highlight keeps normal code blocks highlighted, guards incomplete css` templates, and escapes ~ / ~~ outside fences', () => {
+    // CRITICAL P0 (#24): normal streamed code blocks MUST be highlighted!
+    expect(shouldHighlightStreamedChunk('const x: number = 42', 'ts')).toBe(true);
+    expect(shouldHighlightStreamedChunk('def foo(): return 1', 'python')).toBe(true);
+    expect(shouldHighlightStreamedChunk('const x = 1;', 'ts')).toBe(true);
+    expect(shouldHighlightStreamedChunk('export function App() { return <div />; }', 'tsx')).toBe(true);
+    expect(shouldHighlightStreamedChunk('fn main() { println!("hi"); }', 'rust')).toBe(true);
+    expect(shouldHighlightStreamedChunk('package main\nfunc main() {}', 'go')).toBe(true);
+    expect(shouldHighlightStreamedChunk('echo "hello"', 'bash')).toBe(true);
+    expect(shouldHighlightStreamedChunk('{"ok": true}', 'json')).toBe(true);
     expect(shouldHighlightStreamedChunk('.a { color: red; }', 'css')).toBe(true);
     expect(shouldHighlightStreamedChunk('$x: 1;', 'scss')).toBe(true);
+    // Complete css`...` template literal IS highlighted
     expect(shouldHighlightStreamedChunk('const s = css`color: red;`', 'ts')).toBe(true);
-    expect(shouldHighlightStreamedChunk('const x = 1;', 'ts')).toBe(false);
+    // Incomplete css` template literal (unclosed backtick or unclosed ${...}) is guarded
+    expect(shouldHighlightStreamedChunk('const s = css`color: ${theme.red', 'ts')).toBe(false);
+    expect(shouldHighlightStreamedChunk('const s = css`\n  color: red;', 'tsx')).toBe(false);
 
-    // Unmatched leading `~` right before inline code is escaped so GFM del doesn't swallow backticks
-    const guarded = guardTildeBeforeInlineCode('takes ~`100ms` to finish');
-    expect(guarded).toBe('takes \\~`100ms` to finish');
+    // Unmatched leading `~` or `~~` right before inline code is escaped so GFM del doesn't swallow backticks
+    expect(guardTildeBeforeInlineCode('takes ~`100ms` to finish')).toBe('takes \\~`100ms` to finish');
+    expect(guardTildeBeforeInlineCode('takes ~~`100ms` to finish')).toBe('takes \\~\\~`100ms` to finish');
     // Valid paired strikethrough around inline code stays intact
     expect(guardTildeBeforeInlineCode('~~`old`~~')).toBe('~~`old`~~');
+    // Fenced code blocks (``` and ~~~) must NEVER be mutated
+    const backtickFence = '```js\nconst s = ~`100ms`;\nconst t = ~~`200ms`;\n```';
+    expect(guardTildeBeforeInlineCode(backtickFence)).toBe(backtickFence);
+    const tildeFence = '~~~\n~`100ms`\n~~`200ms`\n~~~';
+    expect(guardTildeBeforeInlineCode(tildeFence)).toBe(tildeFence);
   });
 
   test('#31: /terminal-setup JSONC parser accepts trailing commas in VS Code settings.json', () => {

@@ -40,6 +40,7 @@ import {
   getRegisteredUpstreamProxyEnv,
   subprocessEnv,
 } from '../../../utils/subprocessEnv.js'
+import { stripAdminConsoleBaseUrlFromSubprocessEnv } from '../../../utils/managedEnv.js'
 import { ClaudeAuthProvider } from '../auth.js'
 import {
   isStatelessClaudeAiProxy,
@@ -799,6 +800,9 @@ export async function buildInitialMcpTransport(
       : stdioRef.args
     // Official eUi densable consumer: eUi()?{...lqi(),...kVt()}:GO(), then
     // strip CLAUDE_CODE_CHILD_SESSION and inject PROJECT_DIR/SESSION_ID/CLAUDECODE.
+    // Official 2.1.336 (#214): strip Enterprise Admin Console ANTHROPIC_BASE_URL
+    // and host auth socket/tokens from managed MCP stdio subprocess env before
+    // applying server-specific env overrides.
     let stdioEnv: Record<string, string>
     try {
       const {
@@ -808,12 +812,14 @@ export async function buildInitialMcpTransport(
       } =
         // eslint-disable-next-line @typescript-eslint/no-require-imports
         require('../../../utils/residualMoreEnvGates.js') as typeof import('../../../utils/residualMoreEnvGates.js')
-      const base = buildMcpStdioBaseEnv({
-        enforceAllowlist: shouldEnforceMcpAllowlistEnv(),
-        processEnv: process.env,
-        injectedEnv: getRegisteredUpstreamProxyEnv(),
-        managedEnv: subprocessEnv(),
-      })
+      const base = stripAdminConsoleBaseUrlFromSubprocessEnv(
+        buildMcpStdioBaseEnv({
+          enforceAllowlist: shouldEnforceMcpAllowlistEnv(),
+          processEnv: process.env,
+          injectedEnv: getRegisteredUpstreamProxyEnv(),
+          managedEnv: subprocessEnv(),
+        }),
+      )
       stdioEnv = buildMcpStdioTransportEnv({
         baseEnv: base,
         projectDir: getProjectRoot(),
@@ -823,7 +829,9 @@ export async function buildInitialMcpTransport(
     } catch {
       // raw-env fallback when densables unavailable
       const { CLAUDE_CODE_CHILD_SESSION: _child, ...rest } =
-        subprocessEnv() as Record<string, string | undefined>
+        stripAdminConsoleBaseUrlFromSubprocessEnv(
+          subprocessEnv() as Record<string, string | undefined>,
+        )
       stdioEnv = {
         ...(Object.fromEntries(
           Object.entries(rest).filter(
@@ -981,12 +989,14 @@ export async function recreateMcpTransportForPinnedLegacy(
     } =
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       require('../../../utils/residualMoreEnvGates.js') as typeof import('../../../utils/residualMoreEnvGates.js')
-    const base = buildMcpStdioBaseEnv({
-      enforceAllowlist: shouldEnforceMcpAllowlistEnv(),
-      processEnv: process.env,
-      injectedEnv: getRegisteredUpstreamProxyEnv(),
-      managedEnv: subprocessEnv(),
-    })
+    const base = stripAdminConsoleBaseUrlFromSubprocessEnv(
+      buildMcpStdioBaseEnv({
+        enforceAllowlist: shouldEnforceMcpAllowlistEnv(),
+        processEnv: process.env,
+        injectedEnv: getRegisteredUpstreamProxyEnv(),
+        managedEnv: subprocessEnv(),
+      }),
+    )
     stdioEnv = buildMcpStdioTransportEnv({
       baseEnv: base,
       projectDir: getProjectRoot(),
@@ -995,7 +1005,9 @@ export async function recreateMcpTransportForPinnedLegacy(
     })
   } catch {
     const { CLAUDE_CODE_CHILD_SESSION: _child, ...rest } =
-      subprocessEnv() as Record<string, string | undefined>
+      stripAdminConsoleBaseUrlFromSubprocessEnv(
+        subprocessEnv() as Record<string, string | undefined>,
+      )
     stdioEnv = {
       ...(Object.fromEntries(
         Object.entries(rest).filter(

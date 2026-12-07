@@ -156,9 +156,22 @@ import type {
 import type { StdoutMessage } from '../entrypoints/sdk/controlTypes.js'
 import type { PermissionMode } from '../utils/permissions/PermissionMode.js'
 import {
+  getCurrentSessionState,
+  onSessionViewModeChanged,
   setSessionMetadataChangedListener,
   type RequiresActionDetails,
+  type SessionState,
 } from '../utils/sessionState.js'
+import {
+  createTurnEndPendingHoldState,
+  holdAtTurnEnd,
+  keepsTurnEnded,
+  noteScriptPromptsShown,
+  noteStateReported,
+  reportAfterTurnEnded,
+  shouldSkipIdleTouchOnHostExit,
+  type TurnEndPendingMetadataReporter,
+} from './turnEndPendingHold.js'
 import {
   buildDroppedPeerMessageHoldFrame,
   type PeerReceiptDropReason,
@@ -988,6 +1001,30 @@ export async function initEnvLessBridgeCore(
   const flushGate = new FlushGate<Message>()
   // densable 2.1.248 #31 pe / Ze — pending permission forwards + local-only ids.
   const pendingForwards = createRemoteBridgePendingForwards()
+  // Official 2.1.335 (#50) + #53 + #151: turn-end script/form pending hold &
+  // focus view metadata sync on the production v2 RC path.
+  const turnEndHoldState = createTurnEndPendingHoldState()
+  let turnEnded = false
+  let lastReportedBridgeState: SessionState =
+    effectiveInitialWorkerState === 'running' ? 'running' : 'idle'
+  const pendingHoldMetadataReporter: TurnEndPendingMetadataReporter = {
+    reportMetadata: meta => {
+      if (tornDown || permanentlyClosed) return
+      transport.reportMetadata(meta)
+    },
+    buildPendingActionsPlural: (primary, others) => [primary, ...others],
+  }
+  const hasPendingElicitation = (): boolean =>
+    [...pendingForwards.pendingControlForwards.values()].some(
+      ({ request }) =>
+        (request as { request?: { subtype?: string } }).request?.subtype ===
+        'elicitation',
+    )
+  const unsubscribeViewModeSync = onSessionViewModeChanged(mode => {
+    if (!tornDown && !permanentlyClosed) {
+      transport.reportMetadata({ view_mode: mode })
+    }
+  })
 
   let initialFlushDone = false
   let tornDown = false
@@ -1203,9 +1240,22 @@ export async function initEnvLessBridgeCore(
       const replay = pendingForwards.onReconnect()
       if (replay.reemit) {
         // official ye: reportState + pending_action when details exist
+        lastReportedBridgeState = 'requires_action'
         transport.reportState('requires_action', replay.details)
+        noteStateReported(
+          turnEndHoldState,
+          pendingForwards.pendingControlForwards,
+          'requires_action',
+          replay.details,
+        )
         if (replay.details) {
           transport.reportMetadata({ pending_action: replay.details })
+        }
+        if (turnEnded) {
+          noteScriptPromptsShown(
+            turnEndHoldState,
+            pendingForwards.pendingControlForwards,
+          )
         }
       }
       logForDebugging('[remote-bridge] v2 transport connected')
@@ -1289,15 +1339,33 @@ export async function initEnvLessBridgeCore(
         data,
         recentPostedUUIDs,
         recentInboundUUIDs,
-        onInboundMessage,
-        // Remote client answered the permission prompt — the turn resumes.
-        // Without this the server stays on requires_action until the next
-        // user message or turn-end result.
+        onInboundMessage
+          ? msg => {
+              turnEnded = false
+              return onInboundMessage(msg)
+            }
+          : undefined,
+        // Remote client answered the permission prompt — the turn resumes, or
+        // if the turn already ended with a held script/form prompt, transitions
+        // back to idle once the last held prompt closes (official #50).
         onPermissionResponse
           ? res => {
+              const hadElicitation = hasPendingElicitation()
               // official inbound: ot(request_id, success)
               pendingForwards.forgetPendingForward(res.response.request_id)
-              transport.reportState('running')
+              if (!turnEnded || hadElicitation) {
+                reportPostPendingControlState(hadElicitation)
+              }
+              if (turnEnded && !hadElicitation) {
+                reportAfterTurnEnded(
+                  turnEndHoldState,
+                  pendingForwards.pendingControlForwards,
+                  id => !pendingForwards.localOnlyDialogForwards.has(id),
+                  lastReportedBridgeState,
+                  reportEffectiveState,
+                  { metadata: pendingHoldMetadataReporter },
+                )
+              }
               onPermissionResponse(res)
             }
           : undefined,
@@ -2100,24 +2168,36 @@ export async function initEnvLessBridgeCore(
     return teardownPromise
   }
   async function runTeardown(): Promise<void> {
+    unsubscribeViewModeSync()
     refresh.cancelAll()
     clearTimeout(connectDeadline)
     flushGate.drop()
 
+    // Official 2.1.336 (#151): skip redundant `idle`/result touch on `host_exit`
+    // when the RC session is already idle with no pending prompts so exiting does
+    // not bump `updated_at` and push idle sessions to the top of session lists.
+    const skipIdleTouch = shouldSkipIdleTouchOnHostExit({
+      reason: teardownReason,
+      currentState: lastReportedBridgeState,
+      globalSessionState: getCurrentSessionState(),
+      hasPendingHold: turnEndHoldState.holding,
+    })
     // densable Ks: idle → optional mzu(reason) → qls(result) → skip or archive.
-    transport.reportState('idle')
-    if (teardownReason !== undefined) {
-      const reasonMsg = {
-        ...makeWorkerShuttingDownMessage(sessionId, teardownReason),
+    if (!skipIdleTouch) {
+      transport.reportState('idle')
+      if (teardownReason !== undefined) {
+        const reasonMsg = {
+          ...makeWorkerShuttingDownMessage(sessionId, teardownReason),
+          session_id: sessionId,
+        } as unknown as TransportMessage
+        void transport.write(reasonMsg as StdoutMessage)
+      }
+      const resultMsg = {
+        ...makeResultMessage(sessionId),
         session_id: sessionId,
       } as unknown as TransportMessage
-      void transport.write(reasonMsg as StdoutMessage)
+      void transport.write(resultMsg as StdoutMessage)
     }
-    const resultMsg = {
-      ...makeResultMessage(sessionId),
-      session_id: sessionId,
-    } as unknown as TransportMessage
-    void transport.write(resultMsg as StdoutMessage)
 
     // densable Ks Kr: skipArchive → flush(300) only when reason set + close; no archive.
     // Leave CXr meta so child/re-init can wXr (hook kEo on left-arrow Rt).
@@ -2289,6 +2369,27 @@ export async function initEnvLessBridgeCore(
     effectiveInitialWorkerState === 'running' ? 'running' : 'idle'
   let hasReportedPendingAction = false
 
+  function reportPostPendingControlState(hadElicitation: boolean): void {
+    let nextDetails: RequiresActionDetails | undefined
+    let hasActivePending = false
+    for (const [reqId, entry] of pendingForwards.pendingControlForwards) {
+      if (pendingForwards.localOnlyDialogForwards.has(reqId)) continue
+      hasActivePending = true
+      nextDetails = entry.details ?? nextDetails
+    }
+    if (hasActivePending) {
+      reportEffectiveState('requires_action', nextDetails)
+    } else if (
+      hadElicitation &&
+      turnEnded &&
+      backgroundHold?.holdsRunning() !== true
+    ) {
+      reportEffectiveState('idle')
+    } else {
+      reportEffectiveState('running')
+    }
+  }
+
   function reportEffectiveState(
     state: 'idle' | 'running' | 'requires_action',
     details?: RequiresActionDetails,
@@ -2296,6 +2397,9 @@ export async function initEnvLessBridgeCore(
     if (state !== 'requires_action') {
       lastUnderlyingState = state
       replyTurnActive = state === 'running'
+      if (state === 'running') {
+        turnEnded = false
+      }
       if (terminalOnlyBlockingDialogs.size > 0) {
         const lastEntry = [...terminalOnlyBlockingDialogs.entries()].at(-1)
         const dialogDetails =
@@ -2307,7 +2411,14 @@ export async function initEnvLessBridgeCore(
           )
             ? buildUserDialogRequiresActionDetails(lastEntry[0], {}, '')
             : undefined)
+        lastReportedBridgeState = 'requires_action'
         transport.reportState('requires_action', dialogDetails)
+        noteStateReported(
+          turnEndHoldState,
+          pendingForwards.pendingControlForwards,
+          'requires_action',
+          dialogDetails,
+        )
         if (dialogDetails) {
           hasReportedPendingAction = true
           transport.reportMetadata({ pending_action: dialogDetails })
@@ -2315,7 +2426,14 @@ export async function initEnvLessBridgeCore(
         return
       }
     }
+    lastReportedBridgeState = state
     transport.reportState(state, details)
+    noteStateReported(
+      turnEndHoldState,
+      pendingForwards.pendingControlForwards,
+      state,
+      details,
+    )
     if (state === 'requires_action' && details) {
       hasReportedPendingAction = true
       transport.reportMetadata({ pending_action: details })
@@ -2457,8 +2575,10 @@ export async function initEnvLessBridgeCore(
     sendControlRequest(request: SDKControlRequest): boolean {
       const subtype = (request as { request?: { subtype?: string } }).request
         ?.subtype
+      const isPendingActionForward =
+        isBridgePermissionForwardSubtype(subtype) || subtype === 'elicitation'
       // official pe.set({request}); Ze.delete
-      if (isBridgePermissionForwardSubtype(subtype)) {
+      if (isPendingActionForward) {
         pendingForwards.noteForward(request)
       }
       // official: request_user_dialog && (de.active||ce) → Ze.add; local-only
@@ -2480,7 +2600,7 @@ export async function initEnvLessBridgeCore(
         ...request,
         session_id: sessionId,
       } as TransportMessage
-      if (isBridgePermissionForwardSubtype(subtype)) {
+      if (isPendingActionForward) {
         let details: RequiresActionDetails | undefined
         // Official 2.1.323 #2116: default to `true` so `DISABLE_TELEMETRY` /
         // `DO_NOT_TRACK` (which disable GrowthBook) still send permission
@@ -2513,6 +2633,19 @@ export async function initEnvLessBridgeCore(
             pendingForwards.noteForward(request, details)
           }
         }
+        // Official 2.1.335 (#50, `chunk-rgr8rzm0.js`): preserve `turnEnded`
+        // only for post-turn script/form prompts (`keepsTurnEnded`) or
+        // elicitations; mid-turn prompts clear `turnEnded`.
+        if (
+          subtype !== 'elicitation' &&
+          !(
+            turnEnded &&
+            backgroundHold?.holdsRunning() !== true &&
+            keepsTurnEnded(turnEndHoldState, request)
+          )
+        ) {
+          turnEnded = false
+        }
         reportEffectiveState('requires_action', details)
       }
       void transport.write(event as StdoutMessage)
@@ -2522,6 +2655,7 @@ export async function initEnvLessBridgeCore(
       return true
     },
     sendControlResponse(response: SDKControlResponse) {
+      const hadElicitation = hasPendingElicitation()
       pendingForwards.forgetPendingForward(
         (response as { response?: { request_id?: string } }).response
           ?.request_id ?? '',
@@ -2536,7 +2670,19 @@ export async function initEnvLessBridgeCore(
         ...response,
         session_id: sessionId,
       } as TransportMessage
-      reportEffectiveState('running')
+      if (!turnEnded || hadElicitation) {
+        reportPostPendingControlState(hadElicitation)
+      }
+      if (turnEnded && !hadElicitation) {
+        reportAfterTurnEnded(
+          turnEndHoldState,
+          pendingForwards.pendingControlForwards,
+          id => !pendingForwards.localOnlyDialogForwards.has(id),
+          lastReportedBridgeState,
+          reportEffectiveState,
+          { metadata: pendingHoldMetadataReporter },
+        )
+      }
       void transport.write(event as StdoutMessage)
       logForDebugging('[remote-bridge] Sent control_response')
     },
@@ -2546,6 +2692,7 @@ export async function initEnvLessBridgeCore(
         logForDebugging(`${LOCAL_ONLY_RETRACT}${requestId}`)
         return
       }
+      const hadElicitation = hasPendingElicitation()
       pendingForwards.forgetPendingForward(requestId)
       const event: TransportMessage = {
         type: 'control_cancel_request' as const,
@@ -2555,21 +2702,48 @@ export async function initEnvLessBridgeCore(
       // Hook/classifier/channel/recheck resolved the permission locally —
       // interactiveHandler calls only cancelRequest (no sendResponse) on
       // those paths, so without this the server stays on requires_action.
-      reportEffectiveState('running')
+      if (!turnEnded || hadElicitation) {
+        reportPostPendingControlState(hadElicitation)
+      }
+      if (turnEnded && !hadElicitation) {
+        reportAfterTurnEnded(
+          turnEndHoldState,
+          pendingForwards.pendingControlForwards,
+          id => !pendingForwards.localOnlyDialogForwards.has(id),
+          lastReportedBridgeState,
+          reportEffectiveState,
+          { metadata: pendingHoldMetadataReporter },
+        )
+      }
       void transport.write(event as StdoutMessage)
       logForDebugging(
         `[remote-bridge] Sent control_cancel_request request_id=${requestId}`,
       )
     },
     sendResult() {
+      turnEnded = true
       if (authRecoveryInFlight()) {
         logForDebugging('[remote-bridge] Dropping result during 401 recovery')
         return
       }
-      // Official 2.1.323 #2119 (`Sn` / `backgroundHold`): do not report `idle`
-      // while background subagents are still running.
+      // Official 2.1.323 #2119 (`Sn` / `backgroundHold`) + 2.1.335 #50
+      // (`holdAtTurnEnd`): do not report `idle` while background subagents or
+      // script/form prompts / elicitations are still open.
       const subagentsStillRunning = backgroundHold?.holdsRunning() === true
-      reportEffectiveState(subagentsStillRunning ? 'running' : 'idle')
+      if (subagentsStillRunning) {
+        reportEffectiveState('running')
+      } else if (
+        !holdAtTurnEnd(
+          turnEndHoldState,
+          pendingForwards.pendingControlForwards,
+          id => !pendingForwards.localOnlyDialogForwards.has(id),
+          lastReportedBridgeState,
+          reportEffectiveState,
+        ) &&
+        !hasPendingElicitation()
+      ) {
+        reportEffectiveState('idle')
+      }
       const resultMsg = {
         ...makeResultMessage(sessionId),
         session_id: sessionId,

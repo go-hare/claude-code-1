@@ -149,6 +149,10 @@ export function buildDirectoryConnectorHandoffUrl(
   return `${origin}/customize/connectors?${params}`
 }
 
+/** Official 2.1.335 (#1, `chunk-ebt0ws25.js` `Ye` / `xe`): trusted directory tiers & 1 MiB response cap. */
+const DIRECTORY_VERIFIED_TIERS = new Set(['anthropic', 'partner'])
+const DIRECTORY_MAX_CONTENT_LENGTH = 1048576
+
 /**
  * Official 2.1.335 (#1, `chunk-ebt0ws25.js` `Ae(url)`): best-effort unauthenticated
  * lookup of a connector URL hash in `/api/directory/servers` (`url_hash=<sha256>`,
@@ -162,9 +166,8 @@ export async function lookupClaudeAiConnectorDirectory(
   if (visibility.length === 0) return undefined
   const oauthConfig = getOauthConfig()
   const baseOrigin = oauthConfig.CLAUDE_AI_ORIGIN || 'https://claude.ai'
-  const urlHash = createHash('sha256')
-    .update(normalizeUrlForDirectoryHash(url))
-    .digest('hex')
+  const normalizedTarget = normalizeUrlForDirectoryHash(url)
+  const urlHash = createHash('sha256').update(normalizedTarget).digest('hex')
   const query = new URLSearchParams({
     url_hash: urlHash,
     visibility: visibility.join(','),
@@ -176,10 +179,12 @@ export async function lookupClaudeAiConnectorDirectory(
         slug?: string
         name?: string
         display_name?: string
+        verified_tier?: string | null
         remote?: { url?: string } | null
       }>
     }>(`${baseOrigin}/api/directory/servers?${query}`, {
       timeout: FETCH_TIMEOUT_MS,
+      maxContentLength: DIRECTORY_MAX_CONTENT_LENGTH,
       maxRedirects: 0,
       validateStatus: () => true,
     })
@@ -196,12 +201,22 @@ export async function lookupClaudeAiConnectorDirectory(
       (v): v is string => typeof v === 'string' && DIRECTORY_SLUG_RE.test(v),
     )
     const name = item.name || item.display_name
-    if (!slugOrId || !name) return undefined
+    const remoteUrl = item.remote?.url
+    if (
+      !slugOrId ||
+      !name ||
+      typeof item.verified_tier !== 'string' ||
+      !DIRECTORY_VERIFIED_TIERS.has(item.verified_tier) ||
+      typeof remoteUrl !== 'string' ||
+      normalizeUrlForDirectoryHash(remoteUrl) !== normalizedTarget
+    ) {
+      return undefined
+    }
     return {
       id: item.id ?? slugOrId,
       ...(typeof item.slug === 'string' ? { slug: item.slug } : {}),
       name,
-      url: item.remote?.url ?? url,
+      url: remoteUrl,
       connectUrl: buildDirectoryConnectorHandoffUrl(slugOrId, baseOrigin),
     }
   } catch {

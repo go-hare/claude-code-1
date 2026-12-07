@@ -3323,24 +3323,428 @@ export function getAgentRunningChildShellsAndMonitors(
 }
 
 /**
- * Official 2.1.337 #360 (`chunk-qbbhftzv.js` `Oli`/`HLa`): classify long-lived
- * dev servers / watchers (`serve_or_watch`) so a parked agent's background dev
- * server does not suppress `"Claude is waiting for your input"` forever.
+ * Official 2.1.337 #360 (`chunk-qbbhftzv.js@21906,27504,49481,60301` `Oli`/`HLa`):
+ * classify long-lived dev servers / watchers (`serve_or_watch`) across env
+ * assignments, chained shell segments, wrappers (`npx`/`bunx`/`uvx`/`nohup`),
+ * package manager value flags (`npm --prefix ... run dev`), framework CLIs
+ * (`next dev`, `vite`), and watch flags (`-w`/`--watch`/`--watchAll`/`--reload`)
+ * so a parked agent's background dev server or watcher does not suppress
+ * `"Claude is waiting for your input"` forever.
  */
-const SERVE_OR_WATCH_BINARY_RE = /^(?:vite|nodemon|pm2|http-server|serve|uvicorn|gunicorn|streamlit)\b/;
-const SERVE_OR_WATCH_SCRIPT_RE =
-  /^(?:npm|pnpm|bun|yarn)\s+(?:run\s+|run-script\s+)?(?:dev|develop|start|serve|server|watch|preview|storybook)\b/;
-const SERVE_OR_WATCH_TOOL_RE =
-  /^(?:(?:tsc|tsgo|webpack)\b.*\s(?:-w|--watch)\b|webpack\s+(?:serve|watch)\b|tsx\s+watch\b|deno\s+serve\b|cargo\s+watch\b|flask\s+run\b|fastapi\s+(?:dev|run)\b|django-admin\s+runserver\b|rails\s+(?:server|s)\b|mix\s+phx\.server\b|python3?\s+-m\s+http\.server\b)/;
+const SERVE_OR_WATCH_BINARIES = new Set([
+  'vite',
+  'nodemon',
+  'pm2',
+  'http-server',
+  'serve',
+  'uvicorn',
+  'gunicorn',
+  'streamlit',
+  'webpack-dev-server',
+  'live-server',
+  'browser-sync',
+  'watchexec',
+  'entr',
+]);
+
+const SERVE_OR_WATCH_SCRIPTS = new Set(['dev', 'develop', 'start', 'serve', 'server', 'watch', 'preview', 'storybook']);
+
+const UNIVERSAL_WATCH_FLAGS = new Set(['--watch', '--watchAll', '--reload']);
+const SHORT_W_WATCH_TOOLS = new Set([
+  'tsc',
+  'tsgo',
+  'webpack',
+  'jest',
+  'vitest',
+  'esbuild',
+  'rollup',
+  'parcel',
+  'nodemon',
+  'pytest',
+]);
+
+const PKG_MANAGER_VALUE_FLAGS = new Set([
+  '--prefix',
+  '-w',
+  '--workspace',
+  'workspace',
+  '-C',
+  '--cwd',
+  '--dir',
+  '--filter',
+  '-F',
+  '--config',
+  '--userconfig',
+]);
+
+const WRAPPER_VALUE_FLAGS: Record<string, ReadonlySet<string>> = {
+  env: new Set(['-u', '--unset', '-C', '--chdir']),
+  npx: new Set(['-p', '--package', '-c', '--call']),
+  uvx: new Set(['--from', '--with', '--python', '-p']),
+  uv: new Set([
+    '-n',
+    '--name',
+    '-p',
+    '--prefix',
+    '--cwd',
+    '--directory',
+    '--project',
+    '--python',
+    '--with',
+    '--with-requirements',
+    '--extra',
+    '--group',
+    '--env-file',
+  ]),
+  poetry: new Set(['-C', '--directory', '-P', '--project']),
+  stdbuf: new Set(['-i', '-o', '-e']),
+  nice: new Set(['-n']),
+  exec: new Set(['-a']),
+};
+
+const ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+
+function splitShellChainSegments(command: string): string[] {
+  const segments: string[] = [];
+  let cur = '';
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!;
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      cur += ch;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '\\' && i + 1 < command.length) {
+        cur += ch + command[i + 1]!;
+        i++;
+        continue;
+      }
+      if (ch === '"') quote = null;
+      cur += ch;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < command.length) {
+      cur += ch + command[i + 1]!;
+      i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === ';' || ch === '\n') {
+      if (cur.trim()) segments.push(cur.trim());
+      cur = '';
+      continue;
+    }
+    if ((ch === '&' && command[i + 1] === '&') || (ch === '|' && command[i + 1] === '|')) {
+      if (cur.trim()) segments.push(cur.trim());
+      cur = '';
+      i++;
+      continue;
+    }
+    if (ch === '|') {
+      if (cur.trim()) segments.push(cur.trim());
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) segments.push(cur.trim());
+  return segments;
+}
+
+function tokenizeShellSegment(segment: string): string[] {
+  const tokens: string[] = [];
+  let cur = '';
+  let quote: "'" | '"' | null = null;
+  let hasToken = false;
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i]!;
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      else cur += ch;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '\\' && i + 1 < segment.length) {
+        cur += segment[i + 1]!;
+        i++;
+        continue;
+      }
+      if (ch === '"') quote = null;
+      else cur += ch;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < segment.length) {
+      cur += segment[i + 1]!;
+      hasToken = true;
+      i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      hasToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (hasToken) {
+        tokens.push(cur);
+        cur = '';
+        hasToken = false;
+      }
+      continue;
+    }
+    // Stop before trailing background `&`
+    if (ch === '&' && i === segment.length - 1) {
+      continue;
+    }
+    cur += ch;
+    hasToken = true;
+  }
+  if (hasToken) tokens.push(cur);
+  return tokens;
+}
+
+function commandBasename(token: string): string {
+  const slash = Math.max(token.lastIndexOf('/'), token.lastIndexOf('\\'));
+  return (slash >= 0 ? token.slice(slash + 1) : token).toLowerCase();
+}
+
+function isServeOrWatchScriptName(name: string): boolean {
+  const lower = name.toLowerCase();
+  if (SERVE_OR_WATCH_SCRIPTS.has(lower)) return true;
+  const parts = lower.split(':');
+  return parts.some(part => SERVE_OR_WATCH_SCRIPTS.has(part));
+}
+
+function unwrapCommandTokens(rawTokens: string[]): string[] {
+  let tokens = [...rawTokens];
+  let guard = 0;
+  while (tokens.length > 0 && guard++ < 12) {
+    // Strip leading env assignments (`FOO=bar ...`)
+    while (tokens.length > 0 && ENV_ASSIGNMENT_RE.test(tokens[0]!)) {
+      tokens.shift();
+    }
+    if (tokens.length === 0) break;
+    const cmd = commandBasename(tokens[0]!);
+    if (cmd === 'nohup' || cmd === 'setsid' || cmd === 'command' || cmd === 'time') {
+      tokens.shift();
+      continue;
+    }
+    if (
+      cmd === 'env' ||
+      cmd === 'npx' ||
+      cmd === 'bunx' ||
+      cmd === 'uvx' ||
+      cmd === 'exec' ||
+      cmd === 'stdbuf' ||
+      cmd === 'nice'
+    ) {
+      const valueFlags = WRAPPER_VALUE_FLAGS[cmd];
+      let idx = 1;
+      while (idx < tokens.length) {
+        const tok = tokens[idx]!;
+        if (tok === '--') {
+          idx++;
+          break;
+        }
+        if (cmd === 'env' && ENV_ASSIGNMENT_RE.test(tok)) {
+          idx++;
+          continue;
+        }
+        if (tok.startsWith('-')) {
+          idx++;
+          if (valueFlags?.has(tok) && idx < tokens.length) idx++;
+          continue;
+        }
+        break;
+      }
+      if (idx < tokens.length) {
+        tokens = tokens.slice(idx);
+        continue;
+      }
+      break;
+    }
+    if (cmd === 'bundle' && tokens[1] === 'exec' && tokens.length > 2) {
+      tokens = tokens.slice(2);
+      continue;
+    }
+    if (cmd === 'uv' || cmd === 'poetry' || cmd === 'pipenv' || cmd === 'pdm' || cmd === 'hatch') {
+      const valueFlags = WRAPPER_VALUE_FLAGS[cmd];
+      let idx = 1;
+      while (idx < tokens.length && tokens[idx]!.startsWith('-')) {
+        const tok = tokens[idx]!;
+        idx++;
+        if (valueFlags?.has(tok) && idx < tokens.length) idx++;
+      }
+      if (tokens[idx] === 'run' && idx + 1 < tokens.length) {
+        tokens = tokens.slice(idx + 1);
+        continue;
+      }
+      break;
+    }
+    if (cmd === 'npm' || cmd === 'pnpm' || cmd === 'yarn' || cmd === 'bun') {
+      let idx = 1;
+      while (idx < tokens.length) {
+        const tok = tokens[idx]!;
+        if (PKG_MANAGER_VALUE_FLAGS.has(tok)) {
+          idx += 2;
+          continue;
+        }
+        if (tok.startsWith('-')) {
+          idx++;
+          continue;
+        }
+        break;
+      }
+      const sub = tokens[idx];
+      if ((sub === 'exec' || sub === 'dlx' || (cmd === 'bun' && sub === 'x')) && idx + 1 < tokens.length) {
+        tokens = tokens.slice(idx + 1);
+        if (tokens[0] === '--') tokens.shift();
+        continue;
+      }
+      break;
+    }
+    break;
+  }
+  return tokens;
+}
+
+function classifySingleShellSegment(segment: string): 'serve_or_watch' | 'other' {
+  const tokens = unwrapCommandTokens(tokenizeShellSegment(segment));
+  if (tokens.length === 0) return 'other';
+  const cmd = commandBasename(tokens[0]!);
+  const args = tokens.slice(1);
+
+  if (SERVE_OR_WATCH_BINARIES.has(cmd)) return 'serve_or_watch';
+
+  // Universal watch flags matching official `ws = ["--watch", "--watchAll", "--reload"]`.
+  for (const arg of args) {
+    if (UNIVERSAL_WATCH_FLAGS.has(arg) || arg.startsWith('--watch=') || arg === '--watch-path') {
+      return 'serve_or_watch';
+    }
+  }
+
+  // Short `-w` watch flag for tools where `-w` means watch (not npm workspace).
+  if (SHORT_W_WATCH_TOOLS.has(cmd) && args.includes('-w')) {
+    return 'serve_or_watch';
+  }
+  if (cmd === 'bun' && args[0] === 'test' && args.includes('-w')) {
+    return 'serve_or_watch';
+  }
+
+  // Package manager scripts (`npm --prefix web run dev`, `pnpm -F app dev`, `yarn start`, `bun dev`).
+  if (cmd === 'npm' || cmd === 'pnpm' || cmd === 'yarn' || cmd === 'bun') {
+    let idx = 0;
+    while (idx < args.length) {
+      const tok = args[idx]!;
+      if (PKG_MANAGER_VALUE_FLAGS.has(tok)) {
+        idx += 2;
+        continue;
+      }
+      if (tok.startsWith('-')) {
+        idx++;
+        continue;
+      }
+      break;
+    }
+    let verb = args[idx];
+    if (verb === 'run' || verb === 'run-script') {
+      idx++;
+      while (idx < args.length && args[idx]!.startsWith('-')) idx++;
+      verb = args[idx];
+    }
+    if (verb && isServeOrWatchScriptName(verb)) {
+      return 'serve_or_watch';
+    }
+    return 'other';
+  }
+
+  const firstPositional = args.find(a => !a.startsWith('-'))?.toLowerCase();
+  switch (cmd) {
+    case 'next':
+      return firstPositional === 'dev' || firstPositional === 'start' ? 'serve_or_watch' : 'other';
+    case 'nuxt':
+    case 'nuxi':
+    case 'astro':
+    case 'remix':
+    case 'react-router':
+    case 'svelte-kit':
+    case 'wrangler':
+    case 'netlify':
+    case 'vercel':
+    case 'expo':
+      return firstPositional === 'dev' || firstPositional === 'preview' ? 'serve_or_watch' : 'other';
+    case 'gatsby':
+      return firstPositional === 'develop' || firstPositional === 'serve' ? 'serve_or_watch' : 'other';
+    case 'webpack':
+      return firstPositional === 'serve' || firstPositional === 'watch' ? 'serve_or_watch' : 'other';
+    case 'tsx':
+      return firstPositional === 'watch' ? 'serve_or_watch' : 'other';
+    case 'deno':
+      if (firstPositional === 'serve') return 'serve_or_watch';
+      if (firstPositional === 'task') {
+        const taskIdx = args.indexOf('task');
+        const taskName = taskIdx >= 0 ? args[taskIdx + 1] : undefined;
+        return taskName && isServeOrWatchScriptName(taskName) ? 'serve_or_watch' : 'other';
+      }
+      return 'other';
+    case 'cargo':
+      return firstPositional === 'watch' ? 'serve_or_watch' : 'other';
+    case 'flask':
+    case 'flutter':
+      return firstPositional === 'run' ? 'serve_or_watch' : 'other';
+    case 'fastapi':
+      return firstPositional === 'dev' || firstPositional === 'run' ? 'serve_or_watch' : 'other';
+    case 'django-admin':
+      return firstPositional === 'runserver' ? 'serve_or_watch' : 'other';
+    case 'rails':
+      return firstPositional === 'server' || firstPositional === 's' ? 'serve_or_watch' : 'other';
+    case 'mix':
+      return firstPositional === 'phx.server' ? 'serve_or_watch' : 'other';
+    case 'jupyter':
+      return firstPositional === 'notebook' || firstPositional === 'lab' || firstPositional === 'server'
+        ? 'serve_or_watch'
+        : 'other';
+    case 'make':
+    case 'just':
+      return firstPositional && isServeOrWatchScriptName(firstPositional) ? 'serve_or_watch' : 'other';
+    case 'python':
+    case 'python3': {
+      const mIdx = args.indexOf('-m');
+      if (mIdx >= 0) {
+        const mod = args[mIdx + 1]?.toLowerCase();
+        if (
+          mod === 'http.server' ||
+          mod === 'uvicorn' ||
+          mod === 'gunicorn' ||
+          mod === 'streamlit' ||
+          (mod === 'flask' && args.includes('run'))
+        ) {
+          return 'serve_or_watch';
+        }
+      }
+      if (args.some(a => a.endsWith('manage.py')) && args.includes('runserver')) {
+        return 'serve_or_watch';
+      }
+      return 'other';
+    }
+    default:
+      return 'other';
+  }
+}
 
 export function classifyBackgroundShellCommand(command: string): 'serve_or_watch' | 'other' {
   const trimmed = command.trim();
-  if (
-    SERVE_OR_WATCH_BINARY_RE.test(trimmed) ||
-    SERVE_OR_WATCH_SCRIPT_RE.test(trimmed) ||
-    SERVE_OR_WATCH_TOOL_RE.test(trimmed)
-  ) {
-    return 'serve_or_watch';
+  if (!trimmed) return 'other';
+  for (const segment of splitShellChainSegments(trimmed)) {
+    if (classifySingleShellSegment(segment) === 'serve_or_watch') {
+      return 'serve_or_watch';
+    }
   }
   return 'other';
 }

@@ -1626,9 +1626,7 @@ describe('densable 2.1.289 kL/yL/$l/g$ wrap', () => {
     expect(src).toContain(
       'useYogaMeasure(() => measurePluginClientBox(hostRef.current).height)',
     )
-    expect(src).toContain(
-      'usePluginBandKeys(paneKeysBag, { isActive: paneHeld })',
-    )
+    expect(src).toContain('usePluginBandKeys(paneKeysBag, { isActive: true })')
     expect(src).toContain('paneSelect')
     expect(src).toContain('...paneSelect.handlers')
     expect(src).toContain('paneSelect.intercept(input, key)')

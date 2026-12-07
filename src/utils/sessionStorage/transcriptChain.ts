@@ -1187,6 +1187,37 @@ export function repairTranscriptMessageContent(
  * whether a newly written post-checkpoint row actually extends past a rewind
  * (or whether an explicit `/clear` cleared the conversation).
  */
+export type RewindCutLoadResult = {
+  anchorUuid: UUID | null | undefined
+  cutRow: TranscriptMessage | undefined
+  clearedToEmpty: boolean
+}
+
+export function extractRewindCutPrefillText(
+  cutRow: Pick<TranscriptMessage, 'type'> & {
+    message?: { content?: unknown }
+  },
+): string {
+  if (cutRow.type !== 'user') return ''
+  const content = cutRow.message?.content
+  if (typeof content === 'string') return content
+  if (Array.isArray(content)) {
+    return content
+      .map(block =>
+        typeof block === 'object' &&
+        block !== null &&
+        'type' in block &&
+        (block as { type?: unknown }).type === 'text' &&
+        'text' in block &&
+        typeof (block as { text?: unknown }).text === 'string'
+          ? (block as { text: string }).text
+          : '',
+      )
+      .join('')
+  }
+  return ''
+}
+
 export class CheckpointReachTracker {
   cleared = false
   rewoundClear = false
@@ -1195,8 +1226,10 @@ export class CheckpointReachTracker {
   lastPromptWasRewound = false
   rewindCutUuid: UUID | undefined
   postRewindRows: Map<UUID, UUID | null> | undefined
+  private readonly seenMessages = new Map<UUID, TranscriptMessage>()
 
   onMessage(entry: TranscriptMessage, isNewMessage: boolean): void {
+    this.seenMessages.set(entry.uuid, entry)
     if (entry.isSidechain) return
     if (isNewMessage) {
       this.postRewindRows?.set(entry.uuid, entry.parentUuid ?? null)
@@ -1223,6 +1256,7 @@ export class CheckpointReachTracker {
     this.lastPromptWasRewound = false
     this.rewindCutUuid = undefined
     this.postRewindRows = undefined
+    this.seenMessages.clear()
   }
 
   onLastPrompt(lp: {
@@ -1264,17 +1298,15 @@ export class CheckpointReachTracker {
   }
 
   /**
-   * Official 2.1.335 (#42, `chunk-872997pb.js@688885` `Kri`):
-   * Returns `{ anchorUuid, cutRow, clearedToEmpty }` describing the active
-   * rewind cut so cloud session restart/retry prunes superseded failed messages.
+   * Official 2.1.335 (#42, `chunk-872997pb.js@773758` `Kri`):
+   * Returns `{ anchorUuid, cutRow, clearedToEmpty }` with the actual cut
+   * `TranscriptMessage` object so cloud session restart/retry can answer a
+   * retried `rewind_conversation` with `prefillText` and `precedingAssistantUuid`
+   * without falsely matching `/clear` or bogus UUIDs.
    */
-  rewindCutOfLoad():
-    | {
-        anchorUuid: UUID | undefined
-        cutRow: UUID | undefined
-        clearedToEmpty: boolean
-      }
-    | undefined {
+  rewindCutOfLoad(
+    messages?: ReadonlyMap<UUID, TranscriptMessage>,
+  ): RewindCutLoadResult | undefined {
     const clearedToEmpty = this.cleared && !this.rewoundClear
     if (clearedToEmpty) {
       return {
@@ -1284,10 +1316,16 @@ export class CheckpointReachTracker {
       }
     }
     if (this.rewindCutUuid !== undefined) {
+      const cutRow =
+        messages?.get(this.rewindCutUuid) ??
+        this.seenMessages.get(this.rewindCutUuid)
+      if (!cutRow) {
+        return undefined
+      }
       return {
-        anchorUuid: this.checkpointLeafUuid,
-        cutRow: this.rewindCutUuid,
-        clearedToEmpty: false,
+        anchorUuid: this.rewoundClear ? null : this.checkpointLeafUuid,
+        cutRow,
+        clearedToEmpty: this.rewoundClear,
       }
     }
     return undefined

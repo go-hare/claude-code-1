@@ -365,7 +365,11 @@ function run(argv) {
   if (windowNumber === 0) {
     return '';
   }
-  var row = ObjC.deepUnwrap($.CGWindowListCopyWindowInfo(INCLUDING_WINDOW, windowNumber))[0];
+  var rows = ObjC.deepUnwrap($.CGWindowListCopyWindowInfo(INCLUDING_WINDOW, windowNumber));
+  var row = rows?.[0];
+  if (!row) {
+    return '';
+  }
   var app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(row.kCGWindowOwnerPID);
   if (!app || app.isNil()) {
     return '';
@@ -738,6 +742,46 @@ export function createCliExecutor(opts: {
   let cachedPointOwners: CachedPointOwner[] = []
   let lastMenuBarPoint: { x: number; y: number } | undefined
   let lastAllowedBundleIds: readonly string[] | undefined
+
+  const runPressSafetyChecks = async (
+    point: { x: number; y: number },
+    afterAClick = false,
+  ): Promise<void> => {
+    if (opts.checkDwellEnabled) {
+      const dwellStatus = await opts.checkDwellEnabled()
+      if (dwellStatus !== 'off') {
+        throw new Error(formatDwellRefusalMessage(dwellStatus))
+      }
+    }
+    if (
+      opts.windowNumberAtPoint &&
+      opts.windowOwner &&
+      (opts.getAllowedApps || lastAllowedBundleIds !== undefined)
+    ) {
+      const resolveAllowedApps = (): ReadonlyArray<
+        Pick<AppGrant, 'bundleId' | 'displayName' | 'tier'>
+      > =>
+        opts.getAllowedApps?.() ??
+        lastAllowedBundleIds?.map(bundleId => ({
+          bundleId,
+          displayName: bundleId,
+        })) ??
+        []
+      const windowDecision = await verifyWindowAtPressPoint(
+        point,
+        {
+          windowNumberAtPoint: opts.windowNumberAtPoint,
+          windowOwner: opts.windowOwner,
+          getAllowedApps: resolveAllowedApps,
+          findWaitingSession: opts.findWaitingSession,
+        },
+        { afterAClick },
+      )
+      if (!windowDecision.allowed) {
+        throw new Error(windowDecision.message)
+      }
+    }
+  }
 
   return {
     capabilities: {
@@ -1154,40 +1198,7 @@ export function createCliExecutor(opts: {
           })
         }
         await moveAndSettle(input, x, y)
-        if (opts.checkDwellEnabled) {
-          const dwellStatus = await opts.checkDwellEnabled()
-          if (dwellStatus !== 'off') {
-            throw new Error(formatDwellRefusalMessage(dwellStatus))
-          }
-        }
-        if (
-          opts.windowNumberAtPoint &&
-          opts.windowOwner &&
-          (opts.getAllowedApps || lastAllowedBundleIds !== undefined)
-        ) {
-          const resolveAllowedApps = (): ReadonlyArray<
-            Pick<AppGrant, 'bundleId' | 'displayName' | 'tier'>
-          > =>
-            opts.getAllowedApps?.() ??
-            lastAllowedBundleIds?.map(bundleId => ({
-              bundleId,
-              displayName: bundleId,
-            })) ??
-            []
-          const windowDecision = await verifyWindowAtPressPoint(
-            { x, y },
-            {
-              windowNumberAtPoint: opts.windowNumberAtPoint,
-              windowOwner: opts.windowOwner,
-              getAllowedApps: resolveAllowedApps,
-              findWaitingSession: opts.findWaitingSession,
-            },
-            { afterAClick: count > 1 },
-          )
-          if (!windowDecision.allowed) {
-            throw new Error(windowDecision.message)
-          }
-        }
+        await runPressSafetyChecks({ x, y }, count > 1)
         if (
           cachedPointOwners.some(c => c.x === x && c.y === y) &&
           typeof input.mouseLocation === 'function'
@@ -1210,15 +1221,18 @@ export function createCliExecutor(opts: {
     },
 
     async mouseDown(): Promise<void> {
-      await requireComputerUseInput().mouseButton('left', 'press')
+      const input = getInput()
+      const pos = await input.mouseLocation()
+      await runPressSafetyChecks(pos)
+      await input.mouseButton('left', 'press')
     },
 
     async mouseUp(): Promise<void> {
-      await requireComputerUseInput().mouseButton('left', 'release')
+      await getInput().mouseButton('left', 'release')
     },
 
     async getCursorPosition(): Promise<{ x: number; y: number }> {
-      return requireComputerUseInput().mouseLocation()
+      return getInput().mouseLocation()
     },
 
     /**
@@ -1239,12 +1253,6 @@ export function createCliExecutor(opts: {
         await moveAndSettle(input, from.x, from.y)
       }
       const startPt = from ?? (await input.mouseLocation())
-      if (opts.checkDwellEnabled) {
-        const dwellStatus = await opts.checkDwellEnabled()
-        if (dwellStatus !== 'off') {
-          throw new Error(formatDwellRefusalMessage(dwellStatus))
-        }
-      }
       // Official 2.1.334 (#96): re-verify window owners at both drag endpoints.
       if (cachedPointOwners.length > 0) {
         await verifyDragEndpointOwners(
@@ -1253,6 +1261,7 @@ export function createCliExecutor(opts: {
           queryMacOsWindowOwnerAtPoint,
         )
       }
+      await runPressSafetyChecks(startPt)
       await input.mouseButton('left', 'press')
       await sleep(MOVE_SETTLE_MS)
       try {

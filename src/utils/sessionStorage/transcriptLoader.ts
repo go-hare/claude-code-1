@@ -117,10 +117,8 @@ export type LoadedRewindCut = ReturnType<
 
 const loadedRewindCutSlot = new HostSlot<{
   byKey: Map<string, LoadedRewindCut>
-  latest: LoadedRewindCut
 }>(() => ({
   byKey: new Map(),
-  latest: undefined,
 }))
 
 function recordLoadedRewindCut(
@@ -132,27 +130,30 @@ function recordLoadedRewindCut(
   if (slot.byKey.size > 64) {
     slot.byKey.clear()
   }
+  if (rewindCut === undefined) {
+    slot.byKey.delete(filePath)
+    if (fileSessionId) {
+      slot.byKey.delete(fileSessionId)
+    }
+    return
+  }
   slot.byKey.set(filePath, rewindCut)
   if (fileSessionId) {
     slot.byKey.set(fileSessionId, rewindCut)
   }
-  slot.latest = rewindCut
 }
 
 export function getLoadedRewindCut(sessionIdOrPath?: string): LoadedRewindCut {
+  if (sessionIdOrPath === undefined) return undefined
   const slot = loadedRewindCutSlot.peek(getBootstrapSessionHost())
   if (!slot) return undefined
-  if (sessionIdOrPath !== undefined && slot.byKey.has(sessionIdOrPath)) {
-    return slot.byKey.get(sessionIdOrPath)
-  }
-  return slot.latest
+  return slot.byKey.get(sessionIdOrPath)
 }
 
 export function clearLoadedRewindCutForTests(): void {
   const slot = loadedRewindCutSlot.peek(getBootstrapSessionHost())
   if (!slot) return
   slot.byKey.clear()
-  slot.latest = undefined
 }
 
 /**
@@ -2298,7 +2299,7 @@ export async function loadTranscriptFile(
 
   let leafUuids = new Set<UUID>()
   let hasCycle = false
-  const rewindCut = checkpoint.rewindCutOfLoad()
+  const rewindCut = checkpoint.rewindCutOfLoad(messages)
 
   if (
     !opts?.keepAllLeaves &&

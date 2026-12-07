@@ -55,9 +55,7 @@ import { logError } from './log.js'
 import {
   clearRepeatsUsageLimitAlert,
   isRepeatsUsageLimitAlert,
-  isSessionBlockedAtUsageLimit,
-  markRepeatsUsageLimitAlert,
-  shouldSuppressNotificationAtUsageLimit,
+  resolveCommandForUsageLimitDequeue,
   enqueue,
   enqueueReportingAdmission,
   extractImagesFromValue,
@@ -1392,12 +1390,13 @@ async function executeUserInput(params: ExecuteUserInputParams): Promise<void> {
           const flushedCommands = new Set<QueuedCommand>()
           for (let i = 0; i < commands.length; i++) {
             const cmd = commands[i]!
-            const effectiveCmd = shouldSuppressNotificationAtUsageLimit(
-              cmd,
-              isSessionBlockedAtUsageLimit(),
-            )
-              ? markRepeatsUsageLimitAlert(cmd)
-              : cmd
+            // Official 2.1.337 (#169): evaluate usage-limit suppression at
+            // dequeue/dispatch time against current model + conversation state,
+            // clearing stale markers when the limit has cleared or model changed.
+            const effectiveCmd = resolveCommandForUsageLimitDequeue(cmd, {
+              model: mainLoopModel,
+              messages,
+            })
             const isFirst = i === 0
             const runId = effectiveCmd.autonomy?.runId
             using promptSubmitEntries = createPromptSubmitEntries()
@@ -1630,7 +1629,13 @@ async function executeUserInput(params: ExecuteUserInputParams): Promise<void> {
               }
             }
             newMessages.push(...result.messages)
-            if (isLocallyCommittedCommand(cmd) || !result.shouldQuery) {
+            // Official 2.1.337 (#169 `chunk-bd03k70m.js@1717496`): do not mark
+            // usage-limit-suppressed commands as committed so abort-resurrection
+            // can re-queue them cleanly with `clearRepeatsUsageLimitAlert`.
+            if (
+              isLocallyCommittedCommand(cmd) ||
+              (!result.shouldQuery && !isRepeatsUsageLimitAlert(effectiveCmd))
+            ) {
               committedCommands.add(cmd)
               for (const m of result.messages) {
                 committedMessages.add(m)

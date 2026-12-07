@@ -17,6 +17,7 @@ import type { Message } from 'src/types/message.js'
 import { isEnvTruthy } from 'src/utils/envUtils.js'
 import type { InterruptHookSource } from 'src/utils/hooks/interruptReason.js'
 import type { LoadedRewindCut } from 'src/utils/sessionStorage/transcriptLoader.js'
+import { extractRewindCutPrefillText } from 'src/utils/sessionStorage/transcriptChain.js'
 import { sleep } from 'src/utils/sleep.js'
 
 // ---------------------------------------------------------------------------
@@ -169,64 +170,50 @@ export type DurableStopRow = {
 export type AlreadyMadeRewindMatch = {
   rewound: true
   targetMessageUuid: string
-  resolution: 'cut_already_made'
+  prefillText: string
   precedingAssistantUuid: string | null
 }
 
 /**
- * Official 2.1.335 (#42, `chunk-84g9fb67.js` `Dq` / `cut_already_made`):
+ * Official 2.1.335 (#42, `chunk-84g9fb67.js` `Dq` / `bn` / `Kh`):
  * When a transcript was resumed after a rewind cut already removed the target
  * user message, a retried `rewind_conversation` targeting that cut UUID must
- * succeed as `cut_already_made` instead of failing or resurrecting messages.
+ * succeed with the official payload (`rewound`, `targetMessageUuid`,
+ * `prefillText`, `precedingAssistantUuid`) without resurrecting messages.
+ * A plain `/clear` (`clearedToEmpty && !cutRow`) returns `undefined` so bogus
+ * UUIDs never falsely succeed.
  */
 export function matchAlreadyMadeRewindCut(
   messages: readonly { type?: string; uuid?: string }[],
   rewindCut: LoadedRewindCut,
   targetMessageUuid: string,
 ): AlreadyMadeRewindMatch | undefined {
-  if (!rewindCut) return undefined
+  if (!rewindCut || !rewindCut.cutRow) return undefined
+  if (rewindCut.cutRow.uuid !== targetMessageUuid) {
+    return undefined
+  }
   const conversational = messages.filter(
     m => m.type === 'user' || m.type === 'assistant',
   )
-  if (rewindCut.clearedToEmpty) {
-    if (
-      conversational.length === 0 &&
-      (rewindCut.cutRow === undefined || rewindCut.cutRow === targetMessageUuid)
-    ) {
-      return {
-        rewound: true,
-        targetMessageUuid,
-        resolution: 'cut_already_made',
-        precedingAssistantUuid: null,
-      }
-    }
-    return undefined
-  }
-  if (
-    rewindCut.cutRow === undefined ||
-    rewindCut.cutRow !== targetMessageUuid
-  ) {
-    return undefined
-  }
-  const anchorUuid = rewindCut.anchorUuid
-  if (anchorUuid === undefined) {
+  const prefillText = extractRewindCutPrefillText(rewindCut.cutRow)
+  if (rewindCut.clearedToEmpty || rewindCut.anchorUuid == null) {
     if (conversational.length > 0) return undefined
     return {
       rewound: true,
-      targetMessageUuid,
-      resolution: 'cut_already_made',
+      targetMessageUuid: rewindCut.cutRow.uuid,
+      prefillText,
       precedingAssistantUuid: null,
     }
   }
   const lastConv = conversational[conversational.length - 1]
-  if (lastConv?.uuid !== anchorUuid) {
+  if (lastConv?.uuid !== rewindCut.anchorUuid) {
     return undefined
   }
   return {
     rewound: true,
-    targetMessageUuid,
-    resolution: 'cut_already_made',
-    precedingAssistantUuid: anchorUuid,
+    targetMessageUuid: rewindCut.cutRow.uuid,
+    prefillText,
+    precedingAssistantUuid: rewindCut.anchorUuid,
   }
 }
 
@@ -379,6 +366,22 @@ export class StopRetirementTracker {
   }
 }
 
+function isSyntheticNoResponseAssistant(m: Record<string, unknown>): boolean {
+  if (m.type !== 'assistant') return false
+  const msg = m.message as { model?: unknown; content?: unknown } | undefined
+  if (msg?.model === '<synthetic>') return true
+  if (typeof msg?.content === 'string') {
+    return msg.content === 'No response requested.'
+  }
+  if (Array.isArray(msg?.content) && msg.content.length === 1) {
+    const first = msg.content[0] as
+      | { type?: unknown; text?: unknown }
+      | undefined
+    return first?.type === 'text' && first.text === 'No response requested.'
+  }
+  return false
+}
+
 /**
  * Official 2.1.335 (#26) & 2.1.336 (#144) & 2.1.337 (#356):
  * Determine whether an interrupted turn on resume/restart must NOT be auto-rerun.
@@ -390,39 +393,45 @@ export function evaluateRestartRescueSuppression(params: {
   if (params.rescueSuppressed === true) {
     return { suppress: true, reason: 'rescue_suppressed' }
   }
-  const last = params.messages[params.messages.length - 1]
-  if (!last) {
+  if (params.messages.length === 0) {
     return { suppress: true, reason: 'tail_not_a_stored_prompt' }
   }
-  if (last.type === 'system' && last.subtype === 'turn_stopped_durable') {
-    return {
-      suppress: true,
-      reason:
-        typeof last.kind === 'string'
-          ? last.kind
-          : 'headless_interrupt_stored_over_cut_off_turn',
+  for (let i = params.messages.length - 1; i >= 0; i--) {
+    const m = params.messages[i]!
+    if (m.type === 'system' && m.subtype === 'turn_stopped_durable') {
+      return {
+        suppress: true,
+        reason: typeof m.kind === 'string' ? m.kind : 'durable_stop_row',
+      }
     }
-  }
-  if (last.type !== 'user') {
+    if (m.type === 'system' && m.subtype === 'stop_hook_summary') {
+      return { suppress: true, reason: 'stop_hook_limit' }
+    }
+    if (
+      m.type === 'attachment' &&
+      (m as { attachment?: { type?: string; met?: boolean } }).attachment
+        ?.type === 'goal_status' &&
+      (m as { attachment?: { met?: boolean } }).attachment?.met === true
+    ) {
+      return { suppress: true, reason: 'stop_hook_limit' }
+    }
+    // Step over trailing progress/meta/synthetic rows (e.g. continuation
+    // prompt + NO_RESPONSE_REQUESTED sentinel) so a durable stop row sitting
+    // behind them still suppresses restart rescue.
+    if (
+      m.type === 'progress' ||
+      m.type === 'system' ||
+      (m.type === 'user' && m.isMeta === true) ||
+      isSyntheticNoResponseAssistant(m)
+    ) {
+      continue
+    }
+    if (m.type === 'user') {
+      return { suppress: false, reason: undefined }
+    }
     return { suppress: true, reason: 'tail_not_a_stored_prompt' }
   }
-  // Check for prior-session met goal_status or stop-hook limit markers
-  const hasTerminalStopMarker = params.messages.some(
-    m =>
-      (m.type === 'system' &&
-        (m.subtype === 'stop_hook_summary' ||
-          m.subtype === 'turn_stopped_durable') &&
-        m === last) ||
-      (m.type === 'attachment' &&
-        (m as { attachment?: { type?: string; met?: boolean } }).attachment
-          ?.type === 'goal_status' &&
-        (m as { attachment?: { met?: boolean } }).attachment?.met === true &&
-        m === last),
-  )
-  if (hasTerminalStopMarker) {
-    return { suppress: true, reason: 'stop_hook_limit' }
-  }
-  return { suppress: false, reason: undefined }
+  return { suppress: true, reason: 'tail_not_a_stored_prompt' }
 }
 
 // ---------------------------------------------------------------------------

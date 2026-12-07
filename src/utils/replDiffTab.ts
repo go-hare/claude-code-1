@@ -542,7 +542,8 @@ export function useReplDiffAutoOpenBaseline(
 /**
  * Official 2.1.335 (#3) / 2.1.337 (#383) `kOr`: click-to-view is available
  * in fullscreen mode outside VS Code, when focused on main session, terminal
- * is >= 110 columns wide, and cwd is inside a git repo.
+ * is >= 110 columns wide, cwd is inside a git repo, the diff panel is enabled,
+ * and the diff sidebar is not owned by a plugin (`computeDiffSidebarWidth() > 0`).
  */
 export function canClickToView(args: {
   fullscreen: boolean
@@ -551,17 +552,24 @@ export function canClickToView(args: {
   isMainFocused: boolean
   hasGitRepo: boolean
   isVscodeTerminal?: boolean
+  diffPanelEnabled?: boolean
+  diffSidebarOwnedByPlugin?: boolean
 }): boolean {
   const isVscode =
     args.isVscodeTerminal ??
     (process.env.TERM_PROGRAM === 'vscode' || Boolean(process.env.VSCODE_PID))
+  const diffPanelEnabled = args.diffPanelEnabled ?? isDiffPanelEnabled()
+  const ownedByPlugin =
+    args.diffSidebarOwnedByPlugin ?? isDiffSidebarOwnedByPlugin()
   return (
     args.fullscreen &&
     !isVscode &&
     !args.isThinClient &&
     args.isMainFocused &&
     args.columns >= DIFF_SIDEBAR_MIN_COLS &&
-    args.hasGitRepo
+    args.hasGitRepo &&
+    diffPanelEnabled &&
+    !ownedByPlugin
   )
 }
 

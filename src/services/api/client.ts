@@ -474,11 +474,25 @@ export function getClientTargetUrl(
   model: string | undefined,
 ): string | undefined {
   switch (provider) {
-    case 'bedrock':
+    case 'bedrock': {
+      let bedrockGatewayIdpUrl: string | undefined
+      if (!process.env.ANTHROPIC_BEDROCK_BASE_URL) {
+        try {
+          // eslint-disable-next-line @typescript-eslint/no-require-imports
+          const { getActiveGatewayIdpSession } =
+            require('../oauth/gatewayIdp.js') as typeof import('../oauth/gatewayIdp.js')
+          bedrockGatewayIdpUrl =
+            getActiveGatewayIdpSession('bedrock')?.connection.url
+        } catch {
+          // Optional gatewayIdp module
+        }
+      }
       return (
         process.env.ANTHROPIC_BEDROCK_BASE_URL ||
+        bedrockGatewayIdpUrl ||
         `https://bedrock-runtime.${getAWSRegion()}.amazonaws.com`
       )
+    }
     case 'mantle':
       return (
         process.env.ANTHROPIC_BEDROCK_MANTLE_BASE_URL ||
@@ -512,8 +526,27 @@ export function getClientTargetUrl(
       )
     case 'gateway':
       return getGatewayAuth()?.url
-    case 'firstParty':
-      return process.env.ANTHROPIC_BASE_URL || getOauthConfig().BASE_API_URL
+    case 'firstParty': {
+      let firstPartyGatewayIdpUrl: string | undefined
+      if (!getGatewayAuth()) {
+        try {
+          // eslint-disable-next-line @typescript-eslint/no-require-imports
+          const { getActiveGatewayIdpBearerToken, getActiveGatewayIdpSession } =
+            require('../oauth/gatewayIdp.js') as typeof import('../oauth/gatewayIdp.js')
+          if (getActiveGatewayIdpBearerToken('firstParty')) {
+            firstPartyGatewayIdpUrl =
+              getActiveGatewayIdpSession('firstParty')?.connection.url
+          }
+        } catch {
+          // Optional gatewayIdp module
+        }
+      }
+      return (
+        firstPartyGatewayIdpUrl ||
+        process.env.ANTHROPIC_BASE_URL ||
+        getOauthConfig().BASE_API_URL
+      )
+    }
     default:
       return undefined
   }
@@ -658,6 +691,20 @@ export async function getAnthropicClient({
   // Must run AFTER env/secure-storage gateway apply so first cold start with
   // CLAUDE_CODE_USE_GATEWAY does not mis-route to BedrockClient.
   const requestProvider = getAPIProvider()
+
+  // Official 2.1.337 (#5/#331 `CZl`): proactively refresh an expiring
+  // organization gateway / Bedrock proxy OIDC IdP bearer BEFORE proxy URL
+  // lookup and client auth header assembly.
+  if (requestProvider === 'firstParty' || requestProvider === 'bedrock') {
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const { maybeRefreshGatewayIdpSession } =
+        require('../oauth/gatewayIdp.js') as typeof import('../oauth/gatewayIdp.js')
+      await maybeRefreshGatewayIdpSession(requestProvider)
+    } catch {
+      // Transient IdP refresh failure must not block client construction
+    }
+  }
 
   // Official 2.1.327 (#373): send x-claude-code-managed-settings-checksum
   // gateway hint header when managed settings set CLAUDE_CODE_GATEWAY_HINT_HEADERS=1.
@@ -822,30 +869,38 @@ export async function getAnthropicClient({
       process.env.ANTHROPIC_BEDROCK_BASE_URL,
     )
 
+    // Official 2.1.337 (#5/#331): Enterprise Admin Console Bedrock proxy IdP
+    // session supplies both bearer token and proxy baseURL unless
+    // ANTHROPIC_BEDROCK_BASE_URL is explicitly overridden.
+    let bedrockGatewayIdpUrl: string | undefined
+    let bedrockBearerToken = process.env.AWS_BEARER_TOKEN_BEDROCK?.trim()
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const { getActiveGatewayIdpBearerToken, getActiveGatewayIdpSession } =
+        require('../oauth/gatewayIdp.js') as typeof import('../oauth/gatewayIdp.js')
+      if (!bedrockBearerToken) {
+        bedrockBearerToken = getActiveGatewayIdpBearerToken('bedrock')
+      }
+      if (!process.env.ANTHROPIC_BEDROCK_BASE_URL) {
+        bedrockGatewayIdpUrl =
+          getActiveGatewayIdpSession('bedrock')?.connection.url
+      }
+    } catch {
+      // Optional gatewayIdp module
+    }
+
+    const effectiveBedrockBaseUrl = bedrockGatewayIdpUrl ?? govCloudFipsBaseUrl
     const bedrockArgs: Record<string, unknown> = {
       ...ARGS,
       awsRegion,
-      ...(govCloudFipsBaseUrl &&
+      ...(effectiveBedrockBaseUrl &&
         !(ARGS as { baseURL?: string }).baseURL && {
-          baseURL: govCloudFipsBaseUrl,
+          baseURL: effectiveBedrockBaseUrl,
         }),
       ...(skipBedrockAuth && {
         skipAuth: true,
       }),
       ...(isDebugToStdErr() && { logger: createStderrLogger() }),
-    }
-
-    // Add API key authentication if available (env token or Enterprise Admin Console Bedrock proxy IdP bearer)
-    let bedrockBearerToken = process.env.AWS_BEARER_TOKEN_BEDROCK?.trim()
-    if (!bedrockBearerToken) {
-      try {
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        const { getActiveGatewayIdpBearerToken } =
-          require('../oauth/gatewayIdp.js') as typeof import('../oauth/gatewayIdp.js')
-        bedrockBearerToken = getActiveGatewayIdpBearerToken('bedrock')
-      } catch {
-        // Optional gatewayIdp module
-      }
     }
     if (bedrockBearerToken) {
       bedrockArgs.skipAuth = true
@@ -1477,6 +1532,43 @@ function buildFetch(
     // Official x_h: compress eligible first-party request bodies with gzip
     // and pad JSON body whitespace for length fingerprint resistance.
     const withGzip = applyGzipRequestBodyInit(url, nextInit, { storageV5 })
-    return guardedInner(input, withGzip ?? nextInit)
+    const finalInit = withGzip ?? nextInit
+    const response = await guardedInner(input, finalInit)
+    // Official 2.1.337 (#5/#331 `gPc`): on HTTP 401 when using an active
+    // Gateway IdP bearer, force a reactive refresh and retry once.
+    if (
+      response.status === 401 &&
+      (routedProvider === 'firstParty' || routedProvider === 'bedrock')
+    ) {
+      const authHeader = headers.get('authorization')
+      const sentToken = authHeader?.startsWith('Bearer ')
+        ? authHeader.slice('Bearer '.length).trim()
+        : undefined
+      if (sentToken) {
+        try {
+          // eslint-disable-next-line @typescript-eslint/no-require-imports
+          const { getActiveGatewayIdpSession, refreshGatewayIdpOn401 } =
+            require('../oauth/gatewayIdp.js') as typeof import('../oauth/gatewayIdp.js')
+          const activeSession = getActiveGatewayIdpSession(routedProvider)
+          if (activeSession) {
+            const refreshedBearer = await refreshGatewayIdpOn401(
+              routedProvider,
+              sentToken,
+            )
+            if (refreshedBearer && refreshedBearer !== sentToken) {
+              const retryHeaders = new Headers(finalInit.headers)
+              retryHeaders.set('Authorization', `Bearer ${refreshedBearer}`)
+              return guardedInner(input, {
+                ...finalInit,
+                headers: retryHeaders,
+              })
+            }
+          }
+        } catch {
+          // Return original 401 response if reactive refresh fails
+        }
+      }
+    }
+    return response
   }
 }

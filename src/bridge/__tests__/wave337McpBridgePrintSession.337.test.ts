@@ -184,10 +184,19 @@ describe('Wave 2C Bridge / RC / CCR / Print / SessionStorage 2.1.335–2.1.337 a
     const cp = new CheckpointReachTracker()
     const u1 = '11111111-1111-4111-8111-111111111111' as UUID
     const u2 = '22222222-2222-4222-8222-222222222222' as UUID
+    const cutMsg = {
+      type: 'user' as const,
+      uuid: u2,
+      parentUuid: u1,
+      sessionId: 'sess-1',
+      timestamp: '2026-01-01T00:00:02.000Z',
+      message: { role: 'user' as const, content: 'cut text' },
+    }
+    cp.onMessage(cutMsg as never, true)
     cp.onLastPrompt({ leafUuid: u1, rewound: true, cutUuid: u2 })
     expect(cp.rewindCutOfLoad()).toEqual({
       anchorUuid: u1,
-      cutRow: u2,
+      cutRow: cutMsg as never,
       clearedToEmpty: false,
     })
 
@@ -216,17 +225,17 @@ describe('Wave 2C Bridge / RC / CCR / Print / SessionStorage 2.1.335–2.1.337 a
     const holdState = createTurnEndPendingHoldState()
     const req: PendingControlRequestEntry = {
       request: {
-        request: { subtype: 'elicitation', tool_use_id: 'tu-elic-1' },
+        request: { subtype: 'request_user_dialog', tool_use_id: 'repl_form_1' },
       },
       details: {
-        tool_name: 'mcp_elicitation',
+        tool_name: 'user_dialog',
         action_description: 'Fill form',
-        tool_use_id: 'tu-elic-1',
-        request_id: 'req-elic-1',
+        tool_use_id: 'repl_form_1',
+        request_id: 'req-form-1',
       },
     }
     const pending = new Map<string, PendingControlRequestEntry>([
-      ['req-elic-1', req],
+      ['req-form-1', req],
     ])
     expect(keepsTurnEnded(holdState, req.request)).toBe(true)
     const transitions: string[] = []
@@ -240,7 +249,7 @@ describe('Wave 2C Bridge / RC / CCR / Print / SessionStorage 2.1.335–2.1.337 a
     expect(held).toBe(true)
     expect(transitions).toEqual(['requires_action'])
 
-    pending.delete('req-elic-1')
+    pending.delete('req-form-1')
     reportAfterTurnEnded(
       holdState,
       pending,

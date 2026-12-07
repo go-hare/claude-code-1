@@ -93,6 +93,16 @@ import { unwrapZpfZipRoot, ZPF_URL_MAX_BYTES } from './zpfLoad.js'
 /** leftover 239 IVS */
 export const LIST_PLUGINS_PATH =
   '/api/oauth/organizations/:orgUUID/plugins/list-plugins?enabled_only=true&compact=true'
+/** Official 2.1.337 (`chunk-872997pb.js@1766500` `kXr`) hosted marketplaces catalog endpoint. */
+export const LIST_MARKETPLACES_PATH =
+  '/api/oauth/organizations/:orgUUID/marketplaces'
+/** Official 2.1.337 (`aEo`) hosted marketplaces catalog cache filename under `plugins/synced/<bucket>/`. */
+export const CLAUDEAI_MARKETPLACES_CACHE_FILENAME = '.marketplaces.json'
+/** Official 2.1.337 (`$Un = 1000 + 2`) disk cache parser version for ETag compatibility. */
+export const CLAUDEAI_MARKETPLACES_PARSER_VERSION = 1002
+/** Official 2.1.337 (`Wkt` / `Gkt`) marketplaces catalog HTTP limits. */
+const MARKETPLACES_LIST_TIMEOUT_MS = 10_000
+const MARKETPLACES_LIST_MAX_BYTES = 4_194_304
 /** leftover 239 Bzf */
 export const LIST_PLUGINS_PAGE_SIZE = 100
 /** leftover 239 Fal */
@@ -1368,6 +1378,13 @@ async function trashOrphanSyncedDirs(
     if (!entry.isDirectory()) continue
     if (isReservedDottedSyncedName(entry.name)) continue
     if (keep.has(foldSyncedPathKey(entry.name))) continue
+    // Preserve account bucket directories that hold `.marketplaces.json` (#52).
+    const hasMarketplacesCache = await stat(
+      join(root, entry.name, CLAUDEAI_MARKETPLACES_CACHE_FILENAME),
+    )
+      .then(s => s.isFile())
+      .catch(() => false)
+    if (hasMarketplacesCache) continue
     if (
       await moveSyncedDirToTrash({
         dir: join(root, entry.name),
@@ -1472,6 +1489,321 @@ async function withSyncedStagingLock<T>(
         syncedStagingLocksByDir.delete(key)
       }
     })
+  }
+}
+
+// Official 2.1.337 (#52, `chunk-4qr7t0z5.js` `M8i` & `chunk-872997pb.js@1769976` `tld`/`fba`/`nld`):
+// claude.ai hosted marketplaces catalog sync + atomic `.marketplaces.json` cache.
+
+// biome-ignore lint/suspicious/noControlCharactersInRegex: reject control chars in marketplace names matching official `oNt`
+const MARKETPLACE_CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/
+const MARKETPLACE_REF_RE = /^\w[\w./-]{0,127}$/
+const MARKETPLACE_GIT_URL_RE =
+  /^(?:https?:\/\/|[\w-]{1,64}@[\w.-]+:)[\w.~:/%+-]+$/
+const MARKETPLACE_GITHUB_REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
+const MARKETPLACE_MAX_NAME_LEN = 128
+
+const claudeAiMarketplaceSourceSchema = z.discriminatedUnion('source', [
+  z.object({
+    source: z.literal('github'),
+    repo: z
+      .string()
+      .max(MARKETPLACE_MAX_NAME_LEN)
+      .regex(MARKETPLACE_GITHUB_REPO_RE),
+    ref: z.string().regex(MARKETPLACE_REF_RE).optional(),
+  }),
+  z.object({
+    source: z.literal('git'),
+    url: z.string().max(2048).regex(MARKETPLACE_GIT_URL_RE),
+    ref: z.string().regex(MARKETPLACE_REF_RE).optional(),
+  }),
+  z.object({
+    source: z.literal('claudeai'),
+  }),
+])
+
+const claudeAiMarketplaceRowSchema = z
+  .object({
+    name: z
+      .string()
+      .min(1)
+      .max(MARKETPLACE_MAX_NAME_LEN)
+      .refine(v => !MARKETPLACE_CONTROL_CHAR_RE.test(v)),
+    display_name: z
+      .string()
+      .max(MARKETPLACE_MAX_NAME_LEN)
+      .refine(v => !MARKETPLACE_CONTROL_CHAR_RE.test(v))
+      .optional()
+      .catch(undefined),
+    scope: z.string().max(64).optional().catch(undefined),
+    source: claudeAiMarketplaceSourceSchema,
+    id: z
+      .string()
+      .min(1)
+      .max(MARKETPLACE_MAX_NAME_LEN)
+      .optional()
+      .catch(undefined),
+    updated_at: z.string().catch(''),
+  })
+  .refine(row =>
+    row.source.source === 'claudeai' ? row.id !== undefined : true,
+  )
+
+const claudeAiMarketplacesEnvelopeSchema = z.object({
+  marketplaces: z.array(z.unknown()),
+})
+
+const claudeAiMarketplacesDiskCacheSchema = z.object({
+  etag: z.string().optional().catch(undefined),
+  parserVersion: z.number().optional().catch(undefined),
+  rows: z.array(z.unknown()).catch([]),
+})
+
+export type ClaudeAiMarketplaceCatalogRow = z.infer<
+  typeof claudeAiMarketplaceRowSchema
+>
+
+export type ClaudeAiMarketplacesDiskCache = {
+  etag?: string
+  rows: ClaudeAiMarketplaceCatalogRow[]
+}
+
+export type FetchOrgClaudeAiMarketplacesResult =
+  | {
+      status: 'ok'
+      rows: ClaudeAiMarketplaceCatalogRow[]
+      dropped: number
+      etag?: string
+    }
+  | { status: 'not_modified' }
+  | { status: 'denied'; code: string }
+  | { status: 'skipped'; code: string }
+  | { status: 'failed'; code: string }
+
+function isUsableEtag(value: unknown): value is string {
+  return (
+    typeof value === 'string' && value.trim().length > 0 && value.length <= 256
+  )
+}
+
+/** Official 2.1.337 (`chunk-872997pb.js@1768000` `BUn`): validate & dedupe catalog rows. */
+export function parseAndDedupeClaudeAiMarketplaceRows(
+  rawRows: readonly unknown[],
+): {
+  rows: ClaudeAiMarketplaceCatalogRow[]
+  dropped: number
+} {
+  const seenNames = new Set<string>()
+  const seenIds = new Set<string>()
+  const rows: ClaudeAiMarketplaceCatalogRow[] = []
+  for (const raw of rawRows) {
+    const parsed = claudeAiMarketplaceRowSchema.safeParse(raw)
+    if (!parsed.success) continue
+    const row = parsed.data
+    if (row.source.source === 'claudeai' && row.id !== undefined) {
+      if (seenIds.has(row.id)) continue
+      seenIds.add(row.id)
+      rows.push(row)
+    } else {
+      const folded = row.name.trim().toLowerCase()
+      if (seenNames.has(folded)) continue
+      seenNames.add(folded)
+      rows.push(row)
+    }
+  }
+  return { rows, dropped: rawRows.length - rows.length }
+}
+
+function sanitizeSyncedBucketName(bucket: string): string {
+  const cleaned = bucket.trim().replace(/[^A-Za-z0-9._-]/g, '_')
+  if (
+    !cleaned ||
+    cleaned === '.' ||
+    cleaned === '..' ||
+    cleaned.startsWith('.')
+  ) {
+    return 'default'
+  }
+  return cleaned
+}
+
+/** Official 2.1.337 (`jUn`): `<bucketDir>/.marketplaces.json`. */
+export function getSyncedMarketplacesCachePath(
+  bucketDir: string = getSyncedPluginsRoot(),
+): string {
+  return join(bucketDir, CLAUDEAI_MARKETPLACES_CACHE_FILENAME)
+}
+
+/** Official 2.1.337 (`fba`): read and validate `.marketplaces.json` cache. */
+export async function readSyncedMarketplacesCache(
+  bucketDir: string,
+): Promise<ClaudeAiMarketplacesDiskCache | null> {
+  const rawText = await readFile(
+    getSyncedMarketplacesCachePath(bucketDir),
+    'utf8',
+  ).catch(() => null)
+  if (rawText === null) return null
+  let parsedJson: unknown
+  try {
+    parsedJson = JSON.parse(rawText)
+  } catch {
+    return null
+  }
+  const parsed = claudeAiMarketplacesDiskCacheSchema.safeParse(parsedJson)
+  if (!parsed.success) return null
+  return {
+    etag:
+      isUsableEtag(parsed.data.etag) &&
+      parsed.data.parserVersion === CLAUDEAI_MARKETPLACES_PARSER_VERSION
+        ? parsed.data.etag
+        : undefined,
+    rows: parseAndDedupeClaudeAiMarketplaceRows(parsed.data.rows).rows,
+  }
+}
+
+/** Official 2.1.337 (`nld`): atomically write `.marketplaces.json` with `parserVersion`. */
+export async function writeSyncedMarketplacesCache(
+  bucketDir: string,
+  cache: ClaudeAiMarketplacesDiskCache,
+): Promise<void> {
+  await mkdir(bucketDir, { recursive: true })
+  const targetPath = getSyncedMarketplacesCachePath(bucketDir)
+  const tmpPath = `${targetPath}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 10)}`
+  const payload = JSON.stringify(
+    {
+      ...(cache.etag !== undefined ? { etag: cache.etag } : {}),
+      rows: cache.rows,
+      parserVersion: CLAUDEAI_MARKETPLACES_PARSER_VERSION,
+    },
+    null,
+    2,
+  )
+  try {
+    await writeFile(tmpPath, payload, 'utf8')
+    await rename(tmpPath, targetPath)
+  } catch (err) {
+    await rm(tmpPath, { force: true }).catch(() => {})
+    throw err
+  }
+}
+
+/** Official 2.1.337 (`tld`): fetch `/api/oauth/organizations/:orgUUID/marketplaces` with ETag support. */
+export async function fetchOrgClaudeAiMarketplaces(options?: {
+  etag?: string
+  ctx?: OrgCtx
+}): Promise<FetchOrgClaudeAiMarketplacesResult> {
+  let ctx: OrgCtx
+  try {
+    ctx = options?.ctx ?? (await orgCtx())
+  } catch {
+    return { status: 'skipped', code: 'no_auth' }
+  }
+  const url = `${ctx.base}${expandOrgApiPath(LIST_MARKETPLACES_PATH, ctx.orgUUID)}`
+  try {
+    const headers: Record<string, string> = {
+      ...ctx.headers,
+      ...(options?.etag !== undefined ? { 'If-None-Match': options.etag } : {}),
+    }
+    const res = await axios.get<unknown>(url, {
+      headers,
+      timeout: MARKETPLACES_LIST_TIMEOUT_MS,
+      maxContentLength: MARKETPLACES_LIST_MAX_BYTES,
+      validateStatus: () => true,
+    })
+    if (res.status === 304 && options?.etag !== undefined) {
+      return { status: 'not_modified' }
+    }
+    if (res.status === 403 || res.status === 404) {
+      return { status: 'denied', code: `http_${res.status}` }
+    }
+    if (res.status < 200 || res.status >= 300) {
+      return { status: 'failed', code: `http_${res.status}` }
+    }
+    const envelope = claudeAiMarketplacesEnvelopeSchema.safeParse(res.data)
+    if (!envelope.success) {
+      return { status: 'failed', code: 'malformed' }
+    }
+    const responseHeaders = res.headers as Record<string, unknown> | undefined
+    const rawEtag = responseHeaders?.etag ?? responseHeaders?.ETag
+    return {
+      status: 'ok',
+      ...parseAndDedupeClaudeAiMarketplaceRows(envelope.data.marketplaces),
+      etag: isUsableEtag(rawEtag) ? rawEtag : undefined,
+    }
+  } catch (err) {
+    return {
+      status: 'failed',
+      code: err instanceof Error ? err.message : 'network',
+    }
+  }
+}
+
+/**
+ * Official 2.1.337 (`chunk-4qr7t0z5.js` `M8i` / `claudeai_marketplaces_sync`):
+ * sync the claude.ai hosted marketplaces catalog and atomically persist
+ * `<syncedRoot>/<bucket>/.marketplaces.json`.
+ */
+export async function syncClaudeAiMarketplacesCatalog(options?: {
+  syncedRoot?: string
+  bucket?: string
+  forceRefresh?: boolean
+  ctx?: OrgCtx
+}): Promise<boolean> {
+  let ctx: OrgCtx
+  try {
+    ctx = options?.ctx ?? (await orgCtx())
+  } catch {
+    return false
+  }
+  const syncedRoot = options?.syncedRoot ?? getSyncedPluginsRoot()
+  const bucket = sanitizeSyncedBucketName(options?.bucket ?? ctx.orgUUID)
+  const bucketDir = join(syncedRoot, bucket)
+  logForDebugging('marketplaces_sync_starting', { level: 'info' })
+  const existing = await readSyncedMarketplacesCache(bucketDir)
+  const fetched = await fetchOrgClaudeAiMarketplaces({
+    ctx,
+    etag: options?.forceRefresh ? undefined : existing?.etag,
+  })
+  switch (fetched.status) {
+    case 'ok': {
+      if (fetched.dropped > 0) {
+        logForDebugging(`marketplaces_sync_rows_dropped: ${fetched.dropped}`, {
+          level: 'warn',
+        })
+      }
+      const changed =
+        existing === null ||
+        existing.etag !== fetched.etag ||
+        fetched.etag === undefined
+      if (changed) {
+        await writeSyncedMarketplacesCache(bucketDir, {
+          etag: fetched.etag,
+          rows: fetched.rows,
+        })
+      }
+      logForDebugging(
+        `marketplaces_sync_complete: count=${fetched.rows.length} changed=${changed}`,
+        { level: 'info' },
+      )
+      return changed
+    }
+    case 'not_modified':
+      logForDebugging('marketplaces_sync_not_modified', { level: 'info' })
+      return false
+    case 'denied':
+      logForDebugging(`marketplaces_sync_failed: ${fetched.code}`, {
+        level: 'warn',
+      })
+      await rm(getSyncedMarketplacesCachePath(bucketDir), {
+        force: true,
+      }).catch(() => {})
+      return false
+    case 'skipped':
+    case 'failed':
+      logForDebugging(`marketplaces_sync_failed: ${fetched.code}`, {
+        level: 'warn',
+      })
+      return false
   }
 }
 
@@ -1777,6 +2109,14 @@ async function syncCloudSyncedPluginsImpl(): Promise<void> {
   } finally {
     if (ctx.guard.refused()) listedOk = false
     if (listedOk) {
+      // Official 2.1.337 (#52, `M8i`): sync claude.ai hosted marketplaces catalog
+      // into `<syncedRoot>/<bucket>/.marketplaces.json` as part of cloud plugin sync.
+      await syncClaudeAiMarketplacesCatalog().catch(err => {
+        logForDebugging(
+          `marketplaces_sync_unexpected_error: ${err instanceof Error ? err.message : String(err)}`,
+          { level: 'warn' },
+        )
+      })
       const staging = getSyncedStagingDir()
       const sweep = Promise.all(
         pluginsSync.pendingTrashRemovals.splice(0),

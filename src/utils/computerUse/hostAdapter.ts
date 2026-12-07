@@ -9,6 +9,7 @@ import type {
   LoggerDetail,
 } from '@ant/computer-use-mcp/types'
 import { format } from 'util'
+import { listLiveSessionRecords } from '../concurrentSessions.js'
 import { logForDebugging } from '../debug.js'
 import { execFileNoThrow } from '../execFileNoThrow.js'
 import { getBootstrapSessionHost, HostSlot } from '../sessionHost.js'
@@ -16,6 +17,12 @@ import { COMPUTER_USE_MCP_SERVER_NAME } from './common.js'
 import { recheckAccessibilityWithRunLoopDrain } from './drainRunLoop.js'
 import { createCliExecutor } from './executor.js'
 import { getChicagoEnabled, getChicagoSubGates } from './gates.js'
+import {
+  ASSISTIVE_CONTROL_BUNDLE_IDS,
+  DWELL_CONTROL_BUNDLE_ID,
+  getDwellCheckBundleIds,
+  type WaitingLocalSessionInfo,
+} from './macosSafety.js'
 import { requireComputerUseSwift } from './swiftLoader.js'
 
 class DebugLogger implements Logger {
@@ -97,12 +104,6 @@ type SwiftWithTccAndWindow = {
 // window-at-press-point probes wired into `createCliExecutor`.
 // ---------------------------------------------------------------------------
 
-const DWELL_CONTROL_BUNDLE_ID = 'com.apple.DwellControl'
-const ASSISTIVE_CONTROL_BUNDLE_IDS = [
-  'com.apple.inputmethod.AssistiveControl',
-  'com.apple.AssistiveControl',
-] as const
-
 const DWELL_CHECK_JXA = `
 ObjC.import('AppKit');
 function run(bundleIds) {
@@ -149,11 +150,11 @@ function run(argv) {
 }
 `
 
-export async function checkDwellEnabledMacOs(): Promise<
-  'off' | 'dwell_active' | 'timeout' | 'osascript_failed'
-> {
+export async function checkDwellEnabledMacOs(
+  darwinMajor?: number,
+): Promise<'off' | 'dwell_active' | 'timeout' | 'osascript_failed'> {
   if (process.platform !== 'darwin') return 'off'
-  const bundleIds = [DWELL_CONTROL_BUNDLE_ID, ...ASSISTIVE_CONTROL_BUNDLE_IDS]
+  const bundleIds = getDwellCheckBundleIds(darwinMajor)
   const { stdout, code, timedOut } = await execFileNoThrow(
     '/usr/bin/osascript',
     ['-l', 'JavaScript', '-e', DWELL_CHECK_JXA, ...bundleIds],
@@ -168,6 +169,35 @@ export async function checkDwellEnabledMacOs(): Promise<
     return 'dwell_active'
   }
   return timedOut ? 'timeout' : 'osascript_failed'
+}
+
+/**
+ * Official 2.1.337 (#212 `j()` in `chunk-7cmsh0c3.js@19750`):
+ * Find an active local Claude Code session waiting on user input so clicks in
+ * a terminal/editor do not accidentally answer a pending prompt.
+ */
+export async function findWaitingLocalSession(): Promise<
+  WaitingLocalSessionInfo | undefined
+> {
+  const live = await listLiveSessionRecords().catch(() => [])
+  for (const record of live) {
+    if (
+      record.status === 'waiting' &&
+      record.hostSessionId === undefined &&
+      !record.unwatched
+    ) {
+      return {
+        pid: record.pid,
+        status: record.status,
+        cwd: record.cwd,
+        name: record.name,
+        nameSource: record.nameSource,
+        hostSessionId: record.hostSessionId,
+        unwatched: record.unwatched,
+      }
+    }
+  }
+  return undefined
 }
 
 export function windowNumberAtPointMacOs(x: number, y: number): number {
@@ -348,6 +378,7 @@ export function getComputerUseHostAdapter(): ComputerUseHostAdapter {
       checkDwellEnabled: checkDwellEnabledMacOs,
       windowNumberAtPoint: windowNumberAtPointMacOs,
       windowOwner: windowOwnerMacOs,
+      findWaitingSession: findWaitingLocalSession,
     }),
     ensureOsPermissions: async () => {
       if (process.platform !== 'darwin') return { granted: true }

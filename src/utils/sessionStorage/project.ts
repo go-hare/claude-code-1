@@ -1677,7 +1677,26 @@ class Project implements SessionProjectHandle {
               : null
         }
 
-        const transcriptMessage: TranscriptMessage = {
+        const incomingMeta = message as {
+          sessionId?: unknown
+          forkedFrom?: { sessionId?: string } | null
+        }
+        const incomingSessionId =
+          typeof incomingMeta.sessionId === 'string' &&
+          incomingMeta.sessionId.length > 0
+            ? incomingMeta.sessionId
+            : undefined
+        const preservedForkedFrom =
+          incomingMeta.forkedFrom !== undefined &&
+          incomingMeta.forkedFrom !== null
+            ? incomingMeta.forkedFrom
+            : incomingSessionId !== undefined && incomingSessionId !== sessionId
+              ? { sessionId: incomingSessionId }
+              : undefined
+
+        const transcriptMessage: TranscriptMessage & {
+          forkedFrom?: { sessionId?: string }
+        } = {
           parentUuid: isCompactBoundary ? null : effectiveParentUuid,
           logicalParentUuid: isCompactBoundary ? parentUuid : undefined,
           isSidechain,
@@ -1695,6 +1714,12 @@ class Project implements SessionProjectHandle {
           // stamped sessionId=FRESH (from insertContentReplacement), and
           // loadFullLog's sessionId-keyed contentReplacements lookup misses →
           // replacement records lost → FROZEN misclassification.
+          // Official 2.1.337 (#320): preserve `forkedFrom` before re-stamping
+          // `sessionId` so a subsequent `--resume <B>` still detects copied
+          // crons / agents originating from session `<A>`.
+          ...(preservedForkedFrom !== undefined
+            ? { forkedFrom: preservedForkedFrom }
+            : {}),
           userType: getUserType(),
           entrypoint: getEntrypoint(),
           sessionKind: process.env.CLAUDE_CODE_SESSION_KIND || 'interactive',

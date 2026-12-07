@@ -41,6 +41,50 @@ describe('Wave 2D (2.1.335-2.1.337) Ink mouse, hyperlinks, ANSI slice, SearchBox
         platform: 'darwin',
       }),
     ).toBe(false)
+    // #3/#375: legitimate clickable file:/// URL with ?in=<encoded-cwd> is allowed in Desktop terminal
+    expect(
+      isAllowedOsc8HyperlinkUrl(
+        'file:///Users/dev/app/src/index.ts?in=%2FUsers%2Fdev%2Fapp#L42',
+        { env: desktopEnv, platform: 'darwin' },
+      ),
+    ).toBe(true)
+    // Security guards stay intact on query params and encoded separators
+    expect(
+      isAllowedOsc8HyperlinkUrl(
+        'file:///Users/dev/app/src/index.ts?foo=bar#L42',
+        { env: desktopEnv, platform: 'darwin' },
+      ),
+    ).toBe(false)
+    expect(
+      isAllowedOsc8HyperlinkUrl(
+        'file:///Users/dev/app/src/index.ts?in=%2FUsers%2F..%2Fetc#L42',
+        { env: desktopEnv, platform: 'darwin' },
+      ),
+    ).toBe(false)
+    expect(
+      isAllowedOsc8HyperlinkUrl(
+        'file:///Users/dev/app/src/index.ts?in=relative/dir#L42',
+        { env: desktopEnv, platform: 'darwin' },
+      ),
+    ).toBe(false)
+    expect(
+      isAllowedOsc8HyperlinkUrl(
+        'file:///Users/dev/app/src/index.ts?in=%2FUsers%2Fdev&extra=1',
+        { env: desktopEnv, platform: 'darwin' },
+      ),
+    ).toBe(false)
+    expect(
+      isAllowedOsc8HyperlinkUrl(
+        'file:///Users/dev/app%2fsrc/index.ts?in=%2FUsers%2Fdev%2Fapp#L42',
+        { env: desktopEnv, platform: 'darwin' },
+      ),
+    ).toBe(false)
+    expect(
+      isAllowedOsc8HyperlinkUrl(
+        'file:///Users/dev/app/src/index.ts?in=%2FUsers%2Fdev%5capp#L42',
+        { env: desktopEnv, platform: 'darwin' },
+      ),
+    ).toBe(false)
     expect(
       mayWriteHyperlinkInSession('https://claude.ai', {
         env: { TERM: 'xterm-256color' },

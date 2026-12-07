@@ -21,8 +21,44 @@ const LANG_RE = /^[A-Za-z]{1,8}(?:-[A-Za-z0-9]{1,8})*$/
 const META_TOKEN_RE = /([^\t\n\f\r =,]+)[^=,]*[\t\n\f\r =]*([^\t\n\f\r =,]*)/g
 const MAX_NESTING_LEVELS = 8
 
-export const DEFAULT_BUILTIN_ARTIFACT_STYLE =
+const SHARED_BUILTIN_ARTIFACT_STYLE =
+  'body{margin:0;padding:0;font:14px -apple-system,BlinkMacSystemFont,sans-serif;background:#fff;color:#000}img{max-width:100%}[hidden]:not([hidden=until-found i]){display:none!important}'
+
+/** Official 2.1.337 (`chunk-ban7p5s1.js@40520` `Ha`): plain built-in stylesheet (no viewport-fit=cover). */
+export const DEFAULT_BUILTIN_ARTIFACT_PLAIN_STYLE = `:root{color-scheme:light}${SHARED_BUILTIN_ARTIFACT_STYLE}`
+
+/** Official 2.1.337 (`chunk-ban7p5s1.js@40520` `Ua`): default cover-mode built-in stylesheet with safe-area insets. */
+export const DEFAULT_BUILTIN_ARTIFACT_STYLE = `:root{color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}html{scroll-padding-top:env(safe-area-inset-top,0px)}${SHARED_BUILTIN_ARTIFACT_STYLE}`
+
+/** Legacy compact stylesheet recognized during unwrap for backwards compatibility. */
+const LEGACY_COMPACT_ARTIFACT_STYLE =
   'html,body{margin:0;padding:0;min-height:100%}'
+
+const HOISTED_FRAME_COMMENT_RE =
+  /^(?:\/?(?:frame-runtime|chart-runtime)\b|claude-(?:mermaid|hljs)-runtime-(?:begin|end)\b|artifact-frame\b|hoisted\b)/i
+
+function isKnownHoistedFrameComment(comment: string): boolean {
+  const trimmed = comment.trimEnd()
+  if (
+    !trimmed.startsWith('<!--') ||
+    !trimmed.endsWith('-->') ||
+    trimmed.length < 7
+  ) {
+    return false
+  }
+  const inner = trimmed.slice(4, -3)
+  if (
+    inner.startsWith('>') ||
+    inner.startsWith('->') ||
+    inner.includes('-->') ||
+    inner.includes('--!>') ||
+    inner.includes('<!--') ||
+    inner.endsWith('<!-')
+  ) {
+    return false
+  }
+  return HOISTED_FRAME_COMMENT_RE.test(inner.trim())
+}
 
 export type UnwrapSkeletonResult = {
   body: string
@@ -121,8 +157,8 @@ export function stripClosingBodyAndHtml(
     if (html.endsWith('-->', end)) {
       const open = html.lastIndexOf('<!--', end - 7)
       if (open < bodyStart) return null
-      const commentBody = html.slice(open + 4, end - 3)
-      if (commentBody.includes('-->')) return null
+      const comment = html.slice(open, end)
+      if (!isKnownHoistedFrameComment(comment)) return null
       commentsDropped = true
       end = open
     } else if (
@@ -227,6 +263,8 @@ export function unwrapPublishedHtmlSkeleton(
   const allowedStyles = opts?.knownBuiltInStyles ?? [
     '',
     DEFAULT_BUILTIN_ARTIFACT_STYLE,
+    DEFAULT_BUILTIN_ARTIFACT_PLAIN_STYLE,
+    LEGACY_COMPACT_ARTIFACT_STYLE,
   ]
   const styleTagSlice = normalized.slice(
     headMatch[0].length + headInner.indexOf('<style'),
@@ -286,9 +324,17 @@ export function unwrapPublishedHtmlSkeleton(
   }
 }
 
+export function isFullHtmlDocument(html: string): boolean {
+  return (
+    startsWithArtifactDoctype(html) ||
+    /^\s*(?:<!doctype\s+html\b|<html(?=[\t\n\f\r >]))/i.test(html)
+  )
+}
+
 /**
  * Official `Oo(e, s, o)`: wrap a body fragment in the canonical published
- * artifact skeleton.
+ * artifact skeleton (`Ha` when `cover === false`, `Ua` with safe-area insets
+ * when `cover !== false`).
  */
 export function wrapPublishedHtmlSkeleton(
   body: string,
@@ -298,8 +344,12 @@ export function wrapPublishedHtmlSkeleton(
     opts?.lang !== undefined && LANG_RE.test(opts.lang)
       ? ` lang="${opts.lang}"`
       : ''
-  const meta = opts?.cover !== false ? VIEWPORT_COVER_META : VIEWPORT_PLAIN_META
-  const style = `<style>${opts?.style ?? DEFAULT_BUILTIN_ARTIFACT_STYLE}</style>`
+  const isCover = opts?.cover !== false
+  const meta = isCover ? VIEWPORT_COVER_META : VIEWPORT_PLAIN_META
+  const defaultStyle = isCover
+    ? DEFAULT_BUILTIN_ARTIFACT_STYLE
+    : DEFAULT_BUILTIN_ARTIFACT_PLAIN_STYLE
+  const style = `<style>${opts?.style ?? defaultStyle}</style>`
   return `${DOC_PREFIX}${langAttr}><head>${meta}${style}${HEAD_BODY_CLOSE_OPEN}${body}${BODY_HTML_CLOSE}`
 }
 
@@ -322,7 +372,7 @@ export function prepareHtmlForRepublish(
   for (let depth = 0; depth < MAX_NESTING_LEVELS; depth++) {
     const res = unwrapPublishedHtmlSkeleton(current, opts)
     if (!res.unwrapped) {
-      if (depth === 0) {
+      if (res.preservedEditsReason !== undefined) {
         preservedEditsReason = res.preservedEditsReason
       }
       break

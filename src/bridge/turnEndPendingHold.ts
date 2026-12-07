@@ -14,8 +14,8 @@ export type PendingControlRequestEntry = {
   request: {
     request: {
       subtype?: string
+      tool_name?: string
       tool_use_id?: string
-      [key: string]: unknown
     }
   }
   details?: RequiresActionDetails
@@ -58,14 +58,32 @@ export function isHoldableControlRequest(
   const inner = req.request
   if (
     inner.subtype !== 'can_use_tool' &&
-    inner.subtype !== 'request_user_dialog' &&
-    inner.subtype !== 'elicitation'
+    inner.subtype !== 'request_user_dialog'
   ) {
     return false
   }
-  if (inner.subtype === 'elicitation') return true
   if (typeof inner.tool_use_id !== 'string') return false
   return isScriptOrFormPrompt(inner.tool_use_id)
+}
+
+/**
+ * Official 2.1.336 (#151): skip redundant `idle` / result writes during
+ * `host_exit` teardown when the RC session is already idle with no pending
+ * prompts so claude.ai does not bump `updated_at` and move idle sessions to
+ * the top of session lists.
+ */
+export function shouldSkipIdleTouchOnHostExit(params: {
+  reason: string | undefined
+  currentState: SessionState
+  globalSessionState: SessionState
+  hasPendingHold: boolean
+}): boolean {
+  return (
+    params.reason === 'host_exit' &&
+    params.currentState === 'idle' &&
+    params.globalSessionState === 'idle' &&
+    !params.hasPendingHold
+  )
 }
 
 export function createTurnEndPendingHoldState(): TurnEndPendingHoldState {

@@ -265,6 +265,42 @@ const SAFE_HTTP_OSC8_RE =
 const SAFE_FILE_OSC8_RE =
   /^file:\/\/\/(?!.*%(?:2[fF]|5[cC]))[^?#]*(?:#L\d+(?:-L?\d+)?)?$/
 const FILE_COLON_LINE_RE = /:\d+(?:-\d+)?(?:#|$)/
+const SAFE_CLICKABLE_IN_QUERY_RE = /^\?in=([^&#]+)$/
+
+/**
+ * Validate a `file:///` URL carrying our internal `?in=<encoded-cwd>` click-to-view
+ * anchor (#3, #375) without weakening SSRF / path-traversal / `%2f` / `%5c` guards:
+ * only a single `?in=` param decoding to a clean absolute POSIX path (no `..`
+ * segment, no backslash, no control chars) is stripped before `SAFE_FILE_OSC8_RE`.
+ */
+function stripSafeClickableInQuery(url: string): string | null {
+  const queryStart = url.indexOf('?')
+  if (queryStart === -1) return url
+  const hashStart = url.indexOf('#', queryStart)
+  const queryPart =
+    hashStart === -1 ? url.slice(queryStart) : url.slice(queryStart, hashStart)
+  const match = SAFE_CLICKABLE_IN_QUERY_RE.exec(queryPart)
+  if (!match) return null
+  const rawIn = match[1]
+  if (!rawIn || /%5[cC]|\\/.test(rawIn)) return null
+  let decodedIn: string
+  try {
+    decodedIn = decodeURIComponent(rawIn)
+  } catch {
+    return null
+  }
+  if (
+    !decodedIn.startsWith('/') ||
+    decodedIn.includes('\\') ||
+    OSC8_UNSAFE_URL_RE.test(decodedIn) ||
+    decodedIn.split('/').includes('..')
+  ) {
+    return null
+  }
+  const base = url.slice(0, queryStart)
+  const hash = hashStart === -1 ? '' : url.slice(hashStart)
+  return `${base}${hash}`
+}
 
 function isSafeHttpUrl(url: string): boolean {
   return /^https?:\/\//i.test(url) && !OSC8_UNSAFE_URL_RE.test(url)
@@ -287,9 +323,9 @@ function isClaudeDesktopTerminal(env: EnvLike = process.env): boolean {
 
 /**
  * Official 2.1.336 `KKl` (`#132`): validates OSC 8 URLs for Claude Code Desktop
- * terminal (macOS/Linux) so clickable `file:///` paths (with optional `#L<n>`
- * or `#L<n>-L?<m>`) and labelled `https://` links work safely while blocking
- * encoded path separators (`%2f`, `%5c`) and Windows `file:///` quirks.
+ * terminal (macOS/Linux) so clickable `file:///` paths (with optional `?in=<cwd>`
+ * anchor and `#L<n>` or `#L<n>-L?<m>`) and labelled `https://` links work safely
+ * while blocking encoded path separators (`%2f`, `%5c`) and Windows `file:///` quirks.
  */
 export function isAllowedOsc8HyperlinkUrl(
   url: string,
@@ -300,9 +336,11 @@ export function isAllowedOsc8HyperlinkUrl(
   const platform = options?.platform ?? process.platform
   if (!isClaudeDesktopTerminal(env)) return true
   if (SAFE_HTTP_OSC8_RE.test(url)) return true
+  const normalizedFileUrl = stripSafeClickableInQuery(url)
+  if (normalizedFileUrl === null) return false
   return (
-    SAFE_FILE_OSC8_RE.test(url) &&
-    !FILE_COLON_LINE_RE.test(url) &&
+    SAFE_FILE_OSC8_RE.test(normalizedFileUrl) &&
+    !FILE_COLON_LINE_RE.test(normalizedFileUrl) &&
     platform !== 'win32'
   )
 }

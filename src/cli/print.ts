@@ -51,6 +51,7 @@ import {
   getSessionId,
   getReplBridgeSessionId,
   getMainThreadAgentType,
+  setMainLoopModelOverride,
 } from 'src/bootstrap/state.js'
 import { downloadUserSettings } from 'src/services/settingsSync/index.js'
 import { settingsChangeDetector } from 'src/utils/settings/changeDetector.js'
@@ -502,6 +503,9 @@ export async function runHeadless<TState extends HeadlessAppState = AppState>(
             headless: true,
             provider: 'mantle',
           })
+          if (fallbackRes.mantleOverride) {
+            setMainLoopModelOverride(fallbackRes.mantleOverride)
+          }
           for (const line of fallbackRes.lines) {
             logForDebugging(`[mantle-fallback] ${line}`)
           }
@@ -1190,9 +1194,15 @@ export async function runHeadless<TState extends HeadlessAppState = AppState>(
           logForDebugging(
             `[print.ts] ${orphans.length} orphaned background task(s) after restart`,
           )
+          const { isDisklessActive } =
+            // eslint-disable-next-line @typescript-eslint/no-require-imports
+            require('../utils/disklessGuards.js') as typeof import('../utils/disklessGuards.js')
           initialMessages.push(
             createUserMessage({
-              content: formatWorkerRestartOrphanReminder(orphans),
+              content: formatWorkerRestartOrphanReminder(orphans, {
+                hasTool: name => filteredTools.some(t => t.name === name),
+                isDiskless: isDisklessActive(),
+              }),
               isMeta: true,
             }),
           )

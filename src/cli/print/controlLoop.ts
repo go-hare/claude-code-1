@@ -349,7 +349,10 @@ export function startControlInputLoop(
                   remoteCancelAbortReason(interruptSource),
                 )
               }
-              void streamCtx.hostEngine.interrupt('remote-cancel')
+              void streamCtx.hostEngine.interrupt(
+                'remote-cancel',
+                interruptSource,
+              )
               // Official 2.1.335 (#26) / 2.1.336 (#144) / 2.1.337 (#356):
               // record and persist durable stop retirement row for Esc/parked-permission stop.
               const pendingAction =
@@ -449,7 +452,10 @@ export function startControlInputLoop(
                   settlePollEventsDiscardedUndelivered(commands, reason)
                 },
               })
-              void streamCtx.hostEngine.interrupt('remote-cancel')
+              void streamCtx.hostEngine.interrupt(
+                'remote-cancel',
+                interruptSource,
+              )
             }
             // Official 2.1.328 (`chunk@323105654.js:827500`): respect
             // `spare_background_tasks: true` — only sweep running background
@@ -557,7 +563,7 @@ export function startControlInputLoop(
               // right after set_model) must cancel the pending queued message.
               streamCtx.printPrewait?.interruptBeforeArm(getCommandQueue())
             }
-            void streamCtx.hostEngine.interrupt('remote-cancel')
+            void streamCtx.hostEngine.interrupt('shutdown')
             streamCtx.hostEngine.close()
             // Official 2.1.328 (#593): notify the model when SDK interrupt
             // stops background subagents so it does not claim they are still running.
@@ -830,6 +836,9 @@ export function startControlInputLoop(
                   req.target_message_uuid,
                 )
               if (alreadyMade) {
+                logForDebugging(
+                  `[print.ts] rewind_conversation: cut_already_made target=${alreadyMade.targetMessageUuid}`,
+                )
                 streamCtx.sendControlResponseSuccess(msg, alreadyMade)
                 continue
               }
