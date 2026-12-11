@@ -465,10 +465,109 @@ export function formatAutoCompactGaveUpMessage(opts: {
   }
 }
 
-export function checkRapidRefillBreaker(tracking?: AutoCompactTrackingState): {
+const LARGE_FILE_READ_RESULT_CHARS = 20_000
+const LARGE_FILE_READ_MIN_COUNT = 2
+const FILE_READ_TOOL_NAMES = new Set(['Read', 'FileRead', 'FileReadTool'])
+
+/**
+ * Official 2.1.341 (#204): detect when a turn refilled context by reading
+ * multiple large files (which compaction/microcompact can clear) so the
+ * rapid-refill breaker does not false-trigger "Autocompact is thrashing".
+ */
+export function hasLargeFileReadBurstSinceCompact(
+  messages: readonly Message[] | undefined,
+): boolean {
+  if (!messages || messages.length === 0) return false
+  let startIdx = 0
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]
+    if (m?.type === 'system' && m.subtype === 'compact_boundary') {
+      startIdx = i + 1
+      break
+    }
+  }
+  const readToolUseIds = new Set<string>()
+  for (let i = startIdx; i < messages.length; i++) {
+    const m = messages[i]
+    if (m?.type !== 'assistant') continue
+    const content = m.message?.content
+    if (!Array.isArray(content)) continue
+    for (const block of content) {
+      if (
+        block &&
+        typeof block === 'object' &&
+        (block as { type?: unknown }).type === 'tool_use' &&
+        typeof (block as { id?: unknown }).id === 'string' &&
+        typeof (block as { name?: unknown }).name === 'string' &&
+        FILE_READ_TOOL_NAMES.has((block as { name: string }).name)
+      ) {
+        readToolUseIds.add((block as { id: string }).id)
+      }
+    }
+  }
+  if (readToolUseIds.size < LARGE_FILE_READ_MIN_COUNT) return false
+
+  let largeReadCount = 0
+  for (let i = startIdx; i < messages.length; i++) {
+    const m = messages[i]
+    if (m?.type !== 'user') continue
+    const content = m.message?.content
+    if (!Array.isArray(content)) continue
+    for (const block of content) {
+      if (
+        !block ||
+        typeof block !== 'object' ||
+        (block as { type?: unknown }).type !== 'tool_result'
+      ) {
+        continue
+      }
+      const toolUseId = (block as { tool_use_id?: unknown }).tool_use_id
+      if (typeof toolUseId !== 'string' || !readToolUseIds.has(toolUseId)) {
+        continue
+      }
+      const resultContent = (block as { content?: unknown }).content
+      let charLen = 0
+      if (typeof resultContent === 'string') {
+        charLen = resultContent.length
+      } else if (Array.isArray(resultContent)) {
+        for (const item of resultContent) {
+          if (
+            item &&
+            typeof item === 'object' &&
+            typeof (item as { text?: unknown }).text === 'string'
+          ) {
+            charLen += (item as { text: string }).text.length
+          }
+        }
+      }
+      if (charLen >= LARGE_FILE_READ_RESULT_CHARS) {
+        largeReadCount++
+        if (largeReadCount >= LARGE_FILE_READ_MIN_COUNT) {
+          return true
+        }
+      }
+    }
+  }
+  return false
+}
+
+export function checkRapidRefillBreaker(
+  tracking?: AutoCompactTrackingState,
+  messages?: readonly Message[],
+): {
   action: 'trip' | 'proceed'
   consecutiveRapidRefills: number
 } {
+  if (
+    tracking?.compacted === true &&
+    tracking.turnCounter < RAPID_REFILL_TURN_THRESHOLD &&
+    hasLargeFileReadBurstSinceCompact(messages)
+  ) {
+    return {
+      action: 'proceed',
+      consecutiveRapidRefills: tracking.consecutiveRapidRefills ?? 0,
+    }
+  }
   const consecutiveRapidRefills =
     tracking?.compacted === true &&
     tracking.turnCounter < RAPID_REFILL_TURN_THRESHOLD
@@ -1425,8 +1524,8 @@ export async function autoCompactIfNeeded(
     })
   }
 
-  // #863 SEA 325 G_o: rapid-refill thrashing breaker
-  const rapidRefill = checkRapidRefillBreaker(tracking)
+  // #863 SEA 325 G_o + #204 (2.1.341): rapid-refill thrashing breaker
+  const rapidRefill = checkRapidRefillBreaker(tracking, messages)
   if (rapidRefill.action === 'trip') {
     logForDebugging(
       `autocompact: rapid-refill breaker tripped — ${rapidRefill.consecutiveRapidRefills} consecutive refills within <${RAPID_REFILL_TURN_THRESHOLD} turns each (last was ${tracking?.turnCounter} turns)`,

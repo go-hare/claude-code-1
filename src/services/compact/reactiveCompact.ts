@@ -25,6 +25,7 @@ import { createAssistantAPIErrorMessage } from '../../utils/messages.js'
 import { stringWidth } from '@anthropic/ink'
 import { truncateToWidth } from '../../utils/truncate.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../analytics/growthbook.js'
+import { shedOversizedMcpToolsForPtl } from '../mcp/mcpToolSchema.js'
 import { hasExactErrorMessage, isAbortError } from '../../utils/errors.js'
 
 /** densable raccoon — same GB as autoCompact / TokenWarning / analyzeContext. */
@@ -415,11 +416,38 @@ export const tryReactiveCompact: (params: {
     return { result: null }
   }
   const params = cacheSafeParams as unknown as CacheSafeParams
+  // Official 2.1.345 (#300): when PTL triggers reactive compact with large
+  // non-deferred MCP tool schemas, shed them into the deferred pool first so
+  // both compaction and subsequent turns stay under the prompt token limit.
+  let effectiveToolUseContext = params.toolUseContext
+  if (effectiveToolUseContext?.options?.tools?.length) {
+    const shed = shedOversizedMcpToolsForPtl(
+      effectiveToolUseContext.options.tools,
+      { forceDeferAllMcp: false },
+    )
+    if (shed.shedCount > 0) {
+      logForDebugging(
+        `reactiveCompact: shed ${shed.shedCount} oversized MCP tool(s) (${shed.shedChars} schema chars) into deferred pool`,
+        { level: 'info' },
+      )
+      effectiveToolUseContext = {
+        ...effectiveToolUseContext,
+        options: {
+          ...effectiveToolUseContext.options,
+          tools: shed.tools,
+        },
+      }
+    }
+  }
   try {
     const result = await compactConversation(
       messages,
-      params.toolUseContext,
-      { ...params, forkContextMessages: messages },
+      effectiveToolUseContext,
+      {
+        ...params,
+        toolUseContext: effectiveToolUseContext,
+        forkContextMessages: messages,
+      },
       true,
       undefined,
       true,

@@ -58,6 +58,51 @@ import { resolveTurnLifecycleState } from 'src/engine/hostEngine.js'
 import type { StdoutMessage } from 'src/entrypoints/sdk/controlTypes.js'
 import { reregisterChannelHandlerAfterReconnect } from 'src/cli/headless/HeadlessControlPlane.js'
 import { emitTaskTerminatedSdk } from '../../utils/sdkEventQueue.js'
+import { shouldSuppressForeignBackgroundShellStoppedNotice } from '../../utils/messages/attachmentNormalizer.js'
+
+/**
+ * Official 2.1.340 (#144): in side chats (`CLAUDE_CODE_SIDE_CHAT`) and forked
+ * sessions, suppress false "background command stopped" `<task-notification>`
+ * notices for background shell tasks owned by the parent/original session.
+ */
+export function shouldSuppressPrintTaskNotificationCommand(
+  notificationText: string,
+  opts: {
+    isForkedSession?: boolean
+    ownedTaskIds?: ReadonlySet<string>
+    env?: NodeJS.ProcessEnv
+  } = {},
+): boolean {
+  if (!notificationText.includes('<task-notification>')) {
+    return false
+  }
+  const statusMatch = notificationText.match(/<status>([^<]+)<\/status>/)
+  const rawStatus = statusMatch?.[1]?.trim()
+  if (rawStatus !== 'killed' && rawStatus !== 'stopped') {
+    return false
+  }
+  const taskIdMatch = notificationText.match(/<task-id>([^<]+)<\/task-id>/)
+  const taskId = taskIdMatch?.[1]?.trim()
+  if (taskId && opts.ownedTaskIds?.has(taskId)) {
+    return false
+  }
+  const taskTypeMatch = notificationText.match(
+    /<task-type>([^<]+)<\/task-type>/,
+  )
+  const summaryMatch = notificationText.match(/<summary>([^<]+)<\/summary>/)
+  const summary = summaryMatch?.[1]?.trim() ?? ''
+  const detectedTaskType =
+    taskTypeMatch?.[1]?.trim() ??
+    (summary.startsWith('Background command ') ? 'local_bash' : undefined)
+  return shouldSuppressForeignBackgroundShellStoppedNotice(
+    {
+      status: rawStatus,
+      taskType: detectedTaskType,
+      isForkedSession: opts.isForkedSession === true,
+    },
+    opts.env,
+  )
+}
 import { RemoteIO } from 'src/cli/remoteIO.js'
 import { logEvent } from 'src/services/analytics/index.js'
 import {
@@ -383,8 +428,27 @@ export async function runDrainCommandQueue(
     }
     drainState.lastDispatchAborted = false
 
-    // Official 2.1.337 (#329): suppress repeated background/task notifications
-    // while already at a usage limit so they don't trigger another refused API call.
+    // Official 2.1.337 (#329) & 2.1.339 (#37 & #45): suppress background/task
+    // notifications when at a usage limit OR after Stop / Stop all tasks so
+    // Claude never spontaneously starts a new reply after the user pressed Stop.
+    if (
+      streamCtx.stopRetirementTracker.isStopAllLatched &&
+      (drainState.command.mode === 'task-notification' ||
+        drainState.command.mode === 'poll-event' ||
+        (drainState.command as { isMeta?: boolean }).isMeta === true)
+    ) {
+      logForDebugging(
+        `[print.ts] Suppressed queued follow-up after Stop all tasks (mode=${drainState.command.mode})`,
+      )
+      if (
+        drainState.command.uuid &&
+        !consumeCancelPendingAcked(drainState.command.uuid)
+      ) {
+        notifyCommandLifecycle(drainState.command.uuid, 'cancelled')
+      }
+      drainState.command = undefined
+      continue
+    }
     if (
       streamCtx.usageLimitNotificationGuard.repeatsUsageLimitAlert({
         mode: drainState.command.mode,
@@ -393,6 +457,7 @@ export async function runDrainCommandQueue(
           typeof drainState.command.origin === 'string'
             ? drainState.command.origin
             : undefined,
+        wasLastTurnStopped: streamCtx.stopRetirementTracker.wasLastTurnStopped,
       })
     ) {
       logForDebugging(
@@ -674,6 +739,20 @@ export async function runDrainCommandQueue(
         typeof drainState.command.value === 'string'
           ? drainState.command.value
           : ''
+      // Official 2.1.340 (#144): suppress foreign parent-owned background shell
+      // stopped notices in side chats and forked streaming print sessions.
+      if (
+        shouldSuppressPrintTaskNotificationCommand(notificationText, {
+          isForkedSession: streamCtx.options.forkSession === true,
+          ownedTaskIds: new Set(Object.keys(appState.tasks ?? {})),
+        })
+      ) {
+        logForDebugging(
+          '[print.ts] Suppressed foreign background shell stopped notice in side chat / forked session',
+        )
+        drainState.prewait.dropParkedBatch()
+        continue
+      }
       // Parse the XML-formatted notification
       const taskIdMatch = notificationText.match(/<task-id>([^<]+)<\/task-id>/)
       const toolUseIdMatch = notificationText.match(

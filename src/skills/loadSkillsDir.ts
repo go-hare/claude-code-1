@@ -22,7 +22,10 @@ import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
 } from '../services/analytics/index.js'
-import { getFeatureValue_CACHED_MAY_BE_STALE } from '../services/analytics/growthbook.js'
+import {
+  getFeatureValue_CACHED_MAY_BE_STALE,
+  isClaudeAiSkillsSyncAllowedByTelemetryPolicy,
+} from '../services/analytics/growthbook.js'
 import { roughTokenCountEstimation } from '../services/tokenEstimation.js'
 import type { Command, PromptCommand } from '../types/command.js'
 import {
@@ -71,6 +74,7 @@ import {
   parseFrontmatter,
   parseFrontmatterMetadata,
   parseShellFrontmatter,
+  recordFrontmatterTooLargeFile,
   splitPathInFrontmatter,
 } from '../utils/frontmatterParser.js'
 import { getFsImplementation } from '../utils/fsOperations.js'
@@ -822,8 +826,17 @@ export async function loadSkillsFromSkillsDir(
           frontmatter,
           frontmatterAsWritten,
           asWrittenProblem,
+          frontmatterTooLarge,
           content: markdownContent,
         } = parseFrontmatter(content, skillFilePath)
+
+        if (
+          frontmatterTooLarge &&
+          (source === 'projectSettings' || source === 'localSettings')
+        ) {
+          recordFrontmatterTooLargeFile(skillFilePath, asWrittenProblem)
+          return null
+        }
 
         const skillName = entry.name
         if (!isValidSkillName(skillName)) {
@@ -1010,8 +1023,17 @@ async function loadSkillsFromCommandsDir(
       frontmatter,
       content,
       source,
+      frontmatterTooLarge,
+      asWrittenProblem,
     } of processedFiles) {
       try {
+        if (
+          frontmatterTooLarge &&
+          (source === 'projectSettings' || source === 'localSettings')
+        ) {
+          recordFrontmatterTooLargeFile(filePath, asWrittenProblem)
+          continue
+        }
         const isSkillFormat = isSkillFile(filePath)
         const skillDirectory = isSkillFormat ? dirname(filePath) : undefined
         const cmdName = getCommandName({
@@ -1444,11 +1466,28 @@ export function parseHostSkillCatalog(
 }
 
 /**
+ * Official 2.1.341 (#201): `syncClaudeAiSkills` is decoupled from
+ * `DISABLE_TELEMETRY` / `DO_NOT_TRACK`. Returns whether claude.ai skill sync
+ * is permitted by telemetry policy and settings.
+ */
+export function isClaudeAiSkillsSyncEnabled(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (!isClaudeAiSkillsSyncAllowedByTelemetryPolicy(env)) {
+    return false
+  }
+  return true
+}
+
+/**
  * SEA `kus` — load Cowork / claude.ai Directory plugin skills named in host catalog.
  */
 export async function loadHostCatalogSkills(
   catalog: HostSkillCatalog,
 ): Promise<SkillWithPath[]> {
+  if (!isClaudeAiSkillsSyncEnabled()) {
+    return []
+  }
   return loadSkillsFromSkillsDir(
     catalog.dir,
     'userSettings',

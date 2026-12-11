@@ -1,11 +1,44 @@
-import React, { useMemo, useState } from 'react';
-import { Box, stringWidth, Text, useModalOrTerminalSize, useTerminalSize } from '@anthropic/ink';
+import React, { useContext, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AccessibilityContext,
+  announceForScreenReader,
+  Box,
+  stringWidth,
+  Text,
+  useModalOrTerminalSize,
+  useTerminalSize,
+} from '@anthropic/ink';
 import type { DiffFile } from '../../hooks/useDiffData.js';
 import { truncateStartToWidth } from '../../utils/format.js';
+import { isScreenReaderModeEnabled } from '../../utils/screenReaderGate.js';
 import { ItemList } from '../ItemList.js';
 import { flattenDiffFilename } from './DiffDetailView.js';
 
 const VISIBLE_FILE_COUNT = 7;
+
+/**
+ * Official 2.1.345 (#342): format screen-reader announcement for the selected
+ * file row in `/diff`.
+ */
+export function formatDiffFileAnnouncement(file: DiffFile, index: number, total: number): string {
+  const cleanedPath = flattenDiffFilename(file.path);
+  let stats = '';
+  if (file.isUntracked) {
+    stats = 'untracked';
+  } else if (file.isBinary) {
+    stats = 'Binary file';
+  } else if (file.isLargeFile) {
+    stats = 'Large file modified';
+  } else {
+    const parts: string[] = [];
+    if (file.linesAdded > 0) parts.push(`+${file.linesAdded}`);
+    if (file.linesRemoved > 0) parts.push(`-${file.linesRemoved}`);
+    if (file.isTruncated) parts.push('truncated');
+    stats = parts.join(' ');
+  }
+  const suffix = stats ? `, ${stats}` : '';
+  return `${cleanedPath}${suffix}, ${index + 1} of ${total}, selected`;
+}
 
 type Props = {
   files: DiffFile[];
@@ -30,8 +63,21 @@ function getFileStatsTextLength(file: DiffFile): number {
 export function DiffFileList({ files, defaultFocusIndex, selectedIndex, onFocus, onSelect }: Props): React.ReactNode {
   const terminalSize = useTerminalSize();
   const { columns } = useModalOrTerminalSize(terminalSize);
+  const isScreenReader = useContext(AccessibilityContext) || isScreenReaderModeEnabled();
   const initialFocus = defaultFocusIndex ?? selectedIndex ?? 0;
   const [focusedIndex, setFocusedIndex] = useState(initialFocus);
+  const lastAnnouncedRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!isScreenReader) return;
+    const file = files[focusedIndex];
+    if (!file) return;
+    const message = formatDiffFileAnnouncement(file, focusedIndex, files.length);
+    if (lastAnnouncedRef.current !== message) {
+      lastAnnouncedRef.current = message;
+      announceForScreenReader(message);
+    }
+  }, [isScreenReader, files, focusedIndex]);
 
   const rowWidth = Math.max(28, columns - 6);
 

@@ -173,29 +173,44 @@ export function classifierGatewayHostPayload(): ClassifierGatewayHost {
   return host === undefined ? {} : { gatewayHost: host }
 }
 
-/** Official 2.1.327 (#505, SEA `B5t`) — English gold copy. */
+/**
+ * Official 2.1.339 (#6) + 2.1.341 (#208): Updated auto-mode built-in safety
+ * check retirement warning copy & classifier billing notice acknowledgment
+ * states.
+ */
+export const AUTO_MODE_BUILT_IN_SWITCHED_LINE =
+  'Auto mode switched to its built-in safety check for this session'
+
+export const AUTO_MODE_SERVER_ENV_GUIDANCE =
+  "set CLAUDE_CODE_AUTO_MODE_SERVER to 1 in your user settings' env"
+
+export const CLASSIFIER_BILLING_NOTICE_HELD =
+  'Held at the classifier billing notice'
+export const CLASSIFIER_BILLING_NOTICE_CANCELLED =
+  'Cancelled at the classifier billing notice'
+export const CLASSIFIER_BILLING_NOTICE_ACK_PROMPT =
+  'acknowledge the classifier billing notice (Enter continues in auto mode)'
+
 const AUTO_MODE_FALLBACK_REMOVAL_PARAGRAPH =
-  'Auto mode works for now, and its classifier requests are billed as before. An upcoming release removes this fallback. In sessions like this one, each checked action will then be asked about or denied.'
+  "Auto mode's built-in safety check ends soon. If that check has ended for your organization, you'll be asked to approve those actions instead. You can keep working. The built-in check reviews actions before they run. It sends extra requests to Claude, which are paid for like the rest of your work."
 
 export function autoModeClassifierBillingNoticeCopy(
   payload: ClassifierGatewayHost,
 ): AutoModeClassifierBillingNoticeCopy {
   if (payload.gatewayHost !== undefined) {
     return {
-      title:
-        "We're changing auto mode to no longer charge for classifier requests in Claude Code.",
+      title: AUTO_MODE_BUILT_IN_SWITCHED_LINE,
       paragraphs: [
-        `However, this session isn't eligible because your requests go through ${payload.gatewayHost}, which isn't compatible with this update.`,
+        `This session connects through ${payload.gatewayHost} and did not receive the server-side check that replaces the built-in safety check. To opt in, ${AUTO_MODE_SERVER_ENV_GUIDANCE}.`,
         AUTO_MODE_FALLBACK_REMOVAL_PARAGRAPH,
-        `To fix it and access the new version of auto mode, ask your gateway to implement: ${AUTO_MODE_CLASSIFIER_BILLING_DOCS_URL}`,
+        `To fix it and access the server-side safety check, ask your gateway to implement: ${AUTO_MODE_CLASSIFIER_BILLING_DOCS_URL}`,
       ],
     }
   }
   return {
-    title:
-      "We're changing auto mode to no longer charge for classifier requests in Claude Code.",
+    title: AUTO_MODE_BUILT_IN_SWITCHED_LINE,
     paragraphs: [
-      "However, this session isn't eligible.",
+      `This session connects to Anthropic directly without the server-side check. To opt in, ${AUTO_MODE_SERVER_ENV_GUIDANCE}.`,
       AUTO_MODE_FALLBACK_REMOVAL_PARAGRAPH,
       `If this keeps happening, contact support or your company's admin: ${AUTO_MODE_CLASSIFIER_BILLING_DOCS_URL}`,
     ],

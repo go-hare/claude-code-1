@@ -7,6 +7,11 @@ import { useKeybinding } from '../keybindings/useKeybinding.js';
 import { useShortcutDisplay } from '../keybindings/useShortcutDisplay.js';
 import { useAppState, useAppStateStore, useSetAppState } from '../state/AppState.js';
 import { backgroundAll, hasForegroundTasks } from '../tasks/LocalShellTask/LocalShellTask.js';
+import {
+  backgroundForegroundToolCalls,
+  listForegroundToolCalls,
+  queryForegroundSession,
+} from '../utils/foregroundToolCalls.js';
 import { getGlobalConfig, saveGlobalConfig } from '../utils/config.js';
 import { isBgSession } from '../utils/concurrentSessions.js';
 import { env } from '../utils/env.js';
@@ -30,6 +35,19 @@ type Props = {
  * 1. isLoading is true (a query is in progress)
  * 2. No foreground tasks (bash/agent) are running (those take priority for Ctrl+B)
  */
+/**
+ * Official 2.1.339 (#24): check both registered AppState foreground tasks AND
+ * immediately registered `foregroundCalls` (which exist from t=0 before the
+ * initial shell delay threshold) so Ctrl+B backgrounds commands during their
+ * first seconds.
+ */
+export function hasImmediateForegroundWork(
+  state: Parameters<typeof hasForegroundTasks>[0],
+  session: object = queryForegroundSession,
+): boolean {
+  return hasForegroundTasks(state) || listForegroundToolCalls(session).length > 0;
+}
+
 export function SessionBackgroundHint({
   onBackgroundSession,
   isLoading,
@@ -61,9 +79,17 @@ export function SessionBackgroundHint({
       return;
     }
     const state = appStateStore.getState();
-    if (hasForegroundTasks(state)) {
-      // Existing behavior - background running bash/agent tasks
-      backgroundAll(() => appStateStore.getState(), setAppState);
+    const hasEarlyCalls = listForegroundToolCalls(queryForegroundSession).length > 0;
+    const hasTasks = hasForegroundTasks(state);
+    if (hasEarlyCalls || hasTasks) {
+      // Official 2.1.339 (#24): background immediate foregroundCalls (first seconds
+      // of a command) as well as already-registered foreground tasks.
+      if (hasEarlyCalls) {
+        backgroundForegroundToolCalls(queryForegroundSession);
+      }
+      if (hasTasks) {
+        backgroundAll(() => appStateStore.getState(), setAppState);
+      }
       if (!getGlobalConfig().hasUsedBackgroundTask) {
         saveGlobalConfig(c => (c.hasUsedBackgroundTask ? c : { ...c, hasUsedBackgroundTask: true }));
       }
@@ -78,10 +104,14 @@ export function SessionBackgroundHint({
   // the binding double-fires with readline backward-char at an idle prompt.
   // #214 (2.1.326): in fullscreen transcript mode, Ctrl+B pages up so do not
   // intercept it or show a Ctrl+B background hint.
+  // #24 (2.1.339): also stay active while `isLoading` so a foreground shell
+  // command in its first seconds (registered in `foregroundCalls` before
+  // AppState.tasks) can be backgrounded immediately with Ctrl+B.
   const hasForeground = useAppState(hasForegroundTasks);
+  const hasEarlyForegroundCalls = listForegroundToolCalls(queryForegroundSession).length > 0;
   useKeybinding('task:background', handleBackground, {
     context: 'Task',
-    isActive: !suppressInFullscreenTranscript && (hasForeground || (sessionBgEnabled && isLoading)),
+    isActive: !suppressInFullscreenTranscript && (hasForeground || hasEarlyForegroundCalls || isLoading),
   });
 
   // Get the configured shortcut for task:background

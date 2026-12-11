@@ -545,6 +545,10 @@ export function registerRootOptions(program: CommanderCommand): void {
       ).hideHelp(),
     )
     .option(
+      '--allow-account-switch',
+      'When resuming, let your claude.ai account continue a session that was started with another account or an API key',
+    )
+    .option(
       '--settings <file-or-json>',
       'Path to a settings JSON file or a JSON string to load additional settings from',
     )

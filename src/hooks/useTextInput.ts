@@ -10,7 +10,8 @@ import type {
   PromptInputMode,
   TextInputState,
 } from '../types/textInputTypes.js'
-import { announceDeletedText } from '@anthropic/ink'
+import { announceDeletedText, announceForScreenReader } from '@anthropic/ink'
+import { isScreenReaderModeEnabled } from '../utils/screenReaderGate.js'
 import {
   Cursor,
   getLastKill,
@@ -199,7 +200,7 @@ export function useTextInput({
   )
   const { addNotification, removeNotification } = useNotifications()
 
-  const handleCtrlC = useDoublePress(
+  const handleCtrlCDoublePress = useDoublePress(
     show => {
       onExitMessage?.(show, 'Ctrl-C')
     },
@@ -208,12 +209,33 @@ export function useTextInput({
       if (originalValue) {
         // densable: holdCleared before clear — Up on empty restores the draft
         onHoldCleared?.()
+        liveValueRef.current = ''
+        liveOffsetRef.current = 0
         onChange('')
         setOffset(0)
         onHistoryReset?.()
       }
     },
   )
+
+  // Official 2.1.345 (#342): in screen reader mode, Ctrl+C clears the text
+  // input field directly without triggering an exit prompt.
+  const handleCtrlC = () => {
+    if (
+      isScreenReaderModeEnabled() &&
+      (liveValueRef.current.length > 0 || originalValue.length > 0)
+    ) {
+      onHoldCleared?.()
+      liveValueRef.current = ''
+      liveOffsetRef.current = 0
+      onChange('')
+      setOffset(0)
+      onHistoryReset?.()
+      announceForScreenReader('Cleared')
+      return
+    }
+    handleCtrlCDoublePress()
+  }
 
   // Official 2.1.326 #169: clear "Esc again to clear" as soon as a second Esc
   // would no longer clear the prompt (input became empty or Esc double-press disabled).

@@ -238,7 +238,7 @@ export async function readCronTasks(
  * cron expressions (whose `plugin` field is valid or absent) are appended to
  * `preserved` so saves do not delete them.
  */
-const STEP_MINUTES_CRON_RE = /^\*\/\d+ \* \* \* \*$/
+const STEP_MINUTES_CRON_RE = /^\*\/(\d+) \* \* \* \*$/
 const PROMPT_CACHE_TTL_MS = 300_000
 
 /**
@@ -823,20 +823,89 @@ export function jitteredNextCronRunMs(
   if (t2 === null) return t1
   const gap = t2 - t1
   const cacheLeadMs = cfg.cacheLeadMs ?? 0
+  const stepMatch = STEP_MINUTES_CRON_RE.exec(cron)
+  const stepMs = stepMatch ? Number(stepMatch[1]) * 60_000 : 0
+  // Official 2.1.339 (#15): only snap for the true step interval (e.g. */5 = 5m),
+  // never for the :55 -> :00 hour-wrap gap on */11 or */55 (which also equals 5m).
   if (
-    STEP_MINUTES_CRON_RE.test(cron) &&
+    stepMatch !== null &&
+    stepMs > 0 &&
+    gap === stepMs &&
     cacheLeadMs > 0 &&
-    cacheLeadMs < gap &&
-    gap >= PROMPT_CACHE_TTL_MS &&
-    gap - cacheLeadMs < PROMPT_CACHE_TTL_MS
+    cacheLeadMs < stepMs &&
+    stepMs >= PROMPT_CACHE_TTL_MS &&
+    stepMs - cacheLeadMs < PROMPT_CACHE_TTL_MS
   ) {
-    return fromMs + gap - cacheLeadMs
+    return fromMs + stepMs - cacheLeadMs
   }
   const jitter = Math.min(
     jitterFrac(taskId) * cfg.recurringFrac * gap,
     cfg.recurringCapMs,
   )
   return t1 + jitter
+}
+
+/**
+ * Official 2.1.339 (#15): compute the next fire time for a recurring task after
+ * a prior fire or resume/restart without skipping an upcoming jittered slot.
+ *
+ * When a recurring task fires late (e.g. catch-up after resume/restart or a
+ * busy turn) and `anchorMs` lands between a nominal cron boundary `tPrev` and
+ * `tPrev + jitter`, calling `jitteredNextCronRunMs(cron, anchorMs)` alone
+ * jumps past `tPrev` and skips the upcoming `tPrev + jitter` run. Stepping
+ * back up to `recurringCapMs` (bounded by `minNominalMs`, typically
+ * `createdAt`) recovers that upcoming slot whenever `tPrev + jitter > anchorMs`.
+ */
+export function nextRecurringCronRunMs(
+  cron: string,
+  anchorMs: number,
+  taskId: string,
+  cfg: CronJitterConfig = DEFAULT_CRON_JITTER_CONFIG,
+  minNominalMs?: number,
+): number | null {
+  const stepMatch = STEP_MINUTES_CRON_RE.exec(cron)
+  const stepMs = stepMatch ? Number(stepMatch[1]) * 60_000 : 0
+  const cacheLeadMs = cfg.cacheLeadMs ?? 0
+  const usesCacheLeadSnap =
+    stepMatch !== null &&
+    stepMs > 0 &&
+    cacheLeadMs > 0 &&
+    cacheLeadMs < stepMs &&
+    stepMs >= PROMPT_CACHE_TTL_MS &&
+    stepMs - cacheLeadMs < PROMPT_CACHE_TTL_MS
+
+  if (!usesCacheLeadSnap && cfg.recurringCapMs > 0 && cfg.recurringFrac > 0) {
+    const floorMs = Math.max(
+      minNominalMs ?? 0,
+      anchorMs - cfg.recurringCapMs - 1,
+    )
+    let cursor = floorMs
+    let latestNominal: number | null = null
+    for (let i = 0; i < 64; i++) {
+      const candidate = nextCronRunMs(cron, cursor)
+      if (candidate === null || candidate > anchorMs) break
+      latestNominal = candidate
+      cursor = candidate
+    }
+    if (
+      latestNominal !== null &&
+      (minNominalMs === undefined || latestNominal >= minNominalMs)
+    ) {
+      const following = nextCronRunMs(cron, latestNominal)
+      if (following !== null) {
+        const prevGap = following - latestNominal
+        const prevJitter = Math.min(
+          jitterFrac(taskId) * cfg.recurringFrac * prevGap,
+          cfg.recurringCapMs,
+        )
+        const prevFire = latestNominal + prevJitter
+        if (prevFire > anchorMs) {
+          return prevFire
+        }
+      }
+    }
+  }
+  return jitteredNextCronRunMs(cron, anchorMs, taskId, cfg)
 }
 
 /**

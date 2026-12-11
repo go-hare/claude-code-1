@@ -34,6 +34,7 @@ import {
   filterEffortLevelsByOrgLimit,
   getCatalogDefaultEffort,
   getCombinedMaxEffortLevel,
+  getLockedEffortLevel,
   getOrgMaxEffortLevel,
   getSettingsMaxEffortLevel,
   isEffortDenyListed,
@@ -54,6 +55,7 @@ import {
 export type { EffortLevel }
 export {
   areAllEffortLaunchPinsUnpinned,
+  getLockedEffortLevel,
   getOrgDefaultEffort,
   isEffortLaunchPinned,
   unpinAllEffortLaunchPins,
@@ -725,10 +727,24 @@ export function getCapabilitySupportedEffortLevels(
  * API resolve uses clampEffortForModel → clampEffortToOrgLimit instead.
  */
 export function getSupportedEffortLevels(model: string): EffortLevel[] {
-  return filterEffortLevelsByOrgLimit(
+  const capFiltered = filterEffortLevelsByOrgLimit(
     getCapabilitySupportedEffortLevels(model),
     model,
   )
+  // Official 2.1.340 (#124): When managed settings lock effort level, offer only
+  // the effective locked level (clamped by maxEffortLevel & model capability).
+  const locked = getLockedEffortLevel(model)
+  if (locked !== null && capFiltered.length > 0) {
+    const clamped = clampEffortToOrgLimit(
+      clampEffortForModel(locked, model) as EffortLevel,
+      model,
+    )
+    const effective = capFiltered.includes(clamped)
+      ? clamped
+      : capFiltered[capFiltered.length - 1]!
+    return [effective]
+  }
+  return capFiltered
 }
 
 /**
@@ -1541,6 +1557,16 @@ export function resolveAppliedEffort(
   }
 
   const hasSettingsCap = getSettingsMaxEffortLevel(model) !== null
+  const lockedEffort = getLockedEffortLevel(model)
+
+  // Official 2.1.340 (#124): Managed `lockedEffortLevel` overrides user/CLI/env/hook
+  // effort, clamped by `maxEffortLevel` and model capabilities.
+  if (lockedEffort !== null) {
+    return clampEffortToCap(
+      clampEffortForModel(lockedEffort, model),
+      getSessionOrgEffortCap(model, options.querySource),
+    )
+  }
 
   if (hookEffortValue !== undefined) {
     const normalized =

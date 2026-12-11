@@ -29,6 +29,7 @@ import { getErrnoCode } from '../../errors.js'
 import {
   gitAdminHopUnsafe,
   gitdirPointerHopUnsafe,
+  inspectWorktreeBacklinkTrust,
 } from '../../git/gitdirHopWalk.js'
 import { expandPath } from '../../path.js'
 import { getPlatform } from '../../platform.js'
@@ -599,7 +600,18 @@ export function quarantineUnexpectedGitDirEntries(
 export function pushLinkedWorktreeConfigDenyWrite(
   denyWrite: string[],
   gitDir: string,
+  trustedRoots?: readonly string[],
 ): void {
+  // Official 2.1.341 (#250): inspect worktree backlink trust for parent dir
+  const parentDir = dirname(gitDir)
+  const backlinkTrust = inspectWorktreeBacklinkTrust({
+    dirPath: parentDir,
+    trustedRoots: trustedRoots ?? [parentDir],
+    shellKind: 'bash',
+  })
+  if (!backlinkTrust.safe && backlinkTrust.targetRepoRoot) {
+    denyWrite.push(join(backlinkTrust.targetRepoRoot, '.git'))
+  }
   try {
     // eslint-disable-next-line custom-rules/no-sync-fs -- refreshConfig() must be sync
     for (const ent of readdirSync(join(gitDir, 'worktrees'), {

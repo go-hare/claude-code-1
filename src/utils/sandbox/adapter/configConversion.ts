@@ -28,6 +28,7 @@ import {
   getCwdState,
   getOriginalCwd,
 } from '../../../bootstrap/state.js'
+import { isRunnerBaseDirWriteProtected } from '../../../self-hosted-runner/sessionChild.js'
 import { getAutoMemPath } from '../../../memdir/paths.js'
 import { logForDebugging } from '../../debug.js'
 import { getClaudeConfigHomeDir } from '../../envUtils.js'
@@ -87,6 +88,7 @@ import {
 } from '../windowsSandbox.js'
 import {
   ALLOW_WRITE_SYSTEM_DIRS,
+  DEFAULT_SANDBOX_LOGIN_DENY_READ_PATHS,
   DENY_READ_ENV_GLOBS,
   DENY_READ_SOCKET_PATHS,
   ENV_FILES,
@@ -341,6 +343,86 @@ export function getSrtAllowNestedUsernsEnv(
  *
  * @param settings Merged settings (used for sandbox config like network, ripgrep, etc.)
  */
+/**
+ * Official 2.1.341 (#246, #247, #248) + 2.1.345 (#359):
+ * Resolve whether saved SSH/cloud login folders should be denied for reads
+ * inside sandboxed commands (`builtConfigLoginFoldersDenied`).
+ * - `sandbox.credentials.preset === "none"` disables default login hiding (#246, #248).
+ * - In Claude Desktop (`claude-desktop`), hiding is paused EXCEPT when
+ *   telemetry is off or on third-party providers where Claude Code's own
+ *   settings turn on the sandbox (#247).
+ * - In Claude Desktop, when ONLY `allowedWorkspaceFolders` turns the sandbox
+ *   on (not `sandbox.enabled`), saved SSH & cloud logins remain readable (#359).
+ */
+export function shouldHideSavedLoginFoldersInSandbox(opts: {
+  settings: SettingsJson | null | undefined
+  env?: NodeJS.ProcessEnv
+  isTelemetryOff?: boolean
+  isThirdPartyProvider?: boolean
+  enabledOnlyByAllowedWorkspaceFolders?: boolean
+}): boolean {
+  const env = opts.env ?? process.env
+  const preset =
+    (
+      opts.settings?.sandbox as
+        | { credentials?: { preset?: 'standard' | 'none' } }
+        | undefined
+    )?.credentials?.preset ?? 'standard'
+  if (preset === 'none') {
+    return false
+  }
+  const isDesktop =
+    env.CLAUDE_CODE_ENTRYPOINT === 'claude-desktop' ||
+    env.CLAUDE_CODE_ENTRYPOINT === 'claude-desktop-3p'
+  if (isDesktop) {
+    if (opts.enabledOnlyByAllowedWorkspaceFolders) {
+      return false
+    }
+    const telemetryOff =
+      opts.isTelemetryOff ??
+      Boolean(
+        (env.DISABLE_TELEMETRY !== undefined && env.DISABLE_TELEMETRY !== '') ||
+          env.DO_NOT_TRACK === '1' ||
+          env.DO_NOT_TRACK === 'true',
+      )
+    const is3PWithOwnSandbox =
+      (opts.isThirdPartyProvider ??
+        (env.CLAUDE_CODE_USE_BEDROCK === '1' ||
+          env.CLAUDE_CODE_USE_VERTEX === '1' ||
+          env.CLAUDE_CODE_USE_FOUNDRY === '1')) &&
+      opts.settings?.sandbox?.enabled === true
+    if (!telemetryOff && !is3PWithOwnSandbox) {
+      return false
+    }
+  }
+  return true
+}
+
+/**
+ * Official 2.1.345 (#331 / #111621): On Linux/WSL, prune `denyWrite` entries
+ * that lie inside a `denyRead` directory (already mounted inaccessible by
+ * `bwrap`) so bubblewrap does not fail trying to mount over an unreadable parent.
+ */
+export function pruneDenyWriteInsideDenyRead(
+  denyWrite: readonly string[],
+  denyRead: readonly string[],
+): string[] {
+  const normalizedDenyRead = denyRead
+    .filter(p => p && !pathHasGlobChars(p))
+    .map(p => resolve(p).replace(/\/+$/, ''))
+  if (normalizedDenyRead.length === 0) return [...denyWrite]
+  return denyWrite.filter(entry => {
+    if (!entry || pathHasGlobChars(entry)) return true
+    const normEntry = resolve(entry).replace(/\/+$/, '')
+    for (const dr of normalizedDenyRead) {
+      if (normEntry !== dr && normEntry.startsWith(`${dr}/`)) {
+        return false
+      }
+    }
+    return true
+  })
+}
+
 export function convertToSandboxRuntimeConfig(
   settings: SettingsJson,
 ): SandboxRuntimeConfig {
@@ -688,6 +770,32 @@ export function convertToSandboxRuntimeConfig(
   denyWrite.push(
     ...collectSensitiveHomeDenyWritePaths(home, trustedAllowWriteForHome),
   )
+
+  // Official 2.1.345 (#367): protect self-hosted runner `--base-dir` from writes
+  // by other sandboxed sessions on macOS/Linux unless cwd is inside it or it is
+  // explicitly allowWrite-listed in user/flag/managed settings.
+  const runnerBaseDir =
+    process.env.SELF_HOSTED_RUNNER_BASE_DIR ||
+    process.env.CLAUDE_CODE_RUNNER_BASE_DIR
+  if (
+    runnerBaseDir &&
+    isRunnerBaseDirWriteProtected({
+      targetPath: runnerBaseDir,
+      runnerBaseDir,
+      sessionCwd: originalCwd,
+      allowedWriteRoots: trustedAllowWriteForHome,
+    })
+  ) {
+    denyWrite.push(runnerBaseDir)
+    try {
+      const realRunnerBase = realpathSync(runnerBaseDir)
+      if (realRunnerBase !== runnerBaseDir) {
+        denyWrite.push(realRunnerBase)
+      }
+    } catch {
+      // baseDir may not exist yet; literal denyWrite still protects it
+    }
+  }
 
   // Git internals in project directory — hooks, config, modules, exclude.
   // densable 2.1.232 #6: project-local glab-cli store (`.git/glab-cli`).
@@ -1257,6 +1365,38 @@ export function convertToSandboxRuntimeConfig(
     }
   }
 
+  // Official 2.1.341 (#246, #247, #248) + 2.1.345 (#359): Hide saved SSH/cloud
+  // login folders from reads by default unless preset is "none", Desktop pause
+  // applies, or allowedWorkspaceFolders-only enabled the sandbox.
+  const enabledOnlyByWorkspaceFolders =
+    settings?.sandbox?.enabled !== true &&
+    Array.isArray(
+      (settings as { allowedWorkspaceFolders?: unknown } | undefined)
+        ?.allowedWorkspaceFolders,
+    ) &&
+    ((settings as { allowedWorkspaceFolders?: unknown[] })
+      .allowedWorkspaceFolders?.length ?? 0) > 0
+  const hideLoginFolders = shouldHideSavedLoginFoldersInSandbox({
+    settings,
+    enabledOnlyByAllowedWorkspaceFolders: enabledOnlyByWorkspaceFolders,
+  })
+  if (hideLoginFolders) {
+    const allowReadSet = new Set(allowRead.map(p => resolve(p)))
+    for (const segments of DEFAULT_SANDBOX_LOGIN_DENY_READ_PATHS) {
+      const loginPath = join(home, ...segments)
+      if (!allowReadSet.has(resolve(loginPath))) {
+        denyRead.push(loginPath)
+      }
+    }
+  }
+
+  // Official 2.1.345 (#331 / #111621): On Linux/WSL, omit redundant nested
+  // denyWrite mounts inside already-denyRead directories so bwrap starts cleanly.
+  const effectiveDenyWrite =
+    currentPlat === 'linux' || currentPlat === 'wsl'
+      ? pruneDenyWriteInsideDenyRead(denyWrite, denyRead)
+      : denyWrite
+
   // densable Pa: `Nu=!1`; WeakMap.set(Ya, Nu) then return Ya
   // Official 2.1.328 (`chunk@283546038.js@20294`, `chunk@290312616.js@926803`):
   // weakening flags (allowAppleEvents, allowNestedUserNamespaces,
@@ -1269,7 +1409,7 @@ export function convertToSandboxRuntimeConfig(
       denyRead,
       allowRead,
       allowWrite,
-      denyWrite,
+      denyWrite: effectiveDenyWrite,
       ...(filesystemDisabled ? { disabled: true as const } : {}),
     },
     ...(credentials !== undefined ? { credentials } : {}),

@@ -42,6 +42,7 @@ import {
   getGlobalConfig,
   saveGlobalConfig,
 } from './utils/config.js';
+import { requiresFolderTrustForSession } from './utils/config/trust.js';
 import { updateDeepLinkTerminalPreference } from './utils/deepLink/terminalPreference.js';
 import { isEnvTruthy, isRunningOnHomespace } from './utils/envUtils.js';
 import { type FpsMetrics, FpsTracker } from './utils/fpsTracker.js';
@@ -316,10 +317,27 @@ export async function showSetupScreens(
   devChannels?: ChannelEntry[],
   strictMcpConfig?: boolean,
 ): Promise<SetupScreensResult> {
-  // densable qs: kn()||CLAUDE_BRIDGE_REATTACH_SESSION still runs us()
-  // (handleMcpjsonServerApprovals) while skipping onboarding/trust dialogs.
-  // kn() = Qo() = Is()==="bg" → isBgSession().
-  if (isBgSession() || process.env.CLAUDE_BRIDGE_REATTACH_SESSION) {
+  // Official 2.1.341 (#249): Demo mode (`IS_DEMO`) and background sessions now
+  // require folder trust unless `projects["<path>"].hasTrustDialogAccepted === true`
+  // in `~/.claude.json`. Bridge reattach still bypasses onboarding/trust.
+  if (process.env.CLAUDE_BRIDGE_REATTACH_SESSION) {
+    setSessionTrustAccepted(true);
+    const mcpApprovalSkipWarning = isSafeModeEnabled()
+      ? null
+      : await handleMcpjsonServerApprovals(root, {
+          strictMcpConfig,
+        });
+    return setupScreensResult(false, mcpApprovalSkipWarning);
+  }
+  if (isBgSession()) {
+    if (
+      !isEnvTruthy(process.env.CLAUBBIT) &&
+      process.env.NODE_ENV !== 'test' &&
+      requiresFolderTrustForSession({ isBgSession: true })
+    ) {
+      const { TrustDialog } = await import('./components/TrustDialog/TrustDialog.js');
+      await showSetupDialog(root, done => <TrustDialog commands={commands} onDone={done} />);
+    }
     setSessionTrustAccepted(true);
     // #2046: `claude --bg --safe-mode` never starts project MCP servers, so do
     // not pause startup to prompt for project MCP server approvals.
@@ -331,11 +349,15 @@ export async function showSetupScreens(
     return setupScreensResult(false, mcpApprovalSkipWarning);
   }
 
-  if (
-    process.env.NODE_ENV === 'test' ||
-    isEnvTruthy(false) ||
-    process.env.IS_DEMO // Skip onboarding in demo mode
-  ) {
+  if (process.env.NODE_ENV === 'test' || isEnvTruthy(false)) {
+    return setupScreensResult(false);
+  }
+  const isDemoMode = Boolean(process.env.IS_DEMO);
+  if (isDemoMode) {
+    if (!isEnvTruthy(process.env.CLAUBBIT) && requiresFolderTrustForSession({ isDemo: true })) {
+      const { TrustDialog } = await import('./components/TrustDialog/TrustDialog.js');
+      await showSetupDialog(root, done => <TrustDialog commands={commands} onDone={done} />);
+    }
     return setupScreensResult(false);
   }
 

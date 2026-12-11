@@ -46,6 +46,7 @@ import {
   explicitSessionEffort,
   getDefaultEffortForModel,
   getEffortEnvOverride,
+  getLockedEffortLevel,
   getSupportedEffortLevels,
   isEffortLaunchPinned,
   isEffortLevel,
@@ -571,7 +572,7 @@ export function ModelPicker({
     [selectOptions, initialValue],
   );
   const resolvedFocusedValue = selectOptions.some(opt => opt.value === focusedValue) ? focusedValue : initialFocusValue;
-  const visibleCount = Math.min(maxVisible, selectOptions.length);
+  const visibleCount = selectOptions.length === 0 ? 0 : Math.max(1, Math.min(maxVisible, selectOptions.length));
 
   const isMoreModelsFocused = resolvedFocusedValue === MORE_MODELS_OPTION_VALUE;
   const effectiveFocusedValue = isMoreModelsFocused ? undefined : resolvedFocusedValue;
@@ -584,11 +585,17 @@ export function ModelPicker({
   // (DeepSeek high|max, Grok low|medium|high, Kimi low|high|max) replace the
   // densable low/medium/high + max/xhigh flag filter.
   const focusedEffortLevels = focusedModel ? getSupportedEffortLevels(focusedModel) : [];
+  const focusedLockedEffort = focusedModel ? getLockedEffortLevel(focusedModel) : null;
   const focusedDefaultEffort = getDefaultEffortLevelForOption(effectiveFocusedValue);
   // densable r7s: !IGe && Ave(focused) → force model default for display/cycle base.
   // Session effort under pin is ignored until the user cycles (then confirm N9).
   const pinHoldsDisplay = !hasToggledEffort && focusedModel !== undefined && isEffortLaunchPinned(focusedModel);
   const displayEffort = ((): EffortLevel | undefined => {
+    if (focusedLockedEffort !== null) {
+      if (!focusedModel) return focusedLockedEffort;
+      const clamped = clampEffortForModel(focusedLockedEffort, focusedModel);
+      return typeof clamped === 'string' && isEffortLevel(clamped) ? clamped : focusedLockedEffort;
+    }
     if (pinHoldsDisplay) return focusedDefaultEffort;
     if (effort === undefined) return focusedDefaultEffort;
     if (!focusedModel) return effort;
@@ -614,7 +621,8 @@ export function ModelPicker({
   // not here — Esc after cycle must leave launch pin intact.
   const handleCycleEffort = useCallback(
     (direction: 'left' | 'right') => {
-      if (focusedDisabled || !focusedSupportsEffort || focusedEffortLevels.length === 0) return;
+      if (focusedDisabled || !focusedSupportsEffort || focusedEffortLevels.length === 0 || focusedLockedEffort !== null)
+        return;
       setEffort(prev =>
         cyclePickerEffort(
           pinHoldsDisplay ? focusedDefaultEffort : (prev ?? focusedDefaultEffort),
@@ -624,7 +632,14 @@ export function ModelPicker({
       );
       setHasToggledEffort(true);
     },
-    [focusedDisabled, focusedSupportsEffort, focusedEffortLevels, focusedDefaultEffort, pinHoldsDisplay],
+    [
+      focusedDisabled,
+      focusedSupportsEffort,
+      focusedEffortLevels,
+      focusedLockedEffort,
+      focusedDefaultEffort,
+      pinHoldsDisplay,
+    ],
   );
 
   useKeybindings(
@@ -779,14 +794,16 @@ export function ModelPicker({
   const ultracodeActiveForFocused =
     focusedModel !== undefined && isUltracodeModeActive(focusedModel, focusedPdEffort, ultracodeFlag);
   const ultracodeNote = ultracodeActiveForFocused ? ' · Ultracode on (/effort)' : '';
+  const lockedEffortNote = focusedLockedEffort !== null ? ' · Locked by organization managed settings' : '';
+  const effortSliderNote = `${ultracodeNote}${lockedEffortNote}`;
   const showMaxReminder = displayEffort === 'max' && isMaxEffortReminderEnabled();
-  const isEffortAdjustable = !isSearchMode || searchQuery === '';
+  const isEffortAdjustable = focusedLockedEffort === null && (!isSearchMode || searchQuery === '');
   const effortFooterHint =
-    focusedSupportsEffort && effectiveFocusedValue !== undefined && !focusedDisabled ? (
+    focusedSupportsEffort && effectiveFocusedValue !== undefined && !focusedDisabled && focusedLockedEffort === null ? (
       <KeyboardShortcutHint shortcut="←/→" action="effort" />
     ) : null;
   const moreModelsFooterHint = isMoreModelsFocused ? (
-    <KeyboardShortcutHint shortcut="Enter" action={moreModelsExpanded ? 'collapse' : 'expand'} />
+    <KeyboardShortcutHint shortcut="enter" action={moreModelsExpanded ? 'collapse' : 'expand'} />
   ) : null;
   const enterAction = onSetDefault ? 'set as default' : 'confirm';
 
@@ -856,7 +873,7 @@ export function ModelPicker({
                     defaultEffort={focusedDefaultEffort}
                     levels={focusedEffortLevels}
                     isAdjustable={isEffortAdjustable}
-                    note={ultracodeNote}
+                    note={effortSliderNote}
                     isNarrow={isNarrow}
                   />
                   {displayEffort === 'max' ? (
@@ -907,15 +924,15 @@ export function ModelPicker({
                 {effortFooterHint}
                 {moreModelsFooterHint}
                 {effectiveFocusedValue !== undefined && !focusedDisabled && (
-                  <KeyboardShortcutHint shortcut="Enter" action={enterAction} />
+                  <KeyboardShortcutHint shortcut="enter" action={enterAction} />
                 )}
-                <KeyboardShortcutHint shortcut="Esc" action="cancel" />
+                <KeyboardShortcutHint shortcut="esc" action="cancel" />
               </Byline>
             ) : isSearchMode ? (
               <Byline>
                 <Text>Type to filter</Text>
-                {selectOptions.length > 0 && <KeyboardShortcutHint shortcut="Enter/↓" action="list" />}
-                <KeyboardShortcutHint shortcut="Esc" action="clear" />
+                {selectOptions.length > 0 && <KeyboardShortcutHint shortcut="enter/↓" action="list" />}
+                <KeyboardShortcutHint shortcut="esc" action="clear" />
               </Byline>
             ) : (
               <Byline>
@@ -933,9 +950,9 @@ export function ModelPicker({
                 )}
                 {moreModelsFooterHint}
                 {effectiveFocusedValue !== undefined && !focusedDisabled && (
-                  <KeyboardShortcutHint shortcut="Enter" action={enterAction} />
+                  <KeyboardShortcutHint shortcut="enter" action={enterAction} />
                 )}
-                <ConfigurableShortcutHint action="select:cancel" context="Select" fallback="Esc" description="cancel" />
+                <ConfigurableShortcutHint action="select:cancel" context="Select" fallback="esc" description="cancel" />
               </Byline>
             )}
           </Text>

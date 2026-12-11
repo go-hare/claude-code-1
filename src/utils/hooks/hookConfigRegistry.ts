@@ -2,6 +2,7 @@ import {
   getMainThreadAgentHooks,
   getRegisteredHooks,
 } from '../../bootstrap/state.js'
+import { getFeatureValue_CACHED_MAY_BE_STALE } from '../../services/analytics/growthbook.js'
 import { isToolServerDaemonMode } from '../../services/mcp/sessionTunnel.js'
 import type { AppState } from '../../state/AppState.js'
 import { findToolByName, type Tool, type Tools } from '../../Tool.js'
@@ -560,7 +561,86 @@ export function isInternalHook(matched: MatchedHook): boolean {
  * template don't collapse: after expansion they point to different files.
  */
 function hookDedupKey(m: MatchedHook, payload: string): string {
-  return `${m.pluginRoot ?? m.skillRoot ?? ''}\0${payload}`
+  // Official 2.1.345 (#373): background (`async: true`) hooks in the host's
+  // settings.json must NOT be deduplicated away when a project lists the same
+  // hook command. Namespace async command hooks by host vs project scope.
+  const isAsync =
+    m.hook.type === 'command' && Boolean((m.hook as { async?: boolean }).async)
+  const asyncScope = isAsync
+    ? `\0async:${m.projectRoot ? `project:${m.projectRoot}` : 'host'}`
+    : ''
+  return `${m.pluginRoot ?? m.skillRoot ?? ''}${asyncScope}\0${payload}`
+}
+
+/**
+ * Official 2.1.340 (#148) — identify hooks from the official `security-guidance`
+ * plugin.
+ */
+export function isOfficialSecurityGuidancePluginId(
+  pluginId: string | undefined,
+): boolean {
+  if (!pluginId) return false
+  const atIndex = pluginId.lastIndexOf('@')
+  if (atIndex <= 0) return false
+  const name = pluginId.slice(0, atIndex)
+  const marketplace = pluginId.slice(atIndex + 1)
+  return (
+    name === 'security-guidance' &&
+    ALLOWED_OFFICIAL_MARKETPLACE_NAMES.has(marketplace)
+  )
+}
+
+/**
+ * Official 2.1.340 (#148, `tengu_dynamic_flurry`): return true when an
+ * official `security-guidance` hook is eligible for non-blocking/speculative
+ * execution (UserPromptSubmit, or PostToolUse with `timeout <= 30`).
+ */
+export function isDynamicFlurryEligibleHook(
+  matched: Pick<MatchedHook, 'pluginId' | 'hook'>,
+  hookEvent: HookEvent,
+): boolean {
+  if (!isOfficialSecurityGuidancePluginId(matched.pluginId)) return false
+  if (!getFeatureValue_CACHED_MAY_BE_STALE('tengu_dynamic_flurry', false)) {
+    return false
+  }
+  if (hookEvent === 'UserPromptSubmit') return true
+  if (hookEvent === 'PostToolUse') {
+    const timeout =
+      'timeout' in matched.hook && typeof matched.hook.timeout === 'number'
+        ? matched.hook.timeout
+        : undefined
+    return timeout !== undefined && timeout > 0 && timeout <= 30
+  }
+  return false
+}
+
+/**
+ * Official 2.1.340 (#148): prevent `security-guidance` plugin hooks from
+ * refusing messages sent to a running subagent (`SendMessage` PreToolUse or
+ * subagent `UserPromptSubmit`), or blocking `UserPromptSubmit` when
+ * `tengu_dynamic_flurry` is enabled.
+ */
+export function shouldBypassSecurityGuidanceHook(
+  matched: Pick<MatchedHook, 'pluginId' | 'hook'>,
+  hookInput: HookInput,
+): boolean {
+  if (!isOfficialSecurityGuidancePluginId(matched.pluginId)) return false
+  if (
+    hookInput.hook_event_name === 'PreToolUse' &&
+    'tool_name' in hookInput &&
+    hookInput.tool_name === 'SendMessage'
+  ) {
+    return true
+  }
+  if (hookInput.hook_event_name === 'UserPromptSubmit') {
+    if (hookInput.agent_id !== undefined && hookInput.agent_id !== '') {
+      return true
+    }
+    if (isDynamicFlurryEligibleHook(matched, 'UserPromptSubmit')) {
+      return true
+    }
+  }
+  return false
 }
 
 /**
@@ -1008,7 +1088,7 @@ export async function getMatchingHooks(
           .map(m => [
             hookDedupKey(
               m,
-              `${m.hook.shell ?? DEFAULT_HOOK_SHELL}\0${m.hook.command}\0${JSON.stringify(m.hook.args ?? null)}\0${getIfCondition(m.hook)}`,
+              `${m.hook.shell ?? DEFAULT_HOOK_SHELL}\0${m.hook.command}\0${JSON.stringify(m.hook.args ?? null)}\0${getIfCondition(m.hook)}\0${Boolean(m.hook.async)}`,
             ),
             m,
           ]),

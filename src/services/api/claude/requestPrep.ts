@@ -950,3 +950,37 @@ export function prepareAnthropicRequestContext(params: {
     llmSpan,
   }
 }
+
+/**
+ * Official 2.1.339 (#13): Track `submitUuid` / `sentAsUuid` /
+ * `droppedPromptUuids` across pause/idle wake and `--resume` replay so the
+ * first user message cannot be submitted twice and double-billed.
+ */
+export class PromptSubmissionDeduplicator {
+  private readonly sentUuids = new Set<string>()
+  private readonly droppedUuids = new Set<string>()
+
+  tryClaim(submitUuid: string | undefined): {
+    allowed: boolean
+    sentAsUuid?: string
+  } {
+    if (!submitUuid) return { allowed: true }
+    if (this.sentUuids.has(submitUuid)) {
+      this.droppedUuids.add(submitUuid)
+      return { allowed: false, sentAsUuid: submitUuid }
+    }
+    this.sentUuids.add(submitUuid)
+    return { allowed: true, sentAsUuid: submitUuid }
+  }
+
+  get droppedPromptUuids(): ReadonlySet<string> {
+    return this.droppedUuids
+  }
+}
+
+/**
+ * Official 2.1.345 (#344): Goal-oriented automatic session title prompt so
+ * generated titles name the goal of the work rather than stripping away intent.
+ */
+export const SESSION_TITLE_GOAL_PROMPT =
+  "Write a concise 3-7 word title that names the goal of the user's work in this session. Focus on what the user is trying to accomplish."

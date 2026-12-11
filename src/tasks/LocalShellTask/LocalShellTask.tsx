@@ -28,6 +28,7 @@ import { isDisklessActive } from '../../utils/disklessGuards.js';
 import { tailFile } from '../../utils/fsOperations.js';
 import { logForDebugging } from '../../utils/debug.js';
 import { logError } from '../../utils/log.js';
+import { shouldSuppressForeignBackgroundShellStoppedNotice } from '../../utils/messages/attachmentNormalizer.js';
 import {
   enqueuePendingNotification,
   getActiveMessageQueue,
@@ -1074,6 +1075,20 @@ export async function enqueueShellNotification(
   let enqueueXml = true;
   if (feature('MONITOR_TOOL')) {
     if (kind === 'monitor' && !claimedTask?.isAdopted) enqueueXml = false;
+  }
+  // Official 2.1.340 (#144): in side chats (`CLAUDE_CODE_SIDE_CHAT`) and forked
+  // sessions, suppress false "background command stopped" notices for parent-
+  // owned / adopted background shell tasks so Claude is not falsely told they stopped.
+  if (
+    enqueueXml &&
+    status === 'killed' &&
+    shouldSuppressForeignBackgroundShellStoppedNotice({
+      status,
+      taskType: 'local_bash',
+      ownedByParentSession: claimedTask?.isAdopted === true,
+    })
+  ) {
+    enqueueXml = false;
   }
   if (enqueueXml) {
     snapshot =

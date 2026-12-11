@@ -70,6 +70,7 @@ import {
   isValidAdvisorModel,
   modelSupportsAdvisor,
 } from '../../utils/advisor.js'
+import { resolveRunnerSystemPromptSemantics } from '../../self-hosted-runner/sessionChild.js'
 import { isAgentSwarmsEnabled } from '../../utils/agentSwarmsEnabled.js'
 import { logContextMetrics } from '../../utils/api.js'
 import { isInBundledMode } from '../../utils/bundledMode.js'
@@ -929,6 +930,28 @@ export async function runDefaultAction(params: {
       )
       process.exit(1)
     }
+  }
+
+  // Official 2.1.345 (#369): Under self-hosted runner, wrapper --system-prompt
+  // / --append-system-prompt add to the server's prompt, while *-file flags
+  // replace the server's prompt slot.
+  const isSelfHostedRunnerChild =
+    isEnvTruthy(process.env.CLAUDE_CODE_SELF_HOSTED_RUNNER) ||
+    process.env.CLAUDE_CODE_RUNNER_SERVER_SYSTEM_PROMPT !== undefined
+  if (isSelfHostedRunnerChild) {
+    const resolvedPrompt = resolveRunnerSystemPromptSemantics({
+      serverSystemPrompt: process.env.CLAUDE_CODE_RUNNER_SERVER_SYSTEM_PROMPT,
+      wrapperSystemPrompt: options.systemPrompt,
+      wrapperAppendSystemPrompt: options.appendSystemPrompt,
+      wrapperSystemPromptFileContent: options.systemPromptFile
+        ? systemPrompt
+        : undefined,
+      wrapperAppendSystemPromptFileContent: options.appendSystemPromptFile
+        ? appendSystemPrompt
+        : undefined,
+    })
+    systemPrompt = resolvedPrompt.systemPrompt
+    appendSystemPrompt = resolvedPrompt.appendSystemPrompt
   }
 
   // Add teammate-specific system prompt addendum for tmux teammates

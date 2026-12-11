@@ -346,12 +346,61 @@ export function getAccessTokenWithCcrFallback(): string | undefined {
  * so the first-party gate stays on session APIs (fetchSession / poll / send /
  * list / archive / interrupt) — not here.
  */
+/**
+ * Official 2.1.341 (#226): Extract a Claude Code session ID (`session_...`,
+ * `cse_...`, or UUID) from either a raw session ID or a full claude.ai session
+ * link such as `https://claude.ai/code/session_01ABC...`.
+ */
+export function extractTeleportSessionId(raw: string): string {
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+  // Match full URLs like https://claude.ai/code/session_01... or /sessions/...
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed)
+      const segments = parsed.pathname
+        .split('/')
+        .map(s => s.trim())
+        .filter(Boolean)
+      const last = segments.at(-1)
+      if (last) {
+        return decodeURIComponent(last)
+      }
+    } catch {
+      // Fall through to regex extraction
+    }
+  }
+  const urlMatch = trimmed.match(
+    /(?:claude\.ai\/(?:code|sessions?)\/|\/sessions?\/)((?:session_|cse_)[A-Za-z0-9_-]+|[0-9a-f]{8}-[0-9a-f-]{27,})/i,
+  )
+  if (urlMatch?.[1]) {
+    return urlMatch[1]
+  }
+  return trimmed
+}
+
 export async function prepareApiRequest(): Promise<{
   accessToken: string
   orgUUID: string
 }> {
-  await checkAndRefreshOAuthTokenIfNeeded()
-  const accessToken = getClaudeAIOAuthTokens()?.accessToken
+  // Official 2.1.341 (#226): reuse valid cached OAuth credentials without
+  // forcing unnecessary re-login when cached tokens are still valid.
+  const cached = getClaudeAIOAuthTokens()
+  const hasValidCachedToken =
+    typeof cached?.accessToken === 'string' &&
+    cached.accessToken.length > 0 &&
+    (cached.expiresAt === undefined || Date.now() + 60_000 < cached.expiresAt)
+  if (!hasValidCachedToken) {
+    try {
+      await checkAndRefreshOAuthTokenIfNeeded()
+    } catch (refreshErr) {
+      if (!cached?.accessToken) {
+        throw refreshErr
+      }
+    }
+  }
+  const accessToken =
+    getClaudeAIOAuthTokens()?.accessToken ?? cached?.accessToken
   if (accessToken === undefined) {
     throw new Error(
       'Claude Code web sessions require authentication with a Claude.ai account. API key authentication is not sufficient. Please run /login to authenticate, or check your authentication status with /status.',
@@ -570,7 +619,7 @@ export function assertNonEmptyBridgeTeleport(
  * Optional accessToken avoids a second prepareApiRequest when caller already has one.
  */
 export async function fetchSession(
-  sessionId: string,
+  rawSessionId: string,
   opts?: { accessToken?: string },
 ): Promise<SessionResource> {
   if (getAPIProvider() !== 'firstParty') {
@@ -579,6 +628,8 @@ export async function fetchSession(
       'Cloud sessions are only available on the first-party Anthropic API provider.',
     )
   }
+  // Official 2.1.341 (#226): accept full https://claude.ai/code/session_... links.
+  const sessionId = extractTeleportSessionId(rawSessionId)
   validateBridgeId(sessionId, 'sessionId')
   const accessToken =
     opts?.accessToken ?? (await prepareApiRequest()).accessToken

@@ -31,6 +31,7 @@ import {
   getPackageManager,
 } from './nativeInstaller/packageManagers.js'
 import { getPlatform } from './platform.js'
+import { detectCloudModelConfigWarnings } from './model/providers.js'
 import { getRipgrepStatus } from './ripgrep.js'
 import { SandboxManager } from './sandbox/sandbox-adapter.js'
 import { detectOtelMissingEndpointNotices } from './status.js'
@@ -261,12 +262,12 @@ async function detectMultipleInstallations(): Promise<
   if (MACRO.PACKAGE_URL && MACRO.PACKAGE_URL !== '@anthropic-ai/claude-code') {
     packagesToCheck.push(MACRO.PACKAGE_URL)
   }
-  const npmResult = await execFileNoThrow('npm', [
-    '-g',
-    'config',
-    'get',
-    'prefix',
-  ])
+  // Official 2.1.341 (#216): bound npm prefix lookup so doctor never hangs indefinitely
+  const npmResult = await execFileNoThrow(
+    'npm',
+    ['-g', 'config', 'get', 'prefix'],
+    { abortSignal: AbortSignal.timeout(10_000) },
+  )
   if (npmResult.code === 0 && npmResult.stdout) {
     const npmPrefix = npmResult.stdout.trim()
     const isWindows = getPlatform() === 'windows'
@@ -710,6 +711,35 @@ export async function getDoctorDiagnostic(): Promise<DiagnosticInfo> {
     installationType === 'package-manager'
       ? await getPackageManager()
       : undefined
+
+  // Official 2.1.345 (#298): Surface Bedrock/Vertex region mismatch and partial [1m] warnings
+  for (const cw of detectCloudModelConfigWarnings()) {
+    warnings.push({
+      issue: cw.message,
+      fix:
+        cw.code === 'partial_1m_config'
+          ? 'Use [1m] consistently across ANTHROPIC_MODEL and ANTHROPIC_DEFAULT_*_MODEL settings, or omit it from all of them.'
+          : 'Update AWS_REGION / CLOUD_ML_REGION / VERTEX_REGION_CLAUDE_* or choose a model supported in your configured region.',
+    })
+  }
+
+  // Official 2.1.345 (#357): List invalid managed `sandbox` setting values in `claude doctor`.
+  try {
+    const { getSettingsWithErrors } =
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      require('./settings/settings.js') as typeof import('./settings/settings.js')
+    const { errors } = getSettingsWithErrors()
+    for (const err of errors) {
+      if (err.path === 'sandbox' || err.path.startsWith('sandbox.')) {
+        warnings.push({
+          issue: `Invalid sandbox setting (${err.path}): ${err.message}`,
+          fix: `Fix "${err.path}" in ${err.file ?? 'your managed/settings file'} — invalid managed sandbox settings are no longer ignored and can restrict commands or stop startup.`,
+        })
+      }
+    }
+  } catch {
+    // ignore settings load errors inside doctor
+  }
 
   const lastUpdateResult = getLastUpdateResult()
 

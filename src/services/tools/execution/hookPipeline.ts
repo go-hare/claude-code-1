@@ -28,6 +28,7 @@ import { createAttachmentMessage } from '../../../utils/attachments.js'
 import { logForDebugging } from '../../../utils/debug.js'
 import { AbortError, errorMessage } from '../../../utils/errors.js'
 import {
+  didHookRewriteToolInput,
   executePreToolHooks,
   getPreToolHookBlockingMessage,
 } from '../../../utils/hooks.js'
@@ -1101,6 +1102,9 @@ async function dispatchCheckPermissionsAndCallTool(
   }
 
   const nextInput = (drained.result.updatedInput ?? input) as typeof input
+  const managedRequestHookChanged =
+    toolUseContext.requestHookChanged === true ||
+    didHookRewriteToolInput(input, drained.result.updatedInput)
   const managedPass: ToolCallManagedPass = {
     toolUseId: toolUseID,
     input: nextInput,
@@ -1108,7 +1112,11 @@ async function dispatchCheckPermissionsAndCallTool(
     pass: drained,
   }
   managedRan = true
-  const ctx: ToolUseContext = { ...toolUseContext, managedPass }
+  const ctx: ToolUseContext = {
+    ...toolUseContext,
+    managedPass,
+    ...(managedRequestHookChanged ? { requestHookChanged: true } : {}),
+  }
   try {
     const messages = await runCore(nextInput, ctx)
     const effectiveHookInput = (capture.lastCoreInput ??

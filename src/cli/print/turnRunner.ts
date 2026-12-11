@@ -441,6 +441,24 @@ export function createTurnRunner(
       setupPluginHookHotReload()
     }
 
+    // Official 2.1.345 (#321): bound initial resumed turn hydration wait so
+    // restarting a long background session never stalls its first turn.
+    if (
+      streamCtx.hookHeartbeatTurnId === 0 &&
+      (Boolean(streamCtx.options.resume) ||
+        Boolean(streamCtx.options.continue) ||
+        Boolean(streamCtx.options.replyOnResume))
+    ) {
+      const { waitForTurnHandoffWithBound } = await import(
+        '../../daemon/bgWorker.js'
+      )
+      await waitForTurnHandoffWithBound({
+        hydratePromise: streamCtx.stopRetirementTracker.stopRowsWritten,
+        msgsLoaded: () => streamCtx.mutableMessages.length,
+        msgsInJsonl: streamCtx.mutableMessages.length,
+      })
+    }
+
     // densable AL: main-thread commands (agentId===mi()) — subagent
     // notifications are drained by the subagent's mid-turn gate in query.ts.
     // Defined outside the try block so it's accessible in the post-finally

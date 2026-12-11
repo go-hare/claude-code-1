@@ -80,9 +80,82 @@ export class InputGate {
     runFrom: 0,
   }
   private lastFrame: DOMElement | undefined
+  /** Official 2.1.339 (#19): timestamp when terminal control / focus was handed back. */
+  private handedBackAt = Number.NEGATIVE_INFINITY
 
   constructor(wantsEveryKey: (owner: unknown) => boolean = () => false) {
     this.wantsEveryKey = wantsEveryKey
+  }
+
+  /**
+   * Official 2.1.339 (#19): record when terminal/session focus was handed back
+   * (e.g. SIGCONT resume, external editor exit, Windows bg PTY attach) so keys
+   * or clicks immediately after handback aren't falsely treated as stale bursts.
+   */
+  noteHandedBack(at: number): void {
+    this.handedBackAt = Math.max(this.handedBackAt, at)
+    this.last = {
+      input: '',
+      at: Number.NEGATIVE_INFINITY,
+      runFrom: at,
+    }
+    this.lastFrame = undefined
+  }
+
+  /**
+   * Official 2.1.339 (#19): stamp a concrete draw timestamp on a newly opened
+   * menu/list/form node so `firstFrame.writtenAt` does not stay at `Infinity`.
+   */
+  noteDrawn(node: DOMElement, at: number): void {
+    if (
+      !node.firstFrame ||
+      !Number.isFinite(node.firstFrame.writtenAt) ||
+      at < node.firstFrame.writtenAt
+    ) {
+      node.firstFrame = { writtenAt: at }
+    }
+  }
+
+  /**
+   * Official 2.1.339 (#19): check whether an input arriving at `at` is strictly
+   * ahead of a finite frame draw window for `target` (never infinitely blocking
+   * when `writtenAt` is uninitialized/Infinity after handback or on Windows bg PTY).
+   */
+  aheadOfFrame(target: DOMElement, at: number): boolean {
+    const writtenAt = latestFirstFrameWrittenAt(target)
+    if (!Number.isFinite(writtenAt)) {
+      return false
+    }
+    return at < writtenAt + EARLY_KEY_WINDOW_MS
+  }
+
+  /**
+   * Official 2.1.339 (#19): resolve effective arrival timestamp for InputGate
+   * from optional `pressedAt` and fallback `arrivedAt`.
+   */
+  asArrivedAt(pressedAt: number | undefined, arrivedAt: number): number {
+    if (pressedAt !== undefined && Number.isFinite(pressedAt)) {
+      return pressedAt
+    }
+    return arrivedAt
+  }
+
+  /** Official 2.1.339 (#19): return whether a click at `at` on `target` would be dropped. */
+  isDroppedClick(target: DOMElement, at: number): boolean {
+    const { frame, question } = findGate(target)
+    if (!frame?.wait || this.wantsEveryKey(frame.wait.owner ?? null)) {
+      return false
+    }
+    if (!question) return false
+    return this.aheadOfFrame(question, at)
+  }
+
+  /** Official 2.1.339 (#19): run `fn` after key-burst accounting settles. */
+  afterKeys(at: number, fn: () => void): void {
+    if (at >= this.handedBackAt) {
+      this.last = { ...this.last, at: Math.max(at, this.last.at) }
+    }
+    fn()
   }
 
   drops(
@@ -97,7 +170,10 @@ export class InputGate {
       wait?.dropped === undefined
         ? EARLY_KEY_WINDOW_MS
         : REPEAT_DROPPED_WINDOW_MS
-    const inBurst = at - this.last.at < burstWindow
+    const inBurst =
+      at >= this.handedBackAt &&
+      this.last.at >= this.handedBackAt &&
+      at - this.last.at < burstWindow
     const sameInputInBurst = inBurst && input === this.last.input
     const runFrom = !inBurst
       ? at
@@ -128,6 +204,16 @@ export class InputGate {
       return consecutiveReturn
     }
 
+    // Official 2.1.340 (#133): rapid back-to-back pastes when no prior input
+    // was dropped must not be dropped as an accidental duplicate burst.
+    if (
+      input === 'paste' &&
+      wait.dropped === undefined &&
+      !this.aheadOfFrame(question, runFrom)
+    ) {
+      return false
+    }
+
     const { dropped } = wait
     const goBack =
       wait.goBack === goBackDoneSentinel && !inBurst ? undefined : wait.goBack
@@ -138,8 +224,11 @@ export class InputGate {
 
     const confirmsOrNavigates =
       input === 'down' || input === 'click' || input === dropped
+    const writtenAt = latestFirstFrameWrittenAt(question)
+    const isAheadOfFrame =
+      Number.isFinite(writtenAt) && runFrom < writtenAt + EARLY_KEY_WINDOW_MS
     if (
-      runFrom < latestFirstFrameWrittenAt(question) + EARLY_KEY_WINDOW_MS ||
+      isAheadOfFrame ||
       consecutiveReturn ||
       (dropped !== undefined && (inBurst || !confirmsOrNavigates)) ||
       (dropped === undefined && goBack !== undefined && input.startsWith('"'))
@@ -182,9 +271,7 @@ export class InputGate {
       at - this.last.at < REPEAT_DROPPED_WINDOW_MS
     if (
       !frame ||
-      (question &&
-        (inDroppedWindow ||
-          at < latestFirstFrameWrittenAt(question) + EARLY_KEY_WINDOW_MS))
+      (question && (inDroppedWindow || this.aheadOfFrame(question, at)))
     ) {
       this.drops(target, frame ? 'click' : this.last.input, at)
     }

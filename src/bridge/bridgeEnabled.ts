@@ -681,3 +681,46 @@ export function isCcrMirrorEnabled(): boolean {
         getFeatureValue_CACHED_MAY_BE_STALE('tengu_ccr_mirror', false)
     : false
 }
+
+/**
+ * Official 2.1.339 (#54) & 2.1.340 (#134): Resolve whether Remote Control
+ * should auto-start silently (admin MDM / managed-settings.json
+ * `remoteControlAtStartup: true`) or prompt the user in the terminal before
+ * turning on by default.
+ */
+export function resolveRemoteControlStartupConsent(opts?: {
+  policyRemoteControlAtStartup?: boolean
+  userRemoteControlAtStartup?: boolean
+  hasUserConsentDecision?: boolean
+  userConsented?: boolean
+  isInteractiveTty?: boolean
+}) {
+  const { resolveRemoteControlAutostartDecision } =
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    require('./wave345BridgeRuntime.js') as typeof import('./wave345BridgeRuntime.js')
+  let policySetting = opts?.policyRemoteControlAtStartup
+  if (policySetting === undefined) {
+    try {
+      const { getSettingsForSource } =
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        require('../utils/settings/settings.js') as typeof import('../utils/settings/settings.js')
+      const policy = getSettingsForSource('policySettings') as
+        | { remoteControlAtStartup?: boolean }
+        | null
+        | undefined
+      if (typeof policy?.remoteControlAtStartup === 'boolean') {
+        policySetting = policy.remoteControlAtStartup
+      }
+    } catch {
+      // settings unavailable in minimal contexts
+    }
+  }
+  return resolveRemoteControlAutostartDecision({
+    policyRemoteControlAtStartup: policySetting,
+    userRemoteControlAtStartup: opts?.userRemoteControlAtStartup,
+    defaultAutoOnEnabled: getCcrAutoConnectDefault(),
+    hasUserConsentDecision: opts?.hasUserConsentDecision,
+    userConsented: opts?.userConsented,
+    isInteractiveTty: opts?.isInteractiveTty ?? process.stdin.isTTY === true,
+  })
+}

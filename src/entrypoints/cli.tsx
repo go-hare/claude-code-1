@@ -4,8 +4,39 @@
 // Without this, JSC's C++ Vector grows without bound in long-running sessions.
 import '../utils/performanceShim.js';
 import { feature } from 'bun:bundle';
-import { isEnvTruthy } from '../utils/envUtils.js';
+import { expandTildeInEqualsPathFlags, isEnvTruthy } from '../utils/envUtils.js';
 import { getStartupCwdError } from '../utils/startupCwd.js';
+
+export { expandTildeInEqualsPathFlags };
+
+const expandedProcessArgv = expandTildeInEqualsPathFlags(process.argv);
+if (expandedProcessArgv !== process.argv) {
+  process.argv = expandedProcessArgv;
+}
+
+/**
+ * Official 2.1.345 (#341): Prime fast-path credentials asynchronously during
+ * startup without blocking the initial prompt mount.
+ */
+let fastPathCredentialsPrimed = false;
+export function primeFastPathCredentials(): void {
+  if (fastPathCredentialsPrimed) return;
+  fastPathCredentialsPrimed = true;
+  if (process.env.CLAUDE_CODE_SIMPLE === '1' || process.argv.includes('--bare')) {
+    return;
+  }
+  queueMicrotask(() => {
+    void import('../utils/auth.js')
+      .then(m => {
+        if (typeof m.getClaudeAIOAuthTokens === 'function') {
+          m.getClaudeAIOAuthTokens();
+        }
+      })
+      .catch(() => {
+        // best-effort fast-path credential warm-up
+      });
+  });
+}
 
 // Runtime fallback for MACRO.* when not injected by build/dev defines.
 // This happens when running cli.tsx directly (not via `bun run dev` or built dist/).
@@ -824,6 +855,7 @@ async function main(): Promise<void> {
   }
   const { startKeychainPrefetch } = await import('../utils/secureStorage/keychainPrefetch.js');
   startKeychainPrefetch();
+  primeFastPathCredentials();
   // Official 2.1.326 #244: head-start Bash shell snapshot creation early at startup
   // when shell snapshots are enabled and not running a one-shot CLI subcommand or help.
   const NON_SESSION_SUBCOMMANDS = new Set([

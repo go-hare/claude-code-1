@@ -1,6 +1,7 @@
 import * as React from 'react';
 import { Ns, Text } from '@anthropic/ink';
 import { formatRevokeUnconfirmedMessage } from '../../services/oauth/designOauthCore.js';
+import { clearEnterpriseAdminConsoleIdpSessions } from '../../services/oauth/gatewayIdp.js';
 import { gracefulShutdown } from '../../utils/gracefulShutdown.js';
 import { clearAuthRelatedCaches, performLogout, type PerformLogoutOutcome } from '../../utils/logoutCore.js';
 import { logOTelAuthEvent } from '../../utils/sessionSlots.js';
@@ -33,6 +34,8 @@ export async function fleetHostLogout({ exit, setError, setInfo }: FleetHostLogo
 
 export async function call(): Promise<React.ReactNode> {
   logOTelAuthEvent({ action: 'logout', success: true, authMethod: 'oauth' });
+  // Official 2.1.340 (#153): Clear Enterprise Admin Console 3P IdP credentials on /logout.
+  clearEnterpriseAdminConsoleIdpSessions();
   const outcome = await performLogout({ clearOnboarding: true });
   const isAltScreen = Ns().get(process.stdout)?.isAltScreenActive === true;
 

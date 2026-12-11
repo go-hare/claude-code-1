@@ -95,6 +95,12 @@ export const PermissionsSchema = lazySchema(() =>
         .describe(
           "Never wait for a person to answer a tool permission prompt: a call that would prompt is denied at once, the model is told, and the turn carries on. This is what --permission-prompts none does for -p, in every kind of session, subagents and agent teams included. Allow rules, the permission mode, auto mode's classifier and PermissionRequest hooks decide first, as they do without it; it only ever denies, and allows nothing.",
         ),
+      webFetchAllowRulesSkipAsk: z
+        .boolean()
+        .optional()
+        .describe(
+          'Managed settings only: when true, WebFetch allow rules for specific sites skip broad WebFetch ask rules.',
+        ),
       additionalDirectories: z
         .array(z.string())
         .transform(dirs => dirs.filter(dir => !dir.includes('\0')))
@@ -1004,6 +1010,18 @@ export const SettingsSchema = lazySchema(() =>
         .string()
         .optional()
         .describe('Path to a script that outputs authentication values'),
+      customHeadersHelper: z
+        .string()
+        .optional()
+        .describe(
+          'Shell command that outputs a JSON object of HTTP headers to add to model requests (e.g. for gateways requiring short-lived tokens). Redirects are not followed when set.',
+        ),
+      defaultMode: z
+        .enum(PERMISSION_MODES)
+        .optional()
+        .describe(
+          'Top-level default permission mode (e.g. "default" pins manual mode and prevents starting in auto mode).',
+        ),
       proxyAuthHelper: z
         .string()
         .optional()
@@ -2203,6 +2221,12 @@ export const SettingsSchema = lazySchema(() =>
         ),
       sandbox: SandboxSettingsSchema()
         .extend({
+          allowManagedExcludedCommandsOnly: z
+            .boolean()
+            .optional()
+            .describe(
+              'Managed settings only: with allowManagedExcludedCommandsOnly, only excluded commands from managed settings are honored.',
+            ),
           windows: z
             .object({
               backend: z
@@ -2492,6 +2516,13 @@ export const SettingsSchema = lazySchema(() =>
         .describe(
           "Maximum effort level. Anything above it (an /effort or /model pick, --effort, CLAUDE_CODE_EFFORT_LEVEL, a model default) is clamped to it, on every provider including Bedrock, Vertex and Foundry. Combines with an organization's per-model effort cap by taking the lower of the two; across settings files the lowest value wins, and modelSettings.<model>.maxEffortLevel replaces it per model. Enforced client-side: an effort supplied through CLAUDE_CODE_EXTRA_BODY is not clamped.",
         ),
+      lockedEffortLevel: z
+        .enum(['low', 'medium', 'high', 'xhigh', 'max'])
+        .optional()
+        .catch(undefined)
+        .describe(
+          "@internal The effort level that managed settings lock (lockedEffortLevel), before caps and what the model supports. A client offers no other level. Absent: no lock on this frame's model, or an older CLI.",
+        ),
       // densable 2.1.277 /config "Project instructions" — agents-md compositor mode.
       instructionFiles: z
         .enum([
@@ -2524,6 +2555,13 @@ export const SettingsSchema = lazySchema(() =>
                 .catch(undefined)
                 .describe(
                   'Maximum effort level for this model. Within one settings file it replaces the top-level maxEffortLevel for the model ("max" exempts it); across settings files the lowest applicable value wins. Keyed like effortLevel: the canonical model name also matches its dated, [1m], Bedrock and Vertex spellings.',
+                ),
+              lockedEffortLevel: z
+                .enum(['low', 'medium', 'high', 'xhigh', 'max'])
+                .optional()
+                .catch(undefined)
+                .describe(
+                  "@internal The effort level that managed settings lock (lockedEffortLevel) for this model, before caps and what the model supports. A client offers no other level. Absent: no lock on this frame's model, or an older CLI.",
                 ),
               autoCompactWindow: z
                 .union([

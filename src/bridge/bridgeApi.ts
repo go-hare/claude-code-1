@@ -30,6 +30,10 @@ import {
   type PermissionResponseEvent,
   type WorkResponse,
 } from './types.js'
+import {
+  sharedBridgeClockSkew,
+  shouldRetryTransientBridgeRefusal,
+} from './wave345BridgeRuntime.js'
 
 /** Official 2.1.328 `wIn` (`chunk@292186245.js @579`). */
 export const BRIDGE_FOLDER_ALREADY_SERVED = 'bridge_folder_already_served'
@@ -639,10 +643,26 @@ export function createBridgeApiClient(deps: BridgeApiDeps): BridgeApiClientV2 {
     fn: (
       accessToken: string,
       deviceToken?: string,
-    ) => Promise<{ status: number; data: T }>,
+    ) => Promise<{
+      status: number
+      data: T
+      headers?: Record<string, unknown>
+    }>,
     context: string,
     untrustedMode: 'enroll_and_retry' | 'pass_through' = 'pass_through',
   ): Promise<{ status: number; data: T }> {
+    const observeDate = (res: { headers?: Record<string, unknown> }) => {
+      const rawDate = res.headers?.date ?? res.headers?.Date
+      if (typeof rawDate === 'string') {
+        const skew = sharedBridgeClockSkew.observeServerDateHeader(rawDate)
+        if (skew.clockSkewCorrected) {
+          debug(
+            `[bridge:api] ${context}: observed server Date header; clockSkewMs=${skew.offsetMs} (clockSkewCorrected=true)`,
+          )
+        }
+      }
+    }
+
     const untrustedHandler =
       untrustedMode === 'enroll_and_retry'
         ? resolveUntrustedDeviceHandler()
@@ -652,6 +672,7 @@ export function createBridgeApiClient(deps: BridgeApiDeps): BridgeApiClientV2 {
       : undefined
     const accessToken = resolveAuth()
     const response = await fn(accessToken, sentDeviceToken)
+    observeDate(response)
 
     if (response.status === 403 && untrustedHandler) {
       return handleUntrustedDevice403(
@@ -665,22 +686,40 @@ export function createBridgeApiClient(deps: BridgeApiDeps): BridgeApiClientV2 {
       )
     }
 
-    if (response.status !== 401) {
+    // Official 2.1.341 (#234) & 2.1.345 (#337): retry a single transient
+    // 401/403 refusal (including when local clock is ahead of server clock)
+    // after refreshing OAuth credentials instead of immediately dropping RC.
+    const shouldRetry =
+      response.status === 401 ||
+      (response.status === 403 &&
+        shouldRetryTransientBridgeRefusal({
+          status: 403,
+          attempt: 0,
+          hasRefreshHandler: Boolean(deps.onAuth401),
+          clockSkewCorrected: sharedBridgeClockSkew.clockSkewCorrected,
+        }))
+
+    if (!shouldRetry) {
       return response
     }
 
     if (!deps.onAuth401) {
-      debug(`[bridge:api] ${context}: 401 received, no refresh handler`)
+      debug(
+        `[bridge:api] ${context}: ${response.status} received, no refresh handler`,
+      )
       return response
     }
 
     // Attempt token refresh — matches the pattern in withRetry.ts
-    debug(`[bridge:api] ${context}: 401 received, attempting token refresh`)
+    debug(
+      `[bridge:api] ${context}: ${response.status} received, attempting token refresh (clockSkewCorrected=${sharedBridgeClockSkew.clockSkewCorrected})`,
+    )
     const refreshed = await deps.onAuth401(accessToken)
     if (refreshed) {
       debug(`[bridge:api] ${context}: Token refreshed, retrying request`)
       const newToken = resolveAuth()
       const retryResponse = await fn(newToken, sentDeviceToken)
+      observeDate(retryResponse)
       if (retryResponse.status === 403 && untrustedHandler) {
         return handleUntrustedDevice403(
           untrustedHandler,
@@ -692,10 +731,12 @@ export function createBridgeApiClient(deps: BridgeApiDeps): BridgeApiClientV2 {
           context,
         )
       }
-      if (retryResponse.status !== 401) {
+      if (retryResponse.status !== 401 && retryResponse.status !== 403) {
         return retryResponse
       }
-      debug(`[bridge:api] ${context}: Retry after refresh also got 401`)
+      debug(
+        `[bridge:api] ${context}: Retry after refresh also got ${retryResponse.status}`,
+      )
     } else {
       debug(`[bridge:api] ${context}: Token refresh failed`)
     }

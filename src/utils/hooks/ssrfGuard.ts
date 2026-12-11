@@ -493,6 +493,52 @@ function ssrfError(
 }
 
 /**
+ * Official 2.1.340 (#141) `dnsIsLocalhostName`: returns true when `hostname`
+ * is `localhost` or any `*.localhost` subdomain (ignoring case and trailing
+ * DNS root dot).
+ */
+export function dnsIsLocalhostName(hostname: string): boolean {
+  const normalized = hostname.trim().toLowerCase().replace(/\.+$/, '')
+  return normalized === 'localhost' || normalized.endsWith('.localhost')
+}
+
+/**
+ * Official 2.1.340 (#141) `dnsIsAllLoopbackOfOneFamily`: returns `4` when all
+ * resolved DNS records are IPv4 loopback, `6` when all are IPv6 loopback, or
+ * `null` when empty, mixed-family, or containing any non-loopback address.
+ */
+export function dnsIsAllLoopbackOfOneFamily(
+  addresses: ReadonlyArray<{ address: string; family?: number }>,
+): 4 | 6 | null {
+  if (addresses.length === 0) return null
+  let seenFamily: 4 | 6 | null = null
+  for (const entry of addresses) {
+    const norm = normalizeIpLiteral(entry.address)
+    if (!isLoopbackAddressOrHostname(norm)) {
+      return null
+    }
+    const ver = isIP(norm)
+    const fam: 4 | 6 | null =
+      ver === 6
+        ? 6
+        : ver === 4
+          ? 4
+          : entry.family === 6
+            ? 6
+            : entry.family === 4
+              ? 4
+              : null
+    if (fam === null) return null
+    if (seenFamily === null) {
+      seenFamily = fam
+    } else if (seenFamily !== fam) {
+      return null
+    }
+  }
+  return seenFamily
+}
+
+/**
  * Creates a dns.lookup-compatible function enforcing `policy` on IP literals
  * and every resolved DNS address. Used as the `lookup` option in axios / Node
  * HTTP requests so the validated IP is the one the socket connects to.
@@ -552,7 +598,21 @@ export function createSsrfGuardedLookup(
       err: Error | null,
       addresses: Array<{ address: string; family?: number }>,
     ): void => {
+      const isLocalhost = allowLoopback && dnsIsLocalhostName(hostname)
       if (err) {
+        if (isLocalhost) {
+          // Official 2.1.340 (#141): when OS DNS lookup fails for `localhost`
+          // on misconfigured machines, fall back directly to loopback rather
+          // than refusing localhost HTTP hooks.
+          const fallbackFamily: AddressFamily = requestedFamily ?? 4
+          const fallbackAddr = fallbackFamily === 6 ? '::1' : '127.0.0.1'
+          if (wantsAll) {
+            callback(null, [{ address: fallbackAddr, family: fallbackFamily }])
+          } else {
+            callback(null, fallbackAddr, fallbackFamily)
+          }
+          return
+        }
         callback(err, '')
         return
       }
@@ -574,10 +634,28 @@ export function createSsrfGuardedLookup(
         return isIP(normalizeIpLiteral(a.address)) === 6 ? 6 : 4
       }
 
-      const matched =
+      let matched =
         requestedFamily !== undefined
           ? addresses.filter(a => resolveFamily(a) === requestedFamily)
           : addresses
+
+      // Official 2.1.340 (#141): if `localhost` resolved exclusively to one
+      // loopback family (e.g. only `::1` or only `127.0.0.1`) while the caller
+      // requested the other family, synthesize the requested loopback address
+      // instead of failing with ENOTFOUND on localhost HTTP hooks.
+      if (
+        matched.length === 0 &&
+        isLocalhost &&
+        requestedFamily !== undefined &&
+        dnsIsAllLoopbackOfOneFamily(addresses) !== null
+      ) {
+        matched = [
+          {
+            address: requestedFamily === 6 ? '::1' : '127.0.0.1',
+            family: requestedFamily,
+          },
+        ]
+      }
 
       const first = matched[0]
       if (!first) {

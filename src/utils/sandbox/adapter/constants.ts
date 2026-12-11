@@ -55,6 +55,26 @@ export const DENY_READ_SOCKET_PATHS = [
 export const DENY_READ_ENV_GLOBS = ['**/.env', '**/.env*'] as const
 
 /**
+ * Official 2.1.341 (#246): Saved SSH, cloud, and similar login folders hidden
+ * from reads inside sandboxed commands by default under
+ * `sandbox.credentials.preset: "standard"`. Individual paths can be re-allowed
+ * via `sandbox.filesystem.allowRead`, or all via `sandbox.credentials.preset: "none"`.
+ */
+export const DEFAULT_SANDBOX_LOGIN_DENY_READ_PATHS: readonly (readonly string[])[] =
+  [
+    ['.ssh'],
+    ['.aws'],
+    ['.gcp'],
+    ['.config', 'gcloud'],
+    ['.azure'],
+    ['.kube'],
+    ['.docker'],
+    ['.gnupg'],
+    ['.netrc'],
+    ['.git-credentials'],
+  ] as const
+
+/**
  * Official 2.1.326 #300 (`Tii` / `Cii` @291479784):
  * Sensitive home directories/files write-protected by default on macOS, Linux,
  * and WSL. Entries in `USER_OVERRIDABLE_SENSITIVE_HOME_DENY_WRITE` can be

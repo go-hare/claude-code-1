@@ -366,6 +366,22 @@ export function AttachmentMessage({ attachment, addMargin, verbose, isTranscript
       // so we don't render anything here to avoid duplicate messages.
       return null;
     case 'async_hook_response': {
+      // Official 2.1.345 (#311): never swallow failed background hooks silently;
+      // surface non-zero background hook failures visibly even outside verbose mode.
+      const isFailed =
+        attachment.hookFailed === true || (typeof attachment.exitCode === 'number' && attachment.exitCode !== 0);
+      if (isFailed) {
+        const expanded = verbose || isTranscriptMode === true;
+        const formatted = formatHookErrorOutput(attachment.stderr, attachment.stdout, expanded);
+        const exitSuffix = typeof attachment.exitCode === 'number' ? ` (exit ${attachment.exitCode})` : '';
+        return (
+          <HookStatusLine
+            headline={`${attachment.hookName || attachment.hookEvent} background hook failed${exitSuffix}`}
+            color="error"
+            reason={formatted}
+          />
+        );
+      }
       // SessionStart hook completions are only shown in verbose mode
       if (attachment.hookEvent === 'SessionStart' && !verbose) {
         return null;

@@ -21,7 +21,7 @@ import { AwsAuthStatusManager } from '../awsAuthStatusManager.js'
 import { checkHasTrustDialogAccepted } from '../config.js'
 import { logAntError, logForDebugging } from '../debug.js'
 import { isDisklessActive } from '../disklessGuards.js'
-import { getClaudeConfigHomeDir } from '../envUtils.js'
+import { getClaudeConfigHomeDir, parsePositiveEnvInt } from '../envUtils.js'
 import { getFsImplementation } from '../fsOperations.js'
 import { memoizeWithTTLAsync } from '../memoize.js'
 import { getBootstrapSessionHost, HostSlot } from '../sessionHost.js'
@@ -674,6 +674,14 @@ function getDefaultAwsProviderChainUncached(
         // requestHandler on BOTH parentClientConfig and clientConfig so
         // assume-role STS uses wizard/runtime region (partition fix) and
         // proxy-only networks (fYt) instead of default us-east-1 bare STS.
+        // Official 2.1.341 (#225): Pass proxy requestHandler (and
+        // CLAUDE_CODE_AWS_CHAIN_RESOLVE_TIMEOUT_MS) into AWS SDK STSClient /
+        // fromNodeProviderChain role assumption so Desktop & CLI work behind
+        // HTTP proxies when an AWS profile assumes a role.
+        const chainTimeoutMs =
+          parsePositiveEnvInt(
+            process.env.CLAUDE_CODE_AWS_CHAIN_RESOLVE_TIMEOUT_MS,
+          ) ?? 30_000
         const [{ fromNodeProviderChain }, { NodeHttpHandler }, proxyHandler] =
           await Promise.all([
             import('@aws-sdk/credential-providers'),
@@ -681,14 +689,17 @@ function getDefaultAwsProviderChainUncached(
             import('../proxy.js').then(m =>
               m.getAwsSdkProxyRequestHandler({
                 url: `https://sts.${region}.amazonaws.com`,
-                requestTimeoutMs: m.AWS_SDK_REQUEST_TIMEOUT_MS,
+                requestTimeoutMs: Math.max(
+                  chainTimeoutMs,
+                  m.AWS_SDK_REQUEST_TIMEOUT_MS,
+                ),
               }),
             ),
           ])
         const requestHandler =
           proxyHandler ??
           new NodeHttpHandler({
-            requestTimeout: 30_000,
+            requestTimeout: chainTimeoutMs,
           })
         const provider = fromNodeProviderChain({
           ignoreCache: true,
@@ -697,6 +708,7 @@ function getDefaultAwsProviderChainUncached(
             requestHandler,
           },
           clientConfig: {
+            region,
             requestHandler,
           },
         })
@@ -966,6 +978,65 @@ export async function patchGoogleAuthPluggableAuthHandler(): Promise<void> {
 }
 
 /**
+ * Official 2.1.341 (#224): Validate Google external-account credential file
+ * STS/token URLs against `googleapis.com` OR hosts listed in
+ * `CLAUDE_CODE_GOOGLE_CREDENTIAL_HOSTS` (launch env or machine managed settings).
+ */
+export const GOOGLE_CREDENTIAL_HOST_ERROR_HINT =
+  "must be googleapis.com, or a universe whose sts host an administrator lists in CLAUDE_CODE_GOOGLE_CREDENTIAL_HOSTS, in the launch environment or this machine's managed settings"
+
+export function getAllowedGoogleCredentialHosts(
+  env: NodeJS.ProcessEnv = process.env,
+): Set<string> {
+  const hosts = new Set<string>()
+  const sources = [
+    env.CLAUDE_CODE_GOOGLE_CREDENTIAL_HOSTS,
+    getSettingsForSource('policySettings')?.env
+      ?.CLAUDE_CODE_GOOGLE_CREDENTIAL_HOSTS,
+  ]
+  for (const raw of sources) {
+    if (typeof raw !== 'string') continue
+    for (const part of raw.split(/[,\s]+/)) {
+      const cleaned = part.trim().toLowerCase().replace(/\.$/, '')
+      if (cleaned.length > 0) {
+        hosts.add(cleaned)
+      }
+    }
+  }
+  return hosts
+}
+
+export function validateGoogleCredentialTokenUrl(
+  tokenUrl: string,
+  env: NodeJS.ProcessEnv = process.env,
+): { allowed: boolean; hostname?: string; error?: string } {
+  let parsed: URL
+  try {
+    parsed = new URL(tokenUrl)
+  } catch {
+    return {
+      allowed: false,
+      error: `Invalid Google credential token URL "${tokenUrl}": ${GOOGLE_CREDENTIAL_HOST_ERROR_HINT}`,
+    }
+  }
+  const hostname = parsed.hostname.toLowerCase().replace(/\.$/, '')
+  if (hostname === 'googleapis.com' || hostname.endsWith('.googleapis.com')) {
+    return { allowed: true, hostname }
+  }
+  const allowedHosts = getAllowedGoogleCredentialHosts(env)
+  for (const allowed of allowedHosts) {
+    if (hostname === allowed || hostname.endsWith(`.${allowed}`)) {
+      return { allowed: true, hostname }
+    }
+  }
+  return {
+    allowed: false,
+    hostname,
+    error: `Refused Google credential token host "${hostname}": ${GOOGLE_CREDENTIAL_HOST_ERROR_HINT}`,
+  }
+}
+
+/**
  * Official 2.1.333 #254 + #265 (`I2t`): construct a `GoogleAuth` instance with
  * the macOS Desktop local-network metadata guard and the executable-credential
  * hang fix applied.
@@ -976,6 +1047,36 @@ export async function buildVertexGoogleAuth(opts?: {
   env?: NodeJS.ProcessEnv
   platform?: NodeJS.Platform
 }): Promise<import('google-auth-library').GoogleAuth> {
+  // Official 2.1.341 (#224): If an external_account credentials file specifies
+  // a custom token_url, validate its host against googleapis.com or
+  // CLAUDE_CODE_GOOGLE_CREDENTIAL_HOSTS before initializing GoogleAuth.
+  const env = opts?.env ?? process.env
+  const credFile = opts?.keyFilename ?? env.GOOGLE_APPLICATION_CREDENTIALS
+  if (credFile) {
+    try {
+      const raw = getFsImplementation().readFileSync(credFile, {
+        encoding: 'utf-8',
+      })
+      const parsed = jsonParse(raw) as Record<string, unknown> | null
+      if (parsed && typeof parsed === 'object') {
+        const tokenUrl =
+          typeof parsed.token_url === 'string' ? parsed.token_url : undefined
+        if (tokenUrl) {
+          const check = validateGoogleCredentialTokenUrl(tokenUrl, env)
+          if (!check.allowed) {
+            throw new Error(check.error)
+          }
+        }
+      }
+    } catch (err) {
+      if (
+        err instanceof Error &&
+        err.message.includes('CLAUDE_CODE_GOOGLE_CREDENTIAL_HOSTS')
+      ) {
+        throw err
+      }
+    }
+  }
   await patchGoogleAuthPluggableAuthHandler()
   const { GoogleAuth } = await import('google-auth-library')
   const auth = new GoogleAuth({

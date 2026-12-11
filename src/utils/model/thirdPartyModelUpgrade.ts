@@ -169,7 +169,7 @@ function defaultTierConfigsForProvider(
         'ANTHROPIC_DEFAULT_HAIKU_MODEL',
         'ANTHROPIC_SMALL_FAST_MODEL',
       ],
-      defaultKey: findDefault('haiku', 'claude-haiku-4-5'),
+      defaultKey: findDefault('haiku', 'claude-haiku-5-5'),
     },
   }
 }
@@ -431,4 +431,60 @@ export async function initThirdPartyModelCatalogStartup(opts?: {
   managedPublicKeyPem?: string
 }): Promise<DensableModelCatalog> {
   return ensurePublishedModelCatalogLoaded(opts)
+}
+
+/**
+ * Official 2.1.345 (#306): 3P probe/seed env keys used when probing model
+ * availability on Bedrock, Vertex, and Foundry so `/model` never leaves users
+ * stuck on an unusable model.
+ */
+export const THIRD_PARTY_PROBE_ENV_KEYS = {
+  probeWroteHaiku: 'CLAUDE_CODE_3P_PROBE_WROTE_HAIKU_DEFAULT',
+  probeWroteOpus: 'CLAUDE_CODE_3P_PROBE_WROTE_OPUS_DEFAULT',
+  probeWroteSonnet: 'CLAUDE_CODE_3P_PROBE_WROTE_SONNET_DEFAULT',
+  seededOpus: 'CLAUDE_CODE_3P_SEEDED_OPUS_DEFAULT',
+  seededSonnet: 'CLAUDE_CODE_3P_SEEDED_SONNET_DEFAULT',
+} as const
+
+export type ThirdPartyProbeFallbackResult = {
+  modelId: string
+  steppedDown: boolean
+  probeRefutedDocumentDefaults: boolean
+  refutedModelIds: string[]
+}
+
+/**
+ * Official 2.1.345 (#306): Probe ordered candidate models on Bedrock, Vertex,
+ * or Foundry and step down to the first usable model if the selected/default
+ * model cannot be used by the account.
+ */
+export async function resolveUsable3PModelFallback(opts: {
+  candidates: readonly string[]
+  probeModel: (modelId: string) => Promise<boolean>
+}): Promise<ThirdPartyProbeFallbackResult> {
+  const refutedModelIds: string[] = []
+  for (let i = 0; i < opts.candidates.length; i++) {
+    const candidate = opts.candidates[i]!
+    let usable = false
+    try {
+      usable = await opts.probeModel(candidate)
+    } catch {
+      usable = false
+    }
+    if (usable) {
+      return {
+        modelId: candidate,
+        steppedDown: i > 0,
+        probeRefutedDocumentDefaults: refutedModelIds.length > 0,
+        refutedModelIds,
+      }
+    }
+    refutedModelIds.push(candidate)
+  }
+  return {
+    modelId: opts.candidates[0] ?? '',
+    steppedDown: false,
+    probeRefutedDocumentDefaults: refutedModelIds.length > 0,
+    refutedModelIds,
+  }
 }

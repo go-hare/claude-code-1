@@ -1,4 +1,5 @@
 import { feature } from 'bun:bundle';
+import { release as osRelease } from 'os';
 import { Text } from '@anthropic/ink';
 import { OUTPUT_STYLE_CONFIG } from 'src/constants/outputStyles.js';
 import {
@@ -83,6 +84,28 @@ import {
  * row (locked `managedEnum` when org policy / managed settings forbid it,
  * otherwise `enum` backed by `userSettings.remoteControlAtStartup`).
  */
+export type ComputerUseAppMode = 'background' | 'foreground';
+
+/**
+ * Official 2.1.340 (#167): macOS 15 (Sequoia, Darwin kernel 24.x) or later
+ * defaults computer use to background mode so users can keep using their Mac.
+ */
+export function isMacOs15OrLater(
+  platform: NodeJS.Platform = process.platform,
+  kernelRelease: string = osRelease(),
+): boolean {
+  if (platform !== 'darwin') return false;
+  const major = Number.parseInt(kernelRelease.split('.')[0] ?? '', 10);
+  return Number.isFinite(major) && major >= 24;
+}
+
+export function getDefaultComputerUseAppMode(
+  platform: NodeJS.Platform = process.platform,
+  kernelRelease: string = osRelease(),
+): ComputerUseAppMode {
+  return isMacOs15OrLater(platform, kernelRelease) ? 'background' : 'foreground';
+}
+
 export function buildRemoteControlSettingRow(
   currentValue: boolean | undefined,
   lockInfo: { reason: string; source: 'managed' | 'policy' } | null,
@@ -1125,6 +1148,30 @@ export function buildBehaviorAndIntegrationsRows(n: ConfigHkeBag, agentsState: A
                     };
                 }
               });
+            },
+          } satisfies Setting,
+        ]
+      : []),
+    ...(getPlatform() === 'macos' && isMacOs15OrLater()
+      ? [
+          {
+            id: 'computerUseAppMode',
+            label: 'How Claude uses the apps you allow',
+            value:
+              (globalConfig as GlobalConfig & { computerUseAppMode?: ComputerUseAppMode }).computerUseAppMode ??
+              getDefaultComputerUseAppMode(),
+            options: ['background', 'foreground'],
+            type: 'enum' as const,
+            onChange(mode: string) {
+              const nextMode: ComputerUseAppMode = mode === 'foreground' ? 'foreground' : 'background';
+              W(current => ({
+                ...current,
+                computerUseAppMode: nextMode,
+              }));
+              setGlobalConfig({
+                ...getEffectiveGlobalConfig(),
+                computerUseAppMode: nextMode,
+              } as GlobalConfig);
             },
           } satisfies Setting,
         ]

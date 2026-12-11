@@ -475,11 +475,20 @@ export function usePromptActionsAndKeybindings({
       // Push to stash (save text, cursor position, and pasted contents).
       // Drop the Ctrl+C hold so empty ↑ restores this stash, not that draft.
       clearHeldClearedDraft();
+      const evictedPrior = stashedPrompt !== undefined;
       setStashedPrompt({ text: input, cursorOffset, pastedContents });
       trackAndSetInput('', undefined, { kind: 'clear' });
       setCursorOffset(0);
       setPastedContents({});
       pastedContentsRef.current = {};
+      if (evictedPrior) {
+        addNotification({
+          key: 'permission-stash-evicted',
+          text: 'Previous stashed message was replaced by your current draft.',
+          priority: 'low',
+          timeoutMs: 4000,
+        });
+      }
       // Track usage for /discover and stop showing hint
       saveGlobalConfig(c => {
         if (c.hasUsedStash) return c;

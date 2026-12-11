@@ -2004,6 +2004,17 @@ export async function runReplTurn(
   // Official 2.1.345 (#355): mark the new user prompt timestamp for macOS
   // computer-use grant retention (24h window instead of clearing on each turn).
   notifyComputerUseNewUserPrompt()
+  // Official 2.1.340 (#141): promote any SessionStart hook outputs deferred
+  // across an earlier-message rewind/edit into overdueSessionStartHooks so
+  // query.ts injects them into this edited turn.
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { releaseDeferredSessionStartHooks } =
+      require('../../utils/hooks/hookSessionAndPromptEvents.js') as typeof import('../../utils/hooks/hookSessionAndPromptEvents.js')
+    releaseDeferredSessionStartHooks()
+  } catch {
+    // best-effort
+  }
   const hostBundleIdAtTurnStart =
     process.platform === 'darwin'
       ? (process.env.__CFBundleIdentifier ?? null)

@@ -16,6 +16,7 @@ import { z } from 'zod/v4'
 import { getIsNonInteractiveSession } from '../bootstrap/state.js'
 import { logEvent } from '../services/analytics/index.js'
 import { queryHaiku } from '../services/api/claude.js'
+import { SESSION_TITLE_GOAL_PROMPT } from '../services/api/claude/requestPrep.js'
 import type { Message } from '../types/message.js'
 import {
   BASH_INPUT_TAG,
@@ -202,7 +203,11 @@ async function querySessionTitle({
     ? `Write the title in ${language}. Keep technical terms and code identifiers in their original form.`
     : "Write the title in the predominant language of the session — a stray word or code token in another language doesn't change it, and neither does the English of these instructions."
   const result = await queryHaiku({
-    systemPrompt: asSystemPrompt([SESSION_TITLE_PROMPT]),
+    // Official 2.1.345 (#344): prepend goal-oriented title instruction so
+    // automatic session titles name the goal of the work.
+    systemPrompt: asSystemPrompt([
+      `${SESSION_TITLE_GOAL_PROMPT}\n\n${SESSION_TITLE_PROMPT}`,
+    ]),
     userPrompt: `<session>\n${content}\n</session>\n\n${languageLine}`,
     outputFormat: {
       type: 'json_schema',

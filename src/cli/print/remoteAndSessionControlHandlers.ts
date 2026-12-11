@@ -612,15 +612,66 @@ export async function handleRemoteAndSessionControlRequest(
     streamCtx.sendControlResponseSuccess(msg)
   } else if (msg.request.subtype === 'stop_task') {
     const { task_id: taskId } = msg.request
+    const stopAll =
+      (msg.request as { stop_all?: unknown }).stop_all === true ||
+      taskId === 'all'
     try {
-      // densable: host/SDK stop is true user stop (jCe + killedBy user)
-      await stopTask(taskId, {
-        getAppState: streamCtx.getAppState,
-        setAppState: streamCtx.setAppState,
-        source: 'user',
-        killedBy: 'user',
-      })
+      if (stopAll) {
+        // Official 2.1.339 (#37 & #45): Stop all tasks engages the stop-all
+        // latch and cancels queued follow-ups / notifications so Claude never
+        // starts a new reply by itself after Stop all tasks.
+        streamCtx.stopRetirementTracker.markStopAll()
+        streamCtx.controlPlane.markStopAllTasks()
+        const runningIds = Object.values(streamCtx.getAppState().tasks ?? {})
+          .filter(t => t.status === 'running')
+          .map(t => t.id)
+        for (const id of runningIds) {
+          await stopTask(id, {
+            getAppState: streamCtx.getAppState,
+            setAppState: streamCtx.setAppState,
+            source: 'user',
+            killedBy: 'user',
+          }).catch(() => undefined)
+        }
+        const { removeByFilter } = await import(
+          'src/utils/messageQueueManager.js'
+        )
+        removeByFilter(
+          cmd =>
+            cmd.mode === 'task-notification' ||
+            cmd.mode === 'poll-event' ||
+            (cmd as { isMeta?: boolean }).isMeta === true,
+        )
+      } else {
+        // densable: host/SDK stop is true user stop (jCe + killedBy user)
+        await stopTask(taskId, {
+          getAppState: streamCtx.getAppState,
+          setAppState: streamCtx.setAppState,
+          source: 'user',
+          killedBy: 'user',
+        })
+      }
       streamCtx.sendControlResponseSuccess(msg, {})
+    } catch (error) {
+      streamCtx.sendControlResponseError(msg, errorMessage(error))
+    }
+  } else if (req.subtype === 'set_fast_mode') {
+    // Official 2.1.345 (#392): handle Remote Control Fast mode toggle from claude.ai/code model menu.
+    const enabled =
+      typeof (req as { enabled?: unknown }).enabled === 'boolean'
+        ? (req as { enabled: boolean }).enabled
+        : (req as { fast_mode_state?: unknown }).fast_mode_state === 'on'
+    try {
+      const { getFastModeState } = await import('src/utils/fastMode.js')
+      streamCtx.setAppState(prev => ({
+        ...prev,
+        fastMode: enabled,
+      }))
+      const state = getFastModeState(
+        streamCtx.activeUserSpecifiedModel ?? null,
+        enabled,
+      )
+      streamCtx.sendControlResponseSuccess(msg, { fast_mode_state: state })
     } catch (error) {
       streamCtx.sendControlResponseError(msg, errorMessage(error))
     }

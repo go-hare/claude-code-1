@@ -8,6 +8,7 @@ import type {
 import type {
   SDKControlRequest,
   SDKControlReloadPluginsResponse,
+  StdoutMessage,
 } from 'src/entrypoints/sdk/controlTypes.js'
 import {
   raceWithTimeoutMs,
@@ -1175,6 +1176,23 @@ export async function handleMcpAndWorkspaceControlRequest(
           undefined,
           source,
         )
+        // Official 2.1.341 (#235): propagate rename_session outbound so VS Code
+        // and Claude apps immediately receive the new session title.
+        const { buildSessionTitleChangedBridgeFrame } = await import(
+          'src/bridge/wave345BridgeRuntime.js'
+        )
+        const { getReplBridgeHandle } = await import(
+          'src/bridge/replBridgeHandle.js'
+        )
+        const trimmed = title.trim()
+        getReplBridgeHandle()?.sendSessionTitleChanged?.(trimmed, source)
+        streamCtx.output.enqueue(
+          buildSessionTitleChangedBridgeFrame(
+            getSessionId(),
+            trimmed,
+            source,
+          ) as unknown as StdoutMessage,
+        )
         streamCtx.sendControlResponseSuccess(msg, { title })
       } catch (err) {
         streamCtx.sendControlResponseError(msg, errorMessage(err))
@@ -1211,16 +1229,49 @@ export async function handleMcpAndWorkspaceControlRequest(
         ? (req as { task_id: string }).task_id
         : ''
     if (!taskId) {
-      streamCtx.sendControlResponseError(msg, 'task_id is required')
+      streamCtx.sendControlResponseError(
+        msg,
+        'get_task_output: task_id must be a string',
+      )
     } else {
       try {
         const { getTaskOutput } = await import('src/utils/task/diskOutput.js')
+        const { sliceTaskOutputPage } = await import(
+          'src/bridge/wave345BridgeRuntime.js'
+        )
         const maxBytes =
           typeof (req as { max_bytes?: unknown }).max_bytes === 'number'
             ? (req as { max_bytes: number }).max_bytes
             : undefined
-        const output = await getTaskOutput(taskId, maxBytes)
-        streamCtx.sendControlResponseSuccess(msg, { output })
+        const after =
+          typeof (req as { after?: unknown }).after === 'number'
+            ? (req as { after: number }).after
+            : undefined
+        const follow = (req as { follow?: unknown }).follow === true
+        const task = streamCtx.getAppState().tasks?.[taskId]
+        const isTaskRunning = task?.status === 'running'
+        const fullOutput = await getTaskOutput(
+          taskId,
+          after === undefined && !follow ? maxBytes : undefined,
+        )
+        const page = sliceTaskOutputPage({
+          taskId,
+          fullOutput,
+          after,
+          maxBytes,
+          follow,
+          isTaskRunning,
+        })
+        if (follow) {
+          const { getReplBridgeHandle } = await import(
+            'src/bridge/replBridgeHandle.js'
+          )
+          getReplBridgeHandle()?.sendLiveTaskOutput?.(page)
+        }
+        streamCtx.sendControlResponseSuccess(
+          msg,
+          page as unknown as Record<string, unknown>,
+        )
       } catch (err) {
         streamCtx.sendControlResponseError(msg, errorMessage(err))
       }

@@ -151,20 +151,21 @@ export function wrapSandboxAskCallbackWithPermissionMode(params: {
         return false
       case 'classify': {
         const messages = params.getMessages()
-        return cache.getOrClassify(
+        const result = await classifySandboxNetworkAccess(
           hostPattern.host,
           hostPattern.port,
-          sandboxNetworkTranscriptWatermark(messages),
-          () =>
-            classifySandboxNetworkAccess(
-              hostPattern.host,
-              hostPattern.port,
-              messages,
-              params.getTools(),
-              ctx,
-              new AbortController().signal,
-            ),
+          messages,
+          params.getTools(),
+          ctx,
+          new AbortController().signal,
         )
+        // Official 2.1.339 (#56): When auto mode's safety check cannot run
+        // (`unavailable`) and an interactive user can answer, fall back to
+        // asking the user about the new host instead of silently denying.
+        if (result.unavailable && !ctx.shouldAvoidPermissionPrompts) {
+          return params.ask(hostPattern)
+        }
+        return result.allow
       }
       case 'ask':
         return params.ask(hostPattern)

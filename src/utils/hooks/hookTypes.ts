@@ -55,6 +55,7 @@ export interface HookResult {
 
 export type AggregatedHookResult = {
   message?: HookResultMessage // 插入会话的钩子消息（含系统/附件类），供 UI 与后续轮次展示
+  outcome?: HookResult['outcome'] // 钩子执行结果状态（success/blocking/non_blocking_error/cancelled）
   blockingError?: HookBlockingError // 致命阻塞：附带命令与错误文案，调用方应中止当前工具/流程
   preventContinuation?: boolean // 为 true 时请求不再继续后续对话轮次（与 stopReason 配套）
   stopReason?: string // 停止继续时的可读原因，用于日志、遥测或向用户解释为何结束
@@ -73,6 +74,8 @@ export type AggregatedHookResult = {
   reloadSkills?: boolean // SessionStart 请求重扫 skill/command 目录
   suppressOriginalPrompt?: boolean // UserPromptSubmit / UserPromptExpansion block 时是否省略原始 prompt
   updatedInput?: Record<string, unknown> // 钩子改写后的工具入参；可在 allow/ask 时与权限一起产出，也可单独改参
+  /** Official 2.1.340 (#139): true when a PreToolUse/PermissionRequest hook actually rewrote the tool input. */
+  requestHookChanged?: boolean
   updatedMCPToolOutput?: unknown // PostToolUse 钩子对 MCP 工具原始输出的替换内容
   permissionRequestResult?: PermissionRequestResult // PermissionRequest 事件钩子的 allow/deny 及可选改参
   watchPaths?: string[] // SessionStart 等声明的监视路径，供文件变更相关逻辑使用

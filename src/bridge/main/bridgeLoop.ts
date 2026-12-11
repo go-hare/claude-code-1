@@ -123,6 +123,22 @@ export async function runBridgeLoop(
   }
   try {
     const loopSignal = controller.signal
+    // Official 2.1.340 (#169): stop Remote Control immediately if the machine
+    // signs in to a different Claude account while running.
+    const { BridgeAccountIdentityWatcher } = await import(
+      '../wave345BridgeRuntime.js'
+    )
+    const { HOST_ACCOUNT_CHANGED_HINT } = await import('../hostSignedOut.js')
+    const { getOauthAccountInfoFromDisk } = await import(
+      '../../utils/auth.js'
+    ).catch(() => ({ getOauthAccountInfoFromDisk: () => null }))
+    const accountIdentityWatcher = new BridgeAccountIdentityWatcher()
+    try {
+      const initialAcct = getOauthAccountInfoFromDisk()
+      accountIdentityWatcher.recordInitialIdentity(initialAcct)
+    } catch {
+      // non-fatal when auth storage unavailable
+    }
     // Official `B` — poll secret is replaced in-place after a 404 remint.
     let nextSecretRenewAtMs = computeSecretRenewalAtMs(
       initialSecretExpiresInSec,
@@ -537,6 +553,24 @@ export async function runBridgeLoop(
     }
 
     while (!loopSignal.aborted) {
+      // Official 2.1.340 (#169): verify signed-in account has not changed.
+      try {
+        const currentAcct = getOauthAccountInfoFromDisk()
+        const acctCheck =
+          accountIdentityWatcher.checkCurrentIdentity(currentAcct)
+        if (acctCheck.changed) {
+          logger.logError(HOST_ACCOUNT_CHANGED_HINT)
+          logger.updateFailedStatus(HOST_ACCOUNT_CHANGED_HINT)
+          logForDebugging(
+            `[bridge:poll] Account switched (${acctCheck.remoteControlLockReason}) — stopping Remote Control`,
+          )
+          ctx.fatalExit = true
+          controller.abort()
+          break
+        }
+      } catch {
+        // non-fatal when auth storage unavailable
+      }
       // Fetched once per iteration — the GrowthBook cache refreshes every
       // 5 min, so a loop running at the at-capacity rate picks up config
       // changes within one sleep cycle.

@@ -26,7 +26,7 @@ import { FilePathLink } from '../../FilePathLink.js';
 import { isVimModeEnabled } from '../../PromptInput/utils.js';
 import { PermissionPreviewGutter } from '../PermissionPreviewGutter.js';
 import { PermissionRequestTitle } from '../PermissionRequestTitle.js';
-import { PreviewQuestionView } from './PreviewQuestionView.js';
+import { useTerminalSize } from '../../../hooks/useTerminalSize.js';
 import { QuestionNavigationBar } from './QuestionNavigationBar.js';
 import type { QuestionState } from './use-multiple-choice-state.js';
 
@@ -49,7 +49,7 @@ type Props = {
   onUpdateQuestionState: (questionText: string, updates: Partial<QuestionState>, isMultiSelect: boolean) => void;
   onAnswer: (questionText: string, label: string | string[], textInput?: string, shouldAdvance?: boolean) => void;
   onTextInputFocus: (isInInput: boolean) => void;
-  onCancel: () => void;
+  onCancel: (typedDraft?: string) => void;
   onSubmit: () => void;
   onTabPrev?: () => void;
   onTabNext?: () => void;
@@ -92,9 +92,9 @@ export function QuestionView({
   onExternalEditorClose,
 }: Props): React.ReactNode {
   const isInPlanMode = useAppState(s => s.toolPermissionContext.mode === 'plan');
+  const { rows: terminalRows } = useTerminalSize();
   const isScreenReader = isScreenReaderModeEnabled();
   const isVimEnabled = isVimModeEnabled();
-  const [isFooterFocused, setIsFooterFocused] = useState(false);
   const initialIsOther = questionStates[question.question]?.selectedValue === '__other__';
   const [isOtherFocused, setIsOtherFocused] = useState(initialIsOther);
   const [vimState, setVimState] = useState<{
@@ -126,86 +126,34 @@ export function QuestionView({
     [onTextInputFocus, isVimEnabled],
   );
 
-  const handleDownFromLastItem = useCallback(() => {
-    setIsFooterFocused(true);
-    setVimState(null);
-  }, []);
-
-  const handleUpFromFooter = useCallback(() => {
-    setIsFooterFocused(false);
-    if (isOtherFocused && isVimEnabled) {
-      setVimState({ mode: 'INSERT', takesEscape: true });
-    }
-  }, [isOtherFocused, isVimEnabled]);
-
   const handleSelectCancel = useCallback(() => {
     if (vimTakesEscape) {
       setVimState({ mode: 'NORMAL', takesEscape: false });
       return;
     }
-    onCancel();
-  }, [vimTakesEscape, onCancel]);
+    // Official 2.1.339 (#48): if the user typed an own-words answer before
+    // pressing Esc, hand that draft back to the main composer prompt.
+    const draft =
+      latestOtherInputRef.current?.question === question.question
+        ? latestOtherInputRef.current.value
+        : questionStates[question.question]?.textInputValue;
+    onCancel(draft);
+  }, [vimTakesEscape, onCancel, question.question, questionStates]);
 
   // Mirror Select's vim INSERT -> NORMAL Escape transition (official Zoe `go`/`tn` @1399130):
   // Select handles first Esc internally when vimModeEnabled && input focused (without
   // calling onCancel), so observe Esc before Select stops propagation to keep the
-  // `-- INSERT --` indicator and `Esc to cancel` hint in lockstep.
+  // `-- INSERT --` indicator and `esc to cancel` hint in lockstep.
   useInput(
     (_input, key) => {
       if (key.escape && vimTakesEscape) {
         setVimState({ mode: 'NORMAL', takesEscape: false });
       }
     },
-    { isActive: isOtherFocused && isVimEnabled && !isFooterFocused, prepend: true },
+    { isActive: isOtherFocused && isVimEnabled, prepend: true },
   );
 
-  const chatAboutOptionNumber = question.options.length + 2;
-
-  // Handle keyboard input when footer is focused (or number shortcut from option list)
-  const handleKeyDown = useCallback(
-    (e: KeyboardEvent) => {
-      const normalizedKey = e.key.replace(/[０-９]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0xfee0));
-      if (!isFooterFocused) {
-        if (
-          !isScreenReader &&
-          !isOtherFocused &&
-          !e.ctrl &&
-          !e.meta &&
-          normalizedKey === String(chatAboutOptionNumber)
-        ) {
-          e.preventDefault();
-          onRespondToClaude();
-        }
-        return;
-      }
-
-      if (e.key === 'up' || (e.ctrl && e.key === 'p')) {
-        e.preventDefault();
-        handleUpFromFooter();
-        return;
-      }
-
-      if (e.key === 'return' || normalizedKey === String(chatAboutOptionNumber)) {
-        e.preventDefault();
-        onRespondToClaude();
-        return;
-      }
-
-      if (e.key === 'escape') {
-        e.preventDefault();
-        onCancel();
-      }
-    },
-    [
-      chatAboutOptionNumber,
-      isFooterFocused,
-      isOtherFocused,
-      isScreenReader,
-      handleUpFromFooter,
-      onRespondToClaude,
-      onCancel,
-    ],
-  );
+  const handleKeyDown = useCallback((_e: KeyboardEvent) => {}, []);
 
   const textOptions: OptionWithDescription<string>[] = question.options.map((opt: QuestionOption) => ({
     type: 'text' as const,
@@ -243,6 +191,8 @@ export function QuestionView({
     placeholder: question.multiSelect ? 'Type something' : 'Type something.',
     initialValue: questionState?.textInputValue ?? '',
     takesPasteFromOtherRows: true,
+    // Official 2.1.339 (#48): typing on any option row jumps into own-words input.
+    takesTypingFromOtherRows: true,
     onChange: (value: string) => {
       latestOtherInputRef.current = { question: questionText, value };
       if (isVimEnabled) {
@@ -254,44 +204,11 @@ export function QuestionView({
     },
   };
 
-  const chatOption: OptionWithDescription<string>[] =
-    isScreenReader && !question.multiSelect
-      ? [{ type: 'text' as const, value: '__chat__', label: 'Chat about this' }]
-      : [];
-
-  const options = [...textOptions, otherOption, ...chatOption];
-
-  // Check if any option has a preview and it's not multi-select
-  // Previews only supported for single-select questions (and bypassed in screen reader mode)
-  const hasAnyPreview =
-    !question.multiSelect &&
-    !isScreenReader &&
-    (question.options.some(opt => opt.preview !== undefined) || (optionPreviews?.some(p => p !== undefined) ?? false));
-
-  // Delegate to PreviewQuestionView for carousel-style preview mode
-  if (hasAnyPreview) {
-    return (
-      <PreviewQuestionView
-        question={question}
-        questions={questions}
-        optionPreviews={optionPreviews}
-        currentQuestionIndex={currentQuestionIndex}
-        answers={answers}
-        questionStates={questionStates}
-        hideSubmitTab={hideSubmitTab}
-        minContentHeight={minContentHeight}
-        minContentWidth={minContentWidth}
-        onUpdateQuestionState={onUpdateQuestionState}
-        onAnswer={onAnswer}
-        onTextInputFocus={onTextInputFocus}
-        onCancel={onCancel}
-        onTabPrev={onTabPrev}
-        onTabNext={onTabNext}
-        onRespondToClaude={onRespondToClaude}
-        onExternalEditorClose={onExternalEditorClose}
-      />
-    );
-  }
+  // Official 2.1.339 (#72): removed option previews and "Chat about this" row from terminal questions.
+  const options = [...textOptions, otherOption];
+  // Official 2.1.345 (#328): bound visible option count by terminal rows so the
+  // selected option always scrolls into view in short/small windows.
+  const visibleOptionCount = Math.max(3, Math.min(options.length, terminalRows - 10));
 
   const needsGutter = question.question.includes('\n') || stringWidth(question.question) > 80;
 
@@ -353,8 +270,6 @@ export function QuestionView({
                 onCancel={handleSelectCancel}
                 submitButtonText={currentQuestionIndex === questions.length - 1 ? 'Submit' : 'Next'}
                 onSubmit={onSubmit}
-                onDownFromLastItem={handleDownFromLastItem}
-                isDisabled={isFooterFocused}
                 onOpenEditor={handleOpenEditor}
                 onImagePaste={onImagePaste}
                 pastedContents={pastedContents}
@@ -364,13 +279,10 @@ export function QuestionView({
               <Select
                 key={question.question}
                 options={options}
+                visibleOptionCount={visibleOptionCount}
                 defaultValue={questionStates[question.question]?.selectedValue as string | undefined}
                 defaultFocusValue={questionStates[question.question]?.selectedValue as string | undefined}
                 onChange={(value: string) => {
-                  if (value === '__chat__') {
-                    onRespondToClaude();
-                    return;
-                  }
                   onUpdateQuestionState(questionText, { selectedValue: value }, false);
                   const textInput =
                     value === '__other__'
@@ -382,8 +294,6 @@ export function QuestionView({
                 }}
                 onFocus={handleFocus}
                 onCancel={handleSelectCancel}
-                onDownFromLastItem={isScreenReader ? undefined : handleDownFromLastItem}
-                isDisabled={isFooterFocused}
                 layout="compact-vertical"
                 onOpenEditor={handleOpenEditor}
                 onImagePaste={onImagePaste}
@@ -392,39 +302,30 @@ export function QuestionView({
               />
             )}
           </Box>
-          {/* Footer section - separate from Select in standard mode; omitted in screen-reader mode */}
+          {/* Footer hints — lowercase per Official 2.1.341 (#256); "Chat about this" removed per #72 */}
           {!isScreenReader && (
-            <>
-              <Box flexDirection="column">
-                <Divider color="inactive" />
-                <Box flexDirection="row" gap={1}>
-                  {isFooterFocused ? <Text color="suggestion">{figures.pointer}</Text> : <Text> </Text>}
-                  <Text color={isFooterFocused ? 'suggestion' : undefined}>{options.length + 1}. Chat about this</Text>
-                </Box>
-              </Box>
-              <Box marginTop={1}>
-                <Text color="inactive" dimColor>
-                  <Byline>
-                    {vimState && vimState.mode !== 'NORMAL' && <>-- {vimState.mode} --</>}
-                    <KeyboardShortcutHint shortcut="Enter" action="select" />
-                    {questions.length === 1 ? (
-                      <KeyboardShortcutHint shortcut={`${figures.arrowUp}/${figures.arrowDown}`} action="navigate" />
-                    ) : (
-                      <Text>Tab/Arrow keys to navigate</Text>
-                    )}
-                    {isOtherFocused && editorName && (
-                      <ConfigurableShortcutHint
-                        action="chat:externalEditor"
-                        context="Chat"
-                        fallback="ctrl+g"
-                        description={`edit in ${editorName}`}
-                      />
-                    )}
-                    {!vimTakesEscape && <KeyboardShortcutHint shortcut="Esc" action="cancel" />}
-                  </Byline>
-                </Text>
-              </Box>
-            </>
+            <Box marginTop={1}>
+              <Text color="inactive" dimColor>
+                <Byline>
+                  {vimState && vimState.mode !== 'NORMAL' && <>-- {vimState.mode} --</>}
+                  <KeyboardShortcutHint shortcut="enter" action="select" />
+                  {questions.length === 1 ? (
+                    <KeyboardShortcutHint shortcut={`${figures.arrowUp}/${figures.arrowDown}`} action="navigate" />
+                  ) : (
+                    <Text>tab/arrow keys to navigate</Text>
+                  )}
+                  {isOtherFocused && editorName && (
+                    <ConfigurableShortcutHint
+                      action="chat:externalEditor"
+                      context="Chat"
+                      fallback="ctrl+g"
+                      description={`edit in ${editorName}`}
+                    />
+                  )}
+                  {!vimTakesEscape && <KeyboardShortcutHint shortcut="esc" action="cancel" />}
+                </Byline>
+              </Text>
+            </Box>
           )}
         </Box>
       </Box>

@@ -1,4 +1,4 @@
-import { resetSdkInitState } from '../../bootstrap/state.js'
+import { getProjectRoot, resetSdkInitState } from '../../bootstrap/state.js'
 import {
   getBootstrapSession,
   getBootstrapSessionHost,
@@ -156,8 +156,88 @@ function getHooksFromAllowedSources(): HooksSettings {
     return policySettings?.hooks ?? {}
   }
 
-  // Otherwise, use all hooks (merged from all sources) - backwards compatible
-  return mergedSettings.hooks ?? {}
+  // Otherwise, use all hooks (merged from all sources) - backwards compatible.
+  // Official 2.1.345 (#312, #373): stamp `projectRoot` onto matchers originating
+  // from project/local settings so project hooks keep their declaring
+  // `$CLAUDE_PROJECT_DIR` after `/cd`, and host `async: true` hooks are not
+  // collapsed with project hooks of the same command.
+  return annotateProjectHooksWithRoot(mergedSettings.hooks ?? {})
+}
+
+function annotateProjectHooksWithRoot(
+  mergedHooks: HooksSettings,
+): HooksSettings {
+  const projectHooks =
+    settingsModule.getSettingsForSource('projectSettings')?.hooks
+  const localHooks = settingsModule.getSettingsForSource('localSettings')?.hooks
+  if (!projectHooks && !localHooks) {
+    return mergedHooks
+  }
+  const currentProjectRoot = getProjectRoot()
+  if (!currentProjectRoot) {
+    return mergedHooks
+  }
+  const result: HooksSettings = { ...mergedHooks }
+  for (const [eventKey, matchers] of Object.entries(mergedHooks)) {
+    if (!Array.isArray(matchers) || matchers.length === 0) continue
+    const projList = projectHooks?.[eventKey as keyof HooksSettings] ?? []
+    const localList = localHooks?.[eventKey as keyof HooksSettings] ?? []
+    const projectSignatures = new Set<string>()
+    for (const m of [...projList, ...localList]) {
+      for (const h of m.hooks ?? []) {
+        if (h.type === 'command') {
+          projectSignatures.add(`${m.matcher ?? ''}\0${h.command}`)
+        }
+      }
+    }
+    if (projectSignatures.size === 0) continue
+    const userHooks =
+      settingsModule.getSettingsForSource('userSettings')?.hooks?.[
+        eventKey as keyof HooksSettings
+      ] ?? []
+    const hostAsyncSignatures = new Set<string>()
+    for (const m of userHooks) {
+      for (const h of m.hooks ?? []) {
+        if (h.type === 'command' && h.async === true) {
+          hostAsyncSignatures.add(`${m.matcher ?? ''}\0${h.command}`)
+        }
+      }
+    }
+    let seenHostAsyncForSig = new Set<string>()
+    result[eventKey as keyof HooksSettings] = matchers.map(matcher => {
+      if ('projectRoot' in matcher && matcher.projectRoot) {
+        return matcher
+      }
+      const hasProjectHook = (matcher.hooks ?? []).some(
+        h =>
+          h.type === 'command' &&
+          projectSignatures.has(`${matcher.matcher ?? ''}\0${h.command}`),
+      )
+      if (!hasProjectHook) {
+        return matcher
+      }
+      // If a host async hook shares the same signature and hasn't been kept
+      // un-annotated yet, leave the first occurrence as host-scoped (#373).
+      const matchingHostAsyncSig = (matcher.hooks ?? [])
+        .filter(
+          (h): h is Extract<typeof h, { type: 'command' }> =>
+            h.type === 'command' && h.async === true,
+        )
+        .map(h => `${matcher.matcher ?? ''}\0${h.command}`)
+        .find(
+          sig => hostAsyncSignatures.has(sig) && !seenHostAsyncForSig.has(sig),
+        )
+      if (matchingHostAsyncSig) {
+        seenHostAsyncForSig.add(matchingHostAsyncSig)
+        return matcher
+      }
+      return {
+        ...matcher,
+        projectRoot: currentProjectRoot,
+      }
+    }) as HooksSettings[keyof HooksSettings]
+  }
+  return result
 }
 
 /**

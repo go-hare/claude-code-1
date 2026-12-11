@@ -686,6 +686,11 @@ export type ToolUseContext = {
    */
   hookAllowVouched?: boolean
   /**
+   * Official 2.1.340 (#139) `requestHookChanged` — true when a PreToolUse or
+   * PermissionRequest hook actually rewrote the tool input via `updatedInput`.
+   */
+  requestHookChanged?: boolean
+  /**
    * densable `hookCaller` — plugin that invoked this tool on the main thread.
    * `tqn` skips the auto classifier when this is set (`plugin-origin`).
    */

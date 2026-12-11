@@ -53,6 +53,46 @@ export function getTeamsDir(): string {
 }
 
 /**
+ * Official 2.1.339 (#27): Expand leading `~` in path CLI flags written with `=`
+ * syntax (e.g. `--settings=~/settings.json`, `--debug-file=~/debug.log`,
+ * `--add-dir=~/proj`, `--plugin-dir=~/plug`, `--mcp-config=~/mcp.json`).
+ */
+const TILDE_EQUALS_PATH_FLAGS = [
+  '--settings=',
+  '--debug-file=',
+  '--add-dir=',
+  '--plugin-dir=',
+  '--plugin-dir-no-mcp=',
+  '--mcp-config=',
+  '--system-prompt-file=',
+  '--append-system-prompt-file=',
+] as const
+
+export function expandTildeInEqualsPathFlags(
+  argv: string[],
+  home: string = homedir(),
+): string[] {
+  let changed = false
+  const next = argv.map(arg => {
+    for (const prefix of TILDE_EQUALS_PATH_FLAGS) {
+      if (arg.startsWith(prefix)) {
+        const val = arg.slice(prefix.length)
+        if (val === '~') {
+          changed = true
+          return `${prefix}${home}`
+        }
+        if (val.startsWith('~/') || val.startsWith('~\\')) {
+          changed = true
+          return `${prefix}${join(home, val.slice(2))}`
+        }
+      }
+    }
+    return arg
+  })
+  return changed ? next : argv
+}
+
+/**
  * Check if NODE_OPTIONS contains a specific flag.
  * Splits on whitespace and checks for exact match to avoid false positives.
  */
@@ -82,34 +122,61 @@ export function isEnvDefinedFalsy(
 }
 
 /**
- * densable 2.1.211 integer env parse — accepts scientific notation and digit
- * separators (`1e6`, `64_000`). Invalid/missing → fallback.
- *
- * Prefer this over `parseInt` for timeouts, token budgets, and retry counts.
- * `Number.parseInt('1e6', 10)` is `1` (wrong); `Number('64_000')` is NaN.
+ * Official 2.1.339 (#26): Parse a numeric environment variable string with
+ * optional SI count multiplier (`k`/`K` = 1_000, `m`/`M` = 1_000_000,
+ * `g`/`G` = 1_000_000_000) and digit separators (`64_000`, `1e6`).
+ * Rejects trailing non-multiplier units such as durations (`60s`, `10ms`, `5h`)
+ * instead of silently truncating them with `parseInt`.
  */
-export function parseEnvInt(raw: string | undefined, fallback: number): number {
-  if (raw === undefined || raw === '') return fallback
-  const cleaned = raw.trim().replace(/_/g, '')
-  if (cleaned === '') return fallback
-  const n = Number(cleaned)
-  if (!Number.isFinite(n)) return fallback
-  return Math.trunc(n)
+const NUMERIC_ENV_WITH_SI_RE =
+  /^([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)([kmg])?$/i
+
+const SI_MULTIPLIERS: Record<string, number> = {
+  k: 1_000,
+  m: 1_000_000,
+  g: 1_000_000_000,
 }
 
-/**
- * Positive-integer ms env (or any positive int). Invalid/missing → undefined.
- * Same scientific / underscore rules as parseEnvInt.
- * Truncate first, then require t > 0 — so `1e-1` / `0.9` do not become 0.
- */
-export function parsePositiveEnvInt(
+export function parseEnvNumberWithUnit(
   raw: string | undefined,
 ): number | undefined {
   if (raw === undefined || raw === '') return undefined
   const cleaned = raw.trim().replace(/_/g, '')
   if (cleaned === '') return undefined
-  const n = Number(cleaned)
-  if (!Number.isFinite(n)) return undefined
+  const match = NUMERIC_ENV_WITH_SI_RE.exec(cleaned)
+  if (!match) return undefined
+  const base = Number(match[1])
+  if (!Number.isFinite(base)) return undefined
+  const suffix = match[2]?.toLowerCase()
+  const multiplier = suffix ? (SI_MULTIPLIERS[suffix] ?? 1) : 1
+  const scaled = base * multiplier
+  if (!Number.isFinite(scaled)) return undefined
+  return scaled
+}
+
+/**
+ * densable 2.1.211 + 2.1.339 (#26) integer env parse — accepts scientific
+ * notation, digit separators (`1e6`, `64_000`), and SI multipliers (`64k` ->
+ * 64000), while ignoring durations like `60s`. Invalid/missing -> fallback.
+ *
+ * Prefer this over `parseInt` for timeouts, token budgets, and retry counts.
+ */
+export function parseEnvInt(raw: string | undefined, fallback: number): number {
+  const n = parseEnvNumberWithUnit(raw)
+  if (n === undefined) return fallback
+  return Math.trunc(n)
+}
+
+/**
+ * Positive-integer ms env (or any positive int). Invalid/missing -> undefined.
+ * Supports SI multipliers (`64k` -> 64000) and rejects durations (`60s`).
+ * Truncate first, then require t > 0 — so `1e-1` / `0.9` do not become 0.
+ */
+export function parsePositiveEnvInt(
+  raw: string | undefined,
+): number | undefined {
+  const n = parseEnvNumberWithUnit(raw)
+  if (n === undefined) return undefined
   const t = Math.trunc(n)
   if (t <= 0) return undefined
   return t

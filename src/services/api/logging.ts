@@ -20,6 +20,8 @@ import type { AssistantMessage } from 'src/types/message.js'
 import { logForDebugging } from 'src/utils/debug.js'
 import type { EffortLevel } from 'src/utils/effort.js'
 import { logError } from 'src/utils/log.js'
+import { getContextWindowForModel } from 'src/utils/context.js'
+import { getCanonicalName } from 'src/utils/model/model.js'
 import { getAPIProviderForStatsig } from 'src/utils/model/providers.js'
 import type { PermissionMode } from 'src/utils/permissions/PermissionMode.js'
 import { jsonStringify } from 'src/utils/slowOperations.js'
@@ -795,8 +797,14 @@ export function logAPISuccessAndDuration({
     querySource,
     effectiveAttribution,
   )
+  // Official 2.1.345 (#297): Include `canonical_model` (provider-agnostic
+  // canonical model name) and `context_window_size` on every OTel `api_request`.
+  const canonicalModel = getCanonicalName(model)
+  const contextWindowSize = getContextWindowForModel(model, betas)
   void logOTelEvent('api_request', {
     model,
+    canonical_model: canonicalModel,
+    context_window_size: String(contextWindowSize),
     input_tokens: String(usage.input_tokens),
     output_tokens: String(usage.output_tokens),
     cache_read_tokens: String(usage.cache_read_input_tokens),

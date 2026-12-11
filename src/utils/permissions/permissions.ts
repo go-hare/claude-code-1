@@ -199,3 +199,70 @@ export function syncPermissionRulesFromDisk(
   checkAndLatchRemovalWaiverRulesClear(next)
   return next
 }
+
+/**
+ * Official 2.1.345 (#294): Managed-only `permissions.webFetchAllowRulesSkipAsk`.
+ * When true in `policySettings`, specific WebFetch site allow rules short-circuit
+ * before broad/catch-all WebFetch ask rules (deny rules still win).
+ */
+export function shouldWebFetchAllowRulesSkipAsk(): boolean {
+  try {
+    const { getSettingsForSource } =
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      require('../settings/settings.js') as typeof import('../settings/settings.js')
+    return (
+      getSettingsForSource('policySettings')?.permissions
+        ?.webFetchAllowRulesSkipAsk === true
+    )
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Official 2.1.340 (#166): Identify browser and simulator MCP server actions
+ * (e.g. Playwright clicks/navigation, iOS/Android simulator MCP tools) that
+ * must NOT short-circuit via user allow rules ahead of the auto-mode safety
+ * classifier.
+ */
+const BROWSER_OR_SIMULATOR_MCP_RE =
+  /^mcp__(?:[^_]*?(?:playwright|puppeteer|browser|chrome|selenium|cypress|webdriver|ios[-_]?sim|android[-_]?sim|simulator|emulator|mobile|appium|xcuitest|idb)[^_]*?)__/i
+
+export function isBrowserOrSimulatorMcpTool(toolName: string): boolean {
+  return BROWSER_OR_SIMULATOR_MCP_RE.test(toolName)
+}
+
+export type HookApprovalOrigin =
+  | 'userSettings'
+  | 'projectSettings'
+  | 'localSettings'
+  | 'policySettings'
+  | 'flagSettings'
+  | 'plugin'
+  | 'skill'
+  | 'command'
+  | 'agent'
+  | string
+  | undefined
+
+/**
+ * Official 2.1.345 (#351): In auto mode (`mode === 'auto'`), ignore `allow`
+ * approvals from hooks defined in skills, commands, or agents; hooks in
+ * settings (`userSettings`/`projectSettings`/`localSettings`/`policySettings`/
+ * `flagSettings`) and plugins can still approve.
+ */
+export {
+  filterClassifierDisallowedTools,
+  leavesAutoModeUnchecked,
+} from './yoloClassifier.js'
+
+export function shouldIgnoreAutoModeHookApproval(
+  mode: string,
+  hookOrigin: HookApprovalOrigin,
+): boolean {
+  if (mode !== 'auto') return false
+  if (!hookOrigin) return false
+  return (
+    hookOrigin === 'skill' || hookOrigin === 'command' || hookOrigin === 'agent'
+  )
+}

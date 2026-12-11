@@ -57,4 +57,11 @@ export type OptionWithDescription<T = string> =
        */
       resetCursorOnUpdate?: boolean
       takesPasteFromOtherRows?: boolean
+      /**
+       * Official 2.1.339 (#48) / 2.1.341 (#242): typing a non-shortcut printable
+       * character while any non-input option row is focused jumps focus to this
+       * input option and inserts the typed text (used by AskUserQuestion "Other"
+       * and ExitPlanMode feedback).
+       */
+      takesTypingFromOtherRows?: boolean
     })

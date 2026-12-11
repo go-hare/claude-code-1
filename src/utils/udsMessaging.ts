@@ -2275,8 +2275,20 @@ async function stopUdsMessagingState(
       // best-effort
     }
     try {
-      const { setSendPeerReceipt } =
+      const { notifyUnreadPeersOnSessionExit, setSendPeerReceipt } =
         require('./peerReceipts.js') as typeof import('./peerReceipts.js')
+      // Official 2.1.339 (#35): tell senders of any unread pending messages
+      // that this local session ended before reading them.
+      const unreadMessages = state.inbox
+        .filter(entry => entry.status === 'pending')
+        .map(entry => ({
+          from: entry.message.from,
+          meta: entry.message.meta,
+          verifiedPeerPid: entry.peerPid,
+        }))
+      if (unreadMessages.length > 0) {
+        notifyUnreadPeersOnSessionExit(unreadMessages)
+      }
       setSendPeerReceipt(null)
     } catch {
       // optional

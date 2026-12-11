@@ -88,6 +88,37 @@ export function getLastAssistantMessage(
   )
 }
 
+/**
+ * Official 2.1.339 (#34): return the latest assistant message in the current
+ * turn only, stopping at the most recent real user prompt boundary (skipping
+ * `tool_result` and `isMeta` user messages). Prevents Stop/SubagentStop hooks
+ * from receiving an earlier turn's reply in `last_assistant_message` when the
+ * current turn ends with no assistant reply or no text.
+ */
+export function getLastAssistantMessageInCurrentTurn(
+  messages: readonly Message[],
+): AssistantMessage | undefined {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i]
+    if (!msg) continue
+    if (msg.type === 'assistant') {
+      return msg as AssistantMessage
+    }
+    if (msg.type === 'user') {
+      const content = msg.message?.content
+      if (
+        typeof content !== 'string' &&
+        content?.some(b => b.type === 'tool_result')
+      ) {
+        continue
+      }
+      if ('isMeta' in msg && msg.isMeta) continue
+      return undefined
+    }
+  }
+  return undefined
+}
+
 export function hasToolCallsInLastAssistantTurn(messages: Message[]): boolean {
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i]

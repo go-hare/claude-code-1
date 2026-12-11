@@ -193,6 +193,34 @@ export function useReplRewindAndActions(params: {
         rewindToMessageIndex: messageIndex,
       })
 
+      // Official 2.1.340 (#141): defer SessionStart hook outputs across an
+      // earlier-message rewind/edit so they are retained and re-injected on the
+      // edited turn instead of being dropped.
+      try {
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const { deferSessionStartHooks } =
+          require('../../utils/hooks/hookSessionAndPromptEvents.js') as typeof import('../../utils/hooks/hookSessionAndPromptEvents.js')
+        deferSessionStartHooks(getSessionId())
+      } catch {
+        // best-effort
+      }
+
+      // Official 2.1.345 (#318): reconcile completed background agents whose
+      // tool_use was cut by this rewind/edit so Claude never hangs waiting on them.
+      try {
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const { cutToolUseIds, markResumableOrphanedAgentsToldAtTurnEnd } =
+          require('../../query/turnHelpers.js') as typeof import('../../query/turnHelpers.js')
+        const cutIds = cutToolUseIds(prev, keptMessages)
+        markResumableOrphanedAgentsToldAtTurnEnd(
+          { getAppState: () => store.getState(), setAppState },
+          keptMessages,
+          cutIds,
+        )
+      } catch {
+        // best-effort
+      }
+
       // Official 2.1.340 (#142): reset artifact publish pins & refused-body
       // state on rewind so artifacts can be published cleanly afterward.
       void import('../../services/artifactAutoReact/accountBoundary.js')

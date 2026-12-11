@@ -84,6 +84,7 @@ import {
   isSafetyMonitorBlockedMessage,
   isSameModelRefusalMessage,
   isSameModelRefusalRetryArmed,
+  markResumableOrphanedAgentsToldAtTurnEnd,
   MCP_END_TURN_FAILED_SIBLING_OVERRIDE_PROMPT,
   OS,
   parseAmberMoleskinTable,
@@ -115,6 +116,8 @@ import {
   emitPromptAsFileNotice,
   trySaveOversizedPromptAsFile,
 } from './services/compact/promptAsFile.js'
+import { shedOversizedMcpToolsForPtl } from './services/mcp/mcpToolSchema.js'
+import { consumeOverdueSessionStartHooks } from './utils/hooks/hookSessionAndPromptEvents.js'
 import { isTransientApiErrorMessage } from './services/goal/goalUnrecoverableClear.js'
 import {
   createTrace,
@@ -258,7 +261,7 @@ async function* queryBody(
       : null)
 
   const propagatedOptions = buildPropagatedToolUseOptions(params)
-  const paramsWithTrace: QueryParams = {
+  let paramsWithTrace: QueryParams = {
     ...params,
     toolUseContext: {
       ...params.toolUseContext,
@@ -287,6 +290,46 @@ async function* queryBody(
       },
       startedBy: personStarted ? 'person' : 'automatic',
     })
+  }
+
+  // Official 2.1.345 (#318): reconcile completed background agents orphaned by
+  // a rewind, retry, or message edit before starting the turn loop.
+  if (!paramsWithTrace.toolUseContext.agentId) {
+    markResumableOrphanedAgentsToldAtTurnEnd(
+      paramsWithTrace.toolUseContext,
+      paramsWithTrace.messages,
+    )
+    // Official 2.1.340 (#141): re-inject any deferred/overdue SessionStart
+    // hook outputs retained across an earlier-message edit so they reach Claude.
+    const overdueSessionStart = consumeOverdueSessionStartHooks()
+    if (overdueSessionStart.length > 0) {
+      const injected: Message[] = []
+      for (const hookRes of overdueSessionStart) {
+        if (hookRes.message) {
+          injected.push(hookRes.message as Message)
+        }
+        if (
+          hookRes.additionalContexts &&
+          hookRes.additionalContexts.length > 0
+        ) {
+          injected.push(
+            createAttachmentMessage({
+              type: 'hook_additional_context',
+              content: hookRes.additionalContexts,
+              hookName: 'SessionStart',
+              toolUseID: randomUUID(),
+              hookEvent: 'SessionStart',
+            }),
+          )
+        }
+      }
+      if (injected.length > 0) {
+        paramsWithTrace = {
+          ...paramsWithTrace,
+          messages: [...paramsWithTrace.messages, ...injected],
+        }
+      }
+    }
   }
 
   const observerTap = await setupMainSessionObserverAndTap(paramsWithTrace)
@@ -1062,6 +1105,51 @@ async function* queryLoop(
           reactiveCompact?.isWithheldMediaSizeError(lastMessage) === true
 
         if (isWithheld413) {
+          // Official 2.1.345 (#300): when PTL hits with large non-deferred MCP
+          // tool definitions, shed oversized MCP tools into the deferred pool
+          // (and latch deferredToolStubGateLatch) before falling through to
+          // compaction so subsequent turns do not re-hit PTL from tool schemas.
+          if (
+            state.transition?.reason !== 'ptl_mcp_shed_retry' &&
+            toolUseContext.options.tools.length > 0
+          ) {
+            const mcpShed = shedOversizedMcpToolsForPtl(
+              toolUseContext.options.tools,
+              { forceDeferAllMcp: false },
+            )
+            if (mcpShed.shedCount > 0) {
+              logForDebugging(
+                `PTL recovery: shed ${mcpShed.shedCount} oversized MCP tool(s) (${mcpShed.shedChars} schema chars) into deferred pool`,
+                { level: 'info' },
+              )
+              const shedToolUseContext: ToolUseContext = {
+                ...toolUseContext,
+                options: {
+                  ...toolUseContext.options,
+                  tools: mcpShed.tools,
+                },
+              }
+              const next: State = {
+                ...state,
+                messages: messagesForQuery,
+                toolUseContext: leftoverUnwrapStreamMode(shedToolUseContext),
+                autoCompactTracking: tracking,
+                maxOutputTokensRecoveryCount,
+                hasAttemptedReactiveCompact,
+                maxOutputTokensOverride: undefined,
+                pendingToolUseSummary: undefined,
+                stopHookActive: undefined,
+                stopHookBlockCount: 0,
+                turnCount,
+                thinkingOnlyNudged,
+                emptyCompletionResent,
+                transition: { reason: 'ptl_mcp_shed_retry' },
+              }
+              state = next
+              yield* leftoverDrainSpinnerModes()
+              continue
+            }
+          }
           if (feature('CONTEXT_COLLAPSE')) {
             if (
               contextCollapse &&

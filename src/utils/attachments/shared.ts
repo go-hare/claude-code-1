@@ -268,10 +268,15 @@ export function extractAgentMentions(content: string): string[] {
   }
 
   // Match unquoted format: @agent-<type>
+  // Official 2.1.339 (#29): strip trailing sentence period(s) (e.g. `@agent-foo.`)
+  // so end-of-sentence agent mentions still resolve.
   const unquotedAgentRegex = /(^|[\s。、？！])@(agent-[\w:.@-]+)/g
   const unquotedMatches = masked.match(unquotedAgentRegex) || []
   for (const m of unquotedMatches) {
-    results.push(m.slice(m.indexOf('@') + 1))
+    const cleaned = m.slice(m.indexOf('@') + 1).replace(/\.+$/, '')
+    if (cleaned && cleaned !== 'agent-') {
+      results.push(cleaned)
+    }
   }
 
   return uniq(results)

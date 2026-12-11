@@ -156,7 +156,78 @@ import { getRunningTasks } from '../../utils/task/framework.js'
 import { isBackgroundTask } from '../../tasks/types.js'
 import { initializeStreamingMcpAndPlugins } from './mcpAndPlugins.js'
 import { createTurnRunner, LocalGoalMetadataForwarder } from './turnRunner.js'
-import { handlePrintHostCommandLifecycle } from './turnDrain.js'
+import {
+  handlePrintHostCommandLifecycle,
+  shouldSuppressPrintTaskNotificationCommand,
+} from './turnDrain.js'
+import { shouldSuppressForeignBackgroundShellStoppedNotice } from '../../utils/messages/attachmentNormalizer.js'
+
+export { shouldSuppressPrintTaskNotificationCommand }
+
+/**
+ * Official 2.1.340 (#144): filter foreign background shell stopped notices
+ * (both `task_status` attachments and `<task-notification>` user messages)
+ * from initial streaming print messages in side chats (`CLAUDE_CODE_SIDE_CHAT`)
+ * and forked sessions (`--fork-session`).
+ */
+export function filterForeignBackgroundShellStoppedNotices(
+  messages: Message[],
+  opts: {
+    isForkedSession?: boolean
+    ownedTaskIds?: ReadonlySet<string>
+    env?: NodeJS.ProcessEnv
+  } = {},
+): Message[] {
+  return messages.filter(msg => {
+    if (msg.type === 'attachment') {
+      const att = msg.attachment as {
+        type?: string
+        status?: string
+        taskType?: string
+        taskId?: string
+        isForkedSession?: boolean
+        ownedByParentSession?: boolean
+      }
+      if (att?.type !== 'task_status') {
+        return true
+      }
+      if (att.taskId && opts.ownedTaskIds?.has(att.taskId)) {
+        return true
+      }
+      return !shouldSuppressForeignBackgroundShellStoppedNotice(
+        {
+          status: att.status,
+          taskType: att.taskType,
+          isForkedSession:
+            att.isForkedSession === true || opts.isForkedSession === true,
+          ownedByParentSession: att.ownedByParentSession,
+        },
+        opts.env,
+      )
+    }
+    if (msg.type === 'user') {
+      const content = msg.message?.content
+      const text =
+        typeof content === 'string'
+          ? content
+          : Array.isArray(content) &&
+              content.length === 1 &&
+              content[0] !== null &&
+              typeof content[0] === 'object' &&
+              (content[0] as { type?: unknown }).type === 'text' &&
+              typeof (content[0] as { text?: unknown }).text === 'string'
+            ? (content[0] as { text: string }).text
+            : undefined
+      if (
+        text !== undefined &&
+        shouldSuppressPrintTaskNotificationCommand(text, opts)
+      ) {
+        return false
+      }
+    }
+    return true
+  })
+}
 import { setupUdsInboxLoop, setupKairosCronLoop } from './backgroundLoops.js'
 import { startControlInputLoop } from './controlLoop.js'
 
@@ -198,6 +269,9 @@ export function runHeadlessStreaming<
   setAppStateParam: HeadlessSetAppState<TState>,
   agents: AgentDefinition[],
   options: {
+    continue?: boolean | undefined
+    resume?: string | boolean | undefined
+    forkSession?: boolean | undefined
     verbose: boolean | undefined
     jsonSchema: Record<string, unknown> | undefined
     permissionPromptToolName: string | undefined
@@ -325,6 +399,12 @@ export function runHeadlessStreaming<
   const stopRetirementTracker = new StopRetirementTracker()
   if (options.rewindCut !== undefined) {
     stopRetirementTracker.setLoadedRewindCut(options.rewindCut)
+    // Official 2.1.345 (#214): preserve active worktree cwd after rewind cut restoration.
+    void import('src/utils/worktree.js')
+      .then(({ ensureWorktreeCwdPreservedAfterRewind }) => {
+        ensureWorktreeCwdPreservedAfterRewind()
+      })
+      .catch(() => {})
   }
   const preTurnInterruptSpares = new PreTurnInterruptSparesTracker()
   const sendNowDrainLatch = new SendNowAndDrainLatch()
@@ -424,6 +504,25 @@ export function runHeadlessStreaming<
   }
   statusListeners.add(rateLimitListener)
 
+  // Official 2.1.340 (#144): in side chats (`CLAUDE_CODE_SIDE_CHAT`) and
+  // forked sessions, drop foreign background shell stopped notices inherited
+  // from the parent session so Claude is not falsely told they stopped.
+  const ownedTaskIds = new Set(Object.keys(getAppState().tasks ?? {}))
+  const filteredInitialMessages = filterForeignBackgroundShellStoppedNotices(
+    initialMessages,
+    {
+      isForkedSession: options.forkSession === true,
+      ownedTaskIds,
+    },
+  )
+  if (filteredInitialMessages.length !== initialMessages.length) {
+    initialMessages.splice(
+      0,
+      initialMessages.length,
+      ...filteredInitialMessages,
+    )
+  }
+
   // Messages for internal tracking, directly mutated by ask(). These messages
   // include Assistant, User, Attachment, and Progress messages.
   // TODO: Clean up this code to avoid passing around a mutable array.
@@ -452,6 +551,15 @@ export function runHeadlessStreaming<
     getCwd(),
     READ_FILE_STATE_CACHE_SIZE,
   )
+  // Official 2.1.341 (#210): hydrate resumed readFileState mtimes for unchanged
+  // files so FileEditTool does not refuse edits after `claude -p --resume`.
+  if (initialMessages.length > 0) {
+    void import('./sessionBootstrap.js')
+      .then(({ hydrateResumedReadFileStateForUnchangedFiles }) => {
+        hydrateResumedReadFileStateForUnchangedFiles(readFileState)
+      })
+      .catch(() => {})
+  }
   const sessionToolState = new ToolStateSlots()
   const sessionTaskRegistry = createTaskRegistry(getAppState, setAppState)
 

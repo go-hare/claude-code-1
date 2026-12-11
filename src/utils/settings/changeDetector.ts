@@ -6,6 +6,7 @@ import {
   type FSWatcher as DirectoryWatcher,
 } from 'fs'
 import { lstat, open, readdir, realpath, stat } from 'fs/promises'
+import { homedir } from 'os'
 import * as platformPath from 'path'
 import { getIsRemoteMode, getOriginalCwd } from '../../bootstrap/state.js'
 import { registerCleanup } from '../cleanupRegistry.js'
@@ -65,6 +66,46 @@ import {
   resetAllLiveHostSettingsCaches,
   resetSettingsCache,
 } from './settingsCache.js'
+
+/**
+ * Official 2.1.345 (#330, #47): On macOS, skip traversing TCC-protected home
+ * subdirectories (`Desktop`, `Documents`, `Downloads`, `Library`, `Movies`,
+ * `Music`, `Pictures`, `Trash`) when running in `$HOME` so startup never
+ * triggers spurious folder-access dialogs or unbounded home directory scans.
+ */
+export const MACOS_TCC_PROTECTED_HOME_SUBDIRS = new Set([
+  'Desktop',
+  'Documents',
+  'Downloads',
+  'Library',
+  'Movies',
+  'Music',
+  'Pictures',
+  'Trash',
+])
+
+export function isMacosTccProtectedHomeSubdir(
+  targetPath: string,
+  home: string = homedir(),
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (platform !== 'darwin') return false
+  const resolvedHome = platformPath.resolve(home)
+  const resolvedTarget = platformPath.resolve(targetPath)
+  const rel = platformPath.relative(resolvedHome, resolvedTarget)
+  if (!rel || rel.startsWith('..') || platformPath.isAbsolute(rel)) {
+    return false
+  }
+  const firstSegment = rel.split(platformPath.sep)[0] ?? ''
+  return MACOS_TCC_PROTECTED_HOME_SUBDIRS.has(firstSegment)
+}
+
+export function shouldSkipRecursiveHomeWatch(
+  dirPath: string,
+  home: string = homedir(),
+): boolean {
+  return platformPath.resolve(dirPath) === platformPath.resolve(home)
+}
 
 const FILE_STABILITY_THRESHOLD_MS = 1000
 const FILE_STABILITY_POLL_INTERVAL_MS = 500

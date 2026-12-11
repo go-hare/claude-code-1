@@ -149,7 +149,12 @@ const SuggestionItemRow = memo(function SuggestionItemRow({
     }
 
     return (
-      <Text color={textColor} dimColor={dimColor} wrap="truncate">
+      <Text
+        color={textColor}
+        dimColor={dimColor}
+        wrap="truncate"
+        aria-state={isSelected ? { selected: true } : undefined}
+      >
         {lineContent}
       </Text>
     );
@@ -193,7 +198,7 @@ const SuggestionItemRow = memo(function SuggestionItemRow({
   const descriptionColor = isSelected ? 'suggestion' : undefined;
 
   const mainLine = (
-    <Text wrap="truncate">
+    <Text wrap="truncate" aria-state={isSelected ? { selected: true } : undefined}>
       {pointer ? (
         <Text color={textColor} dimColor={shouldDim} bold={nameBold}>
           {pointer}

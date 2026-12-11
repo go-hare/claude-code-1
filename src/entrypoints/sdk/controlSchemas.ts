@@ -910,6 +910,12 @@ export const SDKControlGetSettingsResponseSchema = lazySchema(() =>
           // String levels only — numeric effort is ant-only and the
           // Zod→proto generator can't emit enum∪number unions.
           effort: z.enum(['low', 'medium', 'high', 'xhigh', 'max']).nullable(),
+          lockedEffortLevel: z
+            .enum(['low', 'medium', 'high', 'xhigh', 'max'])
+            .optional()
+            .describe(
+              "@internal The effort level that managed settings lock (lockedEffortLevel), before caps and what the model supports. A client offers no other level. Absent: no lock on this frame's model, or an older CLI.",
+            ),
           // densable get_settings.applied.advisor / ultracode (nZn / Dee).
           advisor: z
             .string()

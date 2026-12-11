@@ -2120,6 +2120,140 @@ function findNearestTimedFallbackParent(
  * @param leafMessage The leaf message to start from
  * @returns Array of messages from root to leaf
  */
+/**
+ * Official 2.1.340 (#131): exact synthetic recovery messages when Claude Code
+ * is killed in the middle of a response before a tool/agent result is recorded,
+ * preventing orphaned/dropped messages on resume.
+ */
+export const TOOL_CALL_INTERRUPTED_RECOVERY_MESSAGE =
+  "[Tool call interrupted: the session ended before this call's result was recorded, so its outcome is unknown. Check whether it took effect before relying on it or running it again.]"
+
+export const AGENT_CALL_INTERRUPTED_RECOVERY_MESSAGE =
+  '[Agent call interrupted: the process running this conversation stopped before this agent finished, so it returned no result. Nobody asked it to stop.]'
+
+export type UnfinishedCallInfo = {
+  toolUseId: string
+  toolName: string
+  assistantUuid: UUID
+  isAgent: boolean
+  assistantMessageIndex: number
+}
+
+/**
+ * Official 2.1.340 (#131): Find assistant `tool_use` blocks in a resumed
+ * conversation chain that have no matching `tool_result` (e.g. Claude Code
+ * was killed mid-response).
+ */
+export function unfinishedCallsOfResponse(
+  chain: readonly TranscriptMessage[],
+): UnfinishedCallInfo[] {
+  const answeredIds = new Set<string>()
+  for (const row of chain) {
+    if (row.type !== 'user') continue
+    const content = row.message?.content
+    if (!Array.isArray(content)) continue
+    for (const block of content) {
+      if (
+        block &&
+        typeof block === 'object' &&
+        (block as { type?: unknown }).type === 'tool_result' &&
+        typeof (block as { tool_use_id?: unknown }).tool_use_id === 'string'
+      ) {
+        answeredIds.add((block as { tool_use_id: string }).tool_use_id)
+      }
+    }
+  }
+  const unfinished: UnfinishedCallInfo[] = []
+  for (let i = 0; i < chain.length; i++) {
+    const row = chain[i]!
+    if (row.type !== 'assistant') continue
+    const content = row.message?.content
+    if (!Array.isArray(content)) continue
+    for (const block of content) {
+      if (
+        block &&
+        typeof block === 'object' &&
+        (block as { type?: unknown }).type === 'tool_use' &&
+        typeof (block as { id?: unknown }).id === 'string'
+      ) {
+        const id = (block as { id: string }).id
+        if (answeredIds.has(id)) continue
+        const name =
+          typeof (block as { name?: unknown }).name === 'string'
+            ? (block as { name: string }).name
+            : ''
+        const isAgent = name === 'Agent' || name === 'Task'
+        unfinished.push({
+          toolUseId: id,
+          toolName: name,
+          assistantUuid: row.uuid,
+          isAgent,
+          assistantMessageIndex: i,
+        })
+      }
+    }
+  }
+  return unfinished
+}
+
+/**
+ * Official 2.1.340 (#131): Synthesize `tool_result` recovery messages for
+ * mid-chain unfinished tool/agent calls (calls followed by a later message,
+ * or optionally trailing calls when `includeTrailing` is true) so a resumed
+ * conversation after an abrupt kill never loses preceding or trailing messages.
+ */
+export function synthesizeInterruptedCallRecovery(
+  chain: readonly TranscriptMessage[],
+  opts?: { includeTrailing?: boolean },
+): TranscriptMessage[] {
+  const unfinished = unfinishedCallsOfResponse(chain)
+  if (unfinished.length === 0) return [...chain]
+
+  const byAssistantIdx = new Map<number, UnfinishedCallInfo[]>()
+  for (const call of unfinished) {
+    const isTrailing = call.assistantMessageIndex === chain.length - 1
+    if (isTrailing && !opts?.includeTrailing) continue
+    const list = byAssistantIdx.get(call.assistantMessageIndex) ?? []
+    list.push(call)
+    byAssistantIdx.set(call.assistantMessageIndex, list)
+  }
+  if (byAssistantIdx.size === 0) return [...chain]
+
+  const out: TranscriptMessage[] = []
+  for (let i = 0; i < chain.length; i++) {
+    const row = chain[i]!
+    out.push(row)
+    const missing = byAssistantIdx.get(i)
+    if (!missing || missing.length === 0) continue
+    const recoveryBlocks = missing.map(call => ({
+      type: 'tool_result' as const,
+      tool_use_id: call.toolUseId,
+      is_error: true,
+      content: call.isAgent
+        ? AGENT_CALL_INTERRUPTED_RECOVERY_MESSAGE
+        : TOOL_CALL_INTERRUPTED_RECOVERY_MESSAGE,
+    }))
+    const syntheticUserRow = {
+      type: 'user',
+      uuid: randomUUID(),
+      parentUuid: row.uuid,
+      isSidechain: row.isSidechain,
+      userType: row.userType,
+      cwd: row.cwd,
+      sessionId: row.sessionId,
+      version: row.version,
+      timestamp: row.timestamp,
+      isMeta: true,
+      message: {
+        role: 'user',
+        content: recoveryBlocks,
+      },
+    } as unknown as TranscriptMessage
+    out.push(syntheticUserRow)
+  }
+  return out
+}
+
 export function buildConversationChain(
   messages: Map<UUID, TranscriptMessage>,
   leafMessage: TranscriptMessage,
@@ -2163,7 +2297,8 @@ export function buildConversationChain(
     transcript,
     seen,
   )
-  return splicePutBackAheadRows(messages, recovered, seen).chain
+  const spliced = splicePutBackAheadRows(messages, recovered, seen).chain
+  return synthesizeInterruptedCallRecovery(spliced)
 }
 
 /**

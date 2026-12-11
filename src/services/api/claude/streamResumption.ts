@@ -3,6 +3,10 @@ import type {
   BetaRawMessageStreamEvent,
 } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs'
 import { logForDebugging } from 'src/utils/debug.js'
+import {
+  type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+  logEvent,
+} from '../../analytics/index.js'
 import { logError } from '../../../utils/log.js'
 import { extractConnectionErrorDetails } from '../errorUtils.js'
 import type { NonNullableUsage } from '../logging.js'
@@ -19,6 +23,67 @@ export const RESUMPTION_BETA_HEADER = 'resumption-2026-10-08'
 /** Official 2.1.328 `Exs = 3` (`chunk@294254613.js:3201800`). */
 export const MAX_STREAM_RESUMPTIONS = 3
 export const STREAM_RESUMPTION_FLAG = 'tengu_peaceful_wigderson'
+
+/**
+ * Official 2.1.339 (#50): On Vertex and Foundry, when a mid-stream server error
+ * cuts off a response in `claude -p` or subagents, wait with exponential
+ * backoff between retries and retry up to the retry limit, emitting
+ * `tengu_streaming_error_event_retry`.
+ */
+export const DEFAULT_MIDSTREAM_SERVER_ERROR_MAX_RETRIES = 3
+
+export function shouldRetryVertexOrFoundryMidStreamServerError(opts: {
+  provider: string
+  isNonInteractiveOrSubagent: boolean
+  attempt: number
+  maxRetries?: number
+  status?: number
+  isServerErrorEvent?: boolean
+}): boolean {
+  if (opts.provider !== 'vertex' && opts.provider !== 'foundry') {
+    return false
+  }
+  if (!opts.isNonInteractiveOrSubagent) {
+    return false
+  }
+  const limit = opts.maxRetries ?? DEFAULT_MIDSTREAM_SERVER_ERROR_MAX_RETRIES
+  if (opts.attempt >= limit) {
+    return false
+  }
+  return (
+    opts.isServerErrorEvent === true ||
+    (typeof opts.status === 'number' && opts.status >= 500)
+  )
+}
+
+export function computeMidStreamServerErrorRetryDelayMs(
+  attempt: number,
+  baseMs = 500,
+  maxMs = 8_000,
+): number {
+  const safeAttempt = Math.max(0, attempt)
+  return Math.min(maxMs, baseMs * 2 ** safeAttempt)
+}
+
+export function logStreamingErrorEventRetry(opts: {
+  provider: string
+  attempt: number
+  delayMs: number
+  errorKind?: string
+}): void {
+  logEvent('tengu_streaming_error_event_retry', {
+    provider:
+      opts.provider as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+    attempt: opts.attempt,
+    delay_ms: opts.delayMs,
+    ...(opts.errorKind
+      ? {
+          error_kind:
+            opts.errorKind as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+        }
+      : {}),
+  })
+}
 
 export type ResumedMessageDeltaEvent = BetaRawMessageStreamEvent & {
   type: 'message_delta'

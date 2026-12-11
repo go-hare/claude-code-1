@@ -89,6 +89,11 @@ const HEADLESS_LAST_MESSAGE_SKIP_SYSTEM_SUBTYPES: ReadonlySet<string> = new Set(
     'instruction_size_warning',
     'api_retry',
     'file_attachments_missing',
+    'model_fallback',
+    'model_refusal_no_fallback',
+    'model_consent_fallback',
+    'session_goal',
+    'task_output',
   ],
 )
 
@@ -614,14 +619,37 @@ export class PrintTextResults {
     let text = ''
     switch (msg.subtype) {
       case 'success': {
-        const raw = String(msg.result ?? '')
+        let raw = String(msg.result ?? '')
+        // Official 2.1.341 (#211): when a built-in command (e.g. /compact)
+        // fails with empty result text, surface its error message instead of
+        // printing a blank line.
+        const msgErrors = (msg as { errors?: unknown }).errors
+        if (
+          raw.trim() === '' &&
+          Array.isArray(msgErrors) &&
+          msgErrors.length > 0
+        ) {
+          raw = msgErrors
+            .filter((e): e is string => typeof e === 'string' && e.length > 0)
+            .join('\n')
+        }
         const combined = extra === undefined ? raw : `${extra}\n${raw}`
         text = combined.endsWith('\n') ? combined : combined + '\n'
         break
       }
-      case 'error_during_execution':
-        text = 'Execution error'
+      case 'error_during_execution': {
+        const execErrors = (msg as { errors?: unknown }).errors
+        const errorLines = Array.isArray(execErrors)
+          ? execErrors.filter(
+              (e): e is string => typeof e === 'string' && e.length > 0,
+            )
+          : []
+        text =
+          errorLines.length > 0
+            ? `${errorLines.join('\n')}\n`
+            : 'Execution error'
         break
+      }
       case 'error_max_turns':
         text = `Error: Reached max turns (${this.limits.maxTurns})`
         break
@@ -677,4 +705,77 @@ export function formatPrintEndedClaudeAiLoginWarning(
   organization: string,
 ): string {
   return `Your claude.ai login ended; continuing on the sign-in from ant auth login instead, and its usage is billed to ${organization}. Run claude auth login to sign in again. To keep using the sign-in from ant auth login without this warning, run claude auth logout. That removes the ended login and the other credentials Claude Code has saved, such as MCP server logins and plugin secrets.`
+}
+
+/**
+ * Official 2.1.341 (#211): normalize a built-in slash command failure (such as
+ * `/compact` failing with `tengu_compact_failed`) so `claude -p` never prints a
+ * blank line and always sets `is_error: true` + non-empty error text.
+ */
+export function resolveBuiltInCommandErrorResult<
+  T extends {
+    type?: string
+    subtype?: string
+    is_error?: boolean
+    result?: unknown
+    errors?: string[]
+  },
+>(result: T, commandErrorText: string | undefined): T & { errors?: string[] } {
+  const trimmedErr = commandErrorText?.trim()
+  if (!trimmedErr) return result
+  const existingResult =
+    typeof result.result === 'string' ? result.result.trim() : ''
+  const existingErrors = Array.isArray(result.errors) ? result.errors : []
+  return {
+    ...result,
+    is_error: true,
+    result: existingResult.length > 0 ? result.result : trimmedErr,
+    errors: existingErrors.includes(trimmedErr)
+      ? existingErrors
+      : [...existingErrors, trimmedErr],
+  }
+}
+
+/**
+ * Official 2.1.341 (#236): build a stream-json / bridge safeguard model
+ * fallback system frame (`model_fallback`, `model_refusal_no_fallback`,
+ * `model_consent_fallback`, `safeguard_fallback_by_category`) so phones and
+ * `claude.ai/code` display the model switch notice.
+ */
+export function formatSafeguardModelFallbackEvent(params: {
+  subtype:
+    | 'model_fallback'
+    | 'model_refusal_no_fallback'
+    | 'model_consent_fallback'
+  originalModel: string
+  fallbackModel?: string
+  safeguardFallbackByCategory?: string
+  reason?: string
+  sessionId: string
+  uuid: string
+}): {
+  type: 'system'
+  subtype:
+    | 'model_fallback'
+    | 'model_refusal_no_fallback'
+    | 'model_consent_fallback'
+  original_model: string
+  fallback_model?: string
+  safeguard_fallback_by_category?: string
+  reason?: string
+  session_id: string
+  uuid: string
+} {
+  return {
+    type: 'system',
+    subtype: params.subtype,
+    original_model: params.originalModel,
+    ...(params.fallbackModel ? { fallback_model: params.fallbackModel } : {}),
+    ...(params.safeguardFallbackByCategory
+      ? { safeguard_fallback_by_category: params.safeguardFallbackByCategory }
+      : {}),
+    ...(params.reason ? { reason: params.reason } : {}),
+    session_id: params.sessionId,
+    uuid: params.uuid,
+  }
 }

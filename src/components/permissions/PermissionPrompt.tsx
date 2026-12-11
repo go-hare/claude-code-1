@@ -1,6 +1,19 @@
 import React, { type ReactNode, type Ref, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { isWithinPermissionKeyGuard } from './submitGuard.js';
-import { Box, type DOMElement, Text, formatShortcutString, shortcutFormatPlatform } from '@anthropic/ink';
+import {
+  Box,
+  type DOMElement,
+  isMultiCharTextEvent,
+  type KeyboardEvent,
+  type PasteEvent,
+  Text,
+  formatShortcutString,
+  shortcutFormatPlatform,
+} from '@anthropic/ink';
+import { useExitOnCtrlCDWithKeybindings } from '../../hooks/useExitOnCtrlCDWithKeybindings.js';
+import { useTerminalSize } from '../../hooks/useTerminalSize.js';
+import { joinHandedBackPrompt } from '../../utils/handlePromptSubmit.js';
+import { getPromptInputStoreValue, setPromptInputStoreValue } from '../../utils/promptInputCursorStore.js';
 import type { PermissionRequestSource } from '../../dialog/permissionRequestSource.js';
 import type { KeybindingAction } from '../../keybindings/types.js';
 import { useKeybindings } from '../../keybindings/useKeybinding.js';
@@ -95,6 +108,25 @@ const DEFAULT_PLACEHOLDERS: Record<FeedbackType, string> = {
   accept: 'tell Claude what to do next',
   reject: 'tell Claude what to do differently',
 };
+
+/**
+ * Official 2.1.339 (#17): detect CJK / Kana / Hangul / fullwidth IME text that
+ * should be forwarded into the user's unsent message draft instead of dropped
+ * when typed, pasted, or dictated while a permission prompt is open.
+ */
+const CJK_IME_TEXT_RE = /[\u3000-\u30ff\u3400-\u9fff\uac00-\ud7af\uff00-\uffef]/;
+
+export function shouldForwardPermissionTextToComposer(text: string): boolean {
+  if (!text) return false;
+  return text.length > 1 || CJK_IME_TEXT_RE.test(text);
+}
+
+export function forwardTextToComposerDraft(text: string): boolean {
+  if (!text) return false;
+  const current = getPromptInputStoreValue();
+  setPromptInputStoreValue(joinHandedBackPrompt(current, text));
+  return true;
+}
 
 /**
  * Shared component for permission prompts with optional feedback input.
@@ -375,6 +407,32 @@ export function PermissionPrompt<T extends string>({
     onCancel?.();
   }, [isDisabled, onCancel]);
 
+  // Official 2.1.339 (#18): Ctrl+C and Ctrl+D double-press cancels permission prompts.
+  const exitState = useExitOnCtrlCDWithKeybindings(handleCancel);
+  const { rows: terminalRows } = useTerminalSize();
+
+  // Official 2.1.339 (#17): route pasted, dictated, or CJK/IME text entered at
+  // a permission prompt (outside feedback input mode) to the composer draft.
+  const inFeedbackInputMode = acceptInputMode || rejectInputMode;
+  const handlePermissionPaste = useCallback(
+    (event: PasteEvent) => {
+      if (isDisabled || inFeedbackInputMode || !event.text) return;
+      event.preventDefault();
+      forwardTextToComposerDraft(event.text);
+    },
+    [isDisabled, inFeedbackInputMode],
+  );
+  const handlePermissionKeyDown = useCallback(
+    (event: KeyboardEvent) => {
+      if (isDisabled || inFeedbackInputMode || event.ctrl || event.meta || event.superKey) return;
+      if (isMultiCharTextEvent(event) || CJK_IME_TEXT_RE.test(event.key)) {
+        event.preventDefault();
+        forwardTextToComposerDraft(event.key);
+      }
+    },
+    [isDisabled, inFeedbackInputMode],
+  );
+
   // Official 2.1.327 (#500): permission prompt Select stops at No instead of
   // wrapping around, and typing a digit past the last answer focuses No.
   const declineOptionValue = useMemo(() => {
@@ -384,9 +442,14 @@ export function PermissionPrompt<T extends string>({
     return lastOpt?.value === 'no' ? lastOpt.value : undefined;
   }, [safeOptions]);
 
+  // Official 2.1.345 (#328): keep visibleOptionCount bounded so long/MCP
+  // "don't ask again" options remain reachable and visible in short windows.
+  const visibleOptionCount = Math.max(3, Math.min(selectOptions.length, terminalRows - 8));
+
   const select = (
     <Select
       options={selectOptions}
+      visibleOptionCount={visibleOptionCount}
       inlineDescriptions
       isDisabled={isDisabled}
       defaultFocusValue={defaultFocusValue}
@@ -414,7 +477,7 @@ export function PermissionPrompt<T extends string>({
   );
 
   return (
-    <Box flexDirection="column">
+    <Box flexDirection="column" onPaste={handlePermissionPaste} onKeyDown={handlePermissionKeyDown}>
       {question == null || question === '' ? null : typeof question === 'string' ? (
         <Text dimColor={isDisabled}>{question}</Text>
       ) : (
@@ -430,9 +493,15 @@ export function PermissionPrompt<T extends string>({
       {!hostChrome && (
         <Box marginTop={1}>
           <Text dimColor wrap={killAgentsHint ? 'truncate' : undefined}>
-            Esc to cancel{showTabHint && ' · Tab to amend'}
-            {killAgentsHint ? ' · ' : null}
-            {killAgentsHint}
+            {exitState.pending ? (
+              <>press {exitState.keyName?.toLowerCase()} again to cancel</>
+            ) : (
+              <>
+                esc to cancel{showTabHint && ' · tab to amend'}
+                {killAgentsHint ? ' · ' : null}
+                {killAgentsHint}
+              </>
+            )}
           </Text>
         </Box>
       )}

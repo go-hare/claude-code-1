@@ -43,6 +43,37 @@ function rectContains(
 }
 
 /**
+ * Official 2.1.339 (#22): check whether a DOM node's rendered bounding rect
+ * contains pointer `(col, row)`.
+ */
+export function nodeContainsPoint(
+  node: DOMElement | null | undefined,
+  col: number,
+  row: number,
+): boolean {
+  if (!node) return false
+  const rect = layoutRect(node)
+  if (!rect) return false
+  return rectContains(rect, col, row)
+}
+
+/**
+ * Official 2.1.339 (#22): walk ancestors from a hit-tested node to find the
+ * nearest enclosing ScrollBox (`overflowY === 'scroll'` or `overflow === 'scroll'`).
+ */
+export function findScrollBoxAncestor(
+  node: DOMElement | null | undefined,
+): DOMElement | null {
+  let walk = node ?? undefined
+  while (walk) {
+    const overflowY = walk.style.overflowY ?? walk.style.overflow
+    if (overflowY === 'scroll') return walk
+    walk = walk.parentNode
+  }
+  return null
+}
+
+/**
  * densable 2.1.289 `R6(n,u,f,m=0)` — cachedLayout analog is nodeCache.
  * Uncached node → null (no child search). Absolute-descendant overflow
  * walk is gold; fork never stamps `hasAbsoluteDescendant` so that arm

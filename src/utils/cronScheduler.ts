@@ -31,8 +31,8 @@ import {
   getCronFilePath,
   getOwnProcStartToken,
   hasCronTasksSync,
-  jitteredNextCronRunMs,
   markCronTasksFired,
+  nextRecurringCronRunMs,
   oneShotJitteredNextCronRunMs,
   peekOwnProcStartToken,
   readCronTasks,
@@ -55,6 +55,34 @@ const FILE_STABILITY_MS = 300
 // because takeover only matters when the owning session has crashed.
 const LOCK_PROBE_INTERVAL_MS = 5000
 const PID_TOKEN_CACHE_TTL_MS = 60_000
+
+type ScheduledTaskLeaseApi = Pick<
+  typeof import('../daemon/bgWorker.js'),
+  'tryAcquireScheduledTaskLease' | 'releaseScheduledTaskLease'
+>
+
+let scheduledTaskLeaseApi: ScheduledTaskLeaseApi | null = null
+let scheduledTaskLeaseLoad: Promise<ScheduledTaskLeaseApi | null> | null = null
+
+/**
+ * Lazy-load scheduled-task lease helpers from `src/daemon/bgWorker.ts` (#205)
+ * to keep `src/utils/cronScheduler.ts` out of the cross-subdomain static SCC.
+ */
+function ensureScheduledTaskLeaseApi(): Promise<ScheduledTaskLeaseApi | null> {
+  if (scheduledTaskLeaseApi !== null) {
+    return Promise.resolve(scheduledTaskLeaseApi)
+  }
+  scheduledTaskLeaseLoad ??= import('../daemon/bgWorker.js')
+    .then(mod => {
+      scheduledTaskLeaseApi = {
+        tryAcquireScheduledTaskLease: mod.tryAcquireScheduledTaskLease,
+        releaseScheduledTaskLease: mod.releaseScheduledTaskLease,
+      }
+      return scheduledTaskLeaseApi
+    })
+    .catch(() => null)
+  return scheduledTaskLeaseLoad
+}
 
 function canonicalizeProjectPath(p: string): string {
   const normalized = p.replaceAll('\\', '/')
@@ -274,6 +302,13 @@ export function createCronScheduler(
   // Tasks currently enqueued but not yet removed from the file. Prevents
   // double-fire if the interval ticks again before removeCronTasks lands.
   const inFlight = new Set<string>()
+  // Official 2.1.345 (#205): active scheduled-task fire leases acquired by this
+  // scheduler so concurrent sessions never double-fire the same task bucket.
+  const heldLeases: Array<{
+    taskId: string
+    fireBucket: number
+    sessionId: string
+  }> = []
 
   let enablePoll: ReturnType<typeof setInterval> | null = null
   let checkTimer: ReturnType<typeof setInterval> | null = null
@@ -478,11 +513,12 @@ export function createCronScheduler(
         // idle loses nextFireAt and the next spawn re-anchors from 10-day-
         // old createdAt → fires every task every cycle.
         next = t.recurring
-          ? (jitteredNextCronRunMs(
+          ? (nextRecurringCronRunMs(
               t.cron,
               t.lastFiredAt ?? t.createdAt,
               t.id,
               jitterCfg,
+              t.createdAt,
             ) ?? Infinity)
           : (oneShotJitteredNextCronRunMs(
               t.cron,
@@ -498,6 +534,30 @@ export function createCronScheduler(
 
       if (now < next) return
 
+      // Official 2.1.345 (#205): acquire per-task/fire-bucket lease before
+      // firing durable tasks so concurrent sessions never double-fire.
+      const leaseSessionId = lockSessionId ?? getSessionId()
+      const fireBucket = Math.floor(next / 60_000)
+      if (!isSession && scheduledTaskLeaseApi !== null) {
+        const acquired = scheduledTaskLeaseApi.tryAcquireScheduledTaskLease({
+          taskId: t.id,
+          fireBucket,
+          sessionId: leaseSessionId,
+          nowMs: now,
+        })
+        if (!acquired) {
+          logForDebugging(
+            `[ScheduledTasks] skipping ${t.id} (fire bucket ${fireBucket} leased by another session)`,
+          )
+          return
+        }
+        heldLeases.push({
+          taskId: t.id,
+          fireBucket,
+          sessionId: leaseSessionId,
+        })
+      }
+
       logForDebugging(
         `[ScheduledTasks] firing ${t.id}${t.recurring ? ' (recurring)' : ''}`,
       )
@@ -508,11 +568,22 @@ export function createCronScheduler(
       })
       let deferDelete = false
       const fireMeta = buildCronFireMetadata(t)
-      if (onFireTask) {
-        deferDelete =
-          onFireTask(t, () => removeFileTasks([t]), fireMeta) === true
-      } else {
-        onFire(t.prompt, fireMeta)
+      try {
+        if (onFireTask) {
+          deferDelete =
+            onFireTask(t, () => removeFileTasks([t]), fireMeta) === true
+        } else {
+          onFire(t.prompt, fireMeta)
+        }
+      } catch (err) {
+        if (!isSession && scheduledTaskLeaseApi !== null) {
+          scheduledTaskLeaseApi.releaseScheduledTaskLease(
+            t.id,
+            fireBucket,
+            leaseSessionId,
+          )
+        }
+        throw err
       }
 
       // Aged-out recurring tasks fall through to the one-shot delete paths
@@ -532,11 +603,11 @@ export function createCronScheduler(
       }
 
       if (t.recurring && !aged) {
-        // Recurring: reschedule from now (not from next) to avoid rapid
-        // catch-up if the session was blocked. Jitter keeps us off the
-        // exact :00 wall-clock boundary every cycle.
+        // Recurring: reschedule without skipping an upcoming jittered slot
+        // after resume/restart or delayed catch-up (#15).
         const newNext =
-          jitteredNextCronRunMs(t.cron, now, t.id, jitterCfg) ?? Infinity
+          nextRecurringCronRunMs(t.cron, now, t.id, jitterCfg, t.createdAt) ??
+          Infinity
         nextFireAt.set(t.id, newNext)
         // Persist lastFiredAt=now so next process spawn reconstructs this
         // same newNext on first-sight. Session tasks skip — process-local.
@@ -623,7 +694,10 @@ export function createCronScheduler(
       enablePoll = null
     }
 
-    const { default: chokidar } = await import('chokidar')
+    const [{ default: chokidar }] = await Promise.all([
+      import('chokidar'),
+      ensureScheduledTaskLeaseApi(),
+    ])
     if (stopped) return
 
     // Acquire the per-project scheduler lock. Only the owning session runs
@@ -784,6 +858,16 @@ export function createCronScheduler(
         isOwner = false
         void releaseSchedulerLock(effectiveLockOpts)
       }
+      if (scheduledTaskLeaseApi !== null) {
+        for (const lease of heldLeases) {
+          scheduledTaskLeaseApi.releaseScheduledTaskLease(
+            lease.taskId,
+            lease.fireBucket,
+            lease.sessionId,
+          )
+        }
+      }
+      heldLeases.length = 0
     },
     checkNow() {
       if (stopped) return
@@ -808,11 +892,12 @@ export function createCronScheduler(
         const scheduled =
           nextFireAt.get(t.id) ??
           (t.recurring
-            ? jitteredNextCronRunMs(
+            ? nextRecurringCronRunMs(
                 t.cron,
                 t.lastFiredAt ?? t.createdAt,
                 t.id,
                 jitterCfg,
+                t.createdAt,
               )
             : oneShotJitteredNextCronRunMs(
                 t.cron,

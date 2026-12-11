@@ -16,7 +16,10 @@ import {
   parseEffortValue,
 } from 'src/utils/effort.js'
 import { isBareMode } from 'src/utils/envUtils.js'
-import { parsePositiveIntFromFrontmatter } from 'src/utils/frontmatterParser.js'
+import {
+  parsePositiveIntFromFrontmatter,
+  recordFrontmatterTooLargeFile,
+} from 'src/utils/frontmatterParser.js'
 import { parseAgentFrontmatterCacheTtl } from 'src/utils/promptCacheTtl.js'
 import { lazySchema } from 'src/utils/lazySchema.js'
 import { logError } from 'src/utils/log.js'
@@ -303,34 +306,57 @@ async function loadAgentDefinitionsWithOverridesImpl(
 
     const failedFiles: Array<{ path: string; error: string }> = []
     const customAgents = markdownFiles
-      .map(({ filePath, baseDir, frontmatter, content, source }) => {
-        const agent = parseAgentFromMarkdown(
+      .map(
+        ({
           filePath,
           baseDir,
           frontmatter,
           content,
           source,
-        )
-        if (!agent) {
-          // Skip non-agent markdown files silently (e.g., reference docs
-          // co-located with agent definitions). Only report errors for files
-          // that look like agent attempts (have a 'name' field in frontmatter).
-          if (!frontmatter['name']) {
+          frontmatterTooLarge,
+          asWrittenProblem,
+        }) => {
+          if (
+            frontmatterTooLarge &&
+            (source === 'projectSettings' || source === 'localSettings')
+          ) {
+            const problem =
+              asWrittenProblem ??
+              'frontmatter exceeds 64 KB limit (frontmatter_too_large)'
+            recordFrontmatterTooLargeFile(filePath, problem)
+            failedFiles.push({ path: filePath, error: problem })
             return null
           }
-          const errorMsg = getParseError(frontmatter)
-          failedFiles.push({ path: filePath, error: errorMsg })
-          logForDebugging(`Failed to parse agent from ${filePath}: ${errorMsg}`)
-          logEvent('tengu_agent_parse_error', {
-            error:
-              errorMsg as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-            location:
-              source as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-          })
-          return null
-        }
-        return agent
-      })
+          const agent = parseAgentFromMarkdown(
+            filePath,
+            baseDir,
+            frontmatter,
+            content,
+            source,
+          )
+          if (!agent) {
+            // Skip non-agent markdown files silently (e.g., reference docs
+            // co-located with agent definitions). Only report errors for files
+            // that look like agent attempts (have a 'name' field in frontmatter).
+            if (!frontmatter['name']) {
+              return null
+            }
+            const errorMsg = getParseError(frontmatter)
+            failedFiles.push({ path: filePath, error: errorMsg })
+            logForDebugging(
+              `Failed to parse agent from ${filePath}: ${errorMsg}`,
+            )
+            logEvent('tengu_agent_parse_error', {
+              error:
+                errorMsg as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+              location:
+                source as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+            })
+            return null
+          }
+          return agent
+        },
+      )
       .filter(agent => agent !== null)
 
     // Kick off plugin agent loading concurrently with memory snapshot init —

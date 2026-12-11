@@ -49,6 +49,7 @@ import {
   normalizeMessages,
   rewriteMcpShutdownInterruptedToolResults,
 } from './messages.js'
+import { shouldSuppressForeignBackgroundShellStoppedNotice } from './messages/attachmentNormalizer.js'
 import { WITHHELD_MEMORY_REASON_LABELS } from './claudemd.js'
 import { copyPlanForResume } from './plans.js'
 import { scanDeferredToolUseFromTranscriptTail } from './queryHelpers.js'
@@ -2289,6 +2290,30 @@ export async function loadConversationForResume(
       opts?.rerunWouldLeaveMode,
     )
     messages = deserialized.messages
+    // Official 2.1.340 (#144): when recovering into a forked session or side
+    // chat, suppress foreign "background command stopped" task_status notices
+    // belonging to parent-owned background shell tasks.
+    if (opts?.forkSession || isEnvTruthy(process.env.CLAUDE_CODE_SIDE_CHAT)) {
+      messages = messages.filter(msg => {
+        if (msg.type === 'attachment') {
+          const att = (msg as { attachment?: Record<string, unknown> })
+            .attachment
+          if (
+            att?.type === 'task_status' &&
+            shouldSuppressForeignBackgroundShellStoppedNotice({
+              status: typeof att.status === 'string' ? att.status : undefined,
+              taskType:
+                typeof att.taskType === 'string' ? att.taskType : undefined,
+              isForkedSession: Boolean(opts?.forkSession),
+              ownedByParentSession: true,
+            })
+          ) {
+            return false
+          }
+        }
+        return true
+      })
+    }
     populateResumedCompactBoundarySavedIn(messages, transcriptPath)
 
     // densable 2.1.214 #47: I1e(r.forkSession?"fork":"resume", ...)

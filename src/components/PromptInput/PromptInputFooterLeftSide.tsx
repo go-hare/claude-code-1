@@ -1277,7 +1277,8 @@ function ModeIndicator({
   // (looked like "esc to interrupt" when idle; esc-clears-selection is standard
   // UX) leaving only ctrl+c (copyOnSelect off) and the xterm.js native-select hint.
   const copyOnSelect = getGlobalConfig().copyOnSelect ?? true;
-  const selectionHintHasContent = hasSelection && (!copyOnSelect || isXtermJs());
+  const shiftClickHintEnabled = isFullscreen && hasSelection && !isXtermJs();
+  const selectionHintHasContent = hasSelection && (!copyOnSelect || isXtermJs() || shiftClickHintEnabled);
   const isMac = getPlatform() === 'macos';
   const altClickFailed = isMac && (selGetState()?.lastPressHadAlt ?? false);
 
@@ -1288,6 +1289,7 @@ function ModeIndicator({
       <Text dimColor wrap="truncate" key="selection-copy">
         <Byline>
           {!copyOnSelect && <KeyboardShortcutHint shortcut="ctrl+c" action="copy" />}
+          {shiftClickHintEnabled && <KeyboardShortcutHint shortcut="shift+click" action="extend selection" />}
           {isXtermJs() &&
             (altClickFailed ? (
               <Text>set macOptionClickForcesSelection in VS Code settings</Text>

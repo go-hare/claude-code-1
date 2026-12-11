@@ -930,11 +930,12 @@ function isTopLevelSidechainTrue(
   return false
 }
 
-function walkChainBeforeParse(buf: Buffer): Buffer {
+export function walkChainBeforeParse(buf: Buffer): Buffer {
   const NEWLINE = 0x0a
   const OPEN_BRACE = 0x7b
   const QUOTE = 0x22
   const PARENT_PREFIX = Buffer.from('{"parentUuid":')
+  const PARENT_KEY = Buffer.from('"parentUuid":')
   const UUID_KEY = Buffer.from('"uuid":"')
   const SIDECHAIN_TRUE = Buffer.from('"isSidechain":true')
   const LAST_PROMPT_TYPE = Buffer.from('"type":"last-prompt"')
@@ -945,15 +946,17 @@ function walkChainBeforeParse(buf: Buffer): Buffer {
   const TS_SUFFIX = Buffer.from('","timestamp":"')
   const TS_SUFFIX_LEN = TS_SUFFIX.length
   const PREFIX_LEN = PARENT_PREFIX.length
+  const PARENT_KEY_LEN = PARENT_KEY.length
   const KEY_LEN = UUID_KEY.length
 
   // Stride-3 flat index of transcript messages: [lineStart, lineEnd, parentStart].
   // parentStart is the byte offset of the parent uuid's first char, or -1 for null.
   // Metadata lines (summary, mode, file-history-snapshot, etc.) go in metaRanges
-  // unfiltered - they lack the parentUuid prefix and downstream needs all of them.
+  // unfiltered - they lack parentUuid and downstream needs all of them.
   const msgIdx: number[] = []
   const metaRanges: number[] = []
   const uuidToSlot = new Map<string, number>()
+  let otherKeyOrderRowCount = 0
 
   // Track `last-prompt` rewind/clear checkpoints so pre-parse pruning never
   // discards `checkpointLeafUuid` and resurrects a rewound branch.
@@ -967,14 +970,33 @@ function walkChainBeforeParse(buf: Buffer): Buffer {
   while (pos < len) {
     const nl = buf.indexOf(NEWLINE, pos)
     const lineEnd = nl === -1 ? len : nl + 1
+    // Official 2.1.341 (#210, `resume_transcript_listed_rows_other_key_order`):
+    // Support JSONL rows whose keys arrive in any order (not just `{"parentUuid":`
+    // as the first key) so `walkChainBeforeParse` never breaks the parent chain
+    // and drops earlier messages on `claude -p --resume`.
+    let parentValPos = -1
     if (
       lineEnd - pos > PREFIX_LEN &&
       buf[pos] === OPEN_BRACE &&
       buf.compare(PARENT_PREFIX, 0, PREFIX_LEN, pos, pos + PREFIX_LEN) === 0
     ) {
-      // `{"parentUuid":null,` or `{"parentUuid":"<36 chars>",`
-      const parentStart =
-        buf[pos + PREFIX_LEN] === QUOTE ? pos + PREFIX_LEN + 1 : -1
+      parentValPos = pos + PREFIX_LEN
+    } else if (lineEnd - pos > PARENT_KEY_LEN + 2 && buf[pos] === OPEN_BRACE) {
+      const pkIdx = buf.indexOf(PARENT_KEY, pos)
+      if (pkIdx !== -1 && pkIdx + PARENT_KEY_LEN < lineEnd) {
+        parentValPos = pkIdx + PARENT_KEY_LEN
+        while (
+          parentValPos < lineEnd &&
+          (buf[parentValPos] === 0x20 || buf[parentValPos] === 0x09)
+        ) {
+          parentValPos++
+        }
+        otherKeyOrderRowCount++
+      }
+    }
+    if (parentValPos >= 0) {
+      // `"parentUuid":null,` or `"parentUuid":"<36 chars>",`
+      const parentStart = buf[parentValPos] === QUOTE ? parentValPos + 1 : -1
       let firstAny = -1
       let suffix0 = -1
       let suffixN: number[] | undefined
@@ -1108,6 +1130,12 @@ function walkChainBeforeParse(buf: Buffer): Buffer {
       lastNonSidechainSlot = i
       break
     }
+  }
+
+  if (otherKeyOrderRowCount > 0) {
+    logForDebugging(
+      `[sessionStorage] resume_transcript_listed_rows_other_key_order=${otherKeyOrderRowCount}`,
+    )
   }
 
   const sawMsgAfterCheckpoint =

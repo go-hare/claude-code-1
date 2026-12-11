@@ -9,26 +9,29 @@ import {
   formatAutoModeClassifierBillingNotice,
 } from '../autoModeServerFallbackNotice.js'
 
-describe('autoModeClassifierBillingNoticeCopy (B5t)', () => {
-  test('gateway host copy names the host and docs URL', () => {
+describe('autoModeClassifierBillingNoticeCopy (B5t — updated 2.1.339 #6)', () => {
+  test('gateway host copy names the host, env guidance, and docs URL', () => {
     const copy = autoModeClassifierBillingNoticeCopy({
       gatewayHost: '204.44.121.220:8413',
     })
     expect(copy.title).toBe(
-      "We're changing auto mode to no longer charge for classifier requests in Claude Code.",
+      'Auto mode switched to its built-in safety check for this session',
     )
     expect(copy.paragraphs[0]).toContain('204.44.121.220:8413')
-    expect(copy.paragraphs[1]).toBe(
-      'Auto mode works for now, and its classifier requests are billed as before. An upcoming release removes this fallback. In sessions like this one, each checked action will then be asked about or denied.',
+    expect(copy.paragraphs[0]).toContain(
+      "set CLAUDE_CODE_AUTO_MODE_SERVER to 1 in your user settings' env",
     )
-    expect(copy.paragraphs[2]).toBe(
-      `To fix it and access the new version of auto mode, ask your gateway to implement: ${AUTO_MODE_CLASSIFIER_BILLING_DOCS_URL}`,
+    expect(copy.paragraphs[1]).toContain(
+      "Auto mode's built-in safety check ends soon.",
     )
+    expect(copy.paragraphs[2]).toContain(AUTO_MODE_CLASSIFIER_BILLING_DOCS_URL)
   })
 
-  test('no-host copy is the ineligible-session variant', () => {
+  test('no-host copy is the direct-Anthropic variant', () => {
     const copy = autoModeClassifierBillingNoticeCopy({})
-    expect(copy.paragraphs[0]).toBe("However, this session isn't eligible.")
+    expect(copy.paragraphs[0]).toContain(
+      "set CLAUDE_CODE_AUTO_MODE_SERVER to 1 in your user settings' env",
+    )
     expect(copy.paragraphs[2]).toContain(AUTO_MODE_CLASSIFIER_BILLING_DOCS_URL)
   })
 })

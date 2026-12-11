@@ -147,6 +147,8 @@ export type AsyncHookResponseAttachment = {
   stdout: string
   stderr: string
   exitCode?: number
+  /** Official 2.1.345 (#311): true when background async hook exited non-zero. */
+  hookFailed?: boolean
 }
 
 export type HookAttachment =

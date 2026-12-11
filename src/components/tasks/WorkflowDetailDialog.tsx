@@ -23,7 +23,10 @@ import {
 } from '@anthropic/ink';
 import { useRegisterOverlay } from '../../context/overlayContext.js';
 import { useKeybindings } from '../../keybindings/useKeybinding.js';
+import { useAppState } from '../../state/AppState.js';
 import {
+  canResumeWorkflowStatus,
+  checkWorkflowNotRunningForResume,
   formatWorkflowResumePrompt,
   type LocalWorkflowTaskState,
 } from '../../tasks/LocalWorkflowTask/LocalWorkflowTask.js';
@@ -662,6 +665,7 @@ export function WorkflowDetailDialog({
   promptVisibleBelow = false,
 }: Props): React.ReactNode {
   useRegisterOverlay('workflow-detail-dialog');
+  const tasks = useAppState(s => s.tasks);
 
   const running = task.status === 'running';
   const terminalSize = useTerminalSize();
@@ -818,8 +822,14 @@ export function WorkflowDetailDialog({
   const canRetryAgent = liveSelected && Boolean(onRetryAgent);
   const canStopWorkflow = running && Boolean(onKill) && level === 'phases';
   const canPauseWorkflow = running && Boolean(onPause);
+  const resumeCheck =
+    task.workflowRunId && tasks ? checkWorkflowNotRunningForResume(task.workflowRunId, tasks) : { ok: true as const };
   const canResumeWorkflow =
-    task.status === 'paused' && Boolean(task.workflowFile) && Boolean(task.workflowRunId) && Boolean(onResume);
+    canResumeWorkflowStatus(task.status) &&
+    Boolean(task.workflowFile) &&
+    Boolean(task.workflowRunId) &&
+    Boolean(onResume) &&
+    resumeCheck.ok;
 
   const handleKeyDown = (e: KeyboardEvent): void => {
     if (e.ctrl || e.meta) return;

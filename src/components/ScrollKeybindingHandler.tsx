@@ -1319,8 +1319,13 @@ export function dragScrollDirection(
 // trackTelemetry (official poe r flag): when a jump lands at scrollTop 0,
 // mark reachedScrollbackCap (p2r densable).
 export function jumpBy(s: ScrollBoxHandle, delta: number, trackTelemetry = false): boolean {
-  const max = Math.max(0, s.getScrollHeight() - s.getViewportHeight());
-  const target = Math.min(s.getScrollTop(), max) + s.getPendingDelta() + delta;
+  // Official 2.1.339 (#21): read fresh Yoga height so Page Up in a reopened
+  // post-compaction fullscreen session does not anchor on a stale pre-layout
+  // scrollHeight / scrollTop and skip messages.
+  const scrollHeight = Math.max(s.getScrollHeight(), s.getFreshScrollHeight());
+  const max = Math.max(0, scrollHeight - s.getViewportHeight());
+  const baseTop = s.isSticky() && delta < 0 ? max : Math.min(s.getScrollTop(), max);
+  const target = baseTop + s.getPendingDelta() + delta;
   if (target >= max) {
     // densable OJh / X$e on the max branch: autoScroll off clamps without sticky.
     if (getAutoScrollEnabled()) {

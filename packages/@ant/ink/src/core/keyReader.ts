@@ -14,14 +14,19 @@ import {
 
 /** densable `Fl`. */
 export const KEY_READER_NORMAL_MS = 50
-/** densable `Qy`. */
+/** densable `Qy` — idle timeout for an empty bracketed-paste opener. */
 export const KEY_READER_PASTE_MS = 2000
+/** Official 2.1.339 (#20): per-chunk hold budget when non-empty paste data is in flight over a slow link. */
+export const KEY_READER_PASTE_CHUNK_HOLD_MS = 10_000
+/** Official 2.1.339 (#20): upper safety cap for a single interrupted bracketed paste before forced flush. */
+export const KEY_READER_PASTE_MAX_MS = 60_000
 /** densable `bd`. */
 export const KEY_READER_MOUSE_PREFIX_MS = 2000
 
 export type KeyReader = {
   parse: KeyParseState
   lastInputAt: number
+  pasteStartedAt: number | null
   byteRunDeadlineAt: number | null
   mousePrefixDropAt: number | null
   droppedPrefixDropAt: number | null
@@ -40,6 +45,7 @@ export function createKeyReader(now: number): KeyReader {
   return {
     parse: { ...INITIAL_STATE },
     lastInputAt: now,
+    pasteStartedAt: null,
     byteRunDeadlineAt: null,
     mousePrefixDropAt: null,
     droppedPrefixDropAt: null,
@@ -124,10 +130,18 @@ export function readKeys(
   } else {
     droppedPrefixDropAt = null
   }
+  const pasteStartedAt = inPaste ? (reader.pasteStartedAt ?? now) : null
+  const pasteHoldBudgetMs =
+    inPaste && next.pasteBuffer.length > 0 && pasteStartedAt !== null
+      ? Math.min(
+          KEY_READER_PASTE_CHUNK_HOLD_MS,
+          Math.max(0, pasteStartedAt + KEY_READER_PASTE_MAX_MS - now),
+        )
+      : KEY_READER_PASTE_MS
   const incompleteOrPasteMs =
     next.incomplete || inPaste
       ? inPaste
-        ? KEY_READER_PASTE_MS
+        ? pasteHoldBudgetMs
         : mousePrefixDropAt !== null
           ? Math.max(0, mousePrefixDropAt - now)
           : KEY_READER_NORMAL_MS
@@ -147,6 +161,7 @@ export function readKeys(
     reader: {
       parse: next,
       lastInputAt: input === null ? reader.lastInputAt : now,
+      pasteStartedAt,
       byteRunDeadlineAt,
       mousePrefixDropAt,
       droppedPrefixDropAt,
@@ -176,10 +191,27 @@ export function flushKeys(reader: KeyReader, now: number): KeyReadResult {
       droppedPrefixDropAt: now + KEY_READER_MOUSE_PREFIX_MS,
     }
   }
+  // Official 2.1.339 (#20): keep non-empty bracketed paste open across slow
+  // connection interruptions up to the chunk-hold / max-paste safety cap so
+  // multi-line pastes are never flushed early and submitted line-by-line.
+  if (next.parse.mode === 'IN_PASTE' && next.parse.pasteBuffer.length > 0) {
+    const chunkRemaining =
+      KEY_READER_PASTE_CHUNK_HOLD_MS - (now - next.lastInputAt)
+    const maxRemaining =
+      next.pasteStartedAt !== null
+        ? KEY_READER_PASTE_MAX_MS - (now - next.pasteStartedAt)
+        : KEY_READER_PASTE_MAX_MS
+    const remaining = Math.min(chunkRemaining, maxRemaining)
+    if (remaining > 0) {
+      return { keys: [], reader: next, wakeAt: now + remaining }
+    }
+  }
   if (next.parse.incomplete) {
     const budget =
       next.parse.mode === 'IN_PASTE'
-        ? KEY_READER_PASTE_MS
+        ? next.parse.pasteBuffer.length > 0
+          ? KEY_READER_PASTE_CHUNK_HOLD_MS
+          : KEY_READER_PASTE_MS
         : KEY_READER_NORMAL_MS
     const remaining = budget - (now - next.lastInputAt)
     if (remaining > 0) {

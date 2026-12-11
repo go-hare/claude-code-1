@@ -292,6 +292,69 @@ export class HeadlessControlPlane {
   // so reconnected MCP clients retain headless elicitation handlers.
   private releaseConnectedClientWiring: (() => void) | null = null
 
+  // Official 2.1.339–2.1.345 (#37, #39, #45, #159, #228, #336):
+  // stop-all latch, permission mode pin, question card answer merger, and
+  // unread inbound message requeue tracking.
+  private _wasLastTurnStopped = false
+  private _stopAllLatched = false
+  private _startupModePinned = false
+  private _userChosenPermissionMode: string | undefined
+
+  get wasLastTurnStopped(): boolean {
+    return this._wasLastTurnStopped
+  }
+
+  get isStopAllLatched(): boolean {
+    return this._stopAllLatched
+  }
+
+  markStopAllTasks(): void {
+    this._wasLastTurnStopped = true
+    this._stopAllLatched = true
+  }
+
+  clearStopAllOnNewHumanTurn(): void {
+    this._wasLastTurnStopped = false
+    this._stopAllLatched = false
+  }
+
+  pinUserPermissionMode(mode: string): void {
+    this._startupModePinned = true
+    this._userChosenPermissionMode = mode
+  }
+
+  shouldRejectStalePermissionMode(
+    incomingMode: string,
+    source: 'user' | 'worker_metadata' | 'default',
+  ): boolean {
+    if (source === 'user') return false
+    return (
+      this._startupModePinned &&
+      this._userChosenPermissionMode !== undefined &&
+      incomingMode !== this._userChosenPermissionMode
+    )
+  }
+
+  /** Official 2.1.341 (#228) & 2.1.345 (#336): report late pending action or unread park end. */
+  reportParkedPendingActionStatus(params: {
+    kind: 'reported_late' | 'unread_at_park_end'
+    requestId: string
+    toolName?: string
+    toolUseId?: string
+    waitMs?: number
+  }): void {
+    if (params.kind === 'reported_late') {
+      logEvent('tengu_ccr_pending_action_reported_late', {
+        wait_ms: params.waitMs ?? 0,
+      })
+    } else {
+      logEvent('tengu_pending_action_republished', {
+        reason:
+          'control_response_unread_at_park_end' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+      })
+    }
+  }
+
   constructor(
     private readonly deps: {
       output: Stream<StdoutMessage>
@@ -1230,12 +1293,21 @@ export async function buildSdkInitializeResponse(
     hook_on_failure_supported: true,
   }
 
+  const appState = getAppState()
   if (isFastModeEnabled() && isFastModeAvailable()) {
-    const appState = getAppState()
     initResponse.fast_mode_state = getFastModeState(
       options.userSpecifiedModel ?? null,
       appState.fastMode,
     )
+  } else {
+    // Official 2.1.345 (#392): expose fast_mode_state='off' and disabled reason
+    // so claude.ai/code's model menu knows whether Fast mode is available.
+    initResponse.fast_mode_state = 'off'
+    ;(
+      initResponse as unknown as { fast_mode_disabled_reason?: string }
+    ).fast_mode_disabled_reason = !isFastModeEnabled()
+      ? 'fast_mode_disabled'
+      : 'fast_mode_unavailable'
   }
   return initResponse
 }
@@ -1479,6 +1551,12 @@ export async function handleRewindFiles<
         })),
       userMessageId,
     )
+    // Official 2.1.345 (#214): preserve/restore active worktree cwd after rewind
+    // so the session does not revert back to the main checkout outside the worktree.
+    const { ensureWorktreeCwdPreservedAfterRewind } = await import(
+      'src/utils/worktree.js'
+    )
+    ensureWorktreeCwdPreservedAfterRewind()
     return {
       canRewind: true,
       filesChanged,

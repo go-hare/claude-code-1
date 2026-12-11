@@ -34,7 +34,7 @@ export function setAppCallbacks(cb: AppCallbacks): void {
 }
 
 import { EventEmitter } from '../core/events/emitter.js';
-import { createJediTermInputState, rewriteJediTermInput } from '../core/jediTermInput.js';
+import { createJediTermInputState, isJediTermEnv, rewriteJediTermInput } from '../core/jediTermInput.js';
 import { KeyHold, type KeyHoldAsker, type KeyHoldKey } from '../core/keyHold.js';
 import {
   createKeyReader,
@@ -47,7 +47,16 @@ import {
 import { splitEscPrefixedKey, type ParsedInput, type ParsedKey, type ParsedMouse } from '../core/parse-keypress.js';
 import reconciler from '../core/reconciler.js';
 import { Ns } from '../core/instances.js';
-import { clearSelection, finishSelection, hasSelection, type SelectionState } from '../core/selection.js';
+import {
+  clearSelection,
+  finishRange,
+  finishSelection,
+  hasSelection,
+  keepRangeStart,
+  selectRangeTo,
+  selectsOnShiftClick,
+  type SelectionState,
+} from '../core/selection.js';
 import { getAttachStampMs, isAttachUnstable, waitUntilAttachStable } from '../core/attachStamp.js';
 import { noteMouseObserved } from '../core/mouseObserved.js';
 import { endScreenReaderStartupQuiet } from '../core/screenReaderStartupQuiet.js';
@@ -228,6 +237,8 @@ type Props = {
   // exact cell; word/line mode snaps to word/line boundaries. Needs
   // screen-buffer access (word boundaries) so lives on Ink, not here.
   readonly onSelectionDrag: (col: number, row: number) => void;
+  /** Official 2.1.345 (#290): extend selection via Shift-click from remembered anchor/rangeStart. */
+  readonly onSelectionRangeTo?: (col: number, row: number) => boolean;
   // Called when stdin data arrives after a >STDIN_RESUME_GAP_MS gap.
   // Ink re-asserts terminal modes: extended key reporting, and (when in
   // fullscreen) re-enters alt-screen + mouse tracking. Idempotent on the
@@ -262,6 +273,10 @@ type Props = {
   readonly dispatchPasteEvent: (text: string, pressedAt?: number) => void;
   /** Official 2.1.328 (`pressClock`) — monotonic timestamp source for InputGate. */
   readonly pressClock?: () => number;
+  /** Official 2.1.339 (#19): notify InputGate when terminal control/focus is handed back. */
+  readonly onHandedBack?: (at: number) => void;
+  /** Official 2.1.341 (#230): re-assert terminal modes and screen after suspend/external program exit. */
+  readonly onReassertModes?: (includeAltScreen?: boolean) => void;
   /**
    * densable `dispatchWheelEvent` — SGR wheel DOM path. Optional so
    * windowActivation stubs don't need it. Gold returns void; Yt capture
@@ -495,6 +510,8 @@ export default class App extends PureComponent<Props, State> {
   /** Official 2.1.328 (`pressedAt` / `mouseDownAt`) — pressClock timestamps for InputGate. */
   pressedAt = 0;
   mouseDownAt = 0;
+  /** Official 2.1.341 (#230): armed after SIGCONT / external-program handback so pressing Enter re-asserts modes. */
+  isAfterSuspend = false;
   /** densable `inputNow` — `()=>this.readArrivedAt??Date.now()`. */
   inputNow = (): number => this.readArrivedAt ?? Date.now();
   /** Official 2.1.334 (`keyHold` / `askKeys` in chunk-0t7v6vfg.js). */
@@ -1037,7 +1054,10 @@ export default class App extends PureComponent<Props, State> {
         const a11y = Boolean(process.env.CLAUDE_CODE_ACCESSIBILITY) || (this.props.isScreenReaderEnabled ?? false);
         this.props.stdout.write(modes.resume() + (a11y ? '' : HIDE_CURSOR));
       }
-      // Official 2.1.327 (#520): mark SIGCONT resume grace before/after resume event.
+      // Official 2.1.327 (#520) + 2.1.339 (#19) + 2.1.341 (#230): mark SIGCONT resume grace
+      // and arm Enter-key mode re-assertion + InputGate handback.
+      this.isAfterSuspend = true;
+      this.props.onHandedBack?.(this.props.pressClock?.() ?? performance.now());
       this.noteResumed();
       queueMicrotask(() => {
         if (this.hasReleasedTerminal) {
@@ -1246,10 +1266,17 @@ type HeldInputEntry = {
 };
 
 function dispatchHeldInputEntry(app: App, entry: HeldInputEntry): void {
-  const { item, soloKeypress } = entry;
+  const { item, soloKeypress, pressedAt } = entry;
   if (item.kind === 'paste') {
-    app.props.dispatchPasteEvent(item.text, app.pressedAt);
+    app.props.dispatchPasteEvent(item.text, pressedAt);
     return;
+  }
+  // Official 2.1.341 (#230): after suspend or an external program exits and
+  // leaves terminal keyboard modes out of sync, pressing Enter re-asserts
+  // terminal modes so keyboard input recovers immediately.
+  if (app.isAfterSuspend && (item.name === 'return' || item.name === 'enter')) {
+    app.isAfterSuspend = false;
+    (app.props.onReassertModes ?? app.props.onStdinResume)?.(true);
   }
   if (item.name === 'z' && item.ctrl && canSuspendOnCtrlZ()) {
     app.handleSuspend();
@@ -1261,7 +1288,7 @@ function dispatchHeldInputEntry(app: App, entry: HeldInputEntry): void {
       noteMouseObserved();
       app.props.dispatchWheelEvent(convertWheelIfPixels(app, item));
     }
-  } else if (app.props.dispatchKeyboardEvent(item, { soloKeypress, pressedAt: app.pressedAt })) {
+  } else if (app.props.dispatchKeyboardEvent(item, { soloKeypress, pressedAt })) {
     reconciler.flushSyncWork();
     processKeysInBatch(app, splitEscPrefixedKey(item.sequence ?? ''), true, undefined);
   }
@@ -1303,6 +1330,17 @@ function convertWheelIfPixels(app: App, u: ParsedKey): ParsedKey {
 }
 
 /**
+ * Official 2.1.339 (#23): VS Code (xterm.js) and JetBrains terminals on Linux
+ * already handle middle-click primary paste natively; reading primary clipboard
+ * again in Ink would paste twice.
+ */
+export function shouldSuppressLinuxMiddleClickPrimaryPaste(
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  return isXtermJs() || env.TERM_PROGRAM === 'vscode' || isJediTermEnv(env);
+}
+
+/**
  * densable `E1` — consume `pendingPastePress` on release.
  * Match stored button or X10 `button===3`; distance gold `Os=1`.
  */
@@ -1329,7 +1367,7 @@ function consumePendingMousePaste(app: App, baseButton: number, col: number, row
         if (text) app.props.dispatchPasteEvent(text);
       });
     }
-  } else if (pending.button === 1 && platform === 'linux') {
+  } else if (pending.button === 1 && platform === 'linux' && !shouldSuppressLinuxMiddleClickPrimaryPaste()) {
     void readNativeClipboard('primary').then(text => {
       if (text) app.props.dispatchPasteEvent(text);
     });
@@ -1489,6 +1527,19 @@ export function handleMouseEvent(app: App, m: ParsedMouse): void {
       app.props.onMultiClick(col, row, count);
       return;
     }
+    // Official 2.1.345 (#290): Shift-click extends selection from the last
+    // clicked cell (`rangeStart`) or existing anchor without dragging.
+    if (mods.shift && !mods.ctrl && !mods.alt && selectsOnShiftClick()) {
+      const extended = app.props.onSelectionRangeTo
+        ? app.props.onSelectionRangeTo(col, row)
+        : selectRangeTo(sel, col, row);
+      if (extended) {
+        app.clickCount = 0;
+        sel.lastPressHadAlt = false;
+        app.props.onSelectionChange();
+        return;
+      }
+    }
     app.props.onSelectionStart(col, row);
     // SGR bit 0x08 = alt (xterm.js wires altKey here, not metaKey — see
     // comment at the hyperlink-open guard below). On macOS xterm.js,
@@ -1515,7 +1566,7 @@ export function handleMouseEvent(app: App, m: ParsedMouse): void {
     app.props.onSelectionChange();
     return;
   }
-  finishSelection(sel);
+  finishRange(sel);
   // NOTE: unlike the old release-based detection we do NOT reset clickCount
   // on release-after-drag. This aligns with NSEvent.clickCount semantics:
   // an intervening drag doesn't break the click chain. Practical upside:
@@ -1529,6 +1580,10 @@ export function handleMouseEvent(app: App, m: ParsedMouse): void {
   // highlight. The anchor check guards against an orphaned release (no
   // prior press — e.g. button was held when mouse tracking was enabled).
   if (!hasSelection(sel) && sel.anchor) {
+    // Official 2.1.345 (#290): remember the clicked cell as `rangeStart` before
+    // clearing `anchor`, so a subsequent Shift-click selects from here without
+    // dragging, while still guarding against orphaned releases.
+    keepRangeStart(sel, sel.anchor.col, sel.anchor.row, sel.scope);
     // Official 2.1.328 (#596): clear anchor on click release so a subsequent
     // orphaned release (e.g. GNOME Terminal intercepting Ctrl+click press to
     // open an OSC 8 link natively and still forwarding mouse-up to the PTY)

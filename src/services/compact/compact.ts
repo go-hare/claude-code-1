@@ -348,6 +348,108 @@ export function stripImagesFromMessages(messages: Message[]): Message[] {
 }
 
 /**
+ * Official 2.1.341 (#204) `clearedImagesOf`: count strippable image/document
+ * media blocks and base64 payload bytes in messages so compaction can
+ * proactively strip oversized image sets before summarize and log
+ * `compact_media_dropped` accurately.
+ */
+export function measureStrippableMediaInMessages(
+  messages: readonly Message[],
+): {
+  imageCount: number
+  mediaBytes: number
+} {
+  let imageCount = 0
+  let mediaBytes = 0
+  const inspectBlock = (block: unknown): void => {
+    if (block === null || typeof block !== 'object') return
+    const b = block as {
+      type?: unknown
+      source?: { data?: unknown }
+      content?: unknown
+    }
+    if (b.type === 'image' || b.type === 'document') {
+      imageCount++
+      if (typeof b.source?.data === 'string') {
+        mediaBytes += b.source.data.length
+      }
+      return
+    }
+    if (b.type === 'tool_result' && Array.isArray(b.content)) {
+      for (const item of b.content) inspectBlock(item)
+    }
+  }
+  for (const message of messages) {
+    if (message.type === 'attachment' && message.attachment) {
+      const att = message.attachment as Record<string, unknown>
+      if (att.type === 'queued_command' && Array.isArray(att.prompt)) {
+        for (const block of att.prompt) inspectBlock(block)
+      } else if (
+        att.type === 'file' &&
+        att.content !== null &&
+        typeof att.content === 'object' &&
+        'type' in att.content
+      ) {
+        const contentType = (att.content as { type: unknown }).type
+        if (
+          contentType === 'image' ||
+          contentType === 'notebook' ||
+          contentType === 'parts'
+        ) {
+          imageCount++
+        }
+      } else if (
+        att.type === 'message_pdf_reads' &&
+        Array.isArray(att.reads) &&
+        att.reads.length > 0
+      ) {
+        imageCount += att.reads.length
+      }
+      continue
+    }
+    if (message.type !== 'user') continue
+    const content = message.message?.content
+    if (!Array.isArray(content)) continue
+    for (const block of content) inspectBlock(block)
+  }
+  return { imageCount, mediaBytes }
+}
+
+const PROACTIVE_COMPACT_MEDIA_COUNT_THRESHOLD = 10
+const PROACTIVE_COMPACT_MEDIA_BYTES_THRESHOLD = 15 * 1024 * 1024
+
+/**
+ * Official 2.1.341 (#204): strip images/media for compaction and return both
+ * the stripped message array and the number of cleared media blocks
+ * (`clearedImagesOf`).
+ */
+export function stripOversizedMediaForCompact(
+  messages: Message[],
+  opts?: { force?: boolean },
+): {
+  messages: Message[]
+  clearedImagesOf: number
+  proactivelyStripped: boolean
+} {
+  const { imageCount, mediaBytes } = measureStrippableMediaInMessages(messages)
+  if (imageCount === 0) {
+    return { messages, clearedImagesOf: 0, proactivelyStripped: false }
+  }
+  const shouldStrip =
+    opts?.force === true ||
+    imageCount >= PROACTIVE_COMPACT_MEDIA_COUNT_THRESHOLD ||
+    mediaBytes >= PROACTIVE_COMPACT_MEDIA_BYTES_THRESHOLD
+  if (!shouldStrip) {
+    return { messages, clearedImagesOf: 0, proactivelyStripped: false }
+  }
+  return {
+    messages: stripImagesFromMessages(messages),
+    clearedImagesOf: imageCount,
+    proactivelyStripped: true,
+  }
+}
+
+/**
  * Strip attachment types that are re-injected post-compaction anyway.
  * skill_discovery/skill_listing are re-surfaced by resetSentSkillNames()
  * + the next turn's discovery signal, so feeding them to the summarizer
@@ -1521,6 +1623,27 @@ export async function compactConversation(
       }),
     })
 
+    // Official 2.1.341 (#204): proactively strip oversized image sets before
+    // summarizing so conversations with many large images do not fail compact.
+    let mediaStripRetried = false
+    const proactiveMedia = stripOversizedMediaForCompact(messagesToSummarize)
+    if (proactiveMedia.proactivelyStripped) {
+      mediaStripRetried = true
+      messagesToSummarize = proactiveMedia.messages
+      retryCacheSafeParams = {
+        ...retryCacheSafeParams,
+        forkContextMessages: proactiveMedia.messages,
+      }
+      logForDebugging(
+        `Compact: proactively stripped ${proactiveMedia.clearedImagesOf} large media block(s) before summarizing`,
+        { level: 'info' },
+      )
+      logEvent('tengu_compact_media_dropped', {
+        clearedImagesOf: proactiveMedia.clearedImagesOf,
+        proactive: true,
+      })
+    }
+
     let summaryResponse: AssistantMessage
     let summary: string | null
     let ptlAttempts = 0
@@ -1533,27 +1656,58 @@ export async function compactConversation(
         preCompactTokenCount,
         cacheSafeParams: retryCacheSafeParams,
         // densable Pqn/qjt: full compact does not pass thinking/advisor plans.
-        // Once head truncation triggers (ptlAttempts > 0 or seeded trim), the
-        // prompt-cache prefix is already broken — enable stripNonEssential so
-        // retry skips the doomed cache-sharing fork and strips thinking/tool payloads.
+        // Once head truncation triggers (ptlAttempts > 0 or seeded trim), or
+        // media stripping occurred (#204), the prompt-cache prefix is already
+        // changed — enable stripNonEssential so retry skips the unstripped
+        // cache-sharing fork and sends the stripped payload.
         stripNonEssential:
           stripNonEssential ||
           seededTokenGapTrimmed ||
           ptlAttempts > 0 ||
-          summaryBlockRetried,
+          summaryBlockRetried ||
+          mediaStripRetried,
       })
       summaryResponse = streamResult.response
       summary = getAssistantMessageText(summaryResponse)
       const isPtlOrCredits =
         summary?.startsWith(PROMPT_TOO_LONG_ERROR_MESSAGE) ||
         isLongContextCreditsRequiredMessage(summaryResponse)
+      const isMediaSizeErr = isMediaSizeErrorMessage(summaryResponse)
+      // Official 2.1.341 (#204): when the first unstripped summarize attempt
+      // hits a media-size error, strip images and retry before giving up.
+      if (isMediaSizeErr && !streamResult.mediaStripped && !mediaStripRetried) {
+        mediaStripRetried = true
+        const strippedMedia = stripOversizedMediaForCompact(
+          messagesToSummarize,
+          { force: true },
+        )
+        logForDebugging(
+          'Reactive compact: summarize hit media-size error, retrying stripped',
+          { level: 'warn' },
+        )
+        logEvent('tengu_compact_media_dropped', {
+          clearedImagesOf: strippedMedia.clearedImagesOf,
+          first_attempt_too_large: ptlAttempts === 0,
+        })
+        messagesToSummarize = strippedMedia.messages
+        retryCacheSafeParams = {
+          ...retryCacheSafeParams,
+          forkContextMessages: strippedMedia.messages,
+        }
+        continue
+      }
+      if (streamResult.mediaStripped && isMediaSizeErr) {
+        logForDebugging(
+          'Reactive compact: it hit a media-size error even stripped',
+          { level: 'warn' },
+        )
+      }
       // v2.1.310 (#1200) + 2.1.332 (#91, `I4n` + `eCt`): if request is refused
       // for size even after media stripping, OR a proxy/gateway returns 413
       // `request_too_large:` on a conversation with no strippable media, fall
       // through to message-trimming / head truncation recovery.
       const isDenseSizeRefusal =
-        (streamResult.mediaStripped &&
-          isMediaSizeErrorMessage(summaryResponse)) ||
+        (streamResult.mediaStripped && isMediaSizeErr) ||
         isProxyRequestTooLargeForTrimming(
           summaryResponse,
           streamResult.mediaStripped,

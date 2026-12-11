@@ -202,9 +202,36 @@ export function parseCommandOutputAsSettings(
   stdout: string,
   sourcePath: string,
 ): { settings: SettingsJson; errors: ValidationError[] } {
-  const data = safeParseJSON(stdout, false)
-  if (!data || typeof data !== 'object') {
+  const raw = safeParseJSON(stdout, false)
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return { settings: {}, errors: [] }
+  }
+
+  // Official 2.1.341 (#223) + 2.1.345 (#354): Unwrap macOS managed preferences
+  // plists whose keys are nested under a `Settings` key (object or JSON string),
+  // merging top-level keys on top. Per #354, explicitly ignore
+  // `cleanupPeriodDays` and `desktopSessionCleanupPeriodDays` when nested
+  // inside `Settings` (honor them only when placed at the top level).
+  const rawRecord = raw as Record<string, unknown>
+  let data: Record<string, unknown> = rawRecord
+  if ('Settings' in rawRecord && rawRecord.Settings !== undefined) {
+    let nested: unknown = rawRecord.Settings
+    if (typeof nested === 'string') {
+      nested = safeParseJSON(nested, false)
+    }
+    if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+      const unwrapped: Record<string, unknown> = {
+        ...(nested as Record<string, unknown>),
+      }
+      delete unwrapped.cleanupPeriodDays
+      delete unwrapped.desktopSessionCleanupPeriodDays
+      const topLevelWithoutSettings: Record<string, unknown> = {}
+      for (const [k, v] of Object.entries(rawRecord)) {
+        if (k === 'Settings') continue
+        topLevelWithoutSettings[k] = v
+      }
+      data = { ...unwrapped, ...topLevelWithoutSettings }
+    }
   }
 
   const ruleWarnings = filterInvalidPermissionRules(data, sourcePath)

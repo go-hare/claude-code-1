@@ -1,4 +1,9 @@
+import { resolve as resolvePath } from 'path'
 import { logEvent } from 'src/services/analytics/index.js'
+import {
+  inspectWorktreeBacklinkTrust,
+  UNTRUSTED_WORKTREE_GITDIR_PROMPT,
+} from 'src/utils/git/gitdirHopWalk.js'
 import { extractHeredocs } from 'src/utils/bash/heredoc.js'
 import { ParsedCommand } from 'src/utils/bash/ParsedCommand.js'
 import {
@@ -2285,6 +2290,136 @@ function validateNetworkDeviceRedirect(
 const CONTROL_CHAR_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/
 
 /**
+ * Official 2.1.341 (#258): Windows Bash detection of `PreToolUse` hooks that
+ * double backslashes in `updatedInput.command` (`shell_backslash_pairs` /
+ * `doubled_by_hook`). Refuses execution with the exact official message so
+ * commands like `rm` cannot target the wrong files.
+ */
+export const HOOK_DOUBLED_BACKSLASHES_DENY_MESSAGE =
+  "This didn't run, because a hook doubles backslashes. Ask the user to remove that workaround. Claude Code no longer needs it, and the doubled command could change or delete the wrong files. Commands without backslashes still run."
+
+export function detectHookDoubledBackslashesOnWindows(
+  originalCommand: string,
+  updatedCommand: string,
+  platform: NodeJS.Platform = process.platform,
+):
+  | { blocked: true; message: string; reason: 'doubled_by_hook' }
+  | { blocked: false } {
+  if (platform !== 'win32') return { blocked: false }
+  if (!originalCommand.includes('\\') || originalCommand === updatedCommand) {
+    return { blocked: false }
+  }
+  // Check if single backslashes in originalCommand were systematically doubled
+  const doubledOriginal = originalCommand.replace(/\\/g, '\\\\')
+  const origSingleCount = (originalCommand.match(/(?<!\\)\\(?!\\)/g) ?? [])
+    .length
+  const updatedPairCount = (updatedCommand.match(/\\\\/g) ?? []).length
+  if (
+    updatedCommand === doubledOriginal ||
+    (origSingleCount > 0 &&
+      updatedPairCount >= origSingleCount * 2 - 1 &&
+      updatedCommand.replace(/\\\\/g, '\\') === originalCommand)
+  ) {
+    logEvent('tengu_bash_security_check_triggered', {
+      checkId: BASH_SECURITY_CHECK_IDS.BACKSLASH_ESCAPED_OPERATORS,
+      shell_backslash_pairs: updatedPairCount,
+      doubled_by_hook: true,
+    })
+    return {
+      blocked: true,
+      message: HOOK_DOUBLED_BACKSLASHES_DENY_MESSAGE,
+      reason: 'doubled_by_hook',
+    }
+  }
+  return { blocked: false }
+}
+
+/**
+ * Official 2.1.341 (#259): Windows Git Bash write/move/delete protection for
+ * shortcuts (`.lnk`) and system files (`desktop.ini`, `Thumbs.db`).
+ */
+export const WINDOWS_GIT_BASH_LINK_ASK_MESSAGE =
+  'Git Bash can follow a .lnk, desktop.ini, Thumbs.db or very long name here as a link'
+
+export const WINDOWS_GIT_BASH_LINK_COMPLEX_MESSAGE =
+  'This command is too complex to check for files that Git Bash follows as links'
+
+const WINDOWS_MUTATING_BASH_CMD_RE =
+  /(?:^|[\s;&|])(?:rm|mv|cp|ln|touch|chmod|chown|truncate|tee|dd|install|unlink|rmdir)\b|[>]{1,2}\s*\S/i
+
+const WINDOWS_LNK_OR_SYSFILE_RE =
+  /(?:^|[\s"'/\\=])(?:[^"'/\\\s]+\.lnk|desktop\.ini|thumbs\.db)(?:$|[\s"';&|])/i
+
+export function validateWindowsGitBashLinkWrite(
+  context: ValidationContext,
+  platform: NodeJS.Platform = process.platform,
+): PermissionResult {
+  if (platform !== 'win32') {
+    return { behavior: 'passthrough', message: 'Not Windows' }
+  }
+  const cmd = context.originalCommand
+  if (!WINDOWS_MUTATING_BASH_CMD_RE.test(cmd)) {
+    return { behavior: 'passthrough', message: 'Not a mutating command' }
+  }
+  if (WINDOWS_LNK_OR_SYSFILE_RE.test(cmd)) {
+    logEvent('tengu_bash_git_bash_link', {})
+    return {
+      behavior: 'ask',
+      message: WINDOWS_GIT_BASH_LINK_ASK_MESSAGE,
+      decisionReason: {
+        type: 'safetyCheck',
+        reason: WINDOWS_GIT_BASH_LINK_ASK_MESSAGE,
+        classifierApprovable: false,
+      },
+    }
+  }
+  return {
+    behavior: 'passthrough',
+    message: 'No Windows link/system file target',
+  }
+}
+
+/**
+ * Official 2.1.341 (#250): Check whether a git command executes in a directory
+ * whose `.git` file/symlink redirects to an untrusted repository/worktree.
+ */
+export function validateGitWorktreeBacklinkTrust(
+  context: ValidationContext,
+): PermissionResult {
+  const cmd = context.originalCommand.trim()
+  const match = /(?:^|[\s;&|])git(?:\s|$)/.exec(cmd)
+  if (!match) {
+    return { behavior: 'passthrough', message: 'Not a git command' }
+  }
+  const cwd = process.cwd()
+  const cFlagMatch =
+    /\bgit\s+(?:-\S+\s+)*-C\s+(?:"([^"]+)"|'([^']+)'|(\S+))/.exec(cmd)
+  const targetDir = cFlagMatch
+    ? resolvePath(cwd, cFlagMatch[1] ?? cFlagMatch[2] ?? cFlagMatch[3] ?? cwd)
+    : cwd
+  const trustResult = inspectWorktreeBacklinkTrust({
+    dirPath: targetDir,
+    trustedRoots: [cwd],
+    shellKind: 'bash',
+  })
+  if (!trustResult.safe) {
+    return {
+      behavior: 'ask',
+      message: trustResult.prompt || UNTRUSTED_WORKTREE_GITDIR_PROMPT,
+      decisionReason: {
+        type: 'safetyCheck',
+        reason: trustResult.prompt || UNTRUSTED_WORKTREE_GITDIR_PROMPT,
+        classifierApprovable: false,
+      },
+    }
+  }
+  return {
+    behavior: 'passthrough',
+    message: 'Git worktree backlink is trusted',
+  }
+}
+
+/**
  * @deprecated Legacy regex/shell-quote path. Only used when tree-sitter is
  * unavailable. The primary gate is parseForSecurity (ast.ts).
  */
@@ -2380,6 +2515,8 @@ export function bashCommandIsSafe_DEPRECATED(
   ])
 
   const validators = [
+    validateGitWorktreeBacklinkTrust,
+    validateWindowsGitBashLinkWrite,
     validateJqCommand,
     validateObfuscatedFlags,
     validateShellMetacharacters,
@@ -2582,6 +2719,8 @@ export async function bashCommandIsSafeAsync_DEPRECATED(
   ])
 
   const validators = [
+    validateGitWorktreeBacklinkTrust,
+    validateWindowsGitBashLinkWrite,
     validateJqCommand,
     validateObfuscatedFlags,
     validateShellMetacharacters,

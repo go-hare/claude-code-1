@@ -19,7 +19,7 @@ import {
 } from '../../../services/analytics/growthbook.js'
 import { getCwd } from '../../cwd.js'
 import { assertTempDirAllowedInDiskless } from '../../disklessGuards.js'
-import { getClaudeConfigHomeDir } from '../../envUtils.js'
+import { getClaudeConfigHomeDir, isEnvTruthy } from '../../envUtils.js'
 import {
   getFsImplementation,
   getPathsForPermissionCheck,
@@ -164,9 +164,23 @@ const getClaudeTempDirMemoized = createHostMemoized<[], string, undefined>(
     // endless loops in Claude Desktop Code sessions.
     const fs = getFsImplementation()
     const tempDirName = getClaudeTempDirName()
+    // Official 2.1.339 (#64): On Windows, expand 8.3 short paths (e.g. RUNNER~1)
+    // in %TEMP% to long names via `realpathSync.native` unless
+    // `CLAUDE_CODE_HOST_SHORT_TEMP_DIRS` is set.
+    const resolveTempRealpath = (p: string): string => {
+      if (
+        process.platform === 'win32' &&
+        !isEnvTruthy(process.env.CLAUDE_CODE_HOST_SHORT_TEMP_DIRS) &&
+        typeof realpathSync.native === 'function'
+      ) {
+        return realpathSync.native(p)
+      }
+      return fs.realpathSync(p)
+    }
+
     let resolvedBaseTmpDir = baseTmpDir
     try {
-      resolvedBaseTmpDir = fs.realpathSync(baseTmpDir)
+      resolvedBaseTmpDir = resolveTempRealpath(baseTmpDir)
     } catch {
       // If resolution fails, use the original path
     }
@@ -174,10 +188,10 @@ const getClaudeTempDirMemoized = createHostMemoized<[], string, undefined>(
     let resolvedClaudeDir = candidateClaudeDir
     try {
       fs.mkdirSync(candidateClaudeDir)
-      resolvedClaudeDir = fs.realpathSync(candidateClaudeDir)
+      resolvedClaudeDir = resolveTempRealpath(candidateClaudeDir)
     } catch {
       try {
-        resolvedClaudeDir = fs.realpathSync(candidateClaudeDir)
+        resolvedClaudeDir = resolveTempRealpath(candidateClaudeDir)
       } catch {
         // Keep candidateClaudeDir if it cannot yet be created/resolved
       }

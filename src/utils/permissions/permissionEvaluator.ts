@@ -45,11 +45,7 @@ import {
   buildClassifierUnavailableMessage,
   buildYoloRejectionMessage,
 } from '../messages.js'
-import {
-  isAutoModeOrPlanActingAsAuto,
-  shouldOfferBlockOutsideReads,
-  getOutsideReadPrompt,
-} from './outsideReads.js'
+import { isAutoModeOrPlanActingAsAuto } from './outsideReads.js'
 import {
   logEvent,
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -109,6 +105,7 @@ import {
   denyAutoModeUnavailableStop,
   formatServerUnavailableInputTooLongDetail,
 } from './autoModeUnavailable.js'
+import { shouldAskBeforeClaudeAiConnectorToolUse } from '../../services/mcp/officialClaudeAiConnector.js'
 import { describeClassifierGatewayHost } from '../../services/api/autoModeServerFallbackNotice.js'
 import {
   isAutoModeServerEnabled,
@@ -312,6 +309,39 @@ export const evaluateToolPermission: CanUseToolFn = async (
           reroutedFrom,
           replaces: result.decisionReason,
         } as PermissionDecisionReason,
+      }
+    }
+  }
+
+  // Official 2.1.340 (#166): In auto mode, browser and simulator MCP server
+  // actions (e.g. Playwright clicks, iOS/Android simulator MCP tools) must NOT
+  // short-circuit via user `allow` rules ahead of the auto-mode safety classifier.
+  if (result.behavior === 'allow' && feature('TRANSCRIPT_CLASSIFIER')) {
+    const layeredCtxForBrowser = getToolPermissionContextFromLayers(context)
+    const effectiveModeForBrowser = getEffectivePermissionMode(
+      tool,
+      layeredCtxForBrowser,
+    )
+    const isBrowserSimMcp =
+      /^mcp__(?:[^_]*?(?:playwright|puppeteer|browser|chrome|selenium|cypress|webdriver|ios[-_]?sim|android[-_]?sim|simulator|emulator|mobile|appium|xcuitest|idb)[^_]*?)__/i.test(
+        tool.name,
+      )
+    if (
+      isBrowserSimMcp &&
+      isAutoModeOrPlanActingAsAuto(effectiveModeForBrowser) &&
+      result.decisionReason?.type === 'rule'
+    ) {
+      result = {
+        behavior: 'ask',
+        message: createPermissionRequestMessage(tool.name),
+        ...(result.updatedInput !== undefined && {
+          updatedInput: result.updatedInput,
+        }),
+        decisionReason: {
+          type: 'other',
+          reason:
+            'Browser and simulator MCP actions are reviewed by the auto mode safety classifier even when an allow rule matches',
+        },
       }
     }
   }
@@ -642,6 +672,45 @@ export const evaluateToolPermission: CanUseToolFn = async (
         })
         return result
       }
+      // Official 2.1.341 (#253): For org-limited claude.ai connectors, any tool
+      // lacking an explicit per-tool allow/deny rule must ask before use instead
+      // of being auto-approved.
+      if (tool.mcpInfo !== undefined || tool.name.startsWith('mcp__')) {
+        const mcpServerConfig = (
+          tool.mcpInfo as
+            | {
+                serverConfig?: Parameters<
+                  typeof shouldAskBeforeClaudeAiConnectorToolUse
+                >[0]['serverConfig']
+              }
+            | undefined
+        )?.serverConfig
+        const connectorAsk = shouldAskBeforeClaudeAiConnectorToolUse({
+          serverConfig: mcpServerConfig,
+          fullToolName: tool.name,
+          explicitPerToolAllowRules: Object.values(
+            layeredPermissionContext.alwaysAllowRules,
+          ).flat(),
+          explicitPerToolDenyRules: Object.values(
+            layeredPermissionContext.alwaysDenyRules,
+          ).flat(),
+        })
+        if (connectorAsk) {
+          if (layeredPermissionContext.shouldAvoidPermissionPrompts) {
+            return {
+              behavior: 'deny',
+              message: result.message,
+              decisionReason: {
+                type: 'asyncAgent',
+                reason:
+                  'Org-limited claude.ai connector tool requires interactive approval',
+              },
+            }
+          }
+          return result
+        }
+      }
+
       // Official 2.1.325 #2328: in cloud sessions while plugins are still
       // loading, do not let auto mode automatically answer a connector MCP
       // tool approval prompt — hold/ask until plugin loading completes.
@@ -672,37 +741,10 @@ export const evaluateToolPermission: CanUseToolFn = async (
         return result
       }
 
-      // gold NHo yBt @185448964 is inside xa(xe)||Fe, after
-      // requiresUserInteraction and workflow usage consent. DualInk first-ask
-      // must not stamp when XH demotes the session out of auto.
-      if (
-        shouldOfferBlockOutsideReads({
-          toolName: tool.name,
-          hasPath:
-            typeof tool.getPath === 'function' &&
-            Boolean(tool.getPath(input as { [key: string]: unknown })),
-          behavior: result.behavior,
-          decisionReasonType: result.decisionReason?.type,
-          context: layeredPermissionContext,
-          isNonInteractiveSession: context.options?.isNonInteractiveSession,
-          toolUseId: toolUseID,
-          forRemoteExecution: context.forRemoteExecution === true,
-        })
-      ) {
-        if (layeredPermissionContext.denyInsteadOfPrompting === true) {
-          return result
-        }
-        getOutsideReadPrompt().open(toolUseID)
-        logEvent('tengu_auto_mode_fallback_to_ask', {
-          reason:
-            'outside_read_first_prompt' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-          toolName: sanitizeToolNameForAnalytics(tool.name),
-        })
-        return {
-          ...result,
-          offersBlockOutsideReads: true,
-        }
-      }
+      // Official 2.1.339 (#71): Removed auto mode's one-time interactive prompt
+      // before its first read outside the working directories.
+      // `permissions.blockReadsOutsideWorkingDirectories` still hard-blocks
+      // outside reads earlier in filesystem permission checks.
 
       // Use local denial tracking for async subagents (whose setAppState
       // is a no-op), otherwise read from appState as before.
@@ -1214,7 +1256,12 @@ export const evaluateToolPermission: CanUseToolFn = async (
         sameTurnSiblings.length > 0
           ? [...context.messages, ...sameTurnSiblings]
           : context.messages
-      const action = formatActionForClassifier(tool.name, input)
+      const effectiveClassifierInput =
+        (result.updatedInput as Record<string, unknown> | undefined) ?? input
+      const action = formatActionForClassifier(
+        tool.name,
+        effectiveClassifierInput,
+      )
       setClassifierChecking(toolUseID)
       let classifierResult
       try {
@@ -1231,6 +1278,7 @@ export const evaluateToolPermission: CanUseToolFn = async (
           {
             handoffReview: tool.classifierOnly?.()?.onBlock === 'flag',
             outsideAutoMode: layeredPermissionContext.mode !== 'auto',
+            requestHookChanged: context.requestHookChanged === true,
           },
         )
       } finally {
@@ -1661,9 +1709,26 @@ export const evaluateToolPermission: CanUseToolFn = async (
             }
             return inPlaceDecision
           }
+          // Official 2.1.339 (#56): When auto mode's safety classifier cannot
+          // run and an interactive user can answer, fall back to asking the
+          // user (`asked_in_pane`) instead of fail-closed hard-denying. Keep
+          // fail-closed deny only when non-interactive / unattended.
+          const canAskInteractiveUserOnUnavailable =
+            !layeredPermissionContext.shouldAvoidPermissionPrompts &&
+            !context.options?.isNonInteractiveSession &&
+            effectiveModeForAuto !== 'dontAsk' &&
+            layeredPermissionContext.denyInsteadOfPrompting !== true
+          if (canAskInteractiveUserOnUnavailable) {
+            logEvent('tengu_auto_mode_fallback_to_ask', {
+              reason:
+                'asked_in_pane' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+              toolName: sanitizeToolNameForAnalytics(tool.name),
+            })
+            return result
+          }
           logForDebugging(
             classifierResult.retryAfterMs === undefined
-              ? 'Auto mode classifier unavailable, denying with retry guidance (fail closed)'
+              ? "auto mode's safety check cannot judge this call in this session, and nobody can be asked to approve it here"
               : 'Auto mode classifier told to wait by the API, denying (fail closed)',
             { level: 'warn' },
           )
@@ -1902,4 +1967,30 @@ export const evaluateToolPermission: CanUseToolFn = async (
   }
 
   return result
+}
+
+/**
+ * Official 2.1.339 (#49): When the user switches to auto mode mid-reply on a
+ * direct Anthropic connection, immediately re-evaluate remaining queued/pending
+ * tool calls under auto mode (logging `tengu_auto_mode_subsequent_approval`)
+ * so fewer remaining edits/commands ask for approval.
+ */
+export function shouldReevaluateQueuedToolUnderAutoMode(opts: {
+  previousMode: string
+  currentMode: string
+  toolName: string
+  provider?: string
+}): boolean {
+  const provider = opts.provider ?? getAPIProvider()
+  if (
+    opts.previousMode !== 'auto' &&
+    opts.currentMode === 'auto' &&
+    provider === 'firstParty'
+  ) {
+    logEvent('tengu_auto_mode_subsequent_approval', {
+      toolName: sanitizeToolNameForAnalytics(opts.toolName),
+    })
+    return true
+  }
+  return false
 }

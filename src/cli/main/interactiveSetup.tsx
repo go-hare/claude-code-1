@@ -61,7 +61,8 @@ import type { FpsMetrics } from '../../utils/fpsTracker.js';
 import { gracefulShutdown, gracefulShutdownSync } from '../../utils/gracefulShutdown.js';
 import { createUserMessage } from '../../utils/messages.js';
 import { getModelDeprecationWarning } from '../../utils/model/deprecation.js';
-import type { APIProvider } from '../../utils/model/providers.js';
+import { type APIProvider, detectCloudModelConfigWarnings } from '../../utils/model/providers.js';
+import { isClaudeAISubscriber } from '../../utils/auth.js';
 import type { PermissionMode } from '../../utils/permissions/PermissionMode.js';
 import { subprocessEnvScrubNotification } from '../../utils/permissions/permissionSetup.js';
 import { getPluginAgentStartupNotice } from '../../utils/plugins/pluginLoader.js';
@@ -587,6 +588,27 @@ export function buildInteractiveInitialStateAndSessionConfig(params: {
       text: deprecationWarning,
       color: 'warning',
       priority: 'high',
+    });
+  }
+  // Official 2.1.345 (#298): Warn on Bedrock/Vertex region mismatches or partial [1m] settings.
+  const cloudModelWarnings = detectCloudModelConfigWarnings({
+    configuredModel: resolvedInitialModel,
+  });
+  for (const warn of cloudModelWarnings) {
+    initialNotifications.push({
+      key: `cloud-model-warning-${warn.code}`,
+      text: warn.message,
+      color: 'warning',
+      priority: 'high',
+    });
+  }
+  // Official 2.1.345 (#291): Notice for subscribers at startup when fast mode is on.
+  if (isClaudeAISubscriber() && getInitialFastModeSetting(resolvedInitialModel)) {
+    initialNotifications.push({
+      key: 'fast-mode-usage-credits-notice',
+      text: 'Fast mode is on — draws from usage credits, purchased separately from your plan.',
+      color: 'warning',
+      priority: 'medium',
     });
   }
   if (overlyBroadBashPermissions.length > 0) {

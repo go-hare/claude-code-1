@@ -5,6 +5,7 @@
 
 import { isAbsolute } from 'path'
 import { logForDebugging } from './debug.js'
+import { getBootstrapSessionHost, HostSlot } from './sessionHost.js'
 import type { HooksSettings } from './settings/types.js'
 import { parseYaml } from './yaml.js'
 
@@ -74,7 +75,40 @@ export type ParsedMarkdown = {
   frontmatter: FrontmatterData
   frontmatterAsWritten: FrontmatterData
   asWrittenProblem?: string
+  frontmatterTooLarge?: boolean
   content: string
+}
+
+/**
+ * Official 2.1.340 (#172): Hard 64 KB (65,536 bytes) frontmatter size limit
+ * for project and plugin skills, commands, and agents.
+ */
+export const MAX_FRONTMATTER_BYTES = 65_536
+
+export type FrontmatterTooLargeEntry = {
+  path: string
+  problem: string
+}
+
+const frontmatterTooLargeSlot = new HostSlot<Map<string, string>>(
+  () => new Map(),
+)
+
+export function recordFrontmatterTooLargeFile(
+  filePath: string,
+  problem = 'frontmatter exceeds 64 KB limit (frontmatter_too_large)',
+): void {
+  frontmatterTooLargeSlot.of(getBootstrapSessionHost()).set(filePath, problem)
+}
+
+export function getFrontmatterTooLargeFiles(): FrontmatterTooLargeEntry[] {
+  return [
+    ...frontmatterTooLargeSlot.of(getBootstrapSessionHost()).entries(),
+  ].map(([path, problem]) => ({ path, problem }))
+}
+
+export function clearFrontmatterTooLargeFiles(): void {
+  frontmatterTooLargeSlot.of(getBootstrapSessionHost()).clear()
 }
 
 /**
@@ -326,6 +360,24 @@ export function parseFrontmatter(
 
   const frontmatterText = match[1] || ''
   const content = stripped.slice(match[0].length)
+
+  // Official 2.1.340 (#172): enforce hard 64 KB frontmatter limit.
+  const frontmatterBytes = Buffer.byteLength(frontmatterText, 'utf8')
+  if (frontmatterBytes > MAX_FRONTMATTER_BYTES) {
+    const asWrittenProblem = `frontmatter_too_large: frontmatter exceeds 64 KB (${frontmatterBytes} bytes)`
+    const location = sourcePath ? ` in ${sourcePath}` : ''
+    logForDebugging(
+      `Skipping oversized YAML frontmatter${location}: ${frontmatterBytes} bytes (limit ${MAX_FRONTMATTER_BYTES})`,
+      { level: 'warn' },
+    )
+    return {
+      frontmatter: {},
+      frontmatterAsWritten: {},
+      asWrittenProblem,
+      frontmatterTooLarge: true,
+      content,
+    }
+  }
 
   let frontmatter: FrontmatterData = {}
   let asWrittenProblem: string | undefined

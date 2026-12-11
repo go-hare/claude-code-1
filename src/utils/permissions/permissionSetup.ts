@@ -1037,8 +1037,13 @@ export function initialPermissionModeFromCLI({
       orderedModes.push(inheritedParsed)
     }
   }
-  if (settings.permissions?.defaultMode) {
-    const settingsMode = settings.permissions.defaultMode as PermissionMode
+  // Official 2.1.341 (#200): Honor top-level `defaultMode` (e.g. `"defaultMode": "default"`)
+  // in managed or user settings as well as `permissions.defaultMode` so sessions
+  // do not start in auto mode when top-level `"defaultMode": "default"` is set.
+  const configuredDefaultMode =
+    settings.permissions?.defaultMode ?? settings.defaultMode
+  if (configuredDefaultMode) {
+    const settingsMode = configuredDefaultMode as PermissionMode
     // CCR supports acceptEdits, plan, default, and auto (2.1.196+).
     // Official REMOTE densable.
     let isRemoteModePerms = isEnvTruthy(process.env.CLAUDE_CODE_REMOTE)
@@ -2026,7 +2031,10 @@ const TRUSTED_DEFAULT_MODE_SOURCES: SettingSource[] = [
 /** official O(e) — a trusted enabled source sets permissions.defaultMode */
 export function trustedSourceGrantsDefaultMode(mode: PermissionMode): boolean {
   return TRUSTED_DEFAULT_MODE_SOURCES.filter(isSettingSourceEnabled).some(
-    source => getSettingsForSource(source)?.permissions?.defaultMode === mode,
+    source => {
+      const s = getSettingsForSource(source)
+      return (s?.permissions?.defaultMode ?? s?.defaultMode) === mode
+    },
   )
 }
 

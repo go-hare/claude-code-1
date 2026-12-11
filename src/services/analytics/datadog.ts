@@ -910,3 +910,27 @@ function getFlushIntervalMs(): number {
     )
   }
 }
+
+/**
+ * Official 2.1.340 (#138): When telemetry is turned off (`DISABLE_TELEMETRY` /
+ * `isAnalyticsDisabled()`), never block API error UI status updates waiting on
+ * telemetry flushes — resolve immediately.
+ */
+export function awaitTelemetryFlushNonBlocking(
+  flushPromise: Promise<unknown>,
+  timeoutMs = 250,
+): Promise<void> {
+  if (isAnalyticsDisabled()) {
+    return Promise.resolve()
+  }
+  return Promise.race([
+    flushPromise.then(
+      () => undefined,
+      () => undefined,
+    ),
+    new Promise<void>(resolve => {
+      const t = setTimeout(resolve, timeoutMs)
+      if (typeof t === 'object' && 'unref' in t) t.unref()
+    }),
+  ])
+}

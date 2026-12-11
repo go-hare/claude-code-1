@@ -404,6 +404,18 @@ function getCustomHaikuOption(): ModelOption | undefined {
   }
 }
 
+function getHaiku55Option(): ModelOption {
+  const provider = getAPIProvider()
+  const is3P = provider !== 'firstParty'
+  return {
+    value: is3P ? getModelStrings().haiku55 : 'haiku',
+    label: 'Haiku 5.5',
+    description: `Claude Haiku 5.5 · Fastest for quick answers${is3P ? '' : ` · ${formatModelPricing(COST_HAIKU_45)}`}`,
+    descriptionForModel:
+      'Claude Haiku 5.5 - fastest for quick answers with 1M context.',
+  }
+}
+
 function getHaiku45Option(): ModelOption {
   const is3P = getAPIProvider() !== 'firstParty'
   return {
@@ -679,33 +691,55 @@ function getModelOptionsBase(fastMode = false): ModelOption[] {
     return payg1POptions
   }
 
-  // PAYG 3P: Default + Sonnet (3P custom) or Sonnet 5.5/1M + previous Sonnet 5 + Opus + Haiku
-  const payg3pOptions = [getDefaultOptionForUser(fastMode)]
+  // PAYG 3P: Default + Sonnet + Opus + Haiku (Official 2.1.339 #1 + 2.1.345 #306/#353)
+  const payg3pOptions: ModelOption[] = [getDefaultOptionForUser(fastMode)]
+  const provider3p = getAPIProvider()
+  const isBedrockOrVertex = provider3p === 'bedrock' || provider3p === 'vertex'
+  const is3PCloudWithHaiku55 =
+    provider3p === 'bedrock' ||
+    provider3p === 'vertex' ||
+    provider3p === 'foundry'
+  const pushUnique3p = (opt: ModelOption): void => {
+    if (!payg3pOptions.some(existing => existing.value === opt.value)) {
+      payg3pOptions.push(opt)
+    }
+  }
 
   const customSonnet = getCustomSonnetOption()
   if (customSonnet !== undefined) {
-    payg3pOptions.push(customSonnet)
-  } else {
-    payg3pOptions.push(getSonnet55Option())
+    pushUnique3p(customSonnet)
+  }
+  // Official 2.1.345 (#353, #306): on Bedrock and Vertex, keep older built-in
+  // family versions listed alongside a pinned ANTHROPIC_DEFAULT_*_MODEL setting
+  // (admins who want a custom-only list use `modelPicker.replaceBuiltInOptions`).
+  if (customSonnet === undefined || isBedrockOrVertex) {
+    pushUnique3p(getSonnet55Option())
     if (checkSonnet1mAccess()) {
-      payg3pOptions.push(getSonnet55_1MOption())
+      pushUnique3p(getSonnet55_1MOption())
     }
-    payg3pOptions.push(getSonnet5Option())
+    pushUnique3p(getSonnet5Option())
   }
 
   const customOpus = getCustomOpusOption()
   if (customOpus !== undefined) {
-    payg3pOptions.push(customOpus)
-  } else {
-    // Add Opus 4.7 1M + Opus 4.6 1M (no redundant non-1M entries)
-    payg3pOptions.push(getOpus47_1MOption(fastMode))
-    payg3pOptions.push(getOpus46_1MOption(fastMode))
+    pushUnique3p(customOpus)
   }
+  if (customOpus === undefined || isBedrockOrVertex) {
+    // Add Opus 4.7 1M + Opus 4.6 1M (no redundant non-1M entries)
+    pushUnique3p(getOpus47_1MOption(fastMode))
+    pushUnique3p(getOpus46_1MOption(fastMode))
+  }
+
   const customHaiku = getCustomHaikuOption()
   if (customHaiku !== undefined) {
-    payg3pOptions.push(customHaiku)
-  } else {
-    payg3pOptions.push(getHaikuOption())
+    pushUnique3p(customHaiku)
+  }
+  if (is3PCloudWithHaiku55) {
+    // Official 2.1.339 (#1): Expose Haiku 5.5 in `/model` on Bedrock, Vertex, and Foundry.
+    pushUnique3p(getHaiku55Option())
+  }
+  if (customHaiku === undefined || isBedrockOrVertex) {
+    pushUnique3p(getHaikuOption())
   }
   // Official C0v: R_() uses wyp / BZ+URa; true 3P uses wyp ?? URa.
   maybeInsertFablePickerRow(payg3pOptions, { isSubscriber: false })
@@ -766,6 +800,19 @@ function getCciFamily(canonical: string): {
  * Otherwise description is `${slogan} (${id})`, not an arbitrary highlight.
  */
 export function getKnownModelOption(model: string): ModelOption | null {
+  const lower = model.trim().toLowerCase()
+  // Official 2.1.345 (#334 / #89690): support opusplan / opusplan[1m] in modelPicker.options
+  if (lower === 'opusplan') {
+    return getOpusPlanOption()
+  }
+  if (lower === 'opusplan[1m]') {
+    const base = getOpusPlanOption()
+    return {
+      ...base,
+      value: 'opusplan[1m]',
+      label: `${base.label} (1M context)`,
+    }
+  }
   const label = getMarketingNameForModel(model)
   if (!label) return null
 
@@ -831,7 +878,10 @@ function applyCuratedModelPickerOptions(options: ModelOption[]): ModelOption[] {
     curated.push({
       value: trimmed,
       label: row.label?.trim() || known?.label || trimmed,
-      description: row.description?.trim() || `Custom model (${trimmed})`,
+      description:
+        row.description?.trim() ||
+        known?.description ||
+        `Custom model (${trimmed})`,
     })
   }
   if (curated.length === 0) {
@@ -993,12 +1043,24 @@ export function getModelOptions(fastMode = false): ModelOption[] {
   }
 }
 
+function isOpusPlanAllowedByPolicy(): boolean {
+  return (
+    isModelAllowed(getDefaultOpusModel()) &&
+    isModelAllowed(getDefaultSonnetModel())
+  )
+}
+
 /**
- * Official 2.1.336 (#218 `rGa(e)`): whether a model candidate is eligible to
- * appear in the `/model` picker (omits retired models).
+ * Official 2.1.336 (#218 `rGa(e)`) + 2.1.345 (#334): whether a model candidate
+ * is eligible to appear in the `/model` picker (omits retired models; allows
+ * `opusplan` / `opusplan[1m]` when underlying opus & sonnet are allowed).
  */
 export function isModelOptionEligibleForPicker(modelId: string): boolean {
   if (!modelId || isModelRetired(modelId)) return false
+  const lower = modelId.trim().toLowerCase()
+  if (lower === 'opusplan' || lower === 'opusplan[1m]') {
+    return isOpusPlanAllowedByPolicy()
+  }
   return isModelAllowed(modelId)
 }
 
@@ -1030,6 +1092,11 @@ function filterModelOptionsByAllowlist(options: ModelOption[]): ModelOption[] {
   }
   return options.filter(
     opt =>
-      opt.value === null || (opt.value !== null && isModelAllowed(opt.value)),
+      opt.value === null ||
+      (opt.value !== null &&
+        (opt.value.toLowerCase() === 'opusplan' ||
+        opt.value.toLowerCase() === 'opusplan[1m]'
+          ? isOpusPlanAllowedByPolicy()
+          : isModelAllowed(opt.value))),
   )
 }

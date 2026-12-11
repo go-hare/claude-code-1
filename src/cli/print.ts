@@ -44,6 +44,7 @@ import {
   countsAsHeadlessLastMessage,
   type PrintTextResultMessage,
   hasAutoModeNoCheckDenial,
+  resolveBuiltInCommandErrorResult,
 } from './print/outputFormatting.js'
 import { feature } from 'bun:bundle'
 import {
@@ -1439,6 +1440,72 @@ export async function runHeadless<TState extends HeadlessAppState = AppState>(
         finalLastMessage = checked as unknown as typeof lastMessage
       } catch {
         // Keep original lastMessage
+      }
+    }
+
+    // Official 2.1.341 (#211): if a built-in slash command (e.g. /compact)
+    // failed and emitted `<local-command-stderr>` or an error message while
+    // leaving `result` blank, propagate the error into `finalLastMessage` so
+    // `claude -p` prints the error instead of a blank line.
+    if (finalLastMessage?.type === 'result') {
+      const resultText =
+        'result' in finalLastMessage &&
+        typeof finalLastMessage.result === 'string'
+          ? finalLastMessage.result.trim()
+          : ''
+      if (resultText === '') {
+        let builtInCmdError: string | undefined
+        for (let i = messages.length - 1; i >= 0; i--) {
+          const m = messages[i] as Record<string, unknown> | undefined
+          if (!m) continue
+          const content =
+            m.type === 'user' || m.type === 'assistant'
+              ? (m.message as { content?: unknown } | undefined)?.content
+              : m.content
+          const rawStr =
+            typeof content === 'string'
+              ? content
+              : Array.isArray(content)
+                ? content
+                    .map(b =>
+                      b &&
+                      typeof b === 'object' &&
+                      'text' in b &&
+                      typeof (b as { text?: unknown }).text === 'string'
+                        ? (b as { text: string }).text
+                        : '',
+                    )
+                    .join('\n')
+                : ''
+          const stderrMatch = rawStr.match(
+            /<local-command-stderr>([\s\S]*?)<\/local-command-stderr>/,
+          )
+          if (stderrMatch?.[1]?.trim()) {
+            builtInCmdError = stderrMatch[1].trim()
+            break
+          }
+          if (
+            m.type === 'system' &&
+            (m.level === 'error' || m.isError === true) &&
+            typeof m.content === 'string' &&
+            m.content.trim()
+          ) {
+            builtInCmdError = m.content.trim()
+            break
+          }
+        }
+        if (builtInCmdError) {
+          finalLastMessage = resolveBuiltInCommandErrorResult(
+            finalLastMessage as unknown as {
+              type?: string
+              subtype?: string
+              is_error?: boolean
+              result?: unknown
+              errors?: string[]
+            },
+            builtInCmdError,
+          ) as unknown as typeof finalLastMessage
+        }
       }
     }
 

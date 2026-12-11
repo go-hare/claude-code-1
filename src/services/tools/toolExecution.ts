@@ -53,7 +53,10 @@ import { count } from '../../utils/array.js'
 import { createAttachmentMessage } from '../../utils/attachments.js'
 import { logForDebugging } from '../../utils/debug.js'
 import { ControlStreamClosedError } from '../../utils/errors.js'
-import { executePermissionDeniedHooks } from '../../utils/hooks.js'
+import {
+  didHookRewriteToolInput,
+  executePermissionDeniedHooks,
+} from '../../utils/hooks.js'
 import {
   createInterruptAbortReason,
   permissionDeniedInterruptLabel,
@@ -491,6 +494,7 @@ async function checkPermissionsAndCallTool(
   let hookPermissionResult: PermissionResult | undefined
   const preToolHookInfos: StopHookInfo[] = []
   const preToolHookStart = Date.now()
+  let requestHookChanged = toolUseContext.requestHookChanged === true
   /**
    * densable `LKr`: emit PreToolUse `hook_stopped_continuation` so query.ts
    * sets shouldPreventContinuation even when the tool fails, is denied, or
@@ -547,6 +551,12 @@ async function checkPermissionsAndCallTool(
         break
       case 'hookPermissionResult': {
         const incoming = result.hookPermissionResult
+        if (
+          'updatedInput' in incoming &&
+          didHookRewriteToolInput(processedInput, incoming.updatedInput)
+        ) {
+          requestHookChanged = true
+        }
         // densable Uat/o5r: deny > ask > allow. Managed replay and user
         // settings may arrive as separate yields in the local hook adapter.
         if (hookPermissionResult?.behavior === 'deny') break
@@ -567,6 +577,9 @@ async function checkPermissionsAndCallTool(
       case 'hookUpdatedInput':
         // Hook provided updatedInput without making a permission decision (passthrough)
         // Update processedInput so it's used in the normal permission flow
+        if (didHookRewriteToolInput(processedInput, result.updatedInput)) {
+          requestHookChanged = true
+        }
         processedInput = result.updatedInput
         break
       case 'preventContinuation':
@@ -738,10 +751,15 @@ async function checkPermissionsAndCallTool(
       : remoteRunnerAtPermissionStart
 
   toolUseContext.toolDecisions ??= new Map()
-  const permissionCheckContext =
-    toolUseContext.toolUseId === toolUseID
+  const permissionCheckContext: ToolUseContext =
+    toolUseContext.toolUseId === toolUseID &&
+    (!requestHookChanged || toolUseContext.requestHookChanged === true)
       ? toolUseContext
-      : { ...toolUseContext, toolUseId: toolUseID }
+      : {
+          ...toolUseContext,
+          toolUseId: toolUseID,
+          ...(requestHookChanged ? { requestHookChanged: true } : {}),
+        }
   let permissionPipelineResult: PermissionDecision | undefined
   let resolved: Awaited<ReturnType<typeof resolveHookPermissionDecision>>
   try {

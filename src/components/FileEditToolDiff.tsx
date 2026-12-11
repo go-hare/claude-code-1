@@ -10,7 +10,61 @@ import { logError } from '../utils/log.js';
 import { CHUNK_SIZE, openForScan, readCapped, scanForContext } from '../utils/readEditContext.js';
 import { isScreenReaderModeEnabled } from '../utils/screenReaderGate.js';
 import { firstLineOf } from '../utils/stringUtils.js';
-import { StructuredDiffList } from './StructuredDiffList.js';
+import { isLargeStructuredDiff, StructuredDiffList } from './StructuredDiffList.js';
+
+/** Official 2.1.341 (#217): max diff lines rendered inline in FileEditToolDiff to prevent TUI freeze. */
+export const FILE_EDIT_DIFF_MAX_LINES = 400;
+
+export type CappedDiffResult = {
+  hunks: StructuredPatchHunk[];
+  omittedLines: number;
+  truncated: boolean;
+};
+
+/**
+ * Official 2.1.341 (#217): Cap huge diffs before passing to StructuredDiffList
+ * (which renders with `expanded`) so massive edits never freeze the TUI.
+ */
+export function capLargeDiffHunks(
+  hunks: readonly StructuredPatchHunk[],
+  maxLines: number = FILE_EDIT_DIFF_MAX_LINES,
+): CappedDiffResult {
+  const totalLines = hunks.reduce((sum, h) => sum + h.lines.length, 0);
+  if (totalLines <= maxLines && !isLargeStructuredDiff(hunks)) {
+    return { hunks: hunks as StructuredPatchHunk[], omittedLines: 0, truncated: false };
+  }
+  const capped: StructuredPatchHunk[] = [];
+  let kept = 0;
+  for (const hunk of hunks) {
+    if (kept >= maxLines) break;
+    const remaining = maxLines - kept;
+    if (hunk.lines.length <= remaining) {
+      capped.push(hunk);
+      kept += hunk.lines.length;
+    } else {
+      const slice = hunk.lines.slice(0, remaining);
+      let oldCount = 0;
+      let newCount = 0;
+      for (const line of slice) {
+        if (line.startsWith('-')) oldCount++;
+        else if (line.startsWith('+')) newCount++;
+        else if (!line.startsWith('\\')) {
+          oldCount++;
+          newCount++;
+        }
+      }
+      capped.push({
+        ...hunk,
+        oldLines: oldCount,
+        newLines: newCount,
+        lines: slice,
+      });
+      kept += slice.length;
+    }
+  }
+  const omittedLines = Math.max(0, totalLines - kept);
+  return { hunks: capped, omittedLines, truncated: omittedLines > 0 || isLargeStructuredDiff(hunks) };
+}
 
 type Props = {
   file_path: string;
@@ -44,17 +98,23 @@ export function FileEditToolDiff(props: Props): React.ReactNode {
 function DiffBody({ promise, file_path }: { promise: Promise<DiffData>; file_path: string }): React.ReactNode {
   const { patch, firstLine, fileContent } = use(promise);
   const { columns } = useTerminalSize();
+  const { hunks, omittedLines, truncated } = capLargeDiffHunks(patch);
   return (
     <DiffFrame>
       <StructuredDiffList
-        hunks={patch}
+        hunks={hunks}
         dim={false}
         width={columns}
         filePath={file_path}
         firstLine={firstLine}
-        fileContent={fileContent}
+        fileContent={truncated ? undefined : fileContent}
         expanded
       />
+      {truncated && (
+        <Text dimColor>
+          … {omittedLines > 0 ? `+${omittedLines} more lines ` : ''}(large diff truncated to keep UI responsive)
+        </Text>
+      )}
     </DiffFrame>
   );
 }

@@ -57,3 +57,25 @@ export function formatSignedOutStoppingLog(
 ): string {
   return `[remote-bridge] Signed out on this machine under ${envKind} (${teardownReason}) — stopping`
 }
+
+/** Official 2.1.340 (#169): lock reason when machine switched Claude accounts. */
+export const HELD_REPLY_ACCOUNT_CHANGED = 'held_reply_account_changed'
+
+/**
+ * Official 2.1.340 (#169): detect when the machine signed in to a different
+ * Claude account (`accountUuid` / `emailAddress`) while Remote Control is active.
+ */
+export function classifyAccountIdentityChange(
+  initial: { accountUuid?: string; emailAddress?: string } | null | undefined,
+  current: { accountUuid?: string; emailAddress?: string } | null | undefined,
+): MissingOAuthClassification | undefined {
+  if (getClaudeAIOAuthTokens() === null) {
+    return 'signed_out'
+  }
+  const initKey = initial?.accountUuid || initial?.emailAddress
+  const curKey = current?.accountUuid || current?.emailAddress
+  if (initKey && curKey && initKey !== curKey) {
+    return 'identity_changed'
+  }
+  return undefined
+}

@@ -2,6 +2,7 @@ import React from 'react';
 import { logEvent } from 'src/services/analytics/index.js';
 // eslint-disable-next-line custom-rules/prefer-use-keybindings -- enter to continue
 import { Box, Dialog, Link, Newline, Text, useInput } from '@anthropic/ink';
+import { useExitOnCtrlCDWithKeybindings } from '../hooks/useExitOnCtrlCDWithKeybindings.js';
 import { isChromeExtensionInstalled } from '../utils/claudeInChrome/setup.js';
 import { saveGlobalConfig } from '../utils/config.js';
 
@@ -13,6 +14,8 @@ type Props = {
 };
 
 export function ClaudeInChromeOnboarding({ onDone }: Props): React.ReactNode {
+  // Official 2.1.340 (#151): Ctrl+C and Ctrl+D double-press cancels Chrome setup prompt.
+  useExitOnCtrlCDWithKeybindings(onDone);
   const [isExtensionInstalled, setIsExtensionInstalled] = React.useState(false);
 
   React.useEffect(() => {

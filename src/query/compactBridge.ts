@@ -845,7 +845,7 @@ export async function* executeReactiveCompactAttempt(deps: {
         action: 'proceed' as const,
         consecutiveRapidRefills: tracking?.consecutiveRapidRefills ?? 0,
       }
-    : checkRapidRefillBreaker(tracking)
+    : checkRapidRefillBreaker(tracking, messagesForQuery)
 
   if (!hasAttemptedReactiveCompact && reactiveBreaker.action === 'trip') {
     if (isWithheldLongContext && lastMessage) {

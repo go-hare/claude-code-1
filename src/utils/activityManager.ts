@@ -1,5 +1,6 @@
 import { getActiveTimeCounter as getActiveTimeCounterImpl } from '../bootstrap/state.js'
 import { getBootstrapSessionHost, HostSlot } from './sessionHost.js'
+import { AwakeActiveTimeTracker } from './telemetry/events.js'
 
 type ActivityManagerOptions = {
   getNow?: () => number
@@ -27,7 +28,6 @@ export class ActivityManager {
   private activeOperations = new Set<string>()
 
   private lastUserActivityTime: number = 0 // Start with 0 to indicate no activity yet
-  private lastCLIRecordedTime: number
 
   private isCLIActive: boolean = false
 
@@ -35,12 +35,22 @@ export class ActivityManager {
 
   private readonly getNow: () => number
   private readonly getActiveTimeCounter: typeof getActiveTimeCounterImpl
+  private readonly cliAwakeTracker: AwakeActiveTimeTracker
 
   constructor(options?: ActivityManagerOptions) {
     this.getNow = options?.getNow ?? (() => Date.now())
     this.getActiveTimeCounter =
       options?.getActiveTimeCounter ?? getActiveTimeCounterImpl
-    this.lastCLIRecordedTime = this.getNow()
+    // Official 2.1.345 (#335): track awake/monotonic elapsed time alongside
+    // wall clock so OS sleep gaps are excluded from OTel active_time.
+    // When tests inject a custom `getNow`, mirror it onto the monotonic clock
+    // so deterministic fake-clock tests behave identically.
+    this.cliAwakeTracker = new AwakeActiveTimeTracker({
+      nowWall: this.getNow,
+      ...(options?.getNow
+        ? { nowMono: () => BigInt(Math.round(this.getNow() * 1_000_000)) }
+        : {}),
+    })
   }
 
   static getInstance(): ActivityManager {
@@ -109,7 +119,7 @@ export class ActivityManager {
 
     if (wasEmpty) {
       this.isCLIActive = true
-      this.lastCLIRecordedTime = this.getNow()
+      this.cliAwakeTracker.sampleAndReset()
     }
   }
 
@@ -121,9 +131,9 @@ export class ActivityManager {
 
     if (this.activeOperations.size === 0) {
       // Last operation ended - CLI becoming inactive
-      // Record the CLI time before switching to inactive
-      const now = this.getNow()
-      const timeSinceLastRecord = (now - this.lastCLIRecordedTime) / 1000
+      // Record the awake CLI time (excluding OS sleep) before switching to inactive
+      const awakeSample = this.cliAwakeTracker.sampleAndReset()
+      const timeSinceLastRecord = awakeSample.awakeElapsedMs / 1000
 
       if (timeSinceLastRecord > 0) {
         const activeTimeCounter = this.getActiveTimeCounter()
@@ -132,7 +142,6 @@ export class ActivityManager {
         }
       }
 
-      this.lastCLIRecordedTime = now
       this.isCLIActive = false
     }
   }

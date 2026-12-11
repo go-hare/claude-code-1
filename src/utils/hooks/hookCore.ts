@@ -8,6 +8,7 @@ import type {
   HookCallback,
   PermissionRequestResult,
 } from '../../types/hooks.js'
+import { getContextWindowForModel } from '../context.js'
 import { getCwd } from '../cwd.js'
 import { logForDebugging } from '../debug.js'
 import {
@@ -19,6 +20,7 @@ import {
   resolveHookStdinEffort,
 } from '../effort.js'
 import { errorMessage } from '../errors.js'
+import { getMainLoopModel } from '../model/model.js'
 import {
   getScratchpadDir,
   isScratchpadEnabled,
@@ -66,6 +68,10 @@ export function createBaseHookInput(
     remoteCall?: { origin?: { callerSessionId?: string } }
     permissionLayers?: Array<{ kind: string; effort?: unknown }>
   },
+  options?: {
+    /** Official 2.1.345 (#296): omit `context_window` on `SessionStart`. */
+    omitContextWindow?: boolean
+  },
 ): {
   session_id: string
   transcript_path: string
@@ -76,6 +82,8 @@ export function createBaseHookInput(
   agent_id?: string
   agent_type?: string
   effort?: { level: EffortLevel }
+  model?: string
+  context_window?: { context_window_size: number }
 } {
   const resolvedSessionId = sessionId ?? getSessionId()
   // agent_type: subagent's type (from toolUseContext) takes precedence over
@@ -84,6 +92,10 @@ export function createBaseHookInput(
   const resolvedAgentType = agentInfo?.agentType ?? getMainThreadAgentType()
   const remoteCaller = agentInfo?.remoteCall?.origin?.callerSessionId
   const effortField = resolveBaseHookEffort(agentInfo ?? {})
+  const modelAndContext = resolveBaseHookModelAndContext(
+    agentInfo,
+    options?.omitContextWindow === true,
+  )
   if (agentInfo?.remoteCall !== undefined) {
     const servedId =
       remoteCaller && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,255}$/.test(remoteCaller)
@@ -96,6 +108,7 @@ export function createBaseHookInput(
       permission_mode: permissionMode,
       agent_id: agentInfo.agentId,
       ...(effortField !== undefined ? { effort: effortField } : {}),
+      ...modelAndContext,
     }
   }
   const promptId = getPromptId()
@@ -109,6 +122,47 @@ export function createBaseHookInput(
     agent_id: agentInfo?.agentId,
     agent_type: resolvedAgentType,
     ...(effortField !== undefined ? { effort: effortField } : {}),
+    ...modelAndContext,
+  }
+}
+
+/**
+ * Official 2.1.345 (#296): populate `model` and `context_window.context_window_size`
+ * on hook inputs (`context_window` omitted on `SessionStart`).
+ */
+function resolveBaseHookModelAndContext(
+  agentInfo:
+    | {
+        options?: { mainLoopModel?: string }
+      }
+    | undefined,
+  omitContextWindow: boolean,
+): {
+  model?: string
+  context_window?: { context_window_size: number }
+} {
+  let resolvedModel = agentInfo?.options?.mainLoopModel?.trim()
+  if (!resolvedModel) {
+    try {
+      const fallbackModel = getMainLoopModel()
+      if (typeof fallbackModel === 'string' && fallbackModel.trim() !== '') {
+        resolvedModel = fallbackModel.trim()
+      }
+    } catch {
+      // Model may not yet be known during very early startup / isolated tests.
+    }
+  }
+  if (!resolvedModel) {
+    return {}
+  }
+  if (omitContextWindow) {
+    return { model: resolvedModel }
+  }
+  return {
+    model: resolvedModel,
+    context_window: {
+      context_window_size: getContextWindowForModel(resolvedModel),
+    },
   }
 }
 

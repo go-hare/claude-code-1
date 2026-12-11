@@ -105,6 +105,8 @@ import {
   pruneDeepSettings,
   type SettingsWithErrors,
   type ValidationError,
+  validateEffortAndLoginPolicyWarnings,
+  validateSandboxSettingValues,
 } from './validation.js'
 
 /**
@@ -192,6 +194,35 @@ function finishPolicySettingsForHost(
   // Official 2.1.328 (#546): apply embedding host managed-settings overlay
   // (including policy@builtin allowManagedModsOnly) while admin settings win.
   resolved = applyHostPolicyOverlay(resolved, parentSettings)
+  // Official 2.1.340 (#176): When CLAUDE_CODE_KEEP_LAUNCH_SIGN_IN=1 (self-hosted
+  // runner child session), preserve managed cloud provider env and apiKeyHelper
+  // from admin policySettings so host model precedence never strips launch auth.
+  if (process.env.CLAUDE_CODE_KEEP_LAUNCH_SIGN_IN === '1' && base) {
+    const preservedEnv: Record<string, string> = {
+      ...(resolved?.env ?? {}),
+    }
+    let envChanged = false
+    if (base.env) {
+      for (const [k, v] of Object.entries(base.env)) {
+        if (preservedEnv[k] === undefined && typeof v === 'string') {
+          preservedEnv[k] = v
+          envChanged = true
+        }
+      }
+    }
+    if (
+      (typeof base.apiKeyHelper === 'string' && !resolved?.apiKeyHelper) ||
+      envChanged
+    ) {
+      resolved = {
+        ...(resolved ?? {}),
+        ...(typeof base.apiKeyHelper === 'string' && !resolved?.apiKeyHelper
+          ? { apiKeyHelper: base.apiKeyHelper }
+          : {}),
+        ...(envChanged ? { env: preservedEnv } : {}),
+      } as SettingsJson
+    }
+  }
   return resolved
 }
 
@@ -311,7 +342,19 @@ function resolvePolicySettingsWithEnvMerge(): {
   const local = collectMachineLocalManagedSettings()
   const partlyApplied: string[] = []
   const skipped: string[] = []
-  if (remote && Object.keys(remote).length > 0) {
+  // Official 2.1.341 (#222): Only treat server-managed settings as active when
+  // they actually hold at least one valid setting; when server settings are
+  // empty or hold nothing valid, fall through to MDM / managed-settings.json
+  // for ALL keys (including `sandbox.failIfUnavailable`).
+  const remoteParsedValid =
+    remote && Object.keys(remote).length > 0
+      ? SettingsSchema().safeParse(remote)
+      : null
+  const remoteHasValidSettings = Boolean(
+    remoteParsedValid?.success &&
+      Object.keys(remoteParsedValid.data).length > 0,
+  )
+  if (remote && remoteHasValidSettings) {
     const loadStatus = getRemoteSettingsLoadStatus()
     const executableAdmitted =
       loadStatus === undefined ||
@@ -909,6 +952,12 @@ export function parseSettingsFileContent(
   // not applied, and emit a warning shown on startup, `claude doctor`, and `-p`.
   const teammateModeWarnings = filterInvalidTeammateMode(data, path)
 
+  // Official 2.1.340 (#152) + 2.1.345 (#357): emit explicit validation warnings
+  // for mistyped maxEffortLevel / lockedEffortLevel / forceLoginMethod and
+  // invalid sandbox values before schema parsing swallows them.
+  const policyValueWarnings = validateEffortAndLoginPolicyWarnings(data, path)
+  const sandboxValueErrors = validateSandboxSettingValues(data, path)
+
   const result = SettingsSchema().safeParse(data)
 
   if (!result.success) {
@@ -922,6 +971,8 @@ export function parseSettingsFileContent(
         ...sandboxWarnings,
         ...inboundWarnings,
         ...teammateModeWarnings,
+        ...policyValueWarnings,
+        ...sandboxValueErrors,
         ...errors,
       ],
     }
@@ -936,6 +987,8 @@ export function parseSettingsFileContent(
       ...sandboxWarnings,
       ...inboundWarnings,
       ...teammateModeWarnings,
+      ...policyValueWarnings,
+      ...sandboxValueErrors,
     ],
   }
 }
@@ -1270,7 +1323,25 @@ function parseSettingsFileForSource(
       return { settings: null, errors: [escapeError] }
     }
   }
-  return parseSettingsFile(filePath)
+  const parsed = parseSettingsFile(filePath)
+  // Official 2.1.339 (#66): Under --trust-workspace false / runner confine,
+  // strip untrusted repo-committed settings keys (permissions.allow,
+  // permissions.additionalDirectories, sandbox allowedDomains, disableAutoMode, model).
+  if (
+    process.env.CLAUDE_CODE_DROP_UNTRUSTED_REPO_SETTINGS === '1' &&
+    (source === 'projectSettings' || source === 'localSettings') &&
+    parsed.settings
+  ) {
+    const { stripUntrustedRepoSettings } =
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      require('../../self-hosted-runner/sessionConfine.js') as typeof import('../../self-hosted-runner/sessionConfine.js')
+    const { sanitized } = stripUntrustedRepoSettings(
+      parsed.settings as Record<string, unknown>,
+      filePath,
+    )
+    return { settings: sanitized as SettingsJson, errors: parsed.errors }
+  }
+  return parsed
 }
 
 export function getSettingsForSourceUncached(
@@ -1347,6 +1418,7 @@ export const UNTRUSTED_WORKSPACE_STRIP_KEYS = [
  */
 export const CREDENTIAL_HELPER_SETTING_KEYS = [
   'apiKeyHelper',
+  'customHeadersHelper',
   'awsAuthRefresh',
   'awsCredentialExport',
   'gcpAuthRefresh',
@@ -2064,6 +2136,58 @@ async function raceConfigChangeGate(
  * Official `oi.run`/`Pr()` queue is UNKNOWN — this path stays unqueued unless
  * routed through `StorageV5` (via `persistSettingsForSource`).
  */
+/**
+ * Official 2.1.341 (#221): Pending-write guard around `settings.json` writes so
+ * external refreshes defer while Claude Code performs a read-modify-write and
+ * external edits are never clobbered.
+ */
+const pendingSettingsWriteCount = new Map<string, number>()
+const deferredExternalRefreshCallbacks = new Map<string, Array<() => void>>()
+
+export function beginPendingWrite(filePath: string): void {
+  pendingSettingsWriteCount.set(
+    filePath,
+    (pendingSettingsWriteCount.get(filePath) ?? 0) + 1,
+  )
+}
+
+export function endPendingWrite(filePath: string): void {
+  const next = (pendingSettingsWriteCount.get(filePath) ?? 1) - 1
+  if (next <= 0) {
+    pendingSettingsWriteCount.delete(filePath)
+    const callbacks = deferredExternalRefreshCallbacks.get(filePath)
+    if (callbacks) {
+      deferredExternalRefreshCallbacks.delete(filePath)
+      for (const cb of callbacks) {
+        try {
+          cb()
+        } catch {
+          // ignore refresh callback errors
+        }
+      }
+    }
+  } else {
+    pendingSettingsWriteCount.set(filePath, next)
+  }
+}
+
+export function hasPendingWrite(filePath: string): boolean {
+  return (pendingSettingsWriteCount.get(filePath) ?? 0) > 0
+}
+
+export function deferExternalRefresh(
+  filePath: string,
+  callback: () => void,
+): boolean {
+  if (!hasPendingWrite(filePath)) {
+    return false
+  }
+  const existing = deferredExternalRefreshCallbacks.get(filePath) ?? []
+  existing.push(callback)
+  deferredExternalRefreshCallbacks.set(filePath, existing)
+  return true
+}
+
 export function updateSettingsForSource(
   source: EditableSettingSource,
   settings: SettingsJson,
@@ -2120,6 +2244,7 @@ export function updateSettingsForSource(
     }
   }
 
+  beginPendingWrite(filePath)
   try {
     let seedSettings: SettingsJson | null
     let existed: boolean
@@ -2155,6 +2280,8 @@ export function updateSettingsForSource(
     )
     logError(error)
     return { error }
+  } finally {
+    endPendingWrite(filePath)
   }
 
   return { error: null }
@@ -3917,4 +4044,49 @@ export function probeProjectSettingsForServing(
     checkLinkedAway,
     options,
   )
+}
+
+/**
+ * Official 2.1.345 (#313): Safely enumerate files in `~/.claude/rules` with
+ * per-entry `try/catch` around symlink resolution/`stat` so a single broken or
+ * unreadable symlink skips only that entry instead of dropping sibling rules.
+ */
+export async function readRulesDirEntriesSafe(opts: {
+  dirPath: string
+  readdirFn: (
+    dir: string,
+  ) => Promise<Array<{ name: string; isSymbolicLink(): boolean }>>
+  statFn: (
+    entryPath: string,
+  ) => Promise<{ isFile(): boolean; isDirectory(): boolean }>
+  onPermissionError?: (entryPath: string, error: unknown) => void
+}): Promise<{
+  readableEntries: string[]
+  unreadableRules: string[]
+}> {
+  const readableEntries: string[] = []
+  const unreadableRules: string[] = []
+  let entries: Array<{ name: string; isSymbolicLink(): boolean }>
+  try {
+    entries = await opts.readdirFn(opts.dirPath)
+  } catch {
+    return { readableEntries, unreadableRules }
+  }
+  for (const entry of entries) {
+    const fullPath = join(opts.dirPath, entry.name)
+    try {
+      const stats = await opts.statFn(fullPath)
+      if (stats.isFile() || stats.isDirectory()) {
+        readableEntries.push(fullPath)
+      }
+    } catch (err) {
+      unreadableRules.push(fullPath)
+      opts.onPermissionError?.(fullPath, err)
+      logForDebugging(
+        `[rules] Skipping unreadable rule entry ${fullPath}: ${err instanceof Error ? err.message : String(err)}`,
+        { level: 'warn' },
+      )
+    }
+  }
+  return { readableEntries, unreadableRules }
 }

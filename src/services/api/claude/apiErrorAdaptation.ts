@@ -1239,3 +1239,53 @@ export function handleMidConvCreateError(
   }
   throw createError
 }
+
+/**
+ * Official 2.1.345 (#310) + 2.1.341 (#203): Explicit in-band placeholder and
+ * visible system notice whenever an API refusal removes an image or document,
+ * while preserving all non-rejected valid image blocks.
+ */
+export const MEDIA_HIDDEN_IN_BAND_PLACEHOLDER =
+  '[This message had one more image. It was in this chat until it was hidden from you, which a later note reports.]'
+
+export type MediaStrippedNoticePayload = {
+  refusedImages: number
+  withdrawnImages: number
+  refusedDocuments: number
+}
+
+export function formatMediaStrippedSystemNotice(
+  payload: MediaStrippedNoticePayload,
+): string | null {
+  const totalImages = payload.refusedImages + payload.withdrawnImages
+  const totalDocs = payload.refusedDocuments
+  if (totalImages <= 0 && totalDocs <= 0) return null
+  const parts: string[] = []
+  if (totalImages > 0) {
+    parts.push(totalImages === 1 ? '1 image' : `${totalImages} images`)
+  }
+  if (totalDocs > 0) {
+    parts.push(totalDocs === 1 ? '1 document' : `${totalDocs} documents`)
+  }
+  return `Removed ${parts.join(' and ')} from the conversation because the API refused the media block(s).`
+}
+
+export function preserveValidImagesWhenStripping<
+  T extends { type?: string; source?: unknown },
+>(
+  blocks: readonly T[],
+  rejectedIndices: ReadonlySet<number>,
+): Array<T | { type: 'text'; text: string }> {
+  return blocks.map((block, idx) => {
+    if (
+      rejectedIndices.has(idx) &&
+      (block.type === 'image' || block.type === 'document')
+    ) {
+      return {
+        type: 'text' as const,
+        text: MEDIA_HIDDEN_IN_BAND_PLACEHOLDER,
+      }
+    }
+    return block
+  })
+}

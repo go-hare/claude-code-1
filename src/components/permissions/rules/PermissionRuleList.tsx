@@ -843,20 +843,20 @@ export function PermissionRuleList({ onExit, initialTab, onRetryDenials }: Props
         <Box marginTop={1}>
           <Text dimColor>
             {exitState.pending ? (
-              <>Press {exitState.keyName} again to cancel</>
+              <>press {exitState.keyName?.toLowerCase()} again to cancel</>
             ) : headerFocused ? (
-              <>←/→ to switch · ↓ to select · {denialEscHint ?? 'Esc to cancel'}</>
+              <>←/→ to switch · ↓ to select · {denialEscHint ?? 'esc to cancel'}</>
             ) : isSearchMode ? (
-              <>Type to filter · Enter/↓ to select · ↑ to tabs · Esc to clear</>
+              <>type to filter · enter/↓ to select · ↑ to tabs · esc to clear</>
             ) : hasDenials && selectedTab === 'recent' ? (
               <>
-                {canMarkDenial ? 'Enter to approve · r to retry · ' : ''}
-                {denialEscHint ?? `${isScreenReader ? '' : '↑/↓ to navigate · '}Esc to close`}
+                {canMarkDenial ? 'enter to approve · r to retry · ' : ''}
+                {denialEscHint ?? `${isScreenReader ? '' : '↑/↓ to navigate · '}esc to close`}
               </>
             ) : (
               <>
-                {isScreenReader ? '' : '↑/↓ to navigate · Enter to select · '}←/→ to switch ·{' '}
-                {denialEscHint ?? 'Esc to cancel'}
+                {isScreenReader ? '' : '↑/↓ to navigate · enter to select · '}←/→ to switch ·{' '}
+                {denialEscHint ?? 'esc to cancel'}
               </>
             )}
           </Text>

@@ -1,5 +1,6 @@
 import { randomUUID } from 'crypto'
 import { homedir, hostname } from 'os'
+import stripAnsi from 'strip-ansi'
 import { errorMessage } from '../../utils/errors.js'
 import { createBridgeApiClient } from '../bridgeApi.js'
 import {
@@ -312,23 +313,25 @@ export async function runBridgeHeadlessImpl(
   }
 }
 
-/** BridgeLogger adapter that routes everything to a single line-log fn. */
+/** BridgeLogger adapter that routes everything to a single line-log fn (ANSI-stripped for log files, #337). */
 function createHeadlessBridgeLogger(log: (s: string) => void): BridgeLogger {
+  const cleanLog = (s: string): void => log(stripAnsi(s))
   const noop = (): void => {}
   return {
     printBanner: (cfg, envId) =>
-      log(
+      cleanLog(
         `registered environmentId=${envId} dir=${cfg.dir} spawnMode=${cfg.spawnMode} capacity=${cfg.maxSessions}`,
       ),
-    logSessionStart: (id, _prompt) => log(`session start ${id}`),
-    logSessionComplete: (id, ms) => log(`session complete ${id} (${ms}ms)`),
-    logSessionFailed: (id, err) => log(`session failed ${id}: ${err}`),
-    logStatus: log,
-    logVerbose: log,
-    logError: s => log(`error: ${s}`),
-    logReconnected: ms => log(`reconnected after ${ms}ms`),
-    addSession: (id, _url) => log(`session attached ${id}`),
-    removeSession: id => log(`session detached ${id}`),
+    logSessionStart: (id, _prompt) => cleanLog(`session start ${id}`),
+    logSessionComplete: (id, ms) =>
+      cleanLog(`session complete ${id} (${ms}ms)`),
+    logSessionFailed: (id, err) => cleanLog(`session failed ${id}: ${err}`),
+    logStatus: cleanLog,
+    logVerbose: cleanLog,
+    logError: s => cleanLog(`error: ${s}`),
+    logReconnected: ms => cleanLog(`reconnected after ${ms}ms`),
+    addSession: (id, _url) => cleanLog(`session attached ${id}`),
+    removeSession: id => cleanLog(`session detached ${id}`),
     updateIdleStatus: noop,
     updateReconnectingStatus: noop,
     updateSessionStatus: noop,

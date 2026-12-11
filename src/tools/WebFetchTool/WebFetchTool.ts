@@ -16,6 +16,7 @@ import type { PermissionDecision } from 'src/utils/permissions/PermissionResult.
 import {
   getDenyRuleForTool,
   getRuleByContentsForTool,
+  shouldWebFetchAllowRulesSkipAsk,
 } from 'src/utils/permissions/permissions.js'
 import { getSettings_DEPRECATED } from 'src/utils/settings/settings.js'
 import { isEnvTruthy } from 'src/utils/envUtils.js'
@@ -325,6 +326,24 @@ export const WebFetchTool = buildTool({
           }
         }
 
+        const allowRule = getRuleByContentsForTool(
+          permissionContext,
+          WebFetchTool,
+          'allow',
+        ).get(ruleContent)
+        // Official 2.1.345 (#294): when managed `permissions.webFetchAllowRulesSkipAsk`
+        // is true, matching site allow rules skip broad ask rules (deny still wins above).
+        if (allowRule && shouldWebFetchAllowRulesSkipAsk()) {
+          return {
+            behavior: 'allow',
+            updatedInput: input,
+            decisionReason: {
+              type: 'rule',
+              rule: allowRule,
+            },
+          }
+        }
+
         const askRule = getRuleByContentsForTool(
           permissionContext,
           WebFetchTool,
@@ -342,11 +361,6 @@ export const WebFetchTool = buildTool({
           }
         }
 
-        const allowRule = getRuleByContentsForTool(
-          permissionContext,
-          WebFetchTool,
-          'allow',
-        ).get(ruleContent)
         if (allowRule) {
           return {
             behavior: 'allow',

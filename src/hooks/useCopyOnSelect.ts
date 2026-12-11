@@ -59,13 +59,13 @@ export function useCopyOnSelect(
   onCopied?: (text: string) => void,
   lastCopiedRef?: MutableRefObject<string | null>,
 ): void {
-  // Tracks whether the *previous* notification had a visible selection with
-  // isDragging=false (i.e., we already auto-copied it). Without this, the
-  // finish→clear transition would look like a fresh selection-gone-idle
-  // event and we'd toast twice for a single drag.
-  const copiedRef = useRef(false)
+  // Tracks the last copied selection signature while isDragging=false so a
+  // Shift-click or Shift+Arrow extension updates the clipboard instead of
+  // being dropped as spurious (#232 / #290), while identical notifies don't
+  // double-toast.
+  const copiedSigRef = useRef<string | null>(null)
   // onCopied is a fresh closure each render; read through a ref so the
-  // effect doesn't re-subscribe (which would reset copiedRef via unmount).
+  // effect doesn't re-subscribe (which would reset copiedSigRef via unmount).
   // densable: i=Dhr.useEffectEvent((s)=>r?.(s))
   const onCopiedRef = useRef(onCopied)
   onCopiedRef.current = onCopied
@@ -77,12 +77,17 @@ export function useCopyOnSelect(
       const enabled = getGlobalConfig().copyOnSelect ?? true
       // Only extract text when we might copy — densable calls copySelectionNoClear
       // after the early gates; for classifier we need text only past alreadyCopied.
-      const isDragging = Boolean(selection.getState()?.isDragging)
+      const state = selection.getState()
+      const isDragging = Boolean(state?.isDragging)
       const has = selection.hasSelection()
-      const alreadyCopied = copiedRef.current
+      const sig =
+        state?.anchor && state.focus
+          ? `${state.anchor.row},${state.anchor.col}:${state.focus.row},${state.focus.col}:${state.scrolledOffAbove.length}:${state.scrolledOffBelow.length}`
+          : null
+      const alreadyCopied = sig !== null && copiedSigRef.current === sig
       // densable early gates before copySelectionNoClear
       if (isDragging || !has) {
-        copiedRef.current = false
+        copiedSigRef.current = null
         if (lastCopiedRef) lastCopiedRef.current = null
         return
       }
@@ -101,12 +106,12 @@ export function useCopyOnSelect(
         text,
       })
       if (settle.kind === 'whitespace') {
-        copiedRef.current = true
+        copiedSigRef.current = sig
         return
       }
       if (settle.kind !== 'copy') return
 
-      copiedRef.current = true
+      copiedSigRef.current = sig
       if (lastCopiedRef) lastCopiedRef.current = settle.text
       // densable `_e("clipboard_write")` → tengu_feature_ok
       logEvent('tengu_feature_ok', {

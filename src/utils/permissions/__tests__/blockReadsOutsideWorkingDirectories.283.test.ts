@@ -577,7 +577,7 @@ describe('permissions.blockReadsOutsideWorkingDirectories (2.1.283)', () => {
     expect(src).not.toContain("layeredMode === 'auto'")
   })
 
-  test('NHo DualInk yBt is inside auto after requiresUserInteraction', () => {
+  test('NHo auto mode no longer intercepts first outside read (removed 2.1.339 #71)', () => {
     const src = [
       '../permissions.ts',
       '../ruleMatching.ts',
@@ -587,13 +587,11 @@ describe('permissions.blockReadsOutsideWorkingDirectories (2.1.283)', () => {
       .join('\n')
     const autoEntry = src.indexOf('isAutoModeOrPlanActingAsAuto(')
     const requires = src.indexOf('tool.requiresUserInteraction?.()', autoEntry)
-    const dualInk = src.indexOf('shouldOfferBlockOutsideReads({', autoEntry)
-    const outsidePrompt = src.indexOf("'outside_read_first_prompt'", autoEntry)
     expect(autoEntry).toBeGreaterThan(-1)
     expect(requires).toBeGreaterThan(autoEntry)
-    expect(dualInk).toBeGreaterThan(requires)
-    expect(outsidePrompt).toBeGreaterThan(dualInk)
-    expect(src.split('shouldOfferBlockOutsideReads({').length).toBe(2)
+    // Official 2.1.339 (#71): one-time outside-reads prompt removed from auto mode;
+    // permissions.blockReadsOutsideWorkingDirectories still blocks outside reads.
+    expect(src).not.toContain("'outside_read_first_prompt'")
   })
 
   test('NHo Fe: xHo && Ale wrap chromeAlwaysAllowAuto', () => {

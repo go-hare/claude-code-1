@@ -898,6 +898,38 @@ export function onChangeAppState({
       .catch(() => {})
   }
 
+  // Official 2.1.339 (#40): mirror `/goal` (`activeGoal`) state changes over
+  // Remote Control bridge so `claude.ai/code` followers display the session goal.
+  if (newState.activeGoal !== oldState.activeGoal) {
+    const nextGoal = newState.activeGoal
+    void import('../bridge/replBridgeHandle.js')
+      .then(({ getReplBridgeHandle }) => {
+        getReplBridgeHandle()?.sendActiveGoal?.(
+          nextGoal
+            ? {
+                goal: nextGoal.condition,
+                status: nextGoal.lastReason ? 'in_progress' : 'active',
+                updatedAt: new Date(nextGoal.setAt).toISOString(),
+              }
+            : null,
+        )
+      })
+      .catch(() => {})
+  }
+
+  // Official 2.1.345 (#392): mirror Fast mode changes to Remote Control bridge
+  // so `claude.ai/code`'s model menu reflects the active Fast mode switch state.
+  if (newState.fastMode !== oldState.fastMode) {
+    const fastEnabled = newState.fastMode === true
+    void import('../bridge/replBridgeHandle.js')
+      .then(({ getReplBridgeHandle }) => {
+        getReplBridgeHandle()?.reportMetadata?.({
+          fast_mode_state: fastEnabled ? 'on' : 'off',
+        })
+      })
+      .catch(() => {})
+  }
+
   // settings: clear auth-related caches when settings change
   // This ensures apiKeyHelper and AWS/GCP credential changes take effect immediately
   if (newState.settings !== oldState.settings) {

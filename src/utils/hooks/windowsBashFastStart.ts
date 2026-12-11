@@ -247,6 +247,16 @@ const DISALLOWED_BASH_ENV_RE =
   /^(BASH_(ENV|FUNC_.*|COMPAT|XTRACEFD|ARGV0|LOADABLES_PATH)|BASHOPTS|ENV|EXECIGNORE|SHELLOPTS|POSIXLY_CORRECT|SSH2?_CLIENT|TMOUT)$/i
 const HASH_SENSITIVE_ENV_RE =
   /^(_|HOME|IFS|LANG|LC_\w+|LD_LIBRARY_PATH|MSYS|OLDPWD|PATH|PWD|SHLVL|TEMP|TERM|TMP|TMPDIR)$/i
+// Official 2.1.340 (#164): third-party provider env vars (Bedrock / Vertex /
+// Foundry) often carry rotating session tokens or URLs that do not affect Bash
+// argv equivalence; exempting them from outerShellChecks value hashing keeps
+// Windows hook fast-start cache hot across 3P providers.
+const PROVIDER_VOLATILE_ENV_KEY_RE =
+  /^(?:CLAUDE_|ANTHROPIC_|AWS_|AZURE_|GOOGLE_|GCLOUD_|CLOUD_ML_|VERTEX_)/i
+
+export function isOuterShellVolatileProviderEnvKey(key: string): boolean {
+  return PROVIDER_VOLATILE_ENV_KEY_RE.test(key)
+}
 const OUTER_SHELL_PROBE_SCRIPT =
   '{ export -p; echo "$0 $# $_ $BASH $-"; for a; do echo "$a"; done; } | /usr/bin/sha256sum'
 const MAX_OUTER_SHELL_CACHE_ENTRIES = 16
@@ -383,21 +393,31 @@ export function withoutOuterShell(
     const upper = k.toUpperCase()
     if (seen.has(upper)) return undefined
     seen.add(upper)
-    const isSafeValue = SAFE_PATH_RE.test(v) && !HASH_SENSITIVE_ENV_RE.test(k)
-    if (!isSafeValue || !k.startsWith('CLAUDE_')) {
-      hash.update(`\x00${k}=${isSafeValue ? '' : v}`)
+    if (isOuterShellVolatileProviderEnvKey(k)) {
+      continue
     }
+    const isSafeValue = SAFE_PATH_RE.test(v) && !HASH_SENSITIVE_ENV_RE.test(k)
+    hash.update(`\x00${k}=${isSafeValue ? '' : v}`)
   }
   const digest = hash.digest('hex')
   const cache = outerShellChecks.of(host)
+  const now = Date.now()
+  // Prune expired cache entries to keep per-session Windows memory compact (#164).
+  if (cache.size >= MAX_OUTER_SHELL_CACHE_ENTRIES) {
+    for (const [entryKey, entryVal] of cache.entries()) {
+      if (now - entryVal.at >= CACHE_TTL_MS) {
+        cache.delete(entryKey)
+      }
+    }
+  }
   const existing = cache.get(digest)
-  if (existing !== undefined && Date.now() - existing.at < CACHE_TTL_MS) {
+  if (existing !== undefined && now - existing.at < CACHE_TTL_MS) {
     return existing.isSame
       ? { shell: target.shell, args, env: envWithBashUnderscore(target) }
       : undefined
   }
   if (existing !== undefined || cache.size < MAX_OUTER_SHELL_CACHE_ENTRIES) {
-    const entry: OuterShellCheckEntry = { at: Date.now(), isSame: false }
+    const entry: OuterShellCheckEntry = { at: now, isSame: false }
     cache.set(digest, entry)
     void probeWithoutOuterShell(target).then(isSame => {
       entry.isSame = isSame

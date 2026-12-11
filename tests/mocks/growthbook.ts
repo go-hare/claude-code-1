@@ -114,5 +114,6 @@ export function growthbookMock() {
       _init?: RequestInit,
     ): Promise<Response> => new Response('{}', { status: 200 }),
     configureGrowthBookFetchPolyfill: () => {},
+    isClaudeAiSkillsSyncAllowedByTelemetryPolicy: () => true,
   }
 }

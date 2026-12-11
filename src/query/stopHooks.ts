@@ -37,6 +37,7 @@ import {
   isShutdownAbortReason,
   shouldSuppressInterruptionMessage,
 } from '../utils/abortController.js'
+import { markResumableOrphanedAgentsToldAtTurnEnd } from './turnHelpers.js'
 import {
   createStopHookSummaryMessage,
   createSystemMessage,
@@ -383,6 +384,13 @@ export async function* handleStopHooks(
   try {
     const appState = toolUseContext.getAppState()
     const permissionMode = appState.toolPermissionContext.mode
+
+    // Official 2.1.345 (#318): reconcile completed background agents orphaned
+    // by a rewind, retry, or message edit before evaluating turn-end hooks or
+    // goal deferrals so Claude never hangs waiting for finished agents.
+    if (!toolUseContext.agentId) {
+      markResumableOrphanedAgentsToldAtTurnEnd(toolUseContext, messagesForQuery)
+    }
 
     // densable 2.1.234: defer goal Stop while DMv bg work runs; iYp/rbf check-in
     // after CLAUDE_CODE_GOAL_CHECKIN_MINUTES (default 30). 2.1.236 Bqn idle

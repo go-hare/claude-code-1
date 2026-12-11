@@ -1007,3 +1007,184 @@ export function clearNativePerformanceBuffers(): void {
     }
   }
 }
+
+/**
+ * Official 2.1.345 (#318): check whether every element in `subset` is contained
+ * in `superset`.
+ */
+export function isSubsetOf<T>(
+  subset: ReadonlySet<T>,
+  superset: ReadonlySet<T>,
+): boolean {
+  for (const item of subset) {
+    if (!superset.has(item)) return false
+  }
+  return true
+}
+
+/**
+ * Collect all `tool_use` block IDs present in a message array.
+ */
+export function collectActiveToolUseIds(
+  messages: readonly Message[],
+): Set<string> {
+  const ids = new Set<string>()
+  for (const msg of messages) {
+    if (msg.type !== 'assistant') continue
+    const content = msg.message?.content
+    if (!Array.isArray(content)) continue
+    for (const block of content) {
+      if (
+        block &&
+        typeof block === 'object' &&
+        (block as { type?: unknown }).type === 'tool_use' &&
+        typeof (block as { id?: unknown }).id === 'string'
+      ) {
+        ids.add((block as { id: string }).id)
+      }
+    }
+  }
+  return ids
+}
+
+/**
+ * Official 2.1.345 (#318) `cutToolUseIds`: compute the set of `tool_use` IDs
+ * that existed in `previousMessages` but are no longer present in
+ * `keptMessages` after a rewind, retry, or message edit.
+ */
+export function cutToolUseIds(
+  previousMessages: readonly Message[],
+  keptMessages: readonly Message[],
+): Set<string> {
+  const kept = collectActiveToolUseIds(keptMessages)
+  const cut = new Set<string>()
+  for (const id of collectActiveToolUseIds(previousMessages)) {
+    if (!kept.has(id)) {
+      cut.add(id)
+    }
+  }
+  return cut
+}
+
+type BackgroundAgentWaitTaskLike = {
+  id: string
+  type?: string
+  status?: string
+  isBackgrounded?: boolean
+  toolUseId?: string
+  notified?: boolean
+  keepaliveReasons?: readonly string[]
+  waitingNoticeRecipient?: string
+  waitingNoticeText?: string
+}
+
+const TERMINAL_AGENT_TASK_STATUSES = new Set([
+  'completed',
+  'failed',
+  'killed',
+  'stopped',
+])
+
+/**
+ * Official 2.1.345 (#318) `cancelPendingForStoppedTurn`: reconcile background
+ * agent task waits when a turn is stopped, rewound, retried, or edited.
+ * Marks already-finished background agents whose originating `toolUseId` was
+ * cut (or is absent from the active conversation) as reconciled (`notified:
+ * true`, clearing pending `keepaliveReasons` and `waitingNoticeRecipient`) so
+ * Claude does not hang waiting for agents that have already finished.
+ */
+export function cancelPendingForStoppedTurn(
+  tasks: Record<string, BackgroundAgentWaitTaskLike> | undefined,
+  opts: {
+    activeToolUseIds: ReadonlySet<string>
+    cutIds?: ReadonlySet<string>
+  },
+): {
+  changed: boolean
+  reconciledTaskIds: string[]
+  nextTasks: Record<string, BackgroundAgentWaitTaskLike>
+} {
+  if (!tasks) {
+    return { changed: false, reconciledTaskIds: [], nextTasks: {} }
+  }
+  const reconciledTaskIds: string[] = []
+  let nextTasks: Record<string, BackgroundAgentWaitTaskLike> | undefined
+  for (const [taskId, task] of Object.entries(tasks)) {
+    if (task?.type !== 'local_agent' || !task.isBackgrounded) continue
+    const isTerminal =
+      typeof task.status === 'string' &&
+      TERMINAL_AGENT_TASK_STATUSES.has(task.status)
+    if (!isTerminal) continue
+    const toolUseId = task.toolUseId
+    const wasCut =
+      toolUseId !== undefined &&
+      (opts.cutIds?.has(toolUseId) === true ||
+        !opts.activeToolUseIds.has(toolUseId))
+    const hasPendingWait =
+      task.notified !== true ||
+      (Array.isArray(task.keepaliveReasons) &&
+        task.keepaliveReasons.length > 0) ||
+      task.waitingNoticeRecipient !== undefined
+    if (wasCut && hasPendingWait) {
+      nextTasks ??= { ...tasks }
+      nextTasks[taskId] = {
+        ...task,
+        notified: true,
+        keepaliveReasons: [],
+        waitingNoticeRecipient: undefined,
+        waitingNoticeText: undefined,
+      }
+      reconciledTaskIds.push(taskId)
+    }
+  }
+  return {
+    changed: reconciledTaskIds.length > 0,
+    reconciledTaskIds,
+    nextTasks: nextTasks ?? tasks,
+  }
+}
+
+/**
+ * Official 2.1.345 (#318) `markResumableOrphanedAgentsToldAtTurnEnd`: at turn
+ * end, reconcile any completed background agents orphaned by a rewind, retry,
+ * or message edit against the current transcript's `tool_use` IDs so the main
+ * session never blocks waiting on an already-finished background agent.
+ */
+export function markResumableOrphanedAgentsToldAtTurnEnd(
+  toolUseContext: Pick<ToolUseContext, 'getAppState' | 'setAppState'>,
+  messages: readonly Message[],
+  cutIds?: ReadonlySet<string>,
+): string[] {
+  const appState = toolUseContext.getAppState()
+  const tasks = appState.tasks as
+    | Record<string, BackgroundAgentWaitTaskLike>
+    | undefined
+  if (!tasks) return []
+  const activeToolUseIds = collectActiveToolUseIds(messages)
+  const check = cancelPendingForStoppedTurn(tasks, {
+    activeToolUseIds,
+    cutIds,
+  })
+  if (!check.changed) return []
+  const reconciledSet = new Set(check.reconciledTaskIds)
+  toolUseContext.setAppState(prev => {
+    const prevTasks = prev.tasks as
+      | Record<string, BackgroundAgentWaitTaskLike>
+      | undefined
+    if (!prevTasks) return prev
+    const updated = cancelPendingForStoppedTurn(prevTasks, {
+      activeToolUseIds,
+      cutIds,
+    })
+    if (!updated.changed) return prev
+    return {
+      ...prev,
+      tasks: updated.nextTasks as typeof prev.tasks,
+    }
+  })
+  logForDebugging(
+    `[query] #318 reconciled ${reconciledSet.size} completed orphaned background agent wait(s) at turn end`,
+    { level: 'info' },
+  )
+  return check.reconciledTaskIds
+}

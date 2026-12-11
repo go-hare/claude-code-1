@@ -24,7 +24,11 @@ import { getModelStrings } from './modelStrings.js'
 import { formatModelPricing, getOpus46CostTier } from '../modelCostTiers.js'
 import { getSettings_DEPRECATED } from '../settings/settings.js'
 import type { PermissionMode } from '../permissions/PermissionMode.js'
-import { getAPIProvider, isFirstPartyAnthropicBaseUrl } from './providers.js'
+import {
+  getAPIProvider,
+  isCustomAnthropicBaseUrlProxy,
+  isFirstPartyAnthropicBaseUrl,
+} from './providers.js'
 import { LIGHTNING_BOLT } from '../../constants/figures.js'
 import {
   isModelAllowed,
@@ -168,6 +172,27 @@ export function getMainLoopModel(): ModelName {
     return parseUserSpecifiedModel(model)
   }
   return getDefaultMainLoopModel()
+}
+
+/**
+ * Official 2.1.345 (#308): When resuming a conversation behind a custom
+ * `ANTHROPIC_BASE_URL` gateway, preserve the session's recorded gateway model
+ * ID verbatim instead of canonicalizing/remapping it to a first-party model ID
+ * that the gateway may reject.
+ */
+export function resolveResumedSessionModelForGateway(
+  recordedModel: string | null | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): string | null | undefined {
+  if (!recordedModel || typeof recordedModel !== 'string') {
+    return recordedModel
+  }
+  const trimmed = recordedModel.trim()
+  if (!trimmed) return recordedModel
+  if (isCustomAnthropicBaseUrlProxy(env) || getAPIProvider() === 'gateway') {
+    return trimmed
+  }
+  return parseUserSpecifiedModel(trimmed)
 }
 
 /**

@@ -89,6 +89,9 @@ export type PrintRequestDialogFn = (
 ) => Promise<unknown>
 
 export type RunHeadlessStreamingOptions = {
+  continue?: boolean | undefined
+  resume?: string | boolean | undefined
+  forkSession?: boolean | undefined
   verbose: boolean | undefined
   jsonSchema: Record<string, unknown> | undefined
   permissionPromptToolName: string | undefined

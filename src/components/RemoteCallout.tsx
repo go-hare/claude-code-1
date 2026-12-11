@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef } from 'react';
 import { isBridgeEnabled } from '../bridge/bridgeEnabled.js';
 import { Box, Text } from '@anthropic/ink';
+import { useExitOnCtrlCDWithKeybindings } from '../hooks/useExitOnCtrlCDWithKeybindings.js';
 import { getClaudeAIOAuthTokens } from '../utils/auth.js';
 import { getGlobalConfig, saveGlobalConfig } from '../utils/config.js';
 import type { OptionWithDescription } from './CustomSelect/select.js';
@@ -21,6 +22,8 @@ export function RemoteCallout({ onDone, defaultFocusValue }: Props): React.React
   const handleCancel = useCallback((): void => {
     onDoneRef.current('dismiss');
   }, []);
+  // Official 2.1.340 (#151): Ctrl+C and Ctrl+D double-press dismisses Remote Control prompt.
+  useExitOnCtrlCDWithKeybindings(handleCancel);
 
   // Permanently mark as seen on mount so it only shows once
   useEffect(() => {

@@ -39,6 +39,10 @@ import {
   type RunProgress,
 } from './progress/store.js'
 import { createWorkflowPorts } from './ports.js'
+import {
+  checkWorkflowNotRunningForResume,
+  filterUnfinishedJournalAgents,
+} from '../tasks/LocalWorkflowTask/LocalWorkflowTask.js'
 import type { CanUseToolFn } from '../hooks/useCanUseTool.js'
 import type { ToolUseContext } from '../Tool.js'
 
@@ -274,6 +278,27 @@ export function makeService(
         throw new Error(`Script validation failed: ${(e as Error).message}`)
       }
 
+      // Official 2.1.345 (#289): Refuse resuming a workflow run while another
+      // copy of that run is still executing against the same journal.
+      if (input.resumeFromRunId) {
+        const tasks = toolUseContext.getAppState?.().tasks
+        if (tasks) {
+          const check = checkWorkflowNotRunningForResume(
+            input.resumeFromRunId,
+            tasks,
+          )
+          if (!check.ok) {
+            throw new Error(check.message)
+          }
+        }
+        const liveStoreRun = store.get(input.resumeFromRunId)
+        if (liveStoreRun?.status === 'running') {
+          throw new Error(
+            `Workflow run ${input.resumeFromRunId} is still running. Resuming now would run two copies of its agents against the same journal.`,
+          )
+        }
+      }
+
       const host = buildHost(toolUseContext, canUseTool)
       const { runId, signal } = ports.taskRegistrar.register(
         {
@@ -312,6 +337,17 @@ export function makeService(
       if (existing) {
         if (recoveryScriptPath) existing.scriptPath = recoveryScriptPath
         if (input.args !== undefined) existing.args = input.args
+        // Official 2.1.345 (#289): On resume, identify unfinished agents via
+        // filterUnfinishedJournalAgents so already-completed agents are skipped
+        // and preserved rather than reset for re-execution.
+        if (input.resumeFromRunId && existing.agents.length > 0) {
+          const unfinishedSet = new Set(
+            filterUnfinishedJournalAgents(existing.agents),
+          )
+          existing.agents = existing.agents.filter(
+            a => !unfinishedSet.has(a) || a.status === 'done',
+          )
+        }
       } else {
         store.hydrate({
           runId,

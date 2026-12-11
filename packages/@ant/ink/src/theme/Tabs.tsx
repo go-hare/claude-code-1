@@ -12,6 +12,8 @@ import React, {
   useSyncExternalStore,
 } from 'react';
 import ScrollBox from '../components/ScrollBox.js';
+import AccessibilityContext from '../components/AccessibilityContext.js';
+import { announceForScreenReader } from '../core/screenReaderAnnounce.js';
 import type { DOMElement } from '../core/dom.js';
 import type { KeyboardEvent } from '../core/events/keyboard-event.js';
 import { isInTree } from '../core/focus.js';
@@ -109,6 +111,13 @@ const TabsContext = createContext<TabsContextValue>({
 
 const EMPTY_MODAL_FALLBACK = { rows: 0, columns: 0 };
 
+/**
+ * Official 2.1.345 (#342): format screen-reader announcement for the selected tab.
+ */
+export function formatTabSelectionAnnouncement(title: string, index: number, total: number): string {
+  return `${title}, tab ${index + 1} of ${total}, selected`;
+}
+
 export function Tabs({
   title,
   color,
@@ -176,6 +185,7 @@ export function Tabs({
   );
 
   const { focusManager, rootNode } = useApp();
+  const isScreenReader = useContext(AccessibilityContext);
   const [headerFocused, setHeaderFocused] = useState(initialHeaderFocused);
   const focusHeader = useCallback(() => {
     if (headerRef.current) focusManager?.focus(headerRef.current);
@@ -222,6 +232,9 @@ export function Tabs({
       onTabChange(newTabId);
     } else {
       setInternalSelectedTab(newIndex);
+    }
+    if (isScreenReader && tabs[newIndex]) {
+      announceForScreenReader(formatTabSelectionAnnouncement(tabs[newIndex]![1], newIndex, tabs.length));
     }
     if (keepContentFocus) return;
     focusHeader();
@@ -417,6 +430,8 @@ function TabHeaderItem({ title, isCurrent, headerFocused, color, onClick }: TabH
     <Box
       ref={cursorRef}
       flexShrink={0}
+      aria-role="tab"
+      aria-state={isCurrent ? { selected: true } : undefined}
       onClick={handleClick}
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}

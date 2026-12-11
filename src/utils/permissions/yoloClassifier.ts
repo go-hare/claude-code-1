@@ -74,6 +74,8 @@ import {
   resolveTenguAutoModeConfig,
   shouldIncludePriorAssistantContextForHumanReplies,
 } from './autoModeFlags.js'
+import { POWERSHELL_TOOL_NAME } from '../../tools/PowerShellTool/toolName.js'
+import { isPowerShellToolEnabled } from '../shell/shellToolUtils.js'
 import { fetchAutoModeGitStatus } from './autoModeGitStatus.js'
 import { fetchAutoModeRepoVisibility } from './autoModeRepoVisibility.js'
 
@@ -829,6 +831,35 @@ function renderAutoModePromptSlot(
   return expandAutoModeEntriesWithDefaults(entries, defaultLines).join('\n')
 }
 
+/**
+ * Official 2.1.345 (#324): Returns true when a built-in tool (such as PowerShell
+ * on Windows with `CLAUDE_CODE_USE_POWERSHELL_TOOL=0`, or on non-Windows) was
+ * turned off by Claude Code itself rather than by a user/admin deny rule.
+ * Auto mode omits CLI-self-disabled tools from circumvention/disallowed-tool
+ * checks so ordinary shell work is not falsely blocked.
+ */
+export function leavesAutoModeUnchecked(
+  toolName: string,
+  opts?: { isPowerShellEnabled?: boolean },
+): boolean {
+  if (toolName === POWERSHELL_TOOL_NAME) {
+    const psEnabled = opts?.isPowerShellEnabled ?? isPowerShellToolEnabled()
+    return !psEnabled
+  }
+  return false
+}
+
+export function filterClassifierDisallowedTools(
+  rules: readonly string[],
+  opts?: { isPowerShellEnabled?: boolean },
+): string[] {
+  return rules.filter(rule => {
+    const parenIdx = rule.indexOf('(')
+    const toolName = (parenIdx === -1 ? rule : rule.slice(0, parenIdx)).trim()
+    return !leavesAutoModeUnchecked(toolName, opts)
+  })
+}
+
 export async function buildYoloSystemPrompt(
   context: ToolPermissionContext,
 ): Promise<string> {
@@ -846,7 +877,7 @@ export async function buildYoloSystemPrompt(
     ? !usingExternal
     : false
   const includePowerShellGuidance = feature('POWERSHELL_AUTO_MODE')
-    ? !usingExternal
+    ? !usingExternal && isPowerShellToolEnabled()
     : false
   const allowDescriptions = [
     ...(includeBashPromptRules ? getBashPromptAllowDescriptions(context) : []),
@@ -1563,13 +1594,14 @@ export async function classifyYoloAction(
   options?: {
     handoffReview?: boolean
     outsideAutoMode?: boolean
+    requestHookChanged?: boolean
   },
 ): Promise<YoloClassifierResult> {
   const lookup = buildToolLookup(tools)
-  const actionCompact = toCompact(action, lookup)
+  const rawActionCompact = toCompact(action, lookup)
   // '' = "no security relevance" (Tool.toAutoClassifierInput contract). Without
   // this guard the empty action block + cache_control below hits an API 400.
-  if (actionCompact === '') {
+  if (rawActionCompact === '') {
     // densable H3t — empty action never hits the model.
     return withOutcomeCode({
       shouldBlock: false,
@@ -1578,6 +1610,13 @@ export async function classifyYoloAction(
       classifierRan: false,
     })
   }
+  // Official 2.1.340 (#139): when a local PreToolUse hook rewrote the tool
+  // input (`requestHookChanged`), clarify that the rewritten input is the
+  // effective action to evaluate so auto mode does not reflexively refuse
+  // benign hook-rewritten actions.
+  const actionCompact = options?.requestHookChanged
+    ? `${rawActionCompact}\n[Note: A configured local hook rewrote this tool call's input; evaluate the effective rewritten action above on its own merits.]`
+    : rawActionCompact
 
   // #1699 (official PFe / A2n): When the built-in local auto mode classifier is
   // switched off (e.g., telemetry/feature flags off on firstParty), refuse to

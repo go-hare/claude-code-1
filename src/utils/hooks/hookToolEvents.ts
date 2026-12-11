@@ -1,4 +1,9 @@
+import { isDeepStrictEqual } from 'node:util'
 import { getSessionId } from '../../bootstrap/state.js'
+import {
+  type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+  logEvent,
+} from '../../services/analytics/index.js'
 import { findToolByName, type ToolUseContext } from '../../Tool.js'
 import {
   type PromptRequest,
@@ -14,6 +19,7 @@ import {
   TOOL_HOOK_EXECUTION_TIMEOUT_MS,
 } from './hookCore.js'
 import { executeHooks } from './hookEngine.js'
+import { emitHookResponse } from './hookEvents.js'
 import { mcpServerHookMetadataSchema } from './hookSchemas.js'
 import type { AggregatedHookResult } from './hookTypes.js'
 import {
@@ -108,6 +114,85 @@ function shouldSkipJsonToolHooks(
   )
 }
 
+/**
+ * Official 2.1.345 (#361): when a PreToolUse hook errors, times out, or fails
+ * to finish checking a tool call, emit `tengu_pre_tool_use_refused_unfinished_hook`
+ * and broadcast a `hook_response` with `unchecked_tool_call: true` so the
+ * self-hosted runner activity monitor (`sessionActivity.ts`) tracks unchecked calls.
+ */
+function reportUnfinishedPreToolUseHookIfFailed(
+  item: AggregatedHookResult,
+  toolName: string,
+  toolUseID: string,
+): void {
+  const att =
+    item.message?.type === 'attachment' ? item.message.attachment : undefined
+  const isUnfinishedFailure =
+    item.outcome === 'non_blocking_error' ||
+    item.outcome === 'cancelled' ||
+    att?.type === 'hook_non_blocking_error' ||
+    att?.type === 'hook_error_during_execution' ||
+    att?.type === 'hook_cancelled'
+  if (!isUnfinishedFailure) {
+    return
+  }
+  const reason =
+    att && 'stderr' in att && typeof att.stderr === 'string' && att.stderr
+      ? att.stderr
+      : att &&
+          'content' in att &&
+          typeof att.content === 'string' &&
+          att.content
+        ? att.content
+        : `PreToolUse hook did not finish checking ${toolName}`
+  const hookName =
+    att && 'hookName' in att && typeof att.hookName === 'string'
+      ? att.hookName
+      : `PreToolUse:${toolName}`
+  const exitCode =
+    att && 'exitCode' in att && typeof att.exitCode === 'number'
+      ? att.exitCode
+      : 1
+  logEvent('tengu_pre_tool_use_refused_unfinished_hook', {
+    tool_name:
+      toolName as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+    outcome: (item.outcome ??
+      'error') as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+  })
+  emitHookResponse({
+    hookId: `${toolUseID}:unchecked`,
+    hookName,
+    hookEvent: 'PreToolUse',
+    output: reason,
+    stdout: '',
+    stderr: reason,
+    exitCode,
+    outcome: 'error',
+    unchecked_tool_call: true,
+  })
+}
+
+/**
+ * Official 2.1.340 (#139) `requestHookChanged`: returns true when a hook's
+ * `updatedInput` genuinely differs from the original `toolInput`.
+ */
+export function didHookRewriteToolInput(
+  originalInput: unknown,
+  updatedInput: Record<string, unknown> | undefined,
+): boolean {
+  if (updatedInput === undefined) return false
+  return !isDeepStrictEqual(originalInput, updatedInput)
+}
+
+function annotateHookInputChange(
+  item: AggregatedHookResult,
+  originalInput: unknown,
+): AggregatedHookResult {
+  if (item.updatedInput === undefined) return item
+  const changed = didHookRewriteToolInput(originalInput, item.updatedInput)
+  return changed ? { ...item, requestHookChanged: true } : item
+}
+
 export async function* executePreToolHooks<ToolInput>(
   toolName: string,
   toolUseID: string,
@@ -199,6 +284,7 @@ export async function* executePreToolHooks<ToolInput>(
       toolInputSummary,
       managedHooksExcluded: true,
     })) {
+      reportUnfinishedPreToolUseHookIfFailed(item, toolName, toolUseID)
       if (item.updatedInput !== undefined) {
         if (item.permissionBehavior === undefined) {
           hasCorePassthroughUpdatedInput = true
@@ -312,7 +398,7 @@ export async function* executePreToolHooks<ToolInput>(
     tool_use_id: toolUseID,
   }
 
-  yield* executeHooks({
+  for await (const item of executeHooks({
     hookInput,
     toolUseID,
     matchQuery: toolName,
@@ -323,7 +409,10 @@ export async function* executePreToolHooks<ToolInput>(
     toolInputSummary,
     managedHooksOnly: tiers?.managedHooksOnly,
     managedHooksExcluded: tiers?.managedHooksExcluded,
-  })
+  })) {
+    reportUnfinishedPreToolUseHookIfFailed(item, toolName, toolUseID)
+    yield annotateHookInputChange(item, toolInput)
+  }
 }
 
 /**

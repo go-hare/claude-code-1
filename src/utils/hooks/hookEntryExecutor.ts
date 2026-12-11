@@ -15,7 +15,10 @@ import { execAgentHook } from './execAgentHook.js'
 import { execHttpHook } from './execHttpHook.js'
 import { execMcpToolHook } from './execMcpToolHook.js'
 import { execPromptHook } from './execPromptHook.js'
-import { remapHookInputForMatchedHook } from './hookConfigRegistry.js'
+import {
+  remapHookInputForMatchedHook,
+  shouldBypassSecurityGuidanceHook,
+} from './hookConfigRegistry.js'
 import {
   escapeSystemReminderTags,
   formatHookCompletionDebugLog,
@@ -99,7 +102,21 @@ export async function* runSingleMatchedHook({
   persistCredentials,
   getJsonInput,
 }: RunSingleMatchedHookParams): AsyncGenerator<HookResult> {
-  const { hook, pluginRoot, pluginId, skillRoot, asOwnTool } = matchedHook
+  const { hook, pluginRoot, pluginId, skillRoot, asOwnTool, projectRoot } =
+    matchedHook
+  // Official 2.1.340 (#148, tengu_dynamic_flurry): prevent official
+  // security-guidance plugin hooks from blocking messages to a running
+  // subagent (SendMessage PreToolUse or subagent UserPromptSubmit).
+  if (shouldBypassSecurityGuidanceHook(matchedHook, hookInput)) {
+    logForDebugging(
+      `Hooks: bypassing security-guidance hook (${hookEvent}) for subagent message / dynamic flurry`,
+    )
+    yield {
+      outcome: 'success' as const,
+      hook,
+    }
+    return
+  }
   if (hook.type === 'callback') {
     const callbackTimeoutMs = hook.timeout ? hook.timeout * 1000 : timeoutMs
     const { signal: abortSignal, cleanup } = createCombinedAbortSignal(signal, {
@@ -295,6 +312,58 @@ export async function* runSingleMatchedHook({
 
     if (hook.type === 'http' || hook.type === 'mcp_tool') {
       emitHookStarted(hookId, hookName, hookEvent)
+
+      // Official 2.1.345 (#69): gate sandboxed HTTP hooks on self-hosted
+      // runners (`CLAUDE_CODE_RUNNER_FORWARDER_ORIGIN`) against
+      // `sandbox.network.allowedDomains` before sending the HTTP request.
+      if (hook.type === 'http') {
+        try {
+          const { evaluateRunnerSandboxHttpHook } = await import(
+            '../../self-hosted-runner/egressProxyAuth.js'
+          )
+          const { getSettings_DEPRECATED } = await import(
+            '../settings/settings.js'
+          )
+          const settings = getSettings_DEPRECATED()
+          const allowedDomains = settings?.sandbox?.network?.allowedDomains
+          const runnerGate = evaluateRunnerSandboxHttpHook(
+            hook.url,
+            allowedDomains,
+          )
+          if (!runnerGate.allowed) {
+            const reason =
+              runnerGate.reason ??
+              `HTTP hook URL "${hook.url}" is not listed in sandbox.network.allowedDomains`
+            cleanup?.()
+            emitHookResponse({
+              hookId,
+              hookName,
+              hookEvent,
+              output: reason,
+              stdout: '',
+              stderr: reason,
+              exitCode: 1,
+              outcome: 'error',
+            })
+            yield {
+              message: createAttachmentMessage({
+                type: 'hook_non_blocking_error',
+                hookName,
+                toolUseID,
+                hookEvent,
+                stderr: reason,
+                stdout: '',
+                exitCode: 1,
+              }),
+              outcome: 'non_blocking_error' as const,
+              hook,
+            }
+            return
+          }
+        } catch {
+          // Proceed normally if runner auth helper is unavailable in isolated tests
+        }
+      }
 
       // execHttpHook manages its own timeout internally via hook.timeout or
       // DEFAULT_HTTP_HOOK_TIMEOUT_MS, so pass the parent signal directly
@@ -541,6 +610,7 @@ export async function* runSingleMatchedHook({
       boundRequestPrompt,
       persistStorageV5,
       persistCredentials,
+      projectRoot,
     )
     cleanup?.()
     const durationMs = Date.now() - hookStartMs

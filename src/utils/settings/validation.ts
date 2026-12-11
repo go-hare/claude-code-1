@@ -958,3 +958,221 @@ export function filterAndWithholdSandboxRestrictions(
 
   return warnings
 }
+
+const VALID_EFFORT_LEVEL_TOKENS = new Set([
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+])
+const VALID_FORCE_LOGIN_METHODS = new Set(['claudeai', 'console', 'gateway'])
+const VALID_SANDBOX_CREDENTIAL_PRESETS = new Set(['standard', 'none'])
+
+/**
+ * Official 2.1.340 (#152): Emit explicit warnings for mistyped `maxEffortLevel`
+ * (top-level or under `modelSettings.<model>.maxEffortLevel`),
+ * `lockedEffortLevel`, or `forceLoginMethod` ("sign-in restriction") before
+ * `.catch(undefined)` swallows them.
+ */
+export function validateEffortAndLoginPolicyWarnings(
+  data: unknown,
+  filePath: string,
+): ValidationError[] {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    return []
+  }
+  const root = data as Record<string, unknown>
+  const warnings: ValidationError[] = []
+
+  if (
+    root.maxEffortLevel !== undefined &&
+    (typeof root.maxEffortLevel !== 'string' ||
+      !VALID_EFFORT_LEVEL_TOKENS.has(root.maxEffortLevel))
+  ) {
+    warnings.push({
+      file: filePath,
+      path: 'maxEffortLevel',
+      message: `Invalid maxEffortLevel "${String(root.maxEffortLevel)}". Expected one of: low, medium, high, xhigh, max.`,
+      invalidValue: root.maxEffortLevel,
+      expected: 'low | medium | high | xhigh | max',
+      severity: 'warning',
+    })
+  }
+
+  if (
+    root.lockedEffortLevel !== undefined &&
+    (typeof root.lockedEffortLevel !== 'string' ||
+      !VALID_EFFORT_LEVEL_TOKENS.has(root.lockedEffortLevel))
+  ) {
+    warnings.push({
+      file: filePath,
+      path: 'lockedEffortLevel',
+      message: `Invalid lockedEffortLevel "${String(root.lockedEffortLevel)}". Expected one of: low, medium, high, xhigh, max.`,
+      invalidValue: root.lockedEffortLevel,
+      expected: 'low | medium | high | xhigh | max',
+      severity: 'warning',
+    })
+  }
+
+  if (
+    root.modelSettings &&
+    typeof root.modelSettings === 'object' &&
+    !Array.isArray(root.modelSettings)
+  ) {
+    const badModels: string[] = []
+    for (const [modelKey, entry] of Object.entries(
+      root.modelSettings as Record<string, unknown>,
+    )) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+      const row = entry as Record<string, unknown>
+      if (
+        row.maxEffortLevel !== undefined &&
+        (typeof row.maxEffortLevel !== 'string' ||
+          !VALID_EFFORT_LEVEL_TOKENS.has(row.maxEffortLevel))
+      ) {
+        badModels.push(modelKey)
+      }
+      if (
+        row.lockedEffortLevel !== undefined &&
+        (typeof row.lockedEffortLevel !== 'string' ||
+          !VALID_EFFORT_LEVEL_TOKENS.has(row.lockedEffortLevel))
+      ) {
+        warnings.push({
+          file: filePath,
+          path: `modelSettings.${modelKey}.lockedEffortLevel`,
+          message: `Invalid lockedEffortLevel "${String(row.lockedEffortLevel)}" for model "${modelKey}". Expected one of: low, medium, high, xhigh, max.`,
+          invalidValue: row.lockedEffortLevel,
+          expected: 'low | medium | high | xhigh | max',
+          severity: 'warning',
+        })
+      }
+    }
+    if (badModels.length > 0) {
+      warnings.push({
+        file: filePath,
+        path: 'modelSettings',
+        message: `Invalid maxEffortLevel for one or more models under modelSettings (${badModels.join(', ')}). Expected one of: low, medium, high, xhigh, max.`,
+        expected: 'low | medium | high | xhigh | max',
+        severity: 'warning',
+      })
+    }
+  }
+
+  if (
+    root.forceLoginMethod !== undefined &&
+    (typeof root.forceLoginMethod !== 'string' ||
+      !VALID_FORCE_LOGIN_METHODS.has(root.forceLoginMethod))
+  ) {
+    warnings.push({
+      file: filePath,
+      path: 'forceLoginMethod',
+      message: `Invalid sign-in restriction forceLoginMethod "${String(root.forceLoginMethod)}". Expected one of: claudeai, console, gateway.`,
+      invalidValue: root.forceLoginMethod,
+      expected: 'claudeai | console | gateway',
+      severity: 'warning',
+    })
+  }
+
+  return warnings
+}
+
+/**
+ * Official 2.1.345 (#357): Detect invalid values inside `sandbox` settings
+ * (especially managed settings) so they are never silently ignored and can
+ * restrict commands / stop startup / be listed by `claude doctor`.
+ */
+export function validateSandboxSettingValues(
+  data: unknown,
+  filePath: string,
+): ValidationError[] {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    return []
+  }
+  const root = data as Record<string, unknown>
+  if (root.sandbox === undefined) return []
+  if (
+    !root.sandbox ||
+    typeof root.sandbox !== 'object' ||
+    Array.isArray(root.sandbox)
+  ) {
+    return [
+      {
+        file: filePath,
+        path: 'sandbox',
+        message: 'Invalid sandbox setting: expected an object.',
+        invalidValue: root.sandbox,
+        expected: 'object',
+        severity: 'fatal',
+      },
+    ]
+  }
+  const sb = root.sandbox as Record<string, unknown>
+  const errors: ValidationError[] = []
+  const boolKeys = [
+    'enabled',
+    'failIfUnavailable',
+    'autoAllowBashIfSandboxed',
+    'allowUnsandboxedCommands',
+    'allowManagedExcludedCommandsOnly',
+  ] as const
+  for (const key of boolKeys) {
+    if (sb[key] !== undefined && typeof sb[key] !== 'boolean') {
+      errors.push({
+        file: filePath,
+        path: `sandbox.${key}`,
+        message: `Invalid sandbox.${key}: expected boolean, got ${typeof sb[key]}.`,
+        invalidValue: sb[key],
+        expected: 'boolean',
+        severity: 'fatal',
+      })
+    }
+  }
+  if (
+    sb.excludedCommands !== undefined &&
+    (!Array.isArray(sb.excludedCommands) ||
+      sb.excludedCommands.some(v => typeof v !== 'string'))
+  ) {
+    errors.push({
+      file: filePath,
+      path: 'sandbox.excludedCommands',
+      message: 'Invalid sandbox.excludedCommands: expected array of strings.',
+      invalidValue: sb.excludedCommands,
+      expected: 'string[]',
+      severity: 'fatal',
+    })
+  }
+  if (sb.credentials !== undefined) {
+    if (
+      !sb.credentials ||
+      typeof sb.credentials !== 'object' ||
+      Array.isArray(sb.credentials)
+    ) {
+      errors.push({
+        file: filePath,
+        path: 'sandbox.credentials',
+        message: 'Invalid sandbox.credentials: expected object.',
+        invalidValue: sb.credentials,
+        expected: '{ preset?: "standard" | "none" }',
+        severity: 'fatal',
+      })
+    } else {
+      const preset = (sb.credentials as Record<string, unknown>).preset
+      if (
+        preset !== undefined &&
+        (typeof preset !== 'string' ||
+          !VALID_SANDBOX_CREDENTIAL_PRESETS.has(preset))
+      ) {
+        errors.push({
+          file: filePath,
+          path: 'sandbox.credentials.preset',
+          message: `Invalid sandbox.credentials.preset "${String(preset)}". Expected "standard" or "none".`,
+          invalidValue: preset,
+          expected: 'standard | none',
+          severity: 'fatal',
+        })
+      }
+    }
+  }
+  return errors
+}

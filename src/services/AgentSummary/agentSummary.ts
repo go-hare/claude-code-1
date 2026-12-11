@@ -26,6 +26,7 @@ import { getSmallFastModel } from '../../utils/model/model.js'
 import {
   type APIProvider,
   getAPIProvider,
+  isCustomAnthropicBaseUrlProxy,
 } from '../../utils/model/providers.js'
 import { getAgentTranscript } from '../../utils/sessionStorage.js'
 import { asSystemPrompt } from '../../utils/systemPromptType.js'
@@ -88,7 +89,12 @@ export function resolveAgentSummaryMode(opts?: {
     return { mode: opts.overrideMode, source: 'override' }
   }
   const provider = opts?.provider ?? getAPIProvider()
-  if (SHORT_NOTES_RELEASE_PROVIDERS.has(provider)) {
+  // Official 2.1.345 (#345): treat custom ANTHROPIC_BASE_URL proxies as
+  // short-notes mode so subagent status lines avoid full-transcript forks.
+  if (
+    SHORT_NOTES_RELEASE_PROVIDERS.has(provider) ||
+    isCustomAnthropicBaseUrlProxy()
+  ) {
     return { mode: 'short', source: 'release' }
   }
   const flag =

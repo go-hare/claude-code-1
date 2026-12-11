@@ -27,6 +27,7 @@ import {
   parseBooleanFrontmatter,
   parseFrontmatter,
   parseShellFrontmatter,
+  recordFrontmatterTooLargeFile,
 } from '../frontmatterParser.js'
 import { getFsImplementation, isDuplicatePath } from '../fsOperations.js'
 import {
@@ -190,8 +191,13 @@ async function collectMarkdownFiles(
         frontmatter,
         frontmatterAsWritten,
         asWrittenProblem,
+        frontmatterTooLarge,
         content: markdownContent,
       } = parseFrontmatter(content, fullPath)
+      if (frontmatterTooLarge) {
+        recordFrontmatterTooLargeFile(fullPath, asWrittenProblem)
+        return
+      }
       files.push({
         filePath: fullPath,
         baseDir,
@@ -663,8 +669,16 @@ export const getPluginCommands = createHostCachedCommandListFn(
                       frontmatter,
                       frontmatterAsWritten,
                       asWrittenProblem,
+                      frontmatterTooLarge,
                       content: markdownContent,
                     } = parseFrontmatter(content, commandPath)
+                    if (frontmatterTooLarge) {
+                      recordFrontmatterTooLargeFile(
+                        commandPath,
+                        asWrittenProblem,
+                      )
+                      return []
+                    }
 
                     // Check if there's metadata for this command (object-mapping format)
                     let commandName: string | undefined
@@ -893,8 +907,13 @@ export async function loadSkillsFromDirectory(
         frontmatter,
         frontmatterAsWritten,
         asWrittenProblem,
+        frontmatterTooLarge,
         content: markdownContent,
       } = parseFrontmatter(directSkillContent, directSkillPath)
+      if (frontmatterTooLarge) {
+        recordFrontmatterTooLargeFile(directSkillPath, asWrittenProblem)
+        return []
+      }
 
       const skillName = `${pluginName}:${basename(skillsPath)}`
 
@@ -984,8 +1003,13 @@ export async function loadSkillsFromDirectory(
           frontmatter,
           frontmatterAsWritten,
           asWrittenProblem,
+          frontmatterTooLarge,
           content: markdownContent,
         } = parseFrontmatter(content, skillFilePath)
+        if (frontmatterTooLarge) {
+          recordFrontmatterTooLargeFile(skillFilePath, asWrittenProblem)
+          return null
+        }
 
         const rawFmName =
           typeof frontmatter.name === 'string' && frontmatter.name.trim() !== ''

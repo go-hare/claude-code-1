@@ -4,6 +4,7 @@
  * Do not rewrite `src/utils/gitDiff.ts`; this is the RC reporter.
  */
 
+import { createHash } from 'crypto'
 import { structuredPatch } from 'diff'
 import { constants as fsConstants } from 'fs'
 import { lstat, open, realpath } from 'fs/promises'
@@ -29,8 +30,30 @@ const MAX_EDIT_LENGTH = 10_000
 const AGGREGATE_HUNK_BYTES = 2_000_000
 const MAX_HUNK_LINE_BYTES = 1_000_000
 const MAX_HUNK_LINES = 400
+const MAX_CONTEXT_FILE_BYTES = 256_000
+const MAX_AGGREGATE_CONTEXT_BYTES = 1_000_000
 const GIT_TIMEOUT_MS = 5000
 const OID_RE = /^[0-9a-f]{40,64}$/
+
+/**
+ * Official 2.1.345 (#195): registry of workspace diff rootIds -> git toplevel
+ * paths so Remote Control clients (`claude.ai/code`) can expand unchanged lines
+ * around hunks using `anchor: { kind: 'diff_root' }` and `rootId`.
+ */
+const workspaceDiffRoots = new Map<string, string>()
+
+export function registerWorkspaceDiffRoot(rootPath: string): string {
+  const rootId = createHash('sha256')
+    .update(rootPath)
+    .digest('hex')
+    .slice(0, 16)
+  workspaceDiffRoots.set(rootId, rootPath)
+  return rootId
+}
+
+export function resolveWorkspaceDiffRoot(rootId: string): string | undefined {
+  return workspaceDiffRoots.get(rootId)
+}
 
 export type WorkspaceDiffHunk = {
   oldStart: number
@@ -43,6 +66,11 @@ export type WorkspaceDiffHunk = {
 export type WorkspaceDiffFileHunks = {
   path: string
   hunks: WorkspaceDiffHunk[]
+  /** Official 2.1.345 (#195): total line counts & expandable file lines for unchanged context. */
+  oldLineCount?: number
+  newLineCount?: number
+  oldLines?: string[]
+  newLines?: string[]
 }
 
 export type WorkspaceDiffPerFileStat = {
@@ -68,6 +96,10 @@ export type WorkspaceDiffPayload = {
   hunks: WorkspaceDiffFileHunks[]
   skippedLarge: string[]
   restricted: string[]
+  /** Official 2.1.345 (#195): paths whose diff hunks were capped at MAX_HUNK_LINES. */
+  lineCapped?: string[]
+  /** Official 2.1.345 (#195): diff root identifier for expanding unchanged lines via read_file. */
+  rootId?: string
   source: WorkspaceDiffSource
 }
 
@@ -468,11 +500,12 @@ function diffHunks(
   oldText: string,
   newText: string,
   timeoutMs: number,
+  contextLines = 3,
 ): WorkspaceDiffHunk[] | null {
   const started = Date.now()
   try {
     const patch = structuredPatch('a', 'b', oldText, newText, '', '', {
-      context: 3,
+      context: contextLines,
       maxEditLength: MAX_EDIT_LENGTH,
     })
     if (Date.now() - started > timeoutMs) return null
@@ -491,17 +524,99 @@ function diffHunks(
   }
 }
 
-/** densable `xt` — cap remaining hunk lines. */
-function capHunkLines(hunks: WorkspaceDiffHunk[]): WorkspaceDiffHunk[] {
+/** densable `xt` — cap remaining hunk lines and report whether any lines were truncated. */
+function capHunkLines(hunks: WorkspaceDiffHunk[]): {
+  hunks: WorkspaceDiffHunk[]
+  capped: boolean
+} {
   let remaining = MAX_HUNK_LINES
+  let capped = false
   const out: WorkspaceDiffHunk[] = []
   for (const hunk of hunks) {
-    if (remaining <= 0) break
+    if (remaining <= 0) {
+      capped = true
+      break
+    }
+    if (hunk.lines.length > remaining) {
+      capped = true
+    }
     const lines = hunk.lines.slice(0, remaining)
     remaining -= lines.length
     out.push({ ...hunk, lines })
   }
-  return out
+  return { hunks: out, capped }
+}
+
+function splitFileLines(text: string): string[] {
+  if (text.length === 0) return []
+  const lines = text.split('\n')
+  if (lines.length > 0 && lines[lines.length - 1] === '') {
+    lines.pop()
+  }
+  return lines
+}
+
+/**
+ * Official 2.1.345 (#195): read an explicit line range of a workspace file
+ * anchored to a previously returned `rootId` so `claude.ai/code` can expand
+ * unchanged lines on demand.
+ */
+export async function readWorkspaceDiffContextLines(opts: {
+  rootId: string
+  path: string
+  permissionContext: ToolPermissionContext
+  startLine?: number
+  endLine?: number
+}): Promise<
+  | { ok: true; lines: string[]; totalLines: number; startLine: number }
+  | { ok: false; error: string }
+> {
+  const rootPath = resolveWorkspaceDiffRoot(opts.rootId)
+  if (!rootPath) {
+    return { ok: false, error: 'Unknown workspace diff rootId' }
+  }
+  if (!isSafeGitPath(opts.path)) {
+    return { ok: false, error: 'Invalid workspace diff path' }
+  }
+  const abs = join(rootPath, opts.path)
+  const file = await readWorktreeFile(abs, opts.permissionContext)
+  if (file.kind !== 'ok') {
+    return { ok: false, error: `Cannot read file (${file.kind})` }
+  }
+  const allLines = splitFileLines(file.content)
+  const start = Math.max(1, opts.startLine ?? 1)
+  const end = Math.min(allLines.length, opts.endLine ?? allLines.length)
+  return {
+    ok: true,
+    lines: start <= end ? allLines.slice(start - 1, end) : [],
+    totalLines: allLines.length,
+    startLine: start,
+  }
+}
+
+async function resolveWorktreeMergeBase(
+  root: string,
+  baseBranch: string,
+  baseRef?: string,
+): Promise<string | null> {
+  const candidates = [baseRef, baseBranch].filter(
+    (c): c is string => typeof c === 'string' && c.length > 0,
+  )
+  for (const candidate of candidates) {
+    const mb = await execFileNoThrowWithCwd(
+      gitExe(),
+      gitArgs(['merge-base', candidate, 'HEAD']),
+      gitOpts(root),
+    )
+    const oid = mb.stdout.trim()
+    if (mb.code === 0 && OID_RE.test(oid)) {
+      return oid
+    }
+    if (OID_RE.test(candidate)) {
+      return candidate
+    }
+  }
+  return null
 }
 
 /**
@@ -553,6 +668,7 @@ export async function buildWorkspaceDiffResponse(
   _host: object,
   permissionContext: ToolPermissionContext,
   budget: WorkspaceDiffComputeBudget = DEFAULT_WORKSPACE_DIFF_COMPUTE_BUDGET,
+  opts?: { contextLines?: number },
 ): Promise<WorkspaceDiffResponse> {
   const rootBefore = await showGitToplevel()
   if (rootBefore === null) return { diff: null }
@@ -561,11 +677,42 @@ export async function buildWorkspaceDiffResponse(
   const rootAfter = await showGitToplevel()
   if (rootAfter === null || rootAfter !== rootBefore) return { diff: null }
 
-  const ref = hunkRefForDiff(stats)
+  // Official 2.1.345 (#38): when inside a worktree session, diff against the
+  // branch the worktree was created from instead of always falling back to
+  // origin/HEAD.
+  let diffSource: WorkspaceDiffSource = stats.source
+  let ref = hunkRefForDiff(stats)
+  const { resolveWorktreeBaseBranchForDiff } = await import(
+    '../utils/worktree.js'
+  )
+  const worktreeBase =
+    resolveWorktreeBaseBranchForDiff(rootAfter) ??
+    resolveWorktreeBaseBranchForDiff(getCwd())
+  if (worktreeBase) {
+    const resolvedBaseRef = await resolveWorktreeMergeBase(
+      rootAfter,
+      worktreeBase.baseBranch,
+      worktreeBase.baseRef,
+    )
+    if (resolvedBaseRef) {
+      diffSource = {
+        kind: 'branch',
+        baseBranch: worktreeBase.baseBranch,
+        baseRef: resolvedBaseRef,
+      }
+      ref = resolvedBaseRef
+    }
+  }
+
+  // Official 2.1.345 (#195): register diff rootId so claude.ai/code can expand
+  // unchanged file lines around hunks via read_file (anchor: diff_root).
+  const rootId = registerWorkspaceDiffRoot(rootAfter)
+
   const wrap = (bundle: {
     hunks: WorkspaceDiffFileHunks[]
     skippedLarge: string[]
     restricted: string[]
+    lineCapped?: string[]
   }): WorkspaceDiffResponse => ({
     diff: {
       stats: stats.stats,
@@ -576,7 +723,11 @@ export async function buildWorkspaceDiffResponse(
       hunks: bundle.hunks,
       skippedLarge: bundle.skippedLarge,
       restricted: bundle.restricted,
-      source: stats.source,
+      ...(bundle.lineCapped && bundle.lineCapped.length > 0
+        ? { lineCapped: bundle.lineCapped }
+        : {}),
+      rootId,
+      source: diffSource,
     },
   })
 
@@ -656,9 +807,17 @@ export async function buildWorkspaceDiffResponse(
   const autocrlf = cached ? false : await loadAutocrlf(rootAfter)
   const skippedLarge: string[] = []
   const restricted: string[] = []
+  const lineCapped: string[] = []
   const hunks: WorkspaceDiffFileHunks[] = []
   let remainingBytes = AGGREGATE_HUNK_BYTES
+  let remainingContextBytes = MAX_AGGREGATE_CONTEXT_BYTES
   let remainingMs = budget.totalMs
+  const contextLines =
+    typeof opts?.contextLines === 'number' &&
+    Number.isFinite(opts.contextLines) &&
+    opts.contextLines >= 0
+      ? Math.min(Math.floor(opts.contextLines), 1000)
+      : 3
 
   for (const path of files) {
     await new Promise<void>(resolve => setImmediate(resolve))
@@ -754,13 +913,15 @@ export async function buildWorkspaceDiffResponse(
       oldText,
       newText,
       Math.min(budget.perFileMs, remainingMs),
+      contextLines,
     )
     remainingMs -= Date.now() - started
     if (computed === null) {
       skippedLarge.push(path)
       continue
     }
-    const capped = capHunkLines(computed)
+    const cappedResult = capHunkLines(computed)
+    const capped = cappedResult.hunks
     if (capped.length === 0) continue
     const bytes = capped.reduce(
       (sum, hunk) =>
@@ -772,8 +933,31 @@ export async function buildWorkspaceDiffResponse(
       continue
     }
     remainingBytes -= bytes
-    hunks.push({ path, hunks: capped })
+    if (cappedResult.capped) {
+      lineCapped.push(path)
+    }
+
+    // Official 2.1.345 (#195): include line counts and bounded full file lines
+    // so claude.ai/code can expand unchanged lines without hiding them.
+    const oldLinesArr = splitFileLines(oldText)
+    const newLinesArr = splitFileLines(newText)
+    const contextBytes = oldText.length + newText.length
+    const includeFullLines =
+      contextBytes <= MAX_CONTEXT_FILE_BYTES &&
+      contextBytes <= remainingContextBytes
+    if (includeFullLines) {
+      remainingContextBytes -= contextBytes
+    }
+    hunks.push({
+      path,
+      hunks: capped,
+      oldLineCount: oldLinesArr.length,
+      newLineCount: newLinesArr.length,
+      ...(includeFullLines
+        ? { oldLines: oldLinesArr, newLines: newLinesArr }
+        : {}),
+    })
   }
 
-  return wrap({ hunks, skippedLarge, restricted })
+  return wrap({ hunks, skippedLarge, restricted, lineCapped })
 }

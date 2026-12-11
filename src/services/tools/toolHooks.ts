@@ -28,6 +28,7 @@ import {
 } from '../../utils/abortController.js'
 import { isDeepStrictEqual } from 'node:util'
 import {
+  didHookRewriteToolInput,
   executePostToolHooks,
   executePostToolUseFailureHooks,
   executePreToolHooks,
@@ -45,6 +46,7 @@ import {
   evaluatePermissionWithToolCheck,
   hasEvaluatedToolCheckForCall,
   isCoworkCloudAutoHookAllowBlocked,
+  shouldIgnoreAutoModeHookApproval,
 } from '../../utils/permissions/permissions.js'
 import {
   accountMemoryHookRewriteDenied,
@@ -1181,6 +1183,12 @@ export async function resolveHookPermissionDecision(
 
   if (hookPermissionResult?.behavior === 'allow') {
     const hookInput = hookPermissionResult.updatedInput ?? input
+    const requestHookChanged =
+      toolUseContext.requestHookChanged === true ||
+      didHookRewriteToolInput(input, hookPermissionResult.updatedInput)
+    const hookContext: ToolUseContext = requestHookChanged
+      ? { ...toolUseContext, requestHookChanged: true }
+      : toolUseContext
 
     // Hook provided updatedInput for an interactive tool — the hook IS the
     // user interaction (e.g. headless wrapper that collected AskUserQuestion
@@ -1196,7 +1204,7 @@ export async function resolveHookPermissionDecision(
         decision: await runCanUseToolWithToolCheckFallback(
           tool,
           hookInput,
-          toolUseContext,
+          hookContext,
           canUseTool,
           assistantMessage,
           toolUseID,
@@ -1267,7 +1275,7 @@ export async function resolveHookPermissionDecision(
           `Hook approved tool use for ${tool.name}, but auto mode requires classifier adjudication`,
         )
         const vouchedContext = {
-          ...toolUseContext,
+          ...hookContext,
           hookAllowVouched: true,
         } as ToolUseContext
         return {
@@ -1294,7 +1302,7 @@ export async function resolveHookPermissionDecision(
       return settleResolvedDecisionWithToolCheck(resolvedHookPermissionResult, {
         tool,
         input: effectiveHookInput,
-        toolUseContext,
+        toolUseContext: hookContext,
         canUseTool,
         assistantMessage,
         toolUseID,
@@ -1307,7 +1315,7 @@ export async function resolveHookPermissionDecision(
       return settleResolvedDecisionWithToolCheck(ruleCheck, {
         tool,
         input: hookInput,
-        toolUseContext,
+        toolUseContext: hookContext,
         canUseTool,
         assistantMessage,
         toolUseID,
@@ -1316,13 +1324,15 @@ export async function resolveHookPermissionDecision(
     // ask rule — dialog required despite hook approval. Gold ge=D==="ask"
     // is false on hook-allow, so this is not hookAskFloor.
     logForDebugging(
-      `Hook returned 'allow' for ${tool.name}, but ask rule/safety check requires full permission pipeline`,
+      requestHookChanged
+        ? `Hook returned 'allow' for ${tool.name}, but ask rule on hook-rewritten input requires full permission pipeline`
+        : `Hook returned 'allow' for ${tool.name}, but ask rule/safety check requires full permission pipeline`,
     )
     return {
       decision: await runCanUseToolWithToolCheckFallback(
         tool,
         hookInput,
-        toolUseContext,
+        hookContext,
         canUseTool,
         assistantMessage,
         toolUseID,
@@ -1350,14 +1360,20 @@ export async function resolveHookPermissionDecision(
     hookPermissionResult.updatedInput
       ? hookPermissionResult.updatedInput
       : input
+  const askRequestHookChanged =
+    toolUseContext.requestHookChanged === true ||
+    didHookRewriteToolInput(input, askInput)
+  const askContext: ToolUseContext = askRequestHookChanged
+    ? { ...toolUseContext, requestHookChanged: true }
+    : toolUseContext
   if (hookPermissionResult?.behavior === 'ask') {
     let effectiveAskInput = askInput
     const ruleCheck =
-      (await checkRuleBasedPermissions(tool, askInput, toolUseContext)) ??
+      (await checkRuleBasedPermissions(tool, askInput, askContext)) ??
       (await checkRemoteNativeToolPermissionOverride(
         tool,
         askInput,
-        toolUseContext,
+        askContext,
         toolUseID,
         updated => {
           effectiveAskInput = updated
@@ -1370,7 +1386,7 @@ export async function resolveHookPermissionDecision(
       return settleResolvedDecisionWithToolCheck(ruleCheck, {
         tool,
         input: effectiveAskInput,
-        toolUseContext,
+        toolUseContext: askContext,
         canUseTool,
         assistantMessage,
         toolUseID,
@@ -1378,13 +1394,15 @@ export async function resolveHookPermissionDecision(
     }
     if (ruleCheck?.behavior === 'ask') {
       logForDebugging(
-        `Hook returned 'ask' for ${tool.name}, but ask rule/safety check requires full permission pipeline (hookAskFloor — a classifier allow re-surfaces as this ask)`,
+        askRequestHookChanged
+          ? `Hook returned 'ask' for ${tool.name}, and ask rule on hook-rewritten input requires full permission pipeline (hookAskFloor)`
+          : `Hook returned 'ask' for ${tool.name}, but ask rule/safety check requires full permission pipeline (hookAskFloor — a classifier allow re-surfaces as this ask)`,
       )
       return {
         decision: await runCanUseToolWithToolCheckFallback(
           tool,
           effectiveAskInput,
-          { ...toolUseContext, hookAskFloor: true },
+          { ...askContext, hookAskFloor: true },
           canUseTool,
           assistantMessage,
           toolUseID,
@@ -1638,6 +1656,23 @@ export async function* runPreToolUseHooks(
           logEvent('tengu_auto_mode_permission_request_allow_ignored', {})
           logForDebugging(
             `PreToolUse:${tool.name} permissionDecision=allow ignored: while auto mode is on (also behind plan mode) a hook cannot approve ${tool.name}`,
+          )
+          result.permissionBehavior = undefined
+        }
+        // Official 2.1.345 (#351): In auto mode, ignore allow approvals from
+        // hooks defined in skills, commands, or agents (settings/plugins still approve).
+        if (
+          result.permissionBehavior === 'allow' &&
+          shouldIgnoreAutoModeHookApproval(
+            appState.toolPermissionContext.mode,
+            result.hookSource,
+          )
+        ) {
+          logEvent('tengu_agent_hooks_origin_untrusted', {
+            toolName: sanitizeToolNameForAnalytics(tool.name),
+          })
+          logForDebugging(
+            `PreToolUse:${tool.name} permissionDecision=allow ignored (agent-origin-skip): auto mode ignores approvals from ${result.hookSource} hooks`,
           )
           result.permissionBehavior = undefined
         }

@@ -142,7 +142,19 @@ export function computeSlideCapRange(params: {
     start < prevStart - step &&
     (offsets[prevStart - step] ?? 0) >= scrollTop - listOrigin + viewportH
   if (!wouldBeBlank && start < prevStart - step) start = prevStart - step
-  if (end > prevEnd + step) end = prevEnd + step
+  if (end > prevEnd + step) {
+    // Official 2.1.341 (#233): never clamp `end` so aggressively that items
+    // currently intersecting the visible viewport are dropped in very long lists.
+    const visibleBottom = scrollTop - listOrigin + viewportH
+    let minVisibleEnd = Math.min(prevEnd + step, itemCount)
+    while (
+      minVisibleEnd < end &&
+      (offsets[minVisibleEnd] ?? 0) < visibleBottom
+    ) {
+      minVisibleEnd++
+    }
+    end = minVisibleEnd
+  }
   if (wouldBeBlank || start >= end) end = Math.min(start + step, itemCount)
   return [start, end]
 }
@@ -461,7 +473,11 @@ export function useVirtualScroll(
     for (const k of refCache.current.keys()) {
       if (!live.has(k)) refCache.current.delete(k)
     }
-    if (dirty) offsetVersionRef.current++
+    // Official 2.1.339 (#21): on non-append transcript replacement (e.g. session
+    // reopen after compaction), unconditionally invalidate offsets and stale
+    // prevRange so Page Up never skips messages across a compact boundary.
+    prevRangeRef.current = null
+    if (dirty || prev.len > 0) offsetVersionRef.current++
   }, [itemKeys])
 
   // Offsets cached across renders, invalidated by offsetVersion ref bump.

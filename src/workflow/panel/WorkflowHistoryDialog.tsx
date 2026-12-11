@@ -10,6 +10,8 @@ import type { Theme } from '@anthropic/ink';
 import { useAppState, useAppStateStore, useMessageQueue, useSetAppState } from '../../state/AppState.js';
 import { createTaskRegistry } from '../../utils/taskRegistry.js';
 import {
+  canResumeWorkflowStatus,
+  checkWorkflowNotRunningForResume,
   enqueueWorkflowResumePrompt,
   formatWorkflowResumePrompt,
   isLocalWorkflowTask,
@@ -233,7 +235,12 @@ export function WorkflowHistoryDialog({
   );
 
   const resumeItem = (item: HistoryItem | undefined): void => {
-    if (!item || item.status !== 'paused' || !item.scriptPath || !item.workflowRunId) return;
+    if (!item || !canResumeWorkflowStatus(item.status) || !item.scriptPath || !item.workflowRunId) return;
+    const check = checkWorkflowNotRunningForResume(item.workflowRunId, tasks ?? {});
+    if (!check.ok) {
+      onDone(check.message);
+      return;
+    }
     const resumePrompt = formatWorkflowResumePrompt(item);
     enqueueWorkflowResumePrompt(messageQueue, resumePrompt);
     onDone('Workflow resume queued');
@@ -249,9 +256,9 @@ export function WorkflowHistoryDialog({
         killItem(detailItem);
       } else if (
         e.key === 'p' &&
-        detailItem?.status === 'paused' &&
-        detailItem.scriptPath &&
-        detailItem.workflowRunId
+        canResumeWorkflowStatus(detailItem?.status) &&
+        detailItem?.scriptPath &&
+        detailItem?.workflowRunId
       ) {
         e.preventDefault();
         resumeItem(detailItem);
@@ -262,7 +269,12 @@ export function WorkflowHistoryDialog({
     if (e.key === 'x' && focused?.status === 'running' && focused.live) {
       e.preventDefault();
       killItem(focused);
-    } else if (e.key === 'p' && focused?.status === 'paused' && focused.scriptPath && focused.workflowRunId) {
+    } else if (
+      e.key === 'p' &&
+      canResumeWorkflowStatus(focused?.status) &&
+      focused?.scriptPath &&
+      focused?.workflowRunId
+    ) {
       e.preventDefault();
       resumeItem(focused);
     }
@@ -289,6 +301,9 @@ export function WorkflowHistoryDialog({
               <KeyboardShortcutHint shortcut="Esc" action="list" />
               {detailItem.status === 'running' && detailItem.live && (
                 <KeyboardShortcutHint shortcut="x" action="stop" />
+              )}
+              {canResumeWorkflowStatus(detailItem.status) && detailItem.scriptPath && detailItem.workflowRunId && (
+                <KeyboardShortcutHint shortcut="p" action="resume" />
               )}
             </Byline>
           )}
@@ -332,6 +347,9 @@ export function WorkflowHistoryDialog({
             {items.length > 0 && <KeyboardShortcutHint shortcut="↑↓" action="select" />}
             {items.length > 0 && <KeyboardShortcutHint shortcut="enter" action="view" />}
             {focused?.status === 'running' && focused.live && <KeyboardShortcutHint shortcut="x" action="stop" />}
+            {canResumeWorkflowStatus(focused?.status) && focused?.scriptPath && focused?.workflowRunId && (
+              <KeyboardShortcutHint shortcut="p" action="resume" />
+            )}
             <KeyboardShortcutHint shortcut="Esc" action="close" />
           </Byline>
         )}

@@ -45,8 +45,10 @@ import {
   followHover as applyFollowHover,
   dispatchPointer,
   findPointerHoverTarget,
+  findScrollBoxAncestor,
   hitPointerHover,
   hitTest,
+  nodeContainsPoint,
   nodeHasWheelHandler,
 } from './hit-test.js';
 import { Ns } from './instances.js';
@@ -99,6 +101,7 @@ import {
   moveFocus,
   type SelectionState,
   selectLineAt,
+  selectRangeTo,
   selectWordAt,
   shiftSelection,
   selectionScopeAt,
@@ -635,6 +638,14 @@ export default class Ink {
   readonly inputGate = new InputGate(owner => this.rootNode.wantEveryKey?.includes(owner) === true);
   isTimingPresses = (): boolean => this.options.timesPresses?.() ?? false;
   private queuedFrames: Array<{ frame: dom.FrameStamp; queuedAt: number }> = [];
+
+  noteHandedBack = (at?: number): void => {
+    this.inputGate.noteHandedBack(at ?? this.pressClock());
+  };
+
+  noteDrawn = (target: dom.DOMElement, at?: number): void => {
+    this.inputGate.noteDrawn(target, at ?? this.pressClock());
+  };
 
   dropsInput(target: dom.DOMElement, input: string, pressedAt: number | undefined, detail?: unknown): boolean {
     if (pressedAt === undefined || !this.isTimingPresses()) return false;
@@ -1180,6 +1191,10 @@ export default class Ink {
   restoreTerminalAfterHandoff(): void {
     this.resumeStdin();
     this.options.stdout.write(this.mouseOnSeq() + EFE);
+    this.noteHandedBack();
+    if (this.appRef.current) {
+      this.appRef.current.isAfterSuspend = true;
+    }
     this.resumeAfterHandOff();
   }
 
@@ -1224,6 +1239,10 @@ export default class Ink {
    */
   exitAlternateScreen(): void {
     this.resumeStdin();
+    this.noteHandedBack();
+    if (this.appRef.current) {
+      this.appRef.current.isAfterSuspend = true;
+    }
     const hideCursor = this.altScreenActive || !(this.accessibilityMode || this.isScreenReaderEnabled);
     this.options.stdout.write(
       (this.altScreenActive ? '' : EXIT_ALT_SCREEN) +
@@ -3962,8 +3981,26 @@ export default class Ink {
     const cell =
       col !== undefined && row !== undefined && Number.isFinite(col) && Number.isFinite(row) ? { col, row } : null;
     const hit = cell ? hitTest(this.rootNode, cell.col, cell.row) : null;
-    // Gold: y=(f&&VC(f)?f:null)??focus??root. VC is ancestor-only.
-    const target = (hit && nodeHasWheelHandler(hit) ? hit : null) ?? this.focusManager.activeElement ?? this.rootNode;
+    // Official 2.1.339 (#22): in fullscreen mode with pointer coordinates,
+    // hit-test against mounted ScrollBox / wheel containers so the mouse wheel
+    // only scrolls the list/panel under the pointer rather than an unrelated
+    // focused element whose bounding rect does not contain (col, row).
+    let target: dom.DOMElement;
+    if (hit && nodeHasWheelHandler(hit)) {
+      target = hit;
+    } else if (this.altScreenActive && cell !== null) {
+      const scrollBoxHit = findScrollBoxAncestor(hit);
+      const active = this.focusManager.activeElement;
+      if (scrollBoxHit) {
+        target = scrollBoxHit;
+      } else if (active && nodeContainsPoint(active, cell.col, cell.row)) {
+        target = active;
+      } else {
+        target = hit ?? this.rootNode;
+      }
+    } else {
+      target = this.focusManager.activeElement ?? this.rootNode;
+    }
     const event = new WheelEvent(parsed.name === 'wheeldown' ? 1 : -1, {
       ctrl: parsed.ctrl,
       shift: parsed.shift,
@@ -4043,6 +4080,16 @@ export default class Ink {
     this.notifySelectionTakeDown();
     startSelection(this.selection, col, row, selectionScopeAt(this.rootNode, col, row));
   }
+
+  /** Official 2.1.345 (#290): Shift-click extends selection from remembered rangeStart or anchor. */
+  handleSelectionRangeTo = (col: number, row: number): boolean => {
+    if (!this.altScreenActive) return false;
+    const extended = selectRangeTo(this.selection, col, row, selectionScopeAt(this.rootNode, col, row));
+    if (extended) {
+      this.notifySelectionChange();
+    }
+    return extended;
+  };
 
   handleMultiClick(col: number, row: number, count: 2 | 3): void {
     if (!this.altScreenActive) return;
@@ -4236,7 +4283,10 @@ export default class Ink {
         onMultiClick={this.handleMultiClick}
         onSelectionStart={this.handleSelectionStart}
         onSelectionDrag={this.handleSelectionDrag}
+        onSelectionRangeTo={this.handleSelectionRangeTo}
         onStdinResume={this.reassertTerminalModes}
+        onReassertModes={this.reassertTerminalModes}
+        onHandedBack={this.noteHandedBack}
         modes={this.modes}
         getMouseMode={this.getMouseMode}
         mouseReportsInPixels={this.mouseReportsInPixels}

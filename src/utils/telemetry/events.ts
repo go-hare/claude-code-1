@@ -980,3 +980,77 @@ export async function logOTelEvent(
     parentContext,
   )
 }
+
+/**
+ * Official 2.1.345 (#335 / anthropics/claude-code#109242): Track both awake
+ * monotonic time (`process.hrtime.bigint()`) and wall-clock time (`Date.now()`),
+ * detecting `clock_jump_ms` (OS sleep gaps) and excluding sleep duration from
+ * OpenTelemetry `active_time`.
+ */
+export const DEFAULT_CLOCK_JUMP_SLEEP_THRESHOLD_MS = 2_000
+
+export function computeAwakeElapsedMs(opts: {
+  wallStartMs: number
+  wallEndMs: number
+  monotonicStartNs: bigint
+  monotonicEndNs: bigint
+  sleepThresholdMs?: number
+}): {
+  awakeElapsedMs: number
+  wallElapsedMs: number
+  clockJumpMs: number
+  sleepDetected: boolean
+} {
+  const wallElapsedMs = Math.max(0, opts.wallEndMs - opts.wallStartMs)
+  const monoElapsedMs = Math.max(
+    0,
+    Number(opts.monotonicEndNs - opts.monotonicStartNs) / 1_000_000,
+  )
+  const clockJumpMs = Math.max(0, wallElapsedMs - monoElapsedMs)
+  const threshold =
+    opts.sleepThresholdMs ?? DEFAULT_CLOCK_JUMP_SLEEP_THRESHOLD_MS
+  const sleepDetected = clockJumpMs >= threshold
+  const awakeElapsedMs = sleepDetected
+    ? Math.round(monoElapsedMs)
+    : Math.round(Math.min(wallElapsedMs, monoElapsedMs || wallElapsedMs))
+  return {
+    awakeElapsedMs,
+    wallElapsedMs,
+    clockJumpMs: Math.round(clockJumpMs),
+    sleepDetected,
+  }
+}
+
+export class AwakeActiveTimeTracker {
+  private wallStartMs: number
+  private monotonicStartNs: bigint
+  private readonly nowWall: () => number
+  private readonly nowMono: () => bigint
+
+  constructor(opts?: { nowWall?: () => number; nowMono?: () => bigint }) {
+    this.nowWall = opts?.nowWall ?? Date.now
+    this.nowMono = opts?.nowMono ?? (() => process.hrtime.bigint())
+    this.wallStartMs = this.nowWall()
+    this.monotonicStartNs = this.nowMono()
+  }
+
+  sampleAndReset(sleepThresholdMs?: number): {
+    awakeElapsedMs: number
+    wallElapsedMs: number
+    clockJumpMs: number
+    sleepDetected: boolean
+  } {
+    const wallEndMs = this.nowWall()
+    const monotonicEndNs = this.nowMono()
+    const res = computeAwakeElapsedMs({
+      wallStartMs: this.wallStartMs,
+      wallEndMs,
+      monotonicStartNs: this.monotonicStartNs,
+      monotonicEndNs,
+      sleepThresholdMs,
+    })
+    this.wallStartMs = wallEndMs
+    this.monotonicStartNs = monotonicEndNs
+    return res
+  }
+}

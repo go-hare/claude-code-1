@@ -2,6 +2,7 @@ import { Box, Byline, type DOMElement, KeyboardShortcutHint, Text, type WheelEve
 import figures from 'figures';
 import * as React from 'react';
 import type { buildConfigDisplayEntries } from 'src/utils/configCatalog.js';
+import { useTerminalSize } from '../../../hooks/useTerminalSize.js';
 import { type AutoUpdaterDisabledReason, formatAutoUpdaterDisabledReason } from '../../../utils/config.js';
 import { type PermissionMode, permissionModeShortTitle } from '../../../utils/permissions/PermissionMode.js';
 import type { SettingsJson } from '../../../utils/settings/types.js';
@@ -117,6 +118,11 @@ export function ConfigSettingsList(props: ConfigSettingsListProps): React.ReactN
     saveFailedWarning,
   } = props;
 
+  const { columns } = useTerminalSize();
+  // Official 2.1.345 (#328): bound setting label column width in narrow windows
+  // so long setting names wrap/truncate cleanly without hiding the pointer or value.
+  const effectiveLabelWidth = Math.max(12, Math.min(labelWidth, Math.floor(Math.max(24, columns - 6) * 0.55)));
+
   return (
     <Box flexDirection="column" gap={1} marginY={insideModal ? undefined : 1}>
       <Box
@@ -183,7 +189,7 @@ export function ConfigSettingsList(props: ConfigSettingsListProps): React.ReactN
                       }
                     }}
                   >
-                    <Box width={labelWidth} flexShrink={0} marginRight={1}>
+                    <Box width={effectiveLabelWidth} flexShrink={1} minWidth={12} marginRight={1}>
                       <Text color={isSelected ? 'suggestion' : undefined} wrap="truncate-end">
                         {isSelected ? figures.pointer : ' '} {setting.label}
                       </Text>

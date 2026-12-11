@@ -1138,3 +1138,97 @@ export function getStructuredIO(
     ? new RemoteIO(options.sdkUrl, inputStream, options.replayUserMessages)
     : new StructuredIO(inputStream, options.replayUserMessages)
 }
+
+// ---------------------------------------------------------------------------
+// Official 2.1.341 (#210): Hydrate readFileState on `claude -p --resume` so
+// FileEditTool never refuses edits to unchanged files after resume.
+// ---------------------------------------------------------------------------
+
+let _filesPlacedByNameRead: ReadonlySet<string> = new Set()
+
+export function filesPlacedByNameRead(): ReadonlySet<string> {
+  return _filesPlacedByNameRead
+}
+
+export function setFilesPlacedByNameRead(paths: Iterable<string>): void {
+  _filesPlacedByNameRead = new Set(paths)
+}
+
+/**
+ * Refresh `timestamp` on resumed `readFileState` entries whose on-disk content
+ * matches the recorded read snapshot (unchanged files), so `FileEditTool`
+ * mtime checks never falsely report "file modified since read" after resume.
+ */
+export function hydrateResumedReadFileStateForUnchangedFiles(
+  readFileState: {
+    keys(): Iterable<string>
+    get(key: string):
+      | {
+          content: string
+          timestamp: number
+          offset?: number
+          limit?: number
+          isPartialView?: boolean
+        }
+      | undefined
+    set(
+      key: string,
+      value: {
+        content: string
+        timestamp: number
+        offset?: number
+        limit?: number
+        isPartialView?: boolean
+      },
+    ): void
+  },
+  deps?: {
+    statMtimeMs?: (path: string) => number | undefined
+    readFileUtf8?: (path: string) => string | undefined
+  },
+): string[] {
+  const hydrated: string[] = []
+  const statMtimeMs =
+    deps?.statMtimeMs ??
+    ((p: string) => {
+      try {
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const fs = require('fs') as typeof import('fs')
+        return fs.statSync(p).mtimeMs
+      } catch {
+        return undefined
+      }
+    })
+  const readFileUtf8 =
+    deps?.readFileUtf8 ??
+    ((p: string) => {
+      try {
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const fs = require('fs') as typeof import('fs')
+        return fs.readFileSync(p, 'utf8')
+      } catch {
+        return undefined
+      }
+    })
+
+  for (const filePath of readFileState.keys()) {
+    const entry = readFileState.get(filePath)
+    if (!entry) continue
+    const diskMtime = statMtimeMs(filePath)
+    if (diskMtime === undefined) continue
+    if (diskMtime > entry.timestamp) {
+      const diskContent = readFileUtf8(filePath)
+      if (diskContent !== undefined && diskContent === entry.content) {
+        readFileState.set(filePath, {
+          ...entry,
+          timestamp: Math.ceil(diskMtime),
+        })
+        hydrated.push(filePath)
+      }
+    } else {
+      hydrated.push(filePath)
+    }
+  }
+  setFilesPlacedByNameRead(hydrated)
+  return hydrated
+}

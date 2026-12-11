@@ -33,6 +33,7 @@ import {
   useHoverTracked,
   useInputNow,
   AccessibilityContext,
+  announceForScreenReader,
   useFocusReclaim,
   useOptionalKeybindingContext,
 } from '@anthropic/ink';
@@ -1186,6 +1187,14 @@ export function shouldStopAtLastRow<T>(
  * digit + Enter handling so an early digit+Enter clears the refusal latch and
  * never causes the next digit to be dropped.
  */
+/**
+ * Official 2.1.345 (#342): in screen reader mode, Ctrl+C clears a non-empty
+ * text input field inside prompts instead of falling through to exit.
+ */
+export function shouldCtrlCClearPromptInput(inputValue: string, ctrl: boolean, meta: boolean, key: string): boolean {
+  return ctrl && !meta && key.toLowerCase() === 'c' && inputValue.length > 0;
+}
+
 export function advanceScreenReaderEarlyInput(state: {
   earlyRefused: 'digit' | 'text' | null;
   refusing: boolean;
@@ -1741,6 +1750,34 @@ export function Select<T>({
     }
     const isNonKeyName = event.key.length > 1 && event.name !== event.key;
     const isPrintable = isNonKeyName || (!event.ctrl && !event.meta && !event.superKey && [...event.key].length === 1);
+    // Official 2.1.339 (#48) & 2.1.341 (#242): when an input option opts into
+    // `takesTypingFromOtherRows` (AskUserQuestion "Other" / ExitPlanMode feedback),
+    // typing printable characters (excluding numeric option shortcuts 1..N and
+    // space) while another option is focused immediately switches to that input
+    // option and seeds its text.
+    if (!leftoverSrRadio && !isInputFocused && isPrintable && !disablePrintableKeybindings) {
+      const typingTarget = options.find(
+        (opt): opt is Extract<OptionWithDescription<T>, { type: 'input' }> =>
+          opt.type === 'input' && opt.takesTypingFromOtherRows === true && opt.disabled !== true,
+      );
+      const isDigitShortcut =
+        !hideIndexes && /^[0-9]$/.test(event.key) && Number(event.key) >= 1 && Number(event.key) <= options.length;
+      const isSpace = event.key === ' ' || event.name === 'space';
+      if (typingTarget && !isDigitShortcut && !isSpace && event.key.length > 0) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        const prevVal = inputValues.get(typingTarget.value) ?? typingTarget.initialValue ?? '';
+        const nextVal = prevVal + event.key;
+        setInputValues(prev => {
+          const next = new Map(prev);
+          next.set(typingTarget.value, nextVal);
+          return next;
+        });
+        typingTarget.onChange(nextVal);
+        state.focusOption(typingTarget.value);
+        return;
+      }
+    }
     if (!leftoverSrRadio && disablePrintableKeybindings && !isInputFocused && isPrintable) {
       event.preventDefault();
       event.stopImmediatePropagation();
@@ -1750,6 +1787,18 @@ export function Select<T>({
       return;
     }
     if (leftoverSrRadio) {
+      if (shouldCtrlCClearPromptInput(leftoverG5Typed, event.ctrl, event.meta, event.key)) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        srEarlyRefusedRef.current = null;
+        if (srInputOption) {
+          srInputOption.onChange('');
+        }
+        setLeftoverG5Typed('');
+        setLeftoverG5Error(null);
+        announceForScreenReader('Cleared');
+        return;
+      }
       if (event.ctrl || event.meta) return;
       if (event.key === 'escape') {
         event.preventDefault();

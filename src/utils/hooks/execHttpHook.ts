@@ -8,9 +8,76 @@ import { getProxyUrl, shouldBypassProxy } from '../proxy.js'
 // Import as namespace so spyOn works in tests (direct imports bypass spies)
 import * as settingsModule from '../settings/settings.js'
 import type { HttpHook } from '../settings/types.js'
-import { ssrfGuardedLookup } from './ssrfGuard.js'
+import {
+  dnsIsLocalhostName,
+  isLoopbackAddressOrHostname,
+  ssrfGuardedLookup,
+} from './ssrfGuard.js'
 
 const DEFAULT_HTTP_HOOK_TIMEOUT_MS = 10 * 60 * 1000 // 10 minutes (matches TOOL_HOOK_EXECUTION_TIMEOUT_MS)
+
+/**
+ * Official 2.1.340 (#141): return true when an HTTP hook URL targets
+ * `localhost` / `*.localhost` or a loopback IP literal (`127.0.0.0/8`, `::1`).
+ */
+export function isLocalhostHttpHookUrl(hookUrl: string): boolean {
+  try {
+    const parsed = new URL(hookUrl)
+    return (
+      dnsIsLocalhostName(parsed.hostname) ||
+      isLoopbackAddressOrHostname(parsed.hostname)
+    )
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Official 2.1.339 (#61): evaluate sandbox + corporate-proxy routing for HTTP
+ * hooks. When the Bash sandbox proxy is active, HTTP hooks MUST traverse the
+ * sandbox proxy (never bypass it via corporate HTTP_PROXY/HTTPS_PROXY) and
+ * require the hook host in `sandbox.network.allowedDomains`.
+ */
+export function resolveHttpHookProxyRouting(opts: {
+  hookUrl: string
+  sandboxProxy: { host: string; port: number; protocol: string } | undefined
+  envProxyUrl: string | undefined
+  bypassEnvProxy: boolean
+}): {
+  useSandboxProxy: boolean
+  useEnvProxy: boolean
+  forwardedSandboxHost: string | undefined
+  bypassGlobalProxyAgent: boolean
+} {
+  let hostname: string | undefined
+  try {
+    hostname = new URL(opts.hookUrl).hostname.toLowerCase()
+  } catch {
+    hostname = undefined
+  }
+  if (opts.sandboxProxy) {
+    return {
+      useSandboxProxy: true,
+      useEnvProxy: false,
+      forwardedSandboxHost:
+        opts.envProxyUrl !== undefined ? hostname : undefined,
+      // Override global corporate-proxy axios agents so the request actually
+      // traverses the Bash sandbox proxy and enforces allowedDomains (#61).
+      bypassGlobalProxyAgent: true,
+    }
+  }
+  // Official 2.1.340 (#141): never route localhost/loopback HTTP hooks through
+  // a corporate env proxy unless explicitly configured otherwise.
+  const isLocalhost = isLocalhostHttpHookUrl(opts.hookUrl)
+  const useEnvProxy =
+    !isLocalhost && opts.envProxyUrl !== undefined && !opts.bypassEnvProxy
+  return {
+    useSandboxProxy: false,
+    useEnvProxy,
+    forwardedSandboxHost: undefined,
+    bypassGlobalProxyAgent: isLocalhost && opts.envProxyUrl !== undefined,
+  }
+}
 
 /**
  * Get the sandbox proxy config for routing HTTP hook requests through the
@@ -465,26 +532,25 @@ export async function execHttpHook(
       }
     }
 
-    // Route through sandbox network proxy when available. The proxy enforces
-    // the domain allowlist and returns 403 for blocked domains.
+    // Route through sandbox network proxy when available (#61). The proxy
+    // enforces sandbox.network.allowedDomains and returns 403 for blocked
+    // domains, even when a corporate HTTP_PROXY/HTTPS_PROXY is configured.
     const sandboxProxy = await getSandboxProxyConfig()
+    const envProxyUrl = getProxyUrl()
+    const routing = resolveHttpHookProxyRouting({
+      hookUrl: hook.url,
+      sandboxProxy,
+      envProxyUrl,
+      bypassEnvProxy: shouldBypassProxy(hook.url),
+    })
 
-    // Detect env var proxy (HTTP_PROXY / HTTPS_PROXY, respecting NO_PROXY).
-    // When set, configureGlobalAgents() has already installed a request
-    // interceptor that sets httpsAgent to an HttpsProxyAgent — the proxy
-    // handles DNS for the target. Skip the SSRF guard in that case, same
-    // as we do for the sandbox proxy, so that we don't accidentally block
-    // a corporate proxy sitting on a private IP (e.g. 10.0.0.1:3128).
-    const envProxyActive =
-      !sandboxProxy &&
-      getProxyUrl() !== undefined &&
-      !shouldBypassProxy(hook.url)
-
-    if (sandboxProxy) {
+    if (routing.useSandboxProxy && sandboxProxy) {
       logForDebugging(
-        `Hooks: HTTP hook POST to ${hook.url} (via sandbox proxy :${sandboxProxy.port})`,
+        routing.forwardedSandboxHost
+          ? `Hooks: HTTP hook POST to ${hook.url} (via sandbox proxy :${sandboxProxy.port}, forwarded_sandbox_host=${routing.forwardedSandboxHost})`
+          : `Hooks: HTTP hook POST to ${hook.url} (via sandbox proxy :${sandboxProxy.port})`,
       )
-    } else if (envProxyActive) {
+    } else if (routing.useEnvProxy) {
       logForDebugging(
         `Hooks: HTTP hook POST to ${hook.url} (via env-var proxy)`,
       )
@@ -501,13 +567,22 @@ export async function execHttpHook(
       // Explicit false prevents axios's own env-var proxy detection; when an
       // env-var proxy is configured, the global axios interceptor installed
       // by configureGlobalAgents() handles it via httpsAgent instead.
-      proxy: sandboxProxy ?? false,
+      // When Bash sandbox proxy is active (#61) or targeting localhost (#141),
+      // clear httpAgent/httpsAgent so corporate proxy agents do not bypass
+      // sandbox domain enforcement or refuse localhost hooks.
+      proxy: routing.useSandboxProxy && sandboxProxy ? sandboxProxy : false,
+      ...(routing.bypassGlobalProxyAgent
+        ? { httpAgent: undefined, httpsAgent: undefined }
+        : {}),
       // SSRF guard: validate resolved IPs, block private/link-local ranges
       // (but allow loopback for local dev). Skipped when any proxy is in
       // use — the proxy performs DNS for the target, and applying the
       // guard would instead validate the proxy's own IP, breaking
       // connections to corporate proxies on private networks.
-      lookup: sandboxProxy || envProxyActive ? undefined : ssrfGuardedLookup,
+      lookup:
+        routing.useSandboxProxy || routing.useEnvProxy
+          ? undefined
+          : ssrfGuardedLookup,
     })
 
     cleanup()
@@ -516,6 +591,21 @@ export async function execHttpHook(
     logForDebugging(
       `Hooks: HTTP hook response status ${response.status}, body length ${body.length}`,
     )
+
+    if (routing.useSandboxProxy && response.status === 403) {
+      let blockedHost = hook.url
+      try {
+        blockedHost = new URL(hook.url).hostname
+      } catch {
+        // keep full url
+      }
+      return {
+        ok: false,
+        statusCode: response.status,
+        body,
+        error: `HTTP hook to "${blockedHost}" was blocked by the Bash sandbox proxy (HTTP 403). Add "${blockedHost}" to sandbox.network.allowedDomains to allow it.`,
+      }
+    }
 
     return {
       ok: response.status >= 200 && response.status < 300,

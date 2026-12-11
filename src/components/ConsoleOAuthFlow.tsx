@@ -5,6 +5,7 @@ import {
   logEvent,
 } from 'src/services/analytics/index.js';
 import { installOAuthTokens } from '../utils/auth/installOAuthTokens.js';
+import { useExitOnCtrlCDWithKeybindings } from '../hooks/useExitOnCtrlCDWithKeybindings.js';
 import { useTerminalSize } from '../hooks/useTerminalSize.js';
 import {
   type ClipboardPath,
@@ -298,6 +299,8 @@ export function ConsoleOAuthFlow({
   onIdleStateChange,
   gatewayIdpConnection: gatewayIdpConnectionProp,
 }: Props): React.ReactNode {
+  // Official 2.1.339 (#18): Ctrl+C and Ctrl+D double-press exits `claude setup-token` and OAuth flows.
+  useExitOnCtrlCDWithKeybindings(onDone);
   // densable Zo / er / F — q = (useIsInsideModal() ? Io : 0) + urlOutdent
   const urlOutdent = (useIsInsideModal() ? MODAL_LAYOUT_PADDING_X : 0) + urlOutdentProp;
   // densable n8e — A9t-style interactive forceLoginMethod + admin gateway URL

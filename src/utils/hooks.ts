@@ -109,6 +109,7 @@ export {
 export { hasBlockingResult } from './hooks/hookOutsideReplEngine.js'
 
 export {
+  didHookRewriteToolInput,
   executePreToolHooks,
   executePostToolHooks,
   executePostToolUseFailureHooks,

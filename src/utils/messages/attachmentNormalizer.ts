@@ -40,6 +40,7 @@ import {
 } from '../attachments.js'
 import { quote } from '../bash/shellQuote.js'
 import { logAntError, logForDebugging } from '../debug.js'
+import { isEnvTruthy } from '../envUtils.js'
 import { formatFileSize, formatNumber } from '../format.js'
 import { logMCPDebug } from '../log.js'
 import {
@@ -175,9 +176,77 @@ function formatUnknownCommandFallback(attachment: {
     .join(' ')
 }
 
+/**
+ * Official 2.1.339 (#35): format a system-reminder notice when a message sent
+ * to another local Claude session was lost because the target session ended
+ * before reading it.
+ */
+export function formatPeerSessionEndedReceiptNotice(opts: {
+  target: string
+  messageId?: string
+  summary?: string
+}): string {
+  const detail = opts.summary?.trim() ? ` (${opts.summary.trim()})` : ''
+  const idPart = opts.messageId ? ` [id=${opts.messageId}]` : ''
+  return `Delivery receipt (peer_session_ended): your message${idPart}${detail} to local session "${opts.target}" was lost because that session ended before reading it. Do not wait for a reply from it.`
+}
+
+/**
+ * Official 2.1.340 (#144): in side chats (`CLAUDE_CODE_SIDE_CHAT`) and forked
+ * sessions, suppress false "background command stopped" notices for background
+ * shell tasks owned by the parent/original session.
+ */
+export function shouldSuppressForeignBackgroundShellStoppedNotice(
+  attachment: {
+    status?: string
+    taskType?: string
+    isForkedSession?: boolean
+    ownedByParentSession?: boolean
+  },
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (attachment.status !== 'killed' && attachment.status !== 'stopped') {
+    return false
+  }
+  const isShellTask =
+    attachment.taskType === 'local_bash' ||
+    attachment.taskType === 'local_shell'
+  if (!isShellTask) return false
+  return (
+    isEnvTruthy(env.CLAUDE_CODE_SIDE_CHAT) ||
+    attachment.isForkedSession === true ||
+    attachment.ownedByParentSession === true
+  )
+}
+
 export function normalizeAttachmentForAPI(
   attachment: Attachment | ExtendedAttachment328,
 ): UserMessage[] {
+  // Official 2.1.339 (#35): surface lost local peer-session message receipts
+  // when the target session ended before reading the delivered message.
+  if (
+    (attachment as { type?: string }).type === 'peer_session_ended' ||
+    (attachment as { type?: string }).type === 'peer_message_lost'
+  ) {
+    const receipt = attachment as unknown as {
+      target?: string
+      to?: string
+      messageId?: string
+      summary?: string
+    }
+    return [
+      createUserMessage({
+        content: wrapInSystemReminder(
+          formatPeerSessionEndedReceiptNotice({
+            target: receipt.target ?? receipt.to ?? 'peer session',
+            messageId: receipt.messageId,
+            summary: receipt.summary,
+          }),
+        ),
+        isMeta: true,
+      }),
+    ]
+  }
   if (isAgentSwarmsEnabled()) {
     if (attachment.type === 'teammate_mailbox') {
       return [
@@ -910,6 +979,20 @@ You have exited auto mode. The user may now want to interact more directly. You 
       ])
     }
     case 'task_status': {
+      // Official 2.1.340 (#144): suppress false "background command stopped"
+      // notices in side chats and forked sessions for parent-owned shell tasks.
+      if (
+        shouldSuppressForeignBackgroundShellStoppedNotice(
+          attachment as {
+            status?: string
+            taskType?: string
+            isForkedSession?: boolean
+            ownedByParentSession?: boolean
+          },
+        )
+      ) {
+        return []
+      }
       const displayStatus =
         attachment.status === 'killed' ? 'stopped' : attachment.status
 
@@ -1036,6 +1119,42 @@ You have exited auto mode. The user may now want to interact more directly. You 
             isMeta: true,
           }),
         )
+      }
+
+      // Official 2.1.345 (#311): when an async hook exits with code 2 and did
+      // not already populate systemMessage / additionalContext, deliver its
+      // stderr/stdout feedback message to Claude.
+      const exitCode =
+        'exitCode' in attachment && typeof attachment.exitCode === 'number'
+          ? attachment.exitCode
+          : undefined
+      if (exitCode === 2 && messages.length === 0) {
+        const stderrText =
+          'stderr' in attachment && typeof attachment.stderr === 'string'
+            ? attachment.stderr.trim()
+            : ''
+        const stdoutText =
+          'stdout' in attachment && typeof attachment.stdout === 'string'
+            ? attachment.stdout.trim()
+            : ''
+        const feedback = stderrText || stdoutText
+        if (feedback) {
+          const hookEvent =
+            'hookEvent' in attachment &&
+            typeof attachment.hookEvent === 'string'
+              ? attachment.hookEvent
+              : 'Hook'
+          const hookName =
+            'hookName' in attachment && typeof attachment.hookName === 'string'
+              ? attachment.hookName
+              : 'async hook'
+          messages.push(
+            createUserMessage({
+              content: `${hookEvent} async hook "${hookName}" exited with code 2:\n${feedback}`,
+              isMeta: true,
+            }),
+          )
+        }
       }
 
       return wrapMessagesInSystemReminder(messages)

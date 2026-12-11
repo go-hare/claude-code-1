@@ -20,6 +20,8 @@ import { logError } from '../../../utils/log.js';
 import { applyMarkdown } from '../../../utils/markdown.js';
 import { isPlanModeInterviewPhaseEnabled } from '../../../utils/planModeV2.js';
 import { getPlanFilePath } from '../../../utils/plans.js';
+import { joinHandedBackPrompt } from '../../../utils/handlePromptSubmit.js';
+import { getPromptInputStoreValue, setPromptInputStoreValue } from '../../../utils/promptInputCursorStore.js';
 import { isScreenReaderModeEnabled } from '../../../utils/screenReaderGate.js';
 import { askUserQuestionTimeoutToMs } from '../../../utils/settings/settings.js';
 import type { PermissionRequestProps } from '../types.js';
@@ -100,65 +102,25 @@ function AskUserQuestionPermissionRequestBody({
   // INCLUDING footer and help text, so all views (questions, previews, submit) match.
   const { globalContentHeight, globalContentWidth } = useMemo(() => {
     let maxHeight = 0;
-    let maxWidth = 0;
+    const maxWidth = 0;
 
-    // Footer (divider + "Chat about this" + optional plan) + help text ≈ 7 lines
-    const FOOTER_HELP_LINES = 7;
+    // Footer + help text ≈ 5 lines (Official 2.1.339 #72: option previews and
+    // "Chat about this" row removed from terminal questions).
+    const FOOTER_HELP_LINES = 5;
 
     // Cap at terminal height minus chrome overhead, but ensure at least MIN_CONTENT_HEIGHT
     const maxAllowedHeight = Math.max(MIN_CONTENT_HEIGHT, terminalRows - CONTENT_CHROME_OVERHEAD);
 
-    // PREVIEW_OVERHEAD matches the constant in PreviewQuestionView.tsx — lines
-    // used by non-preview elements within the content area (margins, borders,
-    // notes, footer, help text). Used here to cap preview content so that
-    // globalContentHeight reflects the *truncated* height, not the raw height.
-    const PREVIEW_OVERHEAD = 11;
-
     for (const q of questions) {
-      const hasPreview = !isScreenReader && !q.multiSelect && q.options.some(opt => opt.preview);
-
-      if (hasPreview) {
-        // Compute the max preview content lines that would actually display
-        // after truncation, matching the logic in PreviewQuestionView.
-        const maxPreviewContentLines = Math.max(1, maxAllowedHeight - PREVIEW_OVERHEAD);
-
-        // For preview questions, total = side-by-side height + footer/help
-        // Side-by-side = max(left panel, right panel)
-        // Right panel = preview box (content + borders + truncation indicator) + notes
-        let maxPreviewBoxHeight = 0;
-        for (const opt of q.options) {
-          if (opt.preview) {
-            // Measure the *rendered* markdown (same transform as PreviewBox) so
-            // that line counts and widths match what will actually be displayed.
-            // applyMarkdown removes code fence markers, bold/italic syntax, etc.
-            const rendered = applyMarkdown(opt.preview, theme, highlight);
-            const previewLines = rendered.split('\n');
-            const isTruncated = previewLines.length > maxPreviewContentLines;
-            const displayedLines = isTruncated ? maxPreviewContentLines : previewLines.length;
-            // Preview box: displayed content + truncation indicator + 2 borders
-            maxPreviewBoxHeight = Math.max(maxPreviewBoxHeight, displayedLines + (isTruncated ? 1 : 0) + 2);
-            for (const line of previewLines) {
-              maxWidth = Math.max(maxWidth, stringWidth(line));
-            }
-          }
-        }
-        // Right panel: preview box + notes (2 lines with margin)
-        const rightPanelHeight = maxPreviewBoxHeight + 2;
-        // Left panel: options + description
-        const leftPanelHeight = q.options.length + 2;
-        const sideByHeight = Math.max(leftPanelHeight, rightPanelHeight);
-        maxHeight = Math.max(maxHeight, sideByHeight + FOOTER_HELP_LINES);
-      } else {
-        // For regular questions: options + "Other" + footer/help
-        maxHeight = Math.max(maxHeight, q.options.length + 3 + FOOTER_HELP_LINES);
-      }
+      // Regular questions: options + "Other" + footer/help
+      maxHeight = Math.max(maxHeight, q.options.length + 3 + FOOTER_HELP_LINES);
     }
 
     return {
       globalContentHeight: Math.min(Math.max(maxHeight, MIN_CONTENT_HEIGHT), maxAllowedHeight),
       globalContentWidth: Math.max(maxWidth, MIN_CONTENT_WIDTH),
     };
-  }, [questions, terminalRows, theme, highlight, isScreenReader]);
+  }, [questions, terminalRows]);
   const metadataSource = result.success ? result.data.metadata?.source : undefined;
 
   const [pastedContentsByQuestion, setPastedContentsByQuestion] = useState<
@@ -227,20 +189,30 @@ function AskUserQuestionPermissionRequestBody({
   // Hide submit tab when there's only one question and it's single-select (auto-submit scenario)
   const hideSubmitTab = questions.length === 1 && !questions[0]?.multiSelect;
 
-  const handleCancel = useCallback(() => {
-    // Log rejection with metadata source if present
-    if (metadataSource) {
-      logEvent('tengu_ask_user_question_rejected', {
-        source: metadataSource as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-        questionCount: questions.length,
-        isInPlanMode,
-        interviewPhaseEnabled: isInPlanMode && isPlanModeInterviewPhaseEnabled(),
-      });
-    }
-    onDone();
-    onReject();
-    toolUseConfirm.onReject();
-  }, [onDone, onReject, toolUseConfirm, metadataSource, questions.length, isInPlanMode]);
+  const handleCancel = useCallback(
+    (typedDraft?: string) => {
+      // Official 2.1.339 (#48): pressing Esc while typing own-words answer moves
+      // the typed text into the main composer prompt instead of discarding it.
+      const trimmedDraft = typedDraft?.trim();
+      if (trimmedDraft) {
+        const current = getPromptInputStoreValue();
+        setPromptInputStoreValue(joinHandedBackPrompt(current, trimmedDraft));
+      }
+      // Log rejection with metadata source if present
+      if (metadataSource) {
+        logEvent('tengu_ask_user_question_rejected', {
+          source: metadataSource as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+          questionCount: questions.length,
+          isInPlanMode,
+          interviewPhaseEnabled: isInPlanMode && isPlanModeInterviewPhaseEnabled(),
+        });
+      }
+      onDone();
+      onReject();
+      toolUseConfirm.onReject();
+    },
+    [onDone, onReject, toolUseConfirm, metadataSource, questions.length, isInPlanMode],
+  );
 
   const handleRespondToClaude = useCallback(async () => {
     const questionsWithAnswers = questions

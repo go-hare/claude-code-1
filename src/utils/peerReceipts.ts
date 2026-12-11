@@ -28,6 +28,7 @@ export type PeerReceiptDropReason =
   | 'hop-loop'
   | 'hop-runaway'
   | 'queue-full'
+  | 'peer-session-ended'
 
 export type PeerReceiptDropExtra = {
   dropReason?: string
@@ -70,6 +71,7 @@ const DROP_REASONS = new Set<PeerReceiptDropReason>([
   'hop-loop',
   'hop-runaway',
   'queue-full',
+  'peer-session-ended',
 ])
 
 type PeerMessageStatusListener = (
@@ -405,6 +407,50 @@ export function noteInboxQueueFullDrop(message: {
     'dropped',
     { dropReason: 'queue-full' },
   )
+}
+
+/**
+ * Official 2.1.339 (#35): notify sending local peer sessions when this session
+ * exits before reading unread messages in its inbox.
+ */
+export function notifyUnreadPeersOnSessionExit(
+  messages: ReadonlyArray<{
+    from?: string
+    msg_id?: string
+    meta?: Record<string, unknown>
+    verifiedPeerPid?: number
+  }>,
+): number {
+  let sent = 0
+  for (const message of messages) {
+    const from = message.from
+    if (typeof from !== 'string' || from.length === 0) continue
+    if (parseAddress(from).scheme !== 'uds') continue
+    const msgId =
+      typeof message.msg_id === 'string'
+        ? message.msg_id
+        : typeof message.meta?.msg_id === 'string'
+          ? message.meta.msg_id
+          : undefined
+    sendPeerReceipt(
+      {
+        mode: 'prompt',
+        value: '',
+        origin: {
+          kind: 'peer',
+          from,
+          ...(msgId !== undefined ? { msg_id: msgId } : {}),
+          ...(message.verifiedPeerPid !== undefined
+            ? { verifiedPeerPid: message.verifiedPeerPid }
+            : {}),
+        },
+      },
+      'dropped',
+      { dropReason: 'peer-session-ended' },
+    )
+    sent++
+  }
+  return sent
 }
 
 /** densable zih — inbound peer_message_status. */

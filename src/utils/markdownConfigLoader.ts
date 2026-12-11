@@ -42,6 +42,8 @@ export type MarkdownFile = {
   frontmatter: FrontmatterData
   content: string
   source: SettingSource
+  frontmatterTooLarge?: boolean
+  asWrittenProblem?: string
 }
 
 /**
@@ -615,6 +617,8 @@ async function loadMarkdownFiles(dir: string): Promise<
     filePath: string
     frontmatter: FrontmatterData
     content: string
+    frontmatterTooLarge?: boolean
+    asWrittenProblem?: string
   }[]
 > {
   // File search strategy:
@@ -654,12 +658,15 @@ async function loadMarkdownFiles(dir: string): Promise<
     files.map(async filePath => {
       try {
         const rawContent = await readFile(filePath, { encoding: 'utf-8' })
-        const { frontmatter, content } = parseFrontmatter(rawContent, filePath)
+        const { frontmatter, content, frontmatterTooLarge, asWrittenProblem } =
+          parseFrontmatter(rawContent, filePath)
 
         return {
           filePath,
           frontmatter,
           content,
+          ...(frontmatterTooLarge ? { frontmatterTooLarge } : {}),
+          ...(asWrittenProblem !== undefined ? { asWrittenProblem } : {}),
         }
       } catch (error) {
         const errorMessage =

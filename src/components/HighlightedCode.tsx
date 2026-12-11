@@ -21,6 +21,27 @@ import type { ColorFile as ColorFileType } from 'color-diff-napi';
 export const HIGHLIGHTED_CODE_MAX_LINES = 1500;
 export const HIGHLIGHTED_CODE_MAX_CHARS = 150_000;
 export const HIGHLIGHTED_CODE_MAX_LINE_CHARS = 2000;
+/** Official 2.1.340 (#157): guard against quadratic/infinite wrapping freezes in very narrow terminals. */
+export const MIN_HIGHLIGHT_CONTENT_WIDTH = 4;
+export const HIGHLIGHTED_CODE_NARROW_MAX_LINES = 200;
+
+export function clampHighlightRenderWidth(
+  measuredWidth: number,
+  gutterWidth: number,
+): { safeContentWidth: number; tooNarrow: boolean } {
+  const safeContentWidth = measuredWidth - gutterWidth;
+  return {
+    safeContentWidth: Math.max(1, safeContentWidth),
+    tooNarrow: measuredWidth <= MIN_HIGHLIGHT_CONTENT_WIDTH || safeContentWidth <= MIN_HIGHLIGHT_CONTENT_WIDTH,
+  };
+}
+
+export function truncateCodeForNarrowWindow(code: string, maxLines = HIGHLIGHTED_CODE_NARROW_MAX_LINES): string {
+  const lines = code.split('\n');
+  if (lines.length <= maxLines) return truncateLongCodeLines(code);
+  const kept = lines.slice(0, maxLines).join('\n');
+  return `${truncateLongCodeLines(kept)}\n… +${lines.length - maxLines} more lines`;
+}
 
 export function truncateLongCodeLines(code: string): string {
   if (code.length <= HIGHLIGHTED_CODE_MAX_LINE_CHARS) return code;
@@ -138,6 +159,7 @@ export function HighlightedCode({
   }, [width]);
 
   const baseGutterWidth = String(lineCount).length + 2;
+  const { tooNarrow } = clampHighlightRenderWidth(measuredWidth, lineNumbers ? baseGutterWidth : 0);
 
   const shiftedGutter = useMemo(() => {
     if (!lineNumbers || startLine === 1) {
@@ -151,10 +173,13 @@ export function HighlightedCode({
   const shouldSplit = isFullscreenEnvEnabled() || startLine !== 1 || !lineNumbers;
 
   const rendered = useMemo(() => {
-    if (colorFile === null || measuredWidth <= 0) {
+    if (colorFile === null || measuredWidth <= 0 || tooNarrow) {
       return null;
     }
-    const renderWidth = measuredWidth - (shiftedGutter?.extraCols ?? 0) + (lineNumbers ? 0 : baseGutterWidth);
+    const renderWidth = Math.max(
+      MIN_HIGHLIGHT_CONTENT_WIDTH + 1,
+      measuredWidth - (shiftedGutter?.extraCols ?? 0) + (lineNumbers ? 0 : baseGutterWidth),
+    );
     const rawLines = (colorFile.render(theme, renderWidth, dim) ?? []).map(normalizeTransparentCodeForeground);
     if (lineNumbers && !shouldSplit) {
       return { split: false as const, lines: rawLines };
@@ -162,7 +187,7 @@ export function HighlightedCode({
     const gutters = rawLines.map(line => sliceAnsi(line, 0, baseGutterWidth));
     const contents = rawLines.map(line => sliceAnsi(line, baseGutterWidth));
     return { split: true as const, gutters, contents };
-  }, [colorFile, theme, measuredWidth, dim, shiftedGutter, lineNumbers, baseGutterWidth, shouldSplit]);
+  }, [colorFile, theme, measuredWidth, tooNarrow, dim, shiftedGutter, lineNumbers, baseGutterWidth, shouldSplit]);
 
   const displayGutters = useMemo(() => {
     if (shiftedGutter === null || rendered === null || !rendered.split) {
@@ -239,10 +264,10 @@ export function HighlightedCode({
         <Box flexDirection="column">
           {lineNumbers && startLine !== 1 && <Text dimColor>… from line {startLine}</Text>}
           <HighlightedCodeFallback
-            code={truncateLongCodeLines(code)}
+            code={tooNarrow ? truncateCodeForNarrowWindow(code) : truncateLongCodeLines(code)}
             filePath={filePath}
             dim={dim}
-            skipColoring={syntaxHighlightingDisabled || exceedsCap}
+            skipColoring={syntaxHighlightingDisabled || exceedsCap || tooNarrow}
           />
         </Box>
       )}

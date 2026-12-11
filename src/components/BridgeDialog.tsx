@@ -7,6 +7,7 @@ import { BRIDGE_FAILED_INDICATOR, BRIDGE_READY_INDICATOR } from '../constants/fi
 import { useRegisterOverlay } from '../context/overlayContext.js';
 // eslint-disable-next-line custom-rules/prefer-use-keybindings -- raw 'd'/'r' keys for disconnect/reconnect
 import { Box, Byline, Dialog, KeyboardShortcutHint, Text, useInput } from '@anthropic/ink';
+import { useExitOnCtrlCDWithKeybindings } from '../hooks/useExitOnCtrlCDWithKeybindings.js';
 import { useKeybindings } from '../keybindings/useKeybinding.js';
 import { useAppState, useSetAppState } from '../state/AppState.js';
 import {
@@ -42,6 +43,8 @@ export function computeBridgeQrLayout(
 
 export function BridgeDialog({ onDone }: Props): React.ReactNode {
   useRegisterOverlay('bridge-dialog');
+  // Official 2.1.340 (#151): Ctrl+C and Ctrl+D double-press cancels/closes Remote Control dialog.
+  useExitOnCtrlCDWithKeybindings(onDone);
 
   const connected = useAppState(s => s.replBridgeConnected);
   const sessionActive = useAppState(s => s.replBridgeSessionActive);

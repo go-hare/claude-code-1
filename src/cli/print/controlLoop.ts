@@ -270,6 +270,12 @@ export function startControlInputLoop(
                 turnUnderWay: Boolean(streamCtx.abortController),
                 abortController: sendNowAbortProxy,
                 deliver: () => {
+                  const beforeTasks = streamCtx.getAppState().tasks ?? {}
+                  const beforeBgIds = new Set(
+                    Object.values(beforeTasks)
+                      .filter(t => 'isBackgrounded' in t && t.isBackgrounded)
+                      .map(t => t.id),
+                  )
                   const movedBash = backgroundForegroundBashToDeliverMessage(
                     streamCtx.getAppState,
                     streamCtx.setAppState,
@@ -277,6 +283,20 @@ export function startControlInputLoop(
                   const movedCalls = backgroundForegroundToolCalls(
                     queryForegroundSession,
                   )
+                  // Official 2.1.345 (#319): link tasks moved to background by
+                  // "Send now" (`backgroundedToDeliverMessage`) so Stop / Esc
+                  // terminates them instead of leaving them orphaned.
+                  const afterTasks = streamCtx.getAppState().tasks ?? {}
+                  for (const t of Object.values(afterTasks)) {
+                    if (
+                      t.status === 'running' &&
+                      'isBackgrounded' in t &&
+                      t.isBackgrounded &&
+                      !beforeBgIds.has(t.id)
+                    ) {
+                      sendNowDrainLatch.trackSendNowBackgroundedTask(t.id)
+                    }
+                  }
                   return movedBash > 0 || movedCalls > 0
                 },
               })
@@ -300,6 +320,14 @@ export function startControlInputLoop(
             const cancelQueued = interruptReq.cancel_queued === true
             const spareBackgroundTasks =
               interruptReq.spare_background_tasks === true
+            const isStopAllInterrupt = cancelQueued && !spareBackgroundTasks
+            if (isStopAllInterrupt) {
+              // Official 2.1.339 (#37 & #45): latch Stop so queued follow-ups /
+              // notifications / auto-continues never start a new reply after Stop.
+              streamCtx.stopRetirementTracker.markStopAll()
+            } else {
+              streamCtx.stopRetirementTracker.markLastTurnStopped()
+            }
             const interruptSource = resolveInterruptHookSource(
               msg.request_id,
               interruptReq as {
@@ -357,21 +385,50 @@ export function startControlInputLoop(
                   remoteCancelAbortReason(interruptSource),
                 )
               }
-              // Official 2.1.336 (#202): when Send Now already aborted the turn's
-              // AbortController, calling `.abort()` above is a JS no-op — explicitly
-              // propagate kill to active foreground shell process trees & tasks and
-              // clear the Send Now cut latch once propagated.
-              if (alreadyAbortedAfterSendNow) {
+              // Official 2.1.336 (#202) & 2.1.345 (#319) & 2.1.340 (#147):
+              // Propagate kill to active foreground shell process trees AND any
+              // commands moved to background by "Send now", while sparing
+              // independent background agents on Esc in cloud sessions (#147).
+              const sendNowBackgroundedIds = new Set(
+                sendNowDrainLatch.consumeSendNowBackgroundedTasks(),
+              )
+              if (
+                alreadyAbortedAfterSendNow ||
+                sendNowBackgroundedIds.size > 0
+              ) {
                 sendNowDrainLatch.clearSendNowCut()
                 backgroundForegroundToolCalls(queryForegroundSession)
+                const { shouldSpareBackgroundAgentOnEsc } = await import(
+                  'src/bridge/remoteInterruptHandling.js'
+                )
+                const isCloudOrRemote = Boolean(
+                  process.env.CLAUDE_CODE_REMOTE || streamCtx.options.sdkUrl,
+                )
                 const activeShellTasks = Object.values(
                   streamCtx.getAppState().tasks ?? {},
-                ).filter(
-                  t =>
-                    t.status === 'running' &&
-                    (t.type === 'local_bash' ||
-                      ('isBackgrounded' in t && !t.isBackgrounded)),
-                )
+                ).filter(t => {
+                  if (t.status !== 'running') return false
+                  const wasSendNowBg = sendNowBackgroundedIds.has(t.id)
+                  if (wasSendNowBg) return true
+                  const isBgAgent =
+                    t.type === 'local_agent' &&
+                    'isBackgrounded' in t &&
+                    t.isBackgrounded === true
+                  if (
+                    shouldSpareBackgroundAgentOnEsc({
+                      isCloudOrRemote,
+                      isStopAll: isStopAllInterrupt,
+                      isBackgroundAgent: isBgAgent,
+                      wasBackgroundedBySendNow: false,
+                    })
+                  ) {
+                    return false
+                  }
+                  return (
+                    t.type === 'local_bash' ||
+                    ('isBackgrounded' in t && !t.isBackgrounded)
+                  )
+                })
                 for (const shellTask of activeShellTasks) {
                   void stopTask(shellTask.id, {
                     getAppState: streamCtx.getAppState,
@@ -745,6 +802,9 @@ export function startControlInputLoop(
                   }
                 })
                 if (appliedMode !== undefined) {
+                  // Official 2.1.345 (#336): pin user-chosen permission mode so
+                  // stale defaults or worker metadata cannot overwrite it.
+                  streamCtx.controlPlane.pinUserPermissionMode(appliedMode)
                   void streamCtx.hostEngine.setPermissionMode(appliedMode)
                 }
               }
@@ -945,6 +1005,11 @@ export function startControlInputLoop(
             const removed = streamCtx.mutableMessages.splice(cut.index + 1)
             streamCtx.stopRetirementTracker.clearLoadedRewindCut()
             pruneDetachedToolCalls(removed, streamCtx.mutableMessages)
+            // Official 2.1.345 (#214): keep active worktree cwd intact after conversation rewind/edit.
+            const { ensureWorktreeCwdPreservedAfterRewind } = await import(
+              'src/utils/worktree.js'
+            )
+            ensureWorktreeCwdPreservedAfterRewind()
             streamCtx.sendControlResponseSuccess(msg, {
               rewound: true,
               targetMessageUuid: cut.echoUuid,
@@ -1199,10 +1264,15 @@ export function startControlInputLoop(
         rawUserMsg.origin && typeof rawUserMsg.origin === 'object'
           ? (rawUserMsg.origin as QueuedCommand['origin'])
           : undefined
-      // Official 2.1.332 (#104): relayed/synthetic SDK user messages carry
-      // `isSynthetic: true` so they are marked `isMeta: true` and not counted
-      // as the user's own mid-turn prompt.
-      const isSyntheticUserMsg = rawUserMsg.isSynthetic === true
+      // Official 2.1.332 (#104) & 2.1.339 (#36): relayed/synthetic SDK user
+      // messages or desktop automatic "continue" messages carry
+      // `isSynthetic: true` / `synthetic_message: true` / `auto_continue: true`
+      // so they are marked `isMeta: true` and not counted as user-authored.
+      const isSyntheticUserMsg =
+        rawUserMsg.isSynthetic === true ||
+        rawUserMsg.synthetic_message === true ||
+        rawUserMsg.auto_continue === true ||
+        rawUserMsg.text_not_typed === true
 
       const enqueueInboundUserMessage = async (extra?: {
         skipSubmissionHooks?: boolean
@@ -1210,6 +1280,8 @@ export function startControlInputLoop(
       }): Promise<void> => {
         if (!isSyntheticUserMsg) {
           streamCtx.usageLimitNotificationGuard.clearUsageLimit()
+          streamCtx.stopRetirementTracker.clearStopAllOnNewHumanTurn()
+          streamCtx.controlPlane.clearStopAllOnNewHumanTurn()
         }
         const resolvedContent = await resizeInboundImageBlocks(
           await resolveAndPrepend(

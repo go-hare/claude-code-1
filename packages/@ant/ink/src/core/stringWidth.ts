@@ -163,12 +163,16 @@ function isZeroWidth(codePoint: number): boolean {
     return true
   }
 
-  // Indic script combining marks (covers Devanagari through Malayalam)
-  if (codePoint >= 0x0900 && codePoint <= 0x0d4f) {
-    // Signs and vowel marks at start of each script block
+  // Indic script non-spacing combining marks (covers Devanagari through Malayalam).
+  // Official 2.1.341 (#233): spacing combining marks (Unicode category Mc,
+  // e.g. Devanagari ा/ि/ी/ः, Bengali া/ি/ী/ে/ো/ঃ) advance the cursor and
+  // MUST NOT be treated as zero-width.
+  if (codePoint >= 0x0900 && codePoint <= 0x0dff) {
+    const ch = String.fromCodePoint(codePoint)
+    if (INDIC_WIDE_VOWEL_RE.test(ch)) return false
     const offset = codePoint & 0x7f
-    if (offset <= 0x03) return true // Signs at block start
-    if (offset >= 0x3a && offset <= 0x4f) return true // Vowel signs, virama
+    if (offset <= 0x03) return true // Non-spacing signs at block start (Anusvara/Candrabindu)
+    if (offset >= 0x3a && offset <= 0x4f) return true // Non-spacing vowel signs, virama
     if (offset >= 0x51 && offset <= 0x57) return true // Stress signs
     if (offset >= 0x62 && offset <= 0x63) return true // Vowel signs
   }
@@ -218,11 +222,13 @@ const bunStringWidth =
 
 const BUN_STRING_WIDTH_OPTS = { ambiguousIsNarrow: true } as const
 
-// Official 2.1.326 (#222/#223): Indic spacing vowel signs, wide-drawn symbols
+// Official 2.1.326 (#222/#223) + 2.1.341 (#233): Indic spacing vowel signs
+// (Unicode Mc across Devanagari/Hindi, Bengali, Gurmukhi, Gujarati, Oriya,
+// Tamil, Telugu, Kannada, Malayalam, Sinhala), wide-drawn symbols
 // (✌ U+270C, ☝ U+261D, ⛹ U+26F9, ✍ U+270D, etc.), skin-tone modifiers, ZWJ,
 // and GNU screen joined-emoji width calibration (328 `m`, `sbr`, `x`, `nFi`, `Ucl`).
 const INDIC_WIDE_VOWEL_RE =
-  /[\u093b\u093e-\u0940\u0949-\u094c\u0982\u09be-\u09c0\u09c7\u09c8\u09cb\u09cc\u09d7\u0a3e-\u0a40\u0abe-\u0ac0\u0ac9\u0acb\u0acc\u0b02\u0b3e\u0b40\u0b47\u0b48\u0b4b\u0b4c\u0b57\u0bbe\u0bbf\u0bc1\u0bc2\u0bc6-\u0bc8\u0bca-\u0bcc\u0bd7\u0c01\u0c02\u0c41-\u0c44\u0c82\u0cbe\u0cc0-\u0cc4\u0cc7\u0cc8\u0cca\u0ccb\u0cd5\u0cd6\u0d02\u0d3e-\u0d40\u0d46-\u0d48\u0d4a-\u0d4c]/
+  /[\u0903\u093b\u093e-\u0940\u0949-\u094c\u094e\u094f\u0982\u0983\u09be-\u09c0\u09c7\u09c8\u09cb\u09cc\u09d7\u0a03\u0a3e-\u0a40\u0a83\u0abe-\u0ac0\u0ac9\u0acb\u0acc\u0b02\u0b03\u0b3e\u0b40\u0b47\u0b48\u0b4b\u0b4c\u0b57\u0bbe\u0bbf\u0bc1\u0bc2\u0bc6-\u0bc8\u0bca-\u0bcc\u0bd7\u0c01-\u0c03\u0c41-\u0c44\u0c82\u0c83\u0cbe\u0cc0-\u0cc4\u0cc7\u0cc8\u0cca\u0ccb\u0cd5\u0cd6\u0d02\u0d03\u0d3e-\u0d40\u0d46-\u0d48\u0d4a-\u0d4c\u0d57\u0d82\u0d83\u0dcf-\u0dd1\u0dd8-\u0ddf\u0df2\u0df3]/
 export const WIDE_SYMBOL_CALIBRATION_RE =
   /[\u17a4\u17d8\u261d\u26f9\u270c\u270d\u2e3a\u2e3b\u3248-\u324f\u{1f1e6}-\u{1f1ff}\u{1f3cb}\u{1f3cc}\u{1f574}\u{1f575}\u{1f590}\u{1f93b}\u{1f946}]/u
 const CALIBRATION_NEEDED_RE = new RegExp(

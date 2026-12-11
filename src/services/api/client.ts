@@ -578,6 +578,17 @@ export async function getAnthropicClient({
   const remoteSessionId = process.env.CLAUDE_CODE_REMOTE_SESSION_ID
   const clientApp = process.env.CLAUDE_AGENT_SDK_CLIENT_APP
   const customHeaders = getCustomHeaders()
+  // Official 2.1.341 (#199): Merge headers from `customHeadersHelper` (cached
+  // by CLAUDE_CODE_CUSTOM_HEADERS_HELPER_TTL_MS) and disable redirects when set.
+  const {
+    createNoRedirectFetchForCustomHeadersHelper,
+    resolveCustomHeadersFromHelper,
+  } = await import('../../utils/auth/customHeadersHelper.js')
+  const helperCustomHeaders = resolveCustomHeadersFromHelper()
+  const mergedCustomHeaders: Record<string, string> = {
+    ...customHeaders,
+    ...(helperCustomHeaders ?? {}),
+  }
   // densable kf(s)?void 0:s — no store / agentType==="main" ⇒ drop agent headers
   const headerAgent =
     agentContext && (agentContext.agentType as string) !== 'main'
@@ -594,7 +605,7 @@ export async function getAnthropicClient({
     'x-app': 'cli',
     'User-Agent': getUserAgent(),
     'X-Claude-Code-Session-Id': getSessionId(),
-    ...customHeaders,
+    ...mergedCustomHeaders,
     ...(containerId ? { 'x-claude-remote-container-id': containerId } : {}),
     ...(remoteSessionId
       ? { 'x-claude-remote-session-id': remoteSessionId }
@@ -777,6 +788,35 @@ export async function getAnthropicClient({
       routedProvider: requestProvider,
     }),
   ) as ClientOptions['fetch']
+
+  // Official 2.1.341 (#199): Disable HTTP redirects when customHeadersHelper is set.
+  if (helperCustomHeaders !== null) {
+    resolvedFetch = createNoRedirectFetchForCustomHeadersHelper(
+      // eslint-disable-next-line eslint-plugin-n/no-unsupported-features/node-builtins
+      (resolvedFetch ?? globalThis.fetch) as typeof fetch,
+    ) as ClientOptions['fetch']
+  }
+
+  // Official 2.1.340 (#168): When a Team/Enterprise hybrid organization lock is
+  // active and claude.ai OAuth expired, stop instead of silently continuing on
+  // saved Console API-key credentials.
+  if (requestProvider === 'firstParty') {
+    const { isAnthropicCredentialSetAsideForHybrid } = await import(
+      '../../utils/auth/hybridOrgLock.js'
+    )
+    const oauthTokens = getClaudeAIOAuthTokens()
+    const hasConsoleFallback = Boolean(
+      getAnthropicApiKeyWithSource({ skipRetrievingKeyFromApiKeyHelper: true })
+        .key,
+    )
+    const hybridCheck = isAnthropicCredentialSetAsideForHybrid({
+      oauthValid: Boolean(oauthTokens?.accessToken),
+      hasConsoleFallbackCredential: hasConsoleFallback,
+    })
+    if (hybridCheck.setAside && hybridCheck.message) {
+      throw new Error(hybridCheck.message)
+    }
+  }
 
   // densable J_: proxy / unix / mTLS fetchOptions only.
   // Enterprise TLS pin (densable uIc / B_c) is NOT on the Anthropic SDK path —

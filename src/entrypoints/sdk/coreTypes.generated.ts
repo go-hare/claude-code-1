@@ -105,6 +105,8 @@ export type HookInputBase = {
   scratchpad_dir?: string
   prompt_id?: string
   effort?: { level: string }
+  model?: string
+  context_window?: { context_window_size: number }
   permission_mode?: string // 权限模式（可选）
   /** 仅在从子代理触发的钩子中存在 */
   agent_id?: string

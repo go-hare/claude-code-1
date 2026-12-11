@@ -225,6 +225,30 @@ export type IncomingPromptDeps = {
  * REPL SubmitController owning prompt-submission orchestration, submission
  * locking, incoming prompt dispatch, and queued-command draining helpers.
  */
+/**
+ * Official 2.1.340 (#136): decouple interactive user message submission from
+ * busy background agents in Code Mode so user messages are not held back while
+ * a background agent is running and the main turn is idle.
+ */
+export function shouldSubmitPromptNow(opts: {
+  queueSubmit?: boolean
+  sendNow?: boolean
+  isMainTurnLoading: boolean
+  isQueryGuardActive: boolean
+  speculationAccept?: boolean
+  isRemoteMode?: boolean
+}): boolean {
+  if (opts.queueSubmit) return false
+  if (opts.sendNow) {
+    return !(opts.isMainTurnLoading || opts.isQueryGuardActive)
+  }
+  return (
+    !opts.isMainTurnLoading ||
+    Boolean(opts.speculationAccept) ||
+    Boolean(opts.isRemoteMode)
+  )
+}
+
 export class SubmitController {
   readonly #store: AppStateStore
   readonly #turnController: TurnController
@@ -425,11 +449,14 @@ export class SubmitController {
     // Read synchronous TurnController loading state instead of stale React
     // closure deps.isLoading / deps.isExternalLoading.
     const isLoadingNow = this.#turnController.isLoading
-    const submitsNow = options?.queueSubmit
-      ? false
-      : options?.sendNow
-        ? !(isLoadingNow || this.#queryGuard.isActive)
-        : !isLoadingNow || speculationAccept || deps.activeRemote.isRemoteMode
+    const submitsNow = shouldSubmitPromptNow({
+      queueSubmit: options?.queueSubmit,
+      sendNow: options?.sendNow,
+      isMainTurnLoading: isLoadingNow,
+      isQueryGuardActive: this.#queryGuard.isActive,
+      speculationAccept: Boolean(speculationAccept),
+      isRemoteMode: deps.activeRemote.isRemoteMode,
+    })
     const historyEntry =
       options?.fromKeybinding || speculationAccept
         ? undefined

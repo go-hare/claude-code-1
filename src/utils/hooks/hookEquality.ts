@@ -20,11 +20,14 @@ export function isHookEqual(
     case 'command':
       // shell is part of identity: same command string with different
       // shells are distinct hooks. Default 'bash' so undefined === 'bash'.
+      // Official 2.1.345 (#373): `async` (background) hooks are distinct from
+      // synchronous hooks with the same command string.
       return (
         b.type === 'command' &&
         a.command === b.command &&
         JSON.stringify(a.args ?? null) === JSON.stringify(b.args ?? null) &&
         (a.shell ?? DEFAULT_HOOK_SHELL) === (b.shell ?? DEFAULT_HOOK_SHELL) &&
+        Boolean(a.async) === Boolean(b.async) &&
         sameIf(a, b)
       )
     case 'prompt':

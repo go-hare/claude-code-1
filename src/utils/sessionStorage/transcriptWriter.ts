@@ -176,6 +176,51 @@ export async function appendObserverRef(input: {
   await getProject().appendEntry(entry)
 }
 
+let warnedPrintTranscriptWriteFailure = false
+
+/**
+ * Official 2.1.340 (#126): Emit a visible stderr warning in `claude -p` (print
+ * mode) and log `tengu_transcript_write_failed` when saving the session
+ * transcript fails.
+ */
+export function warnTranscriptWriteFailureInPrint(
+  operation: string,
+  error: unknown,
+  opts?: {
+    filePath?: string
+    isPrintMode?: boolean
+    writeStderr?: (text: string) => void
+    forceEmit?: boolean
+  },
+): boolean {
+  const errMsg = errorMessage(error)
+  logEvent('tengu_transcript_write_failed', {
+    operation:
+      operation as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+    stage:
+      'session_transcript_write' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+  })
+  const isPrint =
+    opts?.isPrintMode ??
+    (process.argv.includes('-p') ||
+      process.argv.includes('--print') ||
+      process.stdin.isTTY !== true)
+  if (!isPrint) return false
+  if (warnedPrintTranscriptWriteFailure && !opts?.forceEmit) return false
+  warnedPrintTranscriptWriteFailure = true
+  const writeStderr =
+    opts?.writeStderr ?? ((s: string) => process.stderr.write(s))
+  const pathPart = opts?.filePath ? ` (${opts.filePath})` : ''
+  writeStderr(
+    `Warning: Could not save session transcript${pathPart}: ${errMsg}\n`,
+  )
+  return true
+}
+
+export function resetTranscriptWriteFailureWarningForTests(): void {
+  warnedPrintTranscriptWriteFailure = false
+}
+
 export async function recordTranscript(
   messages: Message[],
   teamInfo?: TeamInfo,
@@ -211,13 +256,25 @@ export async function recordTranscript(
     }
   }
   if (newMessages.length > 0) {
-    await getProject().insertMessageChain(
-      newMessages,
-      false,
-      undefined,
-      startingParentUuid,
-      teamInfo,
-    )
+    try {
+      await getProject().insertMessageChain(
+        newMessages,
+        false,
+        undefined,
+        startingParentUuid,
+        teamInfo,
+      )
+    } catch (error) {
+      recordTranscriptWriteFailure(
+        'append',
+        error,
+        getProject().sessionFile ?? getTranscriptPath(),
+      )
+      warnTranscriptWriteFailureInPrint('recordTranscript', error, {
+        filePath: getProject().sessionFile ?? getTranscriptPath(),
+      })
+      throw error
+    }
   }
   // Return the last ACTUALLY recorded chain-participant's UUID, OR the
   // prefix-tracked UUID if no new chain participants were recorded. This lets
@@ -559,6 +616,9 @@ export function adoptResumedSessionFile(): void {
       error,
       project.sessionFile ?? sessionFile,
     )
+    warnTranscriptWriteFailureInPrint('adopt', error, {
+      filePath: project.sessionFile ?? sessionFile,
+    })
   }
 }
 

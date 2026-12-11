@@ -228,3 +228,120 @@ export function isGenuineBedrockEndpoint(
     BEDROCK_COMMERCIAL_HOST_RE.test(hostname)
   )
 }
+
+/**
+ * Official 2.1.345 (#345, #308): Returns true when `ANTHROPIC_BASE_URL` points
+ * to a custom proxy/gateway (non-Anthropic host) while running on firstParty
+ * or gateway routing. Used to preserve recorded gateway model IDs on resume
+ * (#308) and enforce low-token short-notes subagent summaries (#345).
+ */
+export function isCustomAnthropicBaseUrlProxy(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const raw = env.ANTHROPIC_BASE_URL?.trim()
+  if (!raw) return false
+  if (isAssumeFirstPartyBaseUrl(env)) return false
+  try {
+    const host = new URL(raw).hostname.toLowerCase().replace(/\.$/, '')
+    return host !== 'api.anthropic.com' && !host.endsWith('.anthropic.com')
+  } catch {
+    return true
+  }
+}
+
+export type CloudRegionAnd1mWarning = {
+  code:
+    | 'bedrock_region_mismatch'
+    | 'vertex_region_mismatch'
+    | 'partial_1m_config'
+  message: string
+}
+
+/**
+ * Official 2.1.345 (#298): Detect Bedrock/Vertex region mismatches against the
+ * configured model AND detect partial `[1m]` model settings where only some
+ * model settings carry `[1m]`.
+ */
+export function detectCloudModelConfigWarnings(opts?: {
+  provider?: APIProvider
+  env?: NodeJS.ProcessEnv
+  configuredModel?: string | null
+}): CloudRegionAnd1mWarning[] {
+  const env = opts?.env ?? process.env
+  const provider = opts?.provider ?? getAPIProvider()
+  const warnings: CloudRegionAnd1mWarning[] = []
+  if (provider !== 'bedrock' && provider !== 'vertex') {
+    return warnings
+  }
+
+  const modelValues: Array<{ key: string; value: string }> = []
+  for (const key of [
+    'ANTHROPIC_MODEL',
+    'ANTHROPIC_DEFAULT_OPUS_MODEL',
+    'ANTHROPIC_DEFAULT_SONNET_MODEL',
+    'ANTHROPIC_DEFAULT_HAIKU_MODEL',
+  ] as const) {
+    const v = env[key]?.trim()
+    if (v) modelValues.push({ key, value: v })
+  }
+  if (opts?.configuredModel?.trim()) {
+    modelValues.push({ key: 'model', value: opts.configuredModel.trim() })
+  }
+
+  // Check partial [1m] across configured model settings
+  if (modelValues.length >= 2) {
+    const with1m = modelValues.filter(m => /\[1m\]/i.test(m.value))
+    const without1m = modelValues.filter(m => !/\[1m\]/i.test(m.value))
+    if (with1m.length > 0 && without1m.length > 0) {
+      warnings.push({
+        code: 'partial_1m_config',
+        message: `Only some of your model settings include [1m] (${with1m.map(m => m.key).join(', ')}); others do not (${without1m.map(m => m.key).join(', ')}). This can cause unexpected context window differences.`,
+      })
+    }
+  }
+
+  const activeModel = opts?.configuredModel ?? env.ANTHROPIC_MODEL ?? ''
+  if (provider === 'bedrock') {
+    const awsRegion = (env.AWS_REGION ?? env.AWS_DEFAULT_REGION ?? '').trim()
+    const prefixMatch = /^(us|eu|apac|jp|au|us-gov)\.anthropic\./i.exec(
+      activeModel,
+    )
+    if (awsRegion && prefixMatch) {
+      const prefix = prefixMatch[1]!.toLowerCase()
+      const regionLower = awsRegion.toLowerCase()
+      const mismatch =
+        (prefix === 'us' && !regionLower.startsWith('us-')) ||
+        (prefix === 'eu' && !regionLower.startsWith('eu-')) ||
+        (prefix === 'apac' && !regionLower.startsWith('ap-')) ||
+        (prefix === 'jp' && !regionLower.startsWith('ap-northeast-')) ||
+        (prefix === 'au' && !regionLower.startsWith('ap-southeast-')) ||
+        (prefix === 'us-gov' && !regionLower.startsWith('us-gov-'))
+      if (mismatch) {
+        warnings.push({
+          code: 'bedrock_region_mismatch',
+          message: `Bedrock region ${awsRegion} does not match the inference profile prefix "${prefix}." in model "${activeModel}".`,
+        })
+      }
+    }
+  }
+
+  if (provider === 'vertex') {
+    const mlRegion = (env.CLOUD_ML_REGION ?? '').trim()
+    if (
+      mlRegion &&
+      mlRegion !== 'global' &&
+      /claude-(?:opus-4-[678]|opus-5|sonnet-5|haiku-5)/i.test(activeModel) &&
+      !env.VERTEX_REGION_CLAUDE_HAIKU_5_5 &&
+      !env.VERTEX_REGION_CLAUDE_4_5_SONNET &&
+      !env.VERTEX_REGION_CLAUDE_4_1_OPUS &&
+      !/^(?:us-east5|us-central1|europe-west1|global)$/i.test(mlRegion)
+    ) {
+      warnings.push({
+        code: 'vertex_region_mismatch',
+        message: `Vertex AI region "${mlRegion}" may not support model "${activeModel}". Consider setting CLOUD_ML_REGION=global or a model-specific VERTEX_REGION_CLAUDE_* override.`,
+      })
+    }
+  }
+
+  return warnings
+}

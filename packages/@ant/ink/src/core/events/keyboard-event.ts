@@ -84,6 +84,46 @@ export class KeyboardEvent extends TerminalEvent {
 }
 
 /**
+ * Official 2.1.341 (#231): special key names that must never be matched when
+ * arriving as literal multi-character text (e.g. dictated/fast-typed "down" or
+ * "escape") where `event.name === ''`.
+ */
+export const SPECIAL_KEY_NAMES = new Set<string>([
+  'up',
+  'down',
+  'left',
+  'right',
+  'escape',
+  'return',
+  'enter',
+  'tab',
+  'backspace',
+  'delete',
+  'home',
+  'end',
+  'pageup',
+  'pagedown',
+  'clear',
+  'insert',
+  'space',
+  'wheelup',
+  'wheeldown',
+  'mouse',
+  'f1',
+  'f2',
+  'f3',
+  'f4',
+  'f5',
+  'f6',
+  'f7',
+  'f8',
+  'f9',
+  'f10',
+  'f11',
+  'f12',
+])
+
+/**
  * Official 2.1.323 (#2089) `I0t` — true when a KeyboardEvent carries multi-char
  * text (dictated text, pasted text, or surrogate-pair/ZWJ emoji) rather than a
  * named special key like "enter" or "escape".
@@ -93,6 +133,18 @@ export function isMultiCharTextEvent(event: {
   name: string
 }): boolean {
   return event.key.length > 1 && event.name !== event.key
+}
+
+/**
+ * Official 2.1.341 (#231): true only when `event` is an actual named special
+ * key press (e.g. physical Down arrow or Escape), NOT a multi-character text
+ * chunk like dictated `"down"` or `"escape"`.
+ */
+export function isNamedSpecialKey(
+  event: { key: string; name: string },
+  keyName: string,
+): boolean {
+  return event.name === keyName && event.key === keyName
 }
 
 /** Charset of pure SGR residue: `[]<\d;Mm` + ESC (0x1b). Built without

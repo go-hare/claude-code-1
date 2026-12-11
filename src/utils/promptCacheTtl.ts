@@ -29,6 +29,8 @@ export const MAIN_PROMPT_CACHE_QUERY_SOURCES = [
   'sdk',
   'auto_mode',
   'memdir_relevance',
+  'side_question',
+  'app_side_question',
 ] as const
 
 export function querySourceMatchesAllowlist(

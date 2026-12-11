@@ -842,6 +842,37 @@ function stripEffortModelKey(model: string): string {
 }
 
 /**
+ * Official 2.1.340 (#124): Managed-only `lockedEffortLevel` (per-model
+ * `modelSettings.<model>.lockedEffortLevel` overrides top-level
+ * `lockedEffortLevel`). Returns the raw locked level before caps and model
+ * capability clamping, or null when not locked.
+ */
+export function getLockedEffortLevel(model?: string): EffortLevel | null {
+  try {
+    const { getSettingsForSource } =
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      require('../settings/settings.js') as typeof import('../settings/settings.js')
+    const policy = getSettingsForSource('policySettings')
+    if (!policy) return null
+    if (model) {
+      const target = stripEffortModelKey(model)
+      for (const [key, row] of Object.entries(policy.modelSettings ?? {})) {
+        const locked = (row as { lockedEffortLevel?: unknown } | undefined)
+          ?.lockedEffortLevel
+        if (isEffortLevelToken(locked) && stripEffortModelKey(key) === target) {
+          return locked
+        }
+      }
+    }
+    const topLevel = (policy as { lockedEffortLevel?: unknown })
+      .lockedEffortLevel
+    return isEffortLevelToken(topLevel) ? topLevel : null
+  } catch {
+    return null
+  }
+}
+
+/**
  * densable Y — lowest settings maxEffortLevel across sources.
  * Per-model modelSettings.<id>.maxEffortLevel replaces the top-level cap
  * for that model ("max" exempts). Settings cap applies on every provider.

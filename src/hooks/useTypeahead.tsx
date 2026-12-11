@@ -1,7 +1,7 @@
 import { feature } from 'bun:bundle';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { useNotifications } from 'src/context/notifications.js';
-import { Text } from '@anthropic/ink';
+import { AccessibilityContext, announceForScreenReader, Text } from '@anthropic/ink';
 import { logEvent } from 'src/services/analytics/index.js';
 import { useDebounceCallback } from 'usehooks-ts';
 import { type Command, getCommandName, type LocalJSXCommandContext } from '../commands.js';
@@ -59,6 +59,7 @@ import { getInitialSettings } from '../utils/settings/settings.js';
 import { DM_AT_MENTION_RE, mentionNameMatchesFoldedQuery } from '../utils/dmAtMention.js';
 import { normalizeSessionNameKey } from '../utils/sessionNameUniqueness.js';
 import { getBootstrapSession, RootSessionSlot } from '../utils/sessionRoot.js';
+import { isScreenReaderModeEnabled } from '../utils/screenReaderGate.js';
 
 // Unicode-aware character class for file path tokens:
 // \p{L} = letters (CJK, Latin, Cyrillic, etc.)
@@ -165,6 +166,69 @@ export function shouldSubmitTypedInputOnCommandArgEnter(params: {
   const { command, input, selectedSuggestion, userArrowedThis } = params;
   if (userArrowedThis) return false;
   return selectedSuggestion < 0 || !shouldEnterTakeArgumentCompletion(command, input);
+}
+
+/**
+ * Official 2.1.345 (#343): format screen-reader announcement for a highlighted
+ * `/` or `@` suggestion as the user arrows through suggestions.
+ */
+export function formatTypeaheadSuggestionAnnouncement(
+  item: Pick<SuggestionItem, 'displayText' | 'description'>,
+  index: number,
+  total: number,
+): string {
+  const desc = item.description ? `, ${item.description.replace(/\s+/g, ' ').trim()}` : '';
+  return `${item.displayText}${desc}, ${index + 1} of ${total}`;
+}
+
+/**
+ * Official 2.1.345 (#343): compute the next suggestion index when stepping
+ * with Up/Down arrows (including stepping from unselected `-1` into `0` or `total - 1`).
+ */
+export function resolveScreenReaderSuggestionStep(
+  currentSelected: number,
+  total: number,
+  direction: 'previous' | 'next',
+): number {
+  if (total <= 0) return -1;
+  if (direction === 'next') {
+    if (currentSelected < 0 || currentSelected >= total - 1) return 0;
+    return currentSelected + 1;
+  }
+  if (currentSelected <= 0) return total - 1;
+  return currentSelected - 1;
+}
+
+/**
+ * Official 2.1.345 (#343): in screen reader mode, Enter runs a `/` command
+ * suggestion only if the user explicitly arrowed to it OR typed its full name.
+ */
+export function shouldScreenReaderEnterRunCommandSuggestion(params: {
+  isScreenReader: boolean;
+  input: string;
+  selectedSuggestion: number;
+  suggestion: SuggestionItem | undefined;
+  arrowedSuggestionId: string | null;
+  commands: readonly Command[];
+}): 'run-suggestion' | 'submit-exact-input' | 'noop' {
+  const { isScreenReader, input, selectedSuggestion, suggestion, arrowedSuggestionId, commands } = params;
+  if (!isScreenReader) return 'run-suggestion';
+  if (
+    suggestion !== undefined &&
+    selectedSuggestion >= 0 &&
+    arrowedSuggestionId !== null &&
+    arrowedSuggestionId === suggestion.id
+  ) {
+    return 'run-suggestion';
+  }
+  const trimmed = input.trim();
+  if (trimmed.startsWith('/')) {
+    const token = trimmed.slice(1).split(/\s+/)[0] ?? '';
+    if (token.length > 0 && findCommandByNameOrAlias(token, commands as Command[]) !== undefined) {
+      return 'submit-exact-input';
+    }
+  }
+  return 'noop';
 }
 
 /** Single-argument commands that must not re-suggest after a completed first arg (e.g. `/model opus `). */
@@ -729,6 +793,28 @@ export function useTypeahead({
     directorySourceRef.current = 'at-path';
   }, [setSuggestionsState]);
 
+  const isScreenReader = useContext(AccessibilityContext) || isScreenReaderModeEnabled();
+  // Official 2.1.335 (#2, `qRe`/`STo`) & 2.1.345 (#343): track whether the user
+  // explicitly arrowed to a suggestion so Enter respects arrowed selection.
+  const arrowedSuggestionIdRef = useRef<string | null>(null);
+  const resolveInitialOrPreservedSelection = useCallback(
+    (prevSuggestions: SuggestionItem[], prevSelection: number, newSuggestions: SuggestionItem[]): number => {
+      if (newSuggestions.length === 0) return -1;
+      if (isScreenReader) {
+        if (prevSelection >= 0 && arrowedSuggestionIdRef.current !== null) {
+          const prevItem = prevSuggestions[prevSelection];
+          if (prevItem && prevItem.id === arrowedSuggestionIdRef.current) {
+            const nextIdx = newSuggestions.findIndex(item => item.id === prevItem.id);
+            if (nextIdx >= 0) return nextIdx;
+          }
+        }
+        return -1;
+      }
+      return getPreservedSelection(prevSuggestions, prevSelection, newSuggestions);
+    },
+    [isScreenReader],
+  );
+
   // Expensive async operation to fetch file/resource suggestions
   const fetchFileSuggestions = useCallback(
     async (searchToken: string, isAtSymbol = false): Promise<void> => {
@@ -752,12 +838,23 @@ export function useTypeahead({
       setSuggestionsState(prev => ({
         commandArgumentHint: undefined,
         suggestions: combinedItems,
-        selectedSuggestion: getPreservedSelection(prev.suggestions, prev.selectedSuggestion, combinedItems),
+        selectedSuggestion: resolveInitialOrPreservedSelection(
+          prev.suggestions,
+          prev.selectedSuggestion,
+          combinedItems,
+        ),
       }));
       setSuggestionType(combinedItems.length > 0 ? 'file' : 'none');
       setMaxColumnWidth(undefined); // No fixed width for file suggestions
     },
-    [mcpResources, setSuggestionsState, setSuggestionType, setMaxColumnWidth, agents],
+    [
+      mcpResources,
+      setSuggestionsState,
+      setSuggestionType,
+      setMaxColumnWidth,
+      agents,
+      resolveInitialOrPreservedSelection,
+    ],
   );
 
   // Pre-warm the file index on mount so the first @-mention doesn't block.
@@ -961,7 +1058,7 @@ export function useTypeahead({
           setSuggestionsState(prev => ({
             commandArgumentHint: undefined,
             suggestions: members,
-            selectedSuggestion: getPreservedSelection(prev.suggestions, prev.selectedSuggestion, members),
+            selectedSuggestion: resolveInitialOrPreservedSelection(prev.suggestions, prev.selectedSuggestion, members),
           }));
           setSuggestionType('agent');
           setMaxColumnWidth(undefined);
@@ -1286,10 +1383,15 @@ export function useTypeahead({
         }
 
         const commandItems = generateCommandSuggestions(commandInput, commands);
-        setSuggestionsState(() => ({
+        setSuggestionsState(prev => ({
           commandArgumentHint,
           suggestions: commandItems,
-          selectedSuggestion: commandItems.length > 0 ? 0 : -1,
+          selectedSuggestion:
+            commandItems.length > 0
+              ? isScreenReader
+                ? resolveInitialOrPreservedSelection(prev.suggestions, prev.selectedSuggestion, commandItems)
+                : 0
+              : -1,
         }));
         setSuggestionType(commandItems.length > 0 ? 'command' : 'none');
 
@@ -1349,7 +1451,11 @@ export function useTypeahead({
             if (pathSuggestions.length > 0) {
               setSuggestionsState(prev => ({
                 suggestions: pathSuggestions,
-                selectedSuggestion: getPreservedSelection(prev.suggestions, prev.selectedSuggestion, pathSuggestions),
+                selectedSuggestion: resolveInitialOrPreservedSelection(
+                  prev.suggestions,
+                  prev.selectedSuggestion,
+                  pathSuggestions,
+                ),
                 commandArgumentHint: undefined,
               }));
               directorySourceRef.current = 'at-path';
@@ -1411,6 +1517,8 @@ export function useTypeahead({
       // this callback when only selectedSuggestion changes (not the suggestions list)
       allCommandsMaxWidth,
       store,
+      isScreenReader,
+      resolveInitialOrPreservedSelection,
     ],
   );
 
@@ -1789,11 +1897,35 @@ export function useTypeahead({
   // Handle enter key press - apply and execute suggestions.
   // densable Me(): Er = hover ?? selected; if Er<0 or empty return; directory
   // command-arg Enter is pe() + r(o,!0) (clear + onSubmit), not clear-only.
-  const handleEnter = useCallback(() => {
-    if (suggestions.length === 0) return;
+  const handleEnter = useCallback((): boolean => {
+    if (suggestions.length === 0) return false;
+    // Official 2.1.345 (#343): in screen reader mode, Enter runs a `/` command
+    // only if the user explicitly arrowed to it OR typed its full name, and
+    // does not force-select an un-arrowed `@` suggestion.
+    if (isScreenReader && selectedSuggestion < 0) {
+      if (suggestionType === 'command') {
+        const decision = shouldScreenReaderEnterRunCommandSuggestion({
+          isScreenReader: true,
+          input,
+          selectedSuggestion,
+          suggestion: undefined,
+          arrowedSuggestionId: arrowedSuggestionIdRef.current,
+          commands,
+        });
+        if (decision === 'submit-exact-input') {
+          debouncedFetchFileSuggestions.cancel();
+          clearSuggestions();
+          onSubmit(input, /* isSubmittingSlashCommand */ true);
+          return true;
+        }
+        announceForScreenReader('Use up and down arrows to choose a command, or type the full command name.');
+        return true;
+      }
+      return false;
+    }
     // densable kke / Me: empty selection → first item (Tab path already did -1→0).
     const index = selectedSuggestion < 0 ? 0 : selectedSuggestion;
-    if (index < 0 || index >= suggestions.length) return;
+    if (index < 0 || index >= suggestions.length) return false;
 
     const suggestion = suggestions[index];
 
@@ -1824,7 +1956,7 @@ export function useTypeahead({
             arrowedSuggestionIdRef.current = null;
             clearSuggestions();
             onSubmit(input, /* isSubmittingSlashCommand */ true);
-            return;
+            return true;
           }
           arrowedSuggestionIdRef.current = null;
           const { replacement, partial } = suggestion.metadata;
@@ -1836,8 +1968,28 @@ export function useTypeahead({
             clearSuggestions();
             onSubmit(replacement.trim(), /* isSubmittingSlashCommand */ true);
           }
-          return;
+          return true;
         }
+        const srDecision = shouldScreenReaderEnterRunCommandSuggestion({
+          isScreenReader,
+          input,
+          selectedSuggestion,
+          suggestion,
+          arrowedSuggestionId: arrowedSuggestionIdRef.current,
+          commands,
+        });
+        if (srDecision === 'noop') {
+          announceForScreenReader('Use up and down arrows to choose a command, or type the full command name.');
+          return true;
+        }
+        if (srDecision === 'submit-exact-input') {
+          arrowedSuggestionIdRef.current = null;
+          debouncedFetchFileSuggestions.cancel();
+          clearSuggestions();
+          onSubmit(input, /* isSubmittingSlashCommand */ true);
+          return true;
+        }
+        arrowedSuggestionIdRef.current = null;
         applyCommandSuggestion(
           suggestion,
           true, // execute on return
@@ -1848,6 +2000,7 @@ export function useTypeahead({
         );
         debouncedFetchFileSuggestions.cancel();
         clearSuggestions();
+        return true;
       }
     } else if (suggestionType === 'custom-title' && index < suggestions.length) {
       // Apply custom title and execute /resume command with sessionId
@@ -1933,13 +2086,13 @@ export function useTypeahead({
             // so `! cat ./src/…` still runs while path popup is open (#12).
             onSubmit(input, /* isSubmittingSlashCommand / densable bn */ true);
           }
-          return;
+          return true;
         }
         if (directorySourceRef.current === 'command-arg') {
           debouncedFetchFileSuggestions.cancel();
           clearSuggestions();
           onSubmit(input, /* isSubmittingSlashCommand */ true);
-          return;
+          return true;
         }
 
         // at-path: replace the path token
@@ -1963,6 +2116,7 @@ export function useTypeahead({
         clearSuggestions();
       }
     }
+    return true;
   }, [
     suggestions,
     selectedSuggestion,
@@ -1978,6 +2132,7 @@ export function useTypeahead({
     debouncedFetchFileSuggestions,
     debouncedFetchSlackChannels,
     updateSuggestions,
+    isScreenReader,
   ]);
 
   // Handler for autocomplete:accept - accepts current suggestion via Tab or Right Arrow
@@ -1994,10 +2149,6 @@ export function useTypeahead({
     dismissedForInputRef.current = input;
   }, [debouncedFetchFileSuggestions, debouncedFetchSlackChannels, clearSuggestions, input]);
 
-  // Official 2.1.335 (#2, `qRe`/`STo`): track whether the user explicitly
-  // arrowed to a suggestion so Enter only adopts argument completions when
-  // arrowed or when `shouldEnterTakeArgumentCompletion` is true.
-  const arrowedSuggestionIdRef = useRef<string | null>(null);
   useEffect(() => {
     const currentId = suggestions[selectedSuggestion]?.id ?? null;
     if (arrowedSuggestionIdRef.current !== null && arrowedSuggestionIdRef.current !== currentId) {
@@ -2008,26 +2159,34 @@ export function useTypeahead({
   // Handler for autocomplete:previous - selects previous suggestion
   const handleAutocompletePrevious = useCallback(() => {
     setSuggestionsState(prev => {
-      const nextIndex = prev.selectedSuggestion <= 0 ? suggestions.length - 1 : prev.selectedSuggestion - 1;
-      arrowedSuggestionIdRef.current = suggestions[nextIndex]?.id ?? null;
+      const nextIndex = resolveScreenReaderSuggestionStep(prev.selectedSuggestion, suggestions.length, 'previous');
+      const nextItem = nextIndex >= 0 ? suggestions[nextIndex] : undefined;
+      arrowedSuggestionIdRef.current = nextItem?.id ?? null;
+      if (isScreenReader && nextItem) {
+        announceForScreenReader(formatTypeaheadSuggestionAnnouncement(nextItem, nextIndex, suggestions.length));
+      }
       return {
         ...prev,
         selectedSuggestion: nextIndex,
       };
     });
-  }, [suggestions, setSuggestionsState]);
+  }, [suggestions, setSuggestionsState, isScreenReader]);
 
   // Handler for autocomplete:next - selects next suggestion
   const handleAutocompleteNext = useCallback(() => {
     setSuggestionsState(prev => {
-      const nextIndex = prev.selectedSuggestion >= suggestions.length - 1 ? 0 : prev.selectedSuggestion + 1;
-      arrowedSuggestionIdRef.current = suggestions[nextIndex]?.id ?? null;
+      const nextIndex = resolveScreenReaderSuggestionStep(prev.selectedSuggestion, suggestions.length, 'next');
+      const nextItem = nextIndex >= 0 ? suggestions[nextIndex] : undefined;
+      arrowedSuggestionIdRef.current = nextItem?.id ?? null;
+      if (isScreenReader && nextItem) {
+        announceForScreenReader(formatTypeaheadSuggestionAnnouncement(nextItem, nextIndex, suggestions.length));
+      }
       return {
         ...prev,
         selectedSuggestion: nextIndex,
       };
     });
-  }, [suggestions, setSuggestionsState]);
+  }, [suggestions, setSuggestionsState, isScreenReader]);
 
   // Autocomplete context keybindings - only active when suggestions are visible
   const autocompleteHandlers = useMemo(
@@ -2075,8 +2234,7 @@ export function useTypeahead({
     if (suggestionsRef.current.length === 0) {
       return false;
     }
-    handleEnter();
-    return true;
+    return handleEnter();
   }, [handleEnter]);
 
   // Handle keyboard input for behaviors not covered by keybindings
@@ -2168,6 +2326,18 @@ export function useTypeahead({
     // Handle Ctrl-N/P for navigation (arrows handled by keybindings)
     // Skip if we're in the middle of a chord sequence to allow chords like ctrl+f n
     const hasPendingChord = keybindingContext?.pendingChord != null;
+    if (isScreenReader && !hasPendingChord && !keybindingContext && !e.shift && !e.ctrl && !e.meta) {
+      if (e.name === 'down' || e.key === 'down') {
+        e.preventDefault();
+        handleAutocompleteNext();
+        return;
+      }
+      if (e.name === 'up' || e.key === 'up') {
+        e.preventDefault();
+        handleAutocompletePrevious();
+        return;
+      }
+    }
     if (e.ctrl && e.key === 'n' && !hasPendingChord) {
       e.preventDefault();
       handleAutocompleteNext();

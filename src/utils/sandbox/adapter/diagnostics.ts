@@ -83,6 +83,151 @@ export type AppArmorProbeDeps = {
   }
 }
 
+/**
+ * Official 2.1.341 (#243): Comprehensive Linux & WSL sandbox startup failure
+ * diagnostics (`user_namespace` limit, SELinux enforcing, AppArmor userns,
+ * missing `bwrap` / `socat`) so Claude Code explains why the sandbox can't start.
+ */
+export type LinuxSandboxFailureDiagnostic = {
+  reason: string
+  cause:
+    | 'missing_bwrap'
+    | 'missing_socat'
+    | 'user_namespace_disabled'
+    | 'apparmor_userns'
+    | 'selinux_enforcing'
+    | 'bwrap_error'
+    | 'unknown'
+}
+
+export function diagnoseLinuxSandboxStartupFailure(opts?: {
+  readFile?: (path: string) => string | undefined
+  whichBin?: (name: string) => string | null
+  tryBubblewrap?: (bwrapPath: string) => {
+    ran: boolean
+    exitCode: number | null
+    stderr: string
+  }
+}): LinuxSandboxFailureDiagnostic | null {
+  const readOpt =
+    opts?.readFile ??
+    ((p: string): string | undefined => {
+      try {
+        // eslint-disable-next-line custom-rules/no-sync-fs -- diagnostic probe
+        return readFileSync(p, 'utf8').trim()
+      } catch {
+        return undefined
+      }
+    })
+  const whichOpt =
+    opts?.whichBin ??
+    ((name: string): string | null => {
+      const res = spawnSync('which', [name], {
+        encoding: 'utf8',
+        timeout: 1500,
+      })
+      return res.status === 0 && res.stdout.trim() ? res.stdout.trim() : null
+    })
+
+  const bwrapBin = whichOpt(defaultResolveBubblewrap() ?? 'bwrap')
+  if (!bwrapBin) {
+    return {
+      cause: 'missing_bwrap',
+      reason:
+        'Linux/WSL sandbox cannot start because `bwrap` (bubblewrap) is not installed or not on PATH.',
+    }
+  }
+  const socatBin = whichOpt('socat')
+  if (!socatBin) {
+    return {
+      cause: 'missing_socat',
+      reason:
+        'Linux/WSL sandbox cannot start because `socat` is not installed or not on PATH.',
+    }
+  }
+  const maxUserNs = readOpt('/proc/sys/user/max_user_namespaces')
+  if (maxUserNs === '0') {
+    return {
+      cause: 'user_namespace_disabled',
+      reason:
+        'Linux/WSL sandbox cannot start because unprivileged user namespaces are disabled (/proc/sys/user/max_user_namespaces is 0).',
+    }
+  }
+  const apparmorRestrict = readOpt(APPARMOR_USERNS_RESTRICT_PATH)
+  const trial = (opts?.tryBubblewrap ?? defaultTryBubblewrap)(bwrapBin)
+  if (trial.ran && trial.exitCode !== 0) {
+    if (
+      apparmorRestrict === '1' ||
+      APPARMOR_USERNS_ERROR_RE.test(trial.stderr)
+    ) {
+      return {
+        cause: 'apparmor_userns',
+        reason:
+          'Linux/WSL sandbox cannot start because AppArmor restricts unprivileged user namespaces for bubblewrap (apparmor_restrict_unprivileged_userns=1).',
+      }
+    }
+    const selinuxEnforce = readOpt('/sys/fs/selinux/enforce')
+    if (selinuxEnforce === '1') {
+      return {
+        cause: 'selinux_enforcing',
+        reason: `Linux/WSL sandbox cannot start while SELinux is enforcing (${trial.stderr.trim() || 'bwrap failed'}).`,
+      }
+    }
+    return {
+      cause: 'bwrap_error',
+      reason: `Linux/WSL sandbox cannot start: bubblewrap exited with code ${trial.exitCode}${trial.stderr.trim() ? `: ${trial.stderr.trim()}` : ''}.`,
+    }
+  }
+  return null
+}
+
+/**
+ * Official 2.1.345 (#356): Look for `@anthropic-ai/sandbox-runtime` (srt) on
+ * PATH (including `~/.npm-global/bin`) and provide actionable reinstall
+ * guidance with `--prefix ~/.npm-global` when missing.
+ */
+export const SANDBOX_RUNTIME_REINSTALL_GUIDANCE =
+  'Install or reinstall @anthropic-ai/sandbox-runtime on your PATH (e.g. `npm install -g --prefix ~/.npm-global @anthropic-ai/sandbox-runtime`) if sandboxed Java tools lose network access.'
+
+export function resolveSandboxRuntimeOnPath(opts?: {
+  env?: NodeJS.ProcessEnv
+  existsFn?: (p: string) => boolean
+  homeDir?: string
+}): { found: boolean; path?: string; guidance?: string } {
+  const env = opts?.env ?? process.env
+  const pathStr = env.PATH ?? ''
+  const sep = process.platform === 'win32' ? ';' : ':'
+  const home = opts?.homeDir ?? env.HOME ?? ''
+  const candidateDirs = [
+    ...pathStr.split(sep).filter(Boolean),
+    ...(home ? [`${home}/.npm-global/bin`] : []),
+  ]
+  const binNames =
+    process.platform === 'win32'
+      ? ['srt.cmd', 'srt.exe', 'sandbox-runtime.cmd']
+      : ['srt', 'sandbox-runtime']
+  const exists =
+    opts?.existsFn ??
+    ((p: string): boolean => {
+      try {
+        // eslint-disable-next-line custom-rules/no-sync-fs -- sync PATH probe
+        readFileSync(p, { flag: 'r' })
+        return true
+      } catch {
+        return false
+      }
+    })
+  for (const dir of candidateDirs) {
+    for (const bin of binNames) {
+      const full = `${dir.replace(/[\\/]+$/, '')}/${bin}`
+      if (exists(full)) {
+        return { found: true, path: full }
+      }
+    }
+  }
+  return { found: false, guidance: SANDBOX_RUNTIME_REINSTALL_GUIDANCE }
+}
+
 function defaultResolveBubblewrap(): string | null {
   try {
     const custom = getSettings_DEPRECATED()?.sandbox?.bwrapPath
@@ -916,9 +1061,26 @@ export async function setSandboxSettings(options: {
 }
 
 /**
+ * Official 2.1.345 (#295): Managed-only `sandbox.allowManagedExcludedCommandsOnly`.
+ * When true in `policySettings`, only `sandbox.excludedCommands` from managed
+ * settings are honored.
+ */
+export function isAllowManagedExcludedCommandsOnlyEnabled(): boolean {
+  return (
+    getSettingsForSource('policySettings')?.sandbox
+      ?.allowManagedExcludedCommandsOnly === true
+  )
+}
+
+/**
  * Get excluded commands (commands that should not be sandboxed)
  */
 export function getExcludedCommands(): string[] {
+  if (isAllowManagedExcludedCommandsOnlyEnabled()) {
+    return (
+      getSettingsForSource('policySettings')?.sandbox?.excludedCommands ?? []
+    )
+  }
   const settings = getSettings_DEPRECATED()
   return settings?.sandbox?.excludedCommands ?? []
 }
@@ -939,6 +1101,15 @@ export function addToExcludedCommandsWithResult(
   settingsSource: 'localSettings' | 'userSettings'
   error: Error | null
 } {
+  if (isAllowManagedExcludedCommandsOnlyEnabled()) {
+    return {
+      commandPattern: command,
+      settingsSource: source,
+      error: new Error(
+        'Cannot add excluded command: allowManagedExcludedCommandsOnly is enabled, so only excluded commands from managed settings are honored.',
+      ),
+    }
+  }
   const existingSettings = getSettingsForSource(source)
   const existingExcludedCommands =
     existingSettings?.sandbox?.excludedCommands || []

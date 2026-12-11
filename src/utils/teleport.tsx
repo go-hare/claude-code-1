@@ -669,16 +669,44 @@ export async function validateSessionRepository(sessionData: SessionResource): P
  * @returns The raw session log and branch name
  */
 export async function teleportResumeCodeSession(
-  sessionId: string,
+  rawSessionId: string,
   onProgress?: TeleportProgressCallback,
 ): Promise<TeleportRemoteResponse> {
   if (!isRemotePolicyAllowed('allow_remote_sessions')) {
     throw new Error("Remote sessions are disabled by your organization's policy.");
   }
+  // Official 2.1.341 (#226): extract session ID from full claude.ai session links.
+  const { extractTeleportSessionId } = await import('./teleport/api.js');
+  const sessionId = extractTeleportSessionId(rawSessionId);
   logForDebugging(`Resuming code session ID: ${sessionId}`);
 
+  // Official 2.1.340 (#194): if a local Remote Control bridge upload is still
+  // completing for this session, await transcript upload acceptance before
+  // fetching so Open in Terminal / `/teleport` never opens an empty session.
   try {
-    const accessToken = getClaudeAIOAuthTokens()?.accessToken;
+    const { sharedTranscriptUploadBarrier } = await import('../bridge/wave345BridgeRuntime.js');
+    if (sharedTranscriptUploadBarrier.transcriptUploadAccepted(sessionId) === false) {
+      // Non-blocking quick settle if local bridge is active for this session
+      const { getReplBridgeHandle } = await import('../bridge/replBridgeHandle.js');
+      if (getReplBridgeHandle()?.bridgeSessionId === sessionId) {
+        await sharedTranscriptUploadBarrier.waitForTranscriptUploadAccepted(sessionId, 3000);
+      }
+    }
+  } catch {
+    // non-fatal when bridge runtime unavailable
+  }
+
+  try {
+    // Official 2.1.341 (#226): reuse valid cached OAuth token before attempting refresh.
+    const cachedTokens = getClaudeAIOAuthTokens();
+    const hasValidCached =
+      typeof cachedTokens?.accessToken === 'string' &&
+      cachedTokens.accessToken.length > 0 &&
+      (cachedTokens.expiresAt === undefined || Date.now() + 60_000 < cachedTokens.expiresAt);
+    if (!hasValidCached) {
+      await checkAndRefreshOAuthTokenIfNeeded().catch(() => {});
+    }
+    const accessToken = getClaudeAIOAuthTokens()?.accessToken ?? cachedTokens?.accessToken;
     if (!accessToken) {
       logEvent('tengu_teleport_resume_error', {
         error_type: 'no_access_token' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,

@@ -21,6 +21,7 @@ import {
 } from '../FullscreenLayout.js'
 import {
   AccessibilityContext,
+  announceForScreenReader,
   isInSigcontResumeGrace,
   isMultiCharTextEvent,
   type InputEvent,
@@ -414,6 +415,25 @@ export function useMultiSelectState<T>({
   const leftoverBindKeyDown = useCallback(
     (event: KeyboardEvent) => {
       if (isDisabled) return
+      if (
+        event.ctrl &&
+        !event.meta &&
+        event.key.toLowerCase() === 'c' &&
+        leftoverVmnTyped.length > 0
+      ) {
+        event.preventDefault()
+        event.stopImmediatePropagation()
+        if (leftoverInputIndexRef.current !== null) {
+          const opt = options[leftoverInputIndexRef.current]
+          if (opt?.type === 'input') {
+            opt.onChange('')
+          }
+        }
+        setLeftoverVmnTyped('')
+        setLeftoverVmnError(null)
+        announceForScreenReader('Cleared')
+        return
+      }
       if (event.ctrl || event.meta) return
       if (event.key === 'escape' && event.name === 'escape') {
         event.preventDefault()

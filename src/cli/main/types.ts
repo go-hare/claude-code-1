@@ -90,6 +90,7 @@ export type RootCliOptions = CloudCliOptions & {
   continue?: boolean
   resume?: string | boolean
   forkSession?: boolean
+  allowAccountSwitch?: boolean
   watchArtifact?: string
   watchArtifactNoAutoreact?: string
   replyOnResume?: boolean
@@ -179,7 +180,7 @@ export type StartupNotification = {
   key: string
   text: string
   color?: 'warning'
-  priority: 'high'
+  priority: 'high' | 'medium'
 }
 
 export type InteractiveRenderHandles = {

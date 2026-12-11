@@ -72,6 +72,18 @@ export type RemoteSettingsNoticeResult = {
   severity: 'notice' | 'warning'
 }
 
+/**
+ * Official 2.1.339 (#62): Startup managed-settings consent defaults to
+ * `"No, exit Claude Code"` (`cancelFirst` + `initialFocus: 'cancel'`) with
+ * key-drop arm delay so accidental Enter presses never accept managed settings.
+ */
+export const MANAGED_SETTINGS_CONSENT_DEFAULTS = {
+  cancelFirst: true,
+  initialFocus: 'cancel' as const,
+  cancelLabel: 'No, exit Claude Code',
+  confirmSelectArmMs: 500,
+} as const
+
 export type RemoteSettingsConsentOutcome =
   | 'approved'
   | 'first_party_silent'

@@ -40,6 +40,29 @@ import { emitTaskTerminatedSdk } from '../utils/sdkEventQueue.js'
 import { createTaskRegistry } from '../utils/taskRegistry.js'
 
 /**
+ * Official 2.1.340 (#173): match a queued workflow resume prompt enqueued while
+ * Claude was working so pressing Esc cancels the pending resume as well.
+ */
+const WORKFLOW_RESUME_PROMPT_RE =
+  /^Resume the (?:paused|failed|stopped) workflow by calling: Workflow\(/
+
+export function isPendingWorkflowResumeCommand(cmd: QueuedCommand): boolean {
+  return (
+    typeof cmd.value === 'string' && WORKFLOW_RESUME_PROMPT_RE.test(cmd.value)
+  )
+}
+
+export function cancelPendingWorkflowResumes(queue: {
+  getCommands: () => readonly QueuedCommand[]
+  remove: (cmds: QueuedCommand[]) => void
+}): number {
+  const pending = queue.getCommands().filter(isPendingWorkflowResumeCommand)
+  if (pending.length === 0) return 0
+  queue.remove(pending)
+  return pending.length
+}
+
+/**
  * Official 2.1.332 (#35) — when Ctrl+C stops background work at the prompt,
  * mark any re-enqueued unread subagent reports (`childCompletion !== undefined`)
  * as transcript-only (`shouldQuery: false`) so stopping a background agent does
@@ -191,6 +214,18 @@ export function CancelRequestHandler(props: CancelRequestHandlerProps): null {
       // quotaAutoResume may be unavailable in partial test mocks
     }
 
+    // Official 2.1.340 (#173): pressing Esc while Claude is working (or idle
+    // with a queued resume) also cancels any pending workflow resume request.
+    const cancelledWorkflowResumes = cancelPendingWorkflowResumes(messageQueue)
+    if (cancelledWorkflowResumes > 0) {
+      addNotification({
+        key: 'workflow-resume-cancelled',
+        text: 'Cancelled pending workflow resume',
+        priority: 'immediate',
+        timeoutMs: 4000,
+      })
+    }
+
     // Priority 1: If there's an active task running, cancel it first
     // This takes precedence over queue management so users can always interrupt Claude
     if (abortSignal !== undefined && !abortSignal.aborted) {
@@ -199,6 +234,10 @@ export function CancelRequestHandler(props: CancelRequestHandlerProps): null {
       // dismissPermissionDoo + abort. Clear after, not before.
       onCancel()
       clearPermissionConfirmQueue(setToolUseConfirmQueue, dialogStore)
+      return
+    }
+
+    if (cancelledWorkflowResumes > 0) {
       return
     }
 
@@ -246,8 +285,10 @@ export function CancelRequestHandler(props: CancelRequestHandlerProps): null {
   // densable 2.1.234: q = S.some(NMt(re, p)) — NMt excludes bash unless input empty.
   // Using plain isQueuedCommandEditable would pop/steal Esc for bang entries while
   // the user still has draft text (#19/#20).
-  const hasEditableQueuedCommands = queuedCommands.some(cmd =>
-    isPoppableEditableCommand(cmd, !inputValue),
+  const hasEditableQueuedCommands = queuedCommands.some(
+    cmd =>
+      isPoppableEditableCommand(cmd, !inputValue) ||
+      isPendingWorkflowResumeCommand(cmd),
   )
   // When in bash/background mode with empty input, escape should exit the mode
   // rather than cancel the request. Let PromptInput handle mode exit.

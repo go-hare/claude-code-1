@@ -322,6 +322,8 @@ export async function checkForAsyncHookResponses(): Promise<
     stdout: string
     stderr: string
     exitCode?: number
+    /** Official 2.1.345 (#311): true when a background hook exited non-zero so UI surfaces it instead of hiding silently. */
+    hookFailed?: boolean
   }>
 > {
   const responses: {
@@ -334,6 +336,7 @@ export async function checkForAsyncHookResponses(): Promise<
     stdout: string
     stderr: string
     exitCode?: number
+    hookFailed?: boolean
   }[] = []
 
   const { pendingHooks } = getHostAsyncHookRegistry()
@@ -404,6 +407,35 @@ export async function checkForAsyncHookResponses(): Promise<
         )
       }
 
+      // Official 2.1.345 (#311): surface non-zero background hook failures
+      // visibly and deliver exit-code-2 stderr/stdout messages of `async`
+      // hooks to Claude (not only `asyncRewake` hooks).
+      const hookFailed = exitCode !== 0
+      const detailText = (stderr.trim() || stdout.trim()).trim()
+      if (exitCode === 2 && detailText) {
+        const existingAdditional = (
+          response.hookSpecificOutput as
+            | { additionalContext?: unknown }
+            | undefined
+        )?.additionalContext
+        if (!existingAdditional) {
+          response = {
+            ...response,
+            hookSpecificOutput: {
+              ...(response.hookSpecificOutput ?? {}),
+              additionalContext: `${hook.hookEvent} async hook "${hook.hookName}" exited with code 2:\n${detailText}`,
+            } as SyncHookJSONOutput['hookSpecificOutput'],
+          }
+        }
+      }
+      if (hookFailed && !response.systemMessage) {
+        const summarySuffix = detailText ? `: ${detailText.slice(0, 300)}` : ''
+        response = {
+          ...response,
+          systemMessage: `${hook.hookEvent} background hook "${hook.hookName}" failed (exit code ${exitCode})${summarySuffix}`,
+        }
+      }
+
       hook.responseAttachmentSent = true
       await finalizeHook(hook, exitCode, exitCode === 0 ? 'success' : 'error')
       if (
@@ -432,6 +464,7 @@ export async function checkForAsyncHookResponses(): Promise<
           stdout,
           stderr,
           exitCode,
+          ...(hookFailed ? { hookFailed: true } : {}),
         },
       }
     }),
@@ -465,6 +498,25 @@ export async function checkForAsyncHookResponses(): Promise<
       `Invalidating session env cache after SessionStart hook completed`,
     )
     invalidateSessionEnvCache()
+    try {
+      // Official 2.1.345 (#312): invalidate CLAUDE.md / user-context caches
+      // when an async SessionStart hook finishes as well.
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const claudemd =
+        require('../claudemd.js') as typeof import('../claudemd.js')
+      claudemd.clearMemoryFileCaches?.()
+    } catch {
+      // optional in isolated tests
+    }
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const ctx =
+        require('../../context.js') as typeof import('../../context.js')
+      ctx.clearUserContextReadAhead?.()
+      ctx.getUserContext?.cache?.clear?.()
+    } catch {
+      // optional in isolated tests
+    }
   }
 
   logForDebugging(

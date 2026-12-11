@@ -11,6 +11,20 @@
  */
 
 import { randomUUID } from 'crypto'
+import {
+  getModelUsage,
+  getTotalAPIDuration,
+  getTotalAPIDurationWithoutRetries,
+  getTotalCacheCreationInputTokens,
+  getTotalCacheReadInputTokens,
+  getTotalCostUSD,
+  getTotalDuration,
+  getTotalInputTokens,
+  getTotalLinesAdded,
+  getTotalLinesRemoved,
+  getTotalOutputTokens,
+  getTotalToolDuration,
+} from '../bootstrap/state/costAndBudget.js'
 import type { SDKMessage } from '../entrypoints/agentSdkTypes.js'
 import type {
   SDKControlRequest,
@@ -37,6 +51,13 @@ import {
   GET_WORKSPACE_DIFF_TIMEOUT_ERROR,
   GET_WORKSPACE_DIFF_TIMEOUT_MS,
 } from './workspaceDiffBudget.js'
+import {
+  buildBridgeFastModeSnapshot,
+  buildSessionTitleChangedBridgeFrame,
+  type BridgeFastModeSnapshot,
+  type TaskOutputPageRequest,
+  type TaskOutputPageResponse,
+} from './wave345BridgeRuntime.js'
 import {
   BASH_INPUT_TAG,
   CHANNEL_MESSAGE_TAG,
@@ -631,6 +652,38 @@ export type ServerControlRequestHandlers = {
   cancellableRequests?: Map<string, AbortController>
   /** Official 2.1.333 #225: deduplicate replayed interrupt requests after reconnect so Stop never applies twice. */
   seenInterruptRequestIds?: BoundedUUIDSet
+  /** Official 2.1.339 (#5): live/paginated task output pull for running commands. */
+  onGetTaskOutput?: (
+    params: TaskOutputPageRequest,
+  ) => Promise<TaskOutputPageResponse>
+  /** Official 2.1.345 (#392): report & toggle Fast mode in claude.ai/code model menu. */
+  getFastModeSnapshot?: () => BridgeFastModeSnapshot | undefined
+  onSetFastMode?: (enabled: boolean) =>
+    | { ok: true; fast_mode_state: string; fast_mode_disabled_reason?: string }
+    | { ok: false; error: string }
+    | Promise<
+        | {
+            ok: true
+            fast_mode_state: string
+            fast_mode_disabled_reason?: string
+          }
+        | { ok: false; error: string }
+      >
+  /** Official 2.1.339 (#39): record partial question card answers from Remote Control clients. */
+  onRecordQuestionCardAnswers?: (
+    requestId: string,
+    answers: Record<string, string>,
+  ) => void
+  /** Official 2.1.340 (#195): read unchanged workspace diff lines via diff_root anchor. */
+  onReadDiffContext?: (params: {
+    rootId: string
+    path: string
+    startLine?: number
+    endLine?: number
+  }) => Promise<
+    | { ok: true; lines: string[]; totalLines: number; startLine: number }
+    | { ok: false; error: string }
+  >
 }
 
 export const SIDE_QUESTION_TIMEOUT_MS = 660_000
@@ -790,6 +843,11 @@ export function handleServerControlRequest(
     sideQuestionDeadlineMs,
     cancellableRequests,
     seenInterruptRequestIds,
+    onGetTaskOutput,
+    getFastModeSnapshot,
+    onSetFastMode,
+    onRecordQuestionCardAnswers,
+    onReadDiffContext,
   } = handlers
   if (!transport) {
     logForDebugging(
@@ -799,6 +857,8 @@ export function handleServerControlRequest(
   }
 
   let response: SDKControlResponse
+  const postResponseEvents: Array<Parameters<ReplBridgeTransport['write']>[0]> =
+    []
 
   // Outbound-only: reply error for mutable requests so claude.ai doesn't show
   // false success. initialize must still succeed (server kills the connection
@@ -839,6 +899,7 @@ export function handleServerControlRequest(
       const pendingUserDialogRequests = pending.filter(
         e => e.request.subtype === 'request_user_dialog',
       )
+      const fastMode = getFastModeSnapshot?.()
       response = {
         type: 'control_response',
         response: {
@@ -851,6 +912,21 @@ export function handleServerControlRequest(
             models: [],
             account: {},
             pid: process.pid,
+            ...(fastMode !== undefined
+              ? {
+                  fast_mode_state: fastMode.fast_mode_state,
+                  ...(fastMode.fast_mode_disabled_reason !== undefined
+                    ? {
+                        fast_mode_disabled_reason:
+                          fastMode.fast_mode_disabled_reason,
+                      }
+                    : {}),
+                }
+              : {}),
+            capabilities: [
+              'get_task_output_live_reply_v1',
+              'interrupt_requeue_taken_v1',
+            ],
           },
           ...(pendingPermissionRequests.length > 0 && {
             pending_permission_requests: pendingPermissionRequests,
@@ -1094,6 +1170,22 @@ export function handleServerControlRequest(
             request_id: request.request_id,
           },
         }
+        // Official 2.1.341 (#235): propagate accepted rename outbound so VS Code
+        // and Claude apps immediately receive the updated session name (after
+        // control_response so control_response stays first on the wire).
+        const trimmedTitle = req.title.trim()
+        if (trimmedTitle) {
+          const titleFrame = buildSessionTitleChangedBridgeFrame(
+            sessionId,
+            trimmedTitle,
+            'remote',
+          )
+          postResponseEvents.push(
+            titleFrame as unknown as Parameters<
+              ReplBridgeTransport['write']
+            >[0],
+          )
+        }
       } else {
         response = {
           type: 'control_response',
@@ -1283,6 +1375,255 @@ export function handleServerControlRequest(
       break
     }
 
+    case 'get_task_output': {
+      // Official 2.1.339 (#5): paginated/live follow output for running commands.
+      const taskId = typeof req.task_id === 'string' ? req.task_id : ''
+      if (!taskId) {
+        response = {
+          type: 'control_response',
+          response: {
+            subtype: 'error',
+            request_id: request.request_id,
+            error: 'get_task_output: task_id must be a string',
+          },
+        }
+        break
+      }
+      if (!onGetTaskOutput) {
+        response = {
+          type: 'control_response',
+          response: {
+            subtype: 'error',
+            request_id: request.request_id,
+            error: 'get_task_output is not available on this connection',
+          },
+        }
+        break
+      }
+      const after = typeof req.after === 'number' ? req.after : undefined
+      const maxBytes =
+        typeof req.max_bytes === 'number' ? req.max_bytes : undefined
+      const follow = req.follow === true
+      void onGetTaskOutput({
+        task_id: taskId,
+        after,
+        max_bytes: maxBytes,
+        follow,
+      }).then(
+        page => {
+          const reply: SDKControlResponse = {
+            type: 'control_response',
+            response: {
+              subtype: 'success',
+              request_id: request.request_id,
+              response: page as unknown as Record<string, unknown>,
+            },
+          }
+          const event = { ...reply, session_id: sessionId }
+          void transport.write(event)
+        },
+        err => {
+          const reply: SDKControlResponse = {
+            type: 'control_response',
+            response: {
+              subtype: 'error',
+              request_id: request.request_id,
+              error: errorMessage(err),
+            },
+          }
+          const event = { ...reply, session_id: sessionId }
+          void transport.write(event)
+        },
+      )
+      return
+    }
+
+    case 'set_fast_mode': {
+      // Official 2.1.345 (#392): toggle Fast mode from claude.ai/code model menu.
+      const enabled =
+        typeof req.enabled === 'boolean'
+          ? req.enabled
+          : req.fast_mode_state === 'on'
+      if (!onSetFastMode) {
+        const snapshot = getFastModeSnapshot?.()
+        response = {
+          type: 'control_response',
+          response: {
+            subtype: 'error',
+            request_id: request.request_id,
+            error:
+              snapshot?.fast_mode_disabled_reason ??
+              'set_fast_mode is not supported in this context',
+          },
+        }
+        break
+      }
+      const verdict = onSetFastMode(enabled)
+      const writeFastModeReply = (
+        res:
+          | {
+              ok: true
+              fast_mode_state: string
+              fast_mode_disabled_reason?: string
+            }
+          | { ok: false; error: string },
+      ) => {
+        if (res.ok) {
+          const normalized = buildBridgeFastModeSnapshot({
+            fastModeState: res.fast_mode_state,
+            fastModeDisabledReason: res.fast_mode_disabled_reason,
+          })
+          const reply: SDKControlResponse = {
+            type: 'control_response',
+            response: {
+              subtype: 'success',
+              request_id: request.request_id,
+              response: {
+                fast_mode_state: normalized.fast_mode_state,
+                ...(normalized.fast_mode_disabled_reason !== undefined
+                  ? {
+                      fast_mode_disabled_reason:
+                        normalized.fast_mode_disabled_reason,
+                    }
+                  : {}),
+              },
+            },
+          }
+          const event = { ...reply, session_id: sessionId }
+          void transport.write(event)
+        } else {
+          const reply: SDKControlResponse = {
+            type: 'control_response',
+            response: {
+              subtype: 'error',
+              request_id: request.request_id,
+              error: res.error,
+            },
+          }
+          const event = { ...reply, session_id: sessionId }
+          void transport.write(event)
+        }
+      }
+      if (isPromiseLike(verdict)) {
+        void verdict.then(writeFastModeReply, err =>
+          writeFastModeReply({ ok: false, error: errorMessage(err) }),
+        )
+        return
+      }
+      writeFastModeReply(verdict)
+      return
+    }
+
+    case 'question_card_answers': {
+      // Official 2.1.339 (#39): stash partial card selections from Remote Control
+      // clients so typing the final answer as a message preserves earlier cards.
+      const cardRequestId =
+        typeof req.question_request_id === 'string'
+          ? req.question_request_id
+          : request.request_id
+      const rawAnswers = req.answers
+      const answers: Record<string, string> = {}
+      if (rawAnswers && typeof rawAnswers === 'object') {
+        for (const [k, v] of Object.entries(
+          rawAnswers as Record<string, unknown>,
+        )) {
+          if (typeof v === 'string') {
+            answers[k] = v
+          }
+        }
+      }
+      onRecordQuestionCardAnswers?.(cardRequestId, answers)
+      response = {
+        type: 'control_response',
+        response: {
+          subtype: 'success',
+          request_id: request.request_id,
+          response: { stored: Object.keys(answers).length },
+        },
+      }
+      break
+    }
+
+    case 'read_file': {
+      // Official 2.1.340 (#195): support anchor { kind: 'diff_root' } + rootId
+      // for expanding unchanged lines in workspace diffs on claude.ai/code.
+      const anchor = req.anchor as
+        | { kind?: unknown; rootId?: unknown }
+        | undefined
+      const rootId =
+        typeof req.rootId === 'string'
+          ? req.rootId
+          : typeof anchor?.rootId === 'string'
+            ? anchor.rootId
+            : ''
+      const filePath = typeof req.path === 'string' ? req.path.trim() : ''
+      if (
+        anchor?.kind === 'diff_root' &&
+        rootId &&
+        filePath &&
+        onReadDiffContext
+      ) {
+        const startLine =
+          typeof req.start_line === 'number' ? req.start_line : undefined
+        const endLine =
+          typeof req.end_line === 'number' ? req.end_line : undefined
+        void onReadDiffContext({
+          rootId,
+          path: filePath,
+          startLine,
+          endLine,
+        }).then(
+          res => {
+            const reply: SDKControlResponse = res.ok
+              ? {
+                  type: 'control_response',
+                  response: {
+                    subtype: 'success',
+                    request_id: request.request_id,
+                    response: {
+                      lines: res.lines,
+                      totalLines: res.totalLines,
+                      startLine: res.startLine,
+                    },
+                  },
+                }
+              : {
+                  type: 'control_response',
+                  response: {
+                    subtype: 'error',
+                    request_id: request.request_id,
+                    error: res.error,
+                  },
+                }
+            const event = { ...reply, session_id: sessionId }
+            void transport.write(event)
+          },
+          err => {
+            const reply: SDKControlResponse = {
+              type: 'control_response',
+              response: {
+                subtype: 'error',
+                request_id: request.request_id,
+                error: errorMessage(err),
+              },
+            }
+            const event = { ...reply, session_id: sessionId }
+            void transport.write(event)
+          },
+        )
+        return
+      }
+      response = {
+        type: 'control_response',
+        response: {
+          subtype: 'error',
+          request_id: request.request_id,
+          error: `REPL bridge does not handle control_request subtype: ${req.subtype}`,
+        },
+      }
+      break
+    }
+
     default:
       // Unknown subtype — respond with error so the server doesn't
       // hang waiting for a reply that never comes.
@@ -1298,6 +1639,9 @@ export function handleServerControlRequest(
 
   const event = { ...response, session_id: sessionId }
   void transport.write(event)
+  for (const followUp of postResponseEvents) {
+    void transport.write(followUp)
+  }
   rcLog(
     `control_response: subtype=${req.subtype}` +
       ` request_id=${request.request_id}` +
@@ -1311,22 +1655,71 @@ export function handleServerControlRequest(
 // ─── Result message (for session archival on teardown) ───────────────────────
 
 /**
- * Build a minimal `SDKResultSuccess` message for session archival.
- * The server needs this event before a WS close to trigger archival.
+ * Official 2.1.345 (#195): build cumulative terminal session cost & token
+ * metadata so Remote Control clients (`claude.ai/code`) display real cost
+ * instead of `$0.00`.
+ */
+export function buildBridgeCostMetadata(): {
+  cumulative_cost_usd: number
+  cumulative_input_tokens: number
+  cumulative_output_tokens: number
+  cumulative_cache_read_tokens: number
+  cumulative_cache_write_tokens: number
+  cost_state: string
+} {
+  const totalCostUSD = getTotalCostUSD()
+  const modelUsage = getModelUsage()
+  const costState = JSON.stringify({
+    totalCostUSD,
+    totalAPIDuration: getTotalAPIDuration(),
+    totalAPIDurationWithoutRetries: getTotalAPIDurationWithoutRetries(),
+    totalToolDuration: getTotalToolDuration(),
+    totalLinesAdded: getTotalLinesAdded(),
+    totalLinesRemoved: getTotalLinesRemoved(),
+    lastDuration: getTotalDuration(),
+    modelUsage,
+  })
+  return {
+    cumulative_cost_usd: totalCostUSD,
+    cumulative_input_tokens: getTotalInputTokens(),
+    cumulative_output_tokens: getTotalOutputTokens(),
+    cumulative_cache_read_tokens: getTotalCacheReadInputTokens(),
+    cumulative_cache_write_tokens: getTotalCacheCreationInputTokens(),
+    cost_state: costState,
+  }
+}
+
+/**
+ * Build an `SDKResultSuccess` message for turn completion / session archival.
+ * Official 2.1.345 (#195): populate real cumulative session cost and token
+ * usage from `bootstrap/state.js` (`cost-tracker.ts`) instead of hardcoding
+ * `total_cost_usd: 0` so `claude.ai/code` shows actual terminal session cost.
  */
 export function makeResultMessage(sessionId: string): SDKResultSuccess {
+  const totalCostUsd = getTotalCostUSD()
+  const inputTokens = getTotalInputTokens()
+  const outputTokens = getTotalOutputTokens()
+  const cacheReadTokens = getTotalCacheReadInputTokens()
+  const cacheCreationTokens = getTotalCacheCreationInputTokens()
+  const modelUsage = getModelUsage()
   return {
     type: 'result_success',
     subtype: 'success',
-    duration_ms: 0,
-    duration_api_ms: 0,
+    duration_ms: getTotalDuration(),
+    duration_api_ms: getTotalAPIDuration(),
     is_error: false,
     num_turns: 0,
     result: '',
     stop_reason: null,
-    total_cost_usd: 0,
-    usage: { ...EMPTY_USAGE },
-    modelUsage: {},
+    total_cost_usd: totalCostUsd,
+    usage: {
+      ...EMPTY_USAGE,
+      input_tokens: inputTokens,
+      output_tokens: outputTokens,
+      cache_read_input_tokens: cacheReadTokens,
+      cache_creation_input_tokens: cacheCreationTokens,
+    },
+    modelUsage: { ...modelUsage },
     permission_denials: [],
     session_id: sessionId,
     uuid: randomUUID(),

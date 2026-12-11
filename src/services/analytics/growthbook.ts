@@ -848,6 +848,21 @@ export function isGrowthBookEnabled(): boolean {
 }
 
 /**
+ * Official 2.1.341 (#201): Syncing claude.ai skills (`syncClaudeAiSkills`) is
+ * decoupled from telemetry opt-outs (`DISABLE_TELEMETRY` / `DO_NOT_TRACK`).
+ * Only `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` or explicit feature-flag
+ * disablement gates it at the GrowthBook layer.
+ */
+export function isClaudeAiSkillsSyncAllowedByTelemetryPolicy(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (isEnvTruthy(env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC)) {
+    return false
+  }
+  return true
+}
+
+/**
  * Official 2.1.326 #56 (`Qve`): whether the on-disk GrowthBook cache may be
  * read while live GrowthBook evaluation is disabled due to telemetry-off.
  */

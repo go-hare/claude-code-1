@@ -2070,6 +2070,19 @@ function renderNodeToOutput(
           liveSticky,
         )
         node.scrollTop = storedScrollTop
+        // Official 2.1.341 (#232): when a manual downward scroll reaches the
+        // bottom (maxScroll), re-enable stickyScroll so new streaming output
+        // continues to auto-follow.
+        if (
+          node.stickyScroll === false &&
+          stickyAttr !== false &&
+          followGrowth &&
+          (pending ?? 0) > 0 &&
+          maxScroll > 0 &&
+          storedScrollTop >= maxScroll
+        ) {
+          node.stickyScroll = true
+        }
         // Clamp hitting top/bottom consumes any remainder. Set drainPending
         // only after clamp so a wasted no-op frame isn't scheduled.
         if (storedScrollTop !== cur) node.pendingScrollDelta = undefined
@@ -3391,6 +3404,16 @@ export function settleScrollBoxPosition(
     liveSticky,
   )
   node.scrollTop = storedScrollTop
+  if (
+    node.stickyScroll === false &&
+    stickyAttr !== false &&
+    followGrowth &&
+    (pending ?? 0) > 0 &&
+    maxScroll > 0 &&
+    storedScrollTop >= maxScroll
+  ) {
+    node.stickyScroll = true
+  }
   if (storedScrollTop !== cur) node.pendingScrollDelta = undefined
   if (node.pendingScrollDelta !== undefined) state.scrollDrainNode = node
   scrollTop = clamped

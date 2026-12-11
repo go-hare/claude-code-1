@@ -183,6 +183,109 @@ export const MISSING_DIR_BACKOFF_BASE_MS = 1_000
 export const MISSING_DIR_BACKOFF_CAP_MS = 60_000
 export const UNRELATED_DIR_EVENT_THROTTLE_MS = 1_000
 
+/**
+ * Official 2.1.345 (#217): coalesce & chunk FileChanged fan-out so massive
+ * file bursts (e.g. git checkout, package installs) do not freeze the event
+ * loop by spawning hundreds of hooks synchronously on one tick.
+ */
+export const FILE_CHANGED_BATCH_WINDOW_MS = 50
+export const FILE_CHANGED_FANOUT_CHUNK_SIZE = 8
+
+export type FileChangedEventType = 'change' | 'add' | 'unlink'
+
+export type FileChangedBatcher = {
+  enqueue(path: string, event: FileChangedEventType): void
+  flushNow(): void
+  clear(): void
+  readonly pendingCount: number
+}
+
+export function createFileChangedBatcher(
+  onDispatch: (path: string, event: FileChangedEventType) => void,
+  opts?: {
+    windowMs?: number
+    chunkSize?: number
+  },
+): FileChangedBatcher {
+  const windowMs = opts?.windowMs ?? FILE_CHANGED_BATCH_WINDOW_MS
+  const chunkSize = Math.max(
+    1,
+    opts?.chunkSize ?? FILE_CHANGED_FANOUT_CHUNK_SIZE,
+  )
+  const pending = new Map<string, FileChangedEventType>()
+  let batchTimer: ReturnType<typeof setTimeout> | null = null
+  let chunkTimer: ReturnType<typeof setTimeout> | null = null
+  let drainQueue: Array<[string, FileChangedEventType]> = []
+
+  const scheduleNextChunk = (): void => {
+    if (chunkTimer !== null || drainQueue.length === 0) return
+    chunkTimer = setTimeout(() => {
+      chunkTimer = null
+      const slice = drainQueue.splice(0, chunkSize)
+      for (const [p, evt] of slice) {
+        onDispatch(p, evt)
+      }
+      if (drainQueue.length > 0) {
+        scheduleNextChunk()
+      }
+    }, 0)
+    chunkTimer.unref?.()
+  }
+
+  const flushBatch = (): void => {
+    if (batchTimer !== null) {
+      clearTimeout(batchTimer)
+      batchTimer = null
+    }
+    if (pending.size === 0) return
+    const items = Array.from(pending.entries())
+    pending.clear()
+    if (items.length <= chunkSize && drainQueue.length === 0) {
+      for (const [p, evt] of items) {
+        onDispatch(p, evt)
+      }
+      return
+    }
+    drainQueue.push(...items)
+    const firstSlice = drainQueue.splice(0, chunkSize)
+    for (const [p, evt] of firstSlice) {
+      onDispatch(p, evt)
+    }
+    if (drainQueue.length > 0) {
+      scheduleNextChunk()
+    }
+  }
+
+  return {
+    enqueue(path: string, event: FileChangedEventType) {
+      // Latest event wins per path within the burst window
+      pending.set(path, event)
+      if (batchTimer === null) {
+        batchTimer = setTimeout(flushBatch, windowMs)
+        batchTimer.unref?.()
+      }
+    },
+    flushNow() {
+      flushBatch()
+    },
+    clear() {
+      if (batchTimer !== null) {
+        clearTimeout(batchTimer)
+        batchTimer = null
+      }
+      if (chunkTimer !== null) {
+        clearTimeout(chunkTimer)
+        chunkTimer = null
+      }
+      pending.clear()
+      drainQueue = []
+    },
+    get pendingCount() {
+      return pending.size + drainQueue.length
+    },
+  }
+}
+
 export function computeMissingDirBackoffMs(attempt: number): number {
   const exp = MISSING_DIR_BACKOFF_BASE_MS * 2 ** Math.max(0, attempt - 1)
   return Math.min(exp, MISSING_DIR_BACKOFF_CAP_MS)
@@ -371,6 +474,7 @@ export function createMissingPathWatcher(
 function createHostFileChangedWatcher(): HostFileChangedWatcher {
   let watcher: FSWatcher | null = null
   let missingWatcher: MissingPathWatcherHandle | null = null
+  let activeBatcher: FileChangedBatcher | null = null
   let currentCwd = ''
   let cwdChangeGeneration = 0
   let dynamicWatchPaths: string[] = []
@@ -495,13 +599,15 @@ function createHostFileChangedWatcher(): HostFileChangedWatcher {
     })
     watcher = current
 
-    current.on('change', p =>
-      withTargetSession(() => handleFileEvent(p, 'change')),
+    const fileEventBatcher = createFileChangedBatcher((p, evt) =>
+      withTargetSession(() => handleFileEvent(p, evt)),
     )
-    current.on('add', p => withTargetSession(() => handleFileEvent(p, 'add')))
-    current.on('unlink', p =>
-      withTargetSession(() => handleFileEvent(p, 'unlink')),
-    )
+    activeBatcher?.clear()
+    activeBatcher = fileEventBatcher
+
+    current.on('change', p => fileEventBatcher.enqueue(p, 'change'))
+    current.on('add', p => fileEventBatcher.enqueue(p, 'add'))
+    current.on('unlink', p => fileEventBatcher.enqueue(p, 'unlink'))
     // densable #14: unhandled chokidar 'error' crashes process; first event only
     // logs tengu_feature_bad / ok so FS errors during start don't double-count.
     let startOutcomeLogged = false
@@ -612,6 +718,8 @@ function createHostFileChangedWatcher(): HostFileChangedWatcher {
     // cannot double-close or race a fresh watcher.
     const previous = watcher
     watcher = null
+    activeBatcher?.clear()
+    activeBatcher = null
     missingWatcher?.close()
     missingWatcher = null
     const paths = resolveWatchPaths()
@@ -640,6 +748,8 @@ function createHostFileChangedWatcher(): HostFileChangedWatcher {
     watchGeneration++
     const previous = watcher
     watcher = null
+    activeBatcher?.clear()
+    activeBatcher = null
     missingWatcher?.close()
     missingWatcher = null
     if (previous) {

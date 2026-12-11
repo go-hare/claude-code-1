@@ -407,7 +407,13 @@ export function ItemList<T>({
         const metaProp = nnWidths === null ? option.facts : fittedFacts !== '' ? [fittedFacts] : undefined;
         const iconProp = option.icon ?? (nnWidths && nnWidths.iconWidth > 0 ? <Text /> : undefined);
         return (
-          <Box key={String(option.value)} flexDirection="column" height={rowLines(option)} overflow="hidden">
+          <Box
+            key={String(option.value)}
+            flexDirection="column"
+            height={rowLines(option)}
+            overflow="hidden"
+            aria-state={screenReader && index === cursor && !isDisabled ? { selected: true } : undefined}
+          >
             <ListItem
               isFocused={index === cursor}
               idle={isDisabled}

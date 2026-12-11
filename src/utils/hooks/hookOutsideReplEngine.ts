@@ -798,6 +798,7 @@ export async function executeHooksOutsideREPL({
           undefined,
           storageV5,
           credentials,
+          projectRoot,
         )
 
         exitedBlocking = result.status === 2 && !result.backgrounded

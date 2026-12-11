@@ -149,7 +149,14 @@ export type {
   SelectionScope,
   FocusMove,
 } from './core/selection.js'
-export { selectionOwnsScroll } from './core/selection.js'
+export {
+  dragFromRangeEnd,
+  finishRange,
+  keepRangeStart,
+  selectRangeTo,
+  selectionOwnsScroll,
+  selectsOnShiftClick,
+} from './core/selection.js'
 export { hitTest } from './core/hit-test.js'
 export type { Progress } from './core/terminal.js'
 

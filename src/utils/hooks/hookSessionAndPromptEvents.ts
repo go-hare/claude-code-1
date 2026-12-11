@@ -25,8 +25,8 @@ import {
   createSystemMessage,
   createUserMessage,
   extractTextContent,
-  getLastAssistantMessage,
 } from '../messages.js'
+import { getLastAssistantMessageInCurrentTurn } from '../messages/messageQueries.js'
 import {
   getLoadedFunctionHooksModules,
   getPluginRegisteredCommands,
@@ -40,6 +40,7 @@ import {
   stopSessionActivity,
 } from '../sessionActivity.js'
 import { invalidateSessionEnvCache } from '../sessionEnvironment.js'
+import { getBootstrapSessionHost, HostSlot } from '../sessionHost.js'
 import { getAgentTranscriptPath } from '../sessionPaths.js'
 import { getCurrentSessionTitle } from '../sessionStorage.js'
 import { getPinnedStorageV5 } from '../storageV5/index.js'
@@ -137,11 +138,14 @@ export async function* executeStopHooks(
     }
   }
 
-  // Extract text content from the last assistant message so hooks can
-  // inspect the final response without reading the transcript file.
+  // Extract text content from the last assistant message in the CURRENT turn
+  // only (#34) so Stop/SubagentStop hooks never receive an earlier turn's
+  // reply when the current turn ends with no assistant text.
   const lastAssistantMessage = messages
-    ? getLastAssistantMessage(messages)
+    ? getLastAssistantMessageInCurrentTurn(messages)
     : undefined
+  const lastAssistantMessageId =
+    lastAssistantMessage?.uuid ?? lastAssistantMessage?.message?.id
   const lastAssistantContent = lastAssistantMessage?.message?.content
   const lastAssistantText = lastAssistantMessage
     ? (Array.isArray(lastAssistantContent)
@@ -157,6 +161,9 @@ export async function* executeStopHooks(
   const stopExtras = {
     background_tasks: snapshotStopBackgroundTasks(appState?.tasks),
     session_crons: snapshotStopSessionCrons(),
+    ...(lastAssistantText && lastAssistantMessageId
+      ? { last_assistant_message_id: lastAssistantMessageId }
+      : {}),
   }
 
   const hookInput: StopHookInput | SubagentStopHookInput = subagentId
@@ -790,15 +797,24 @@ export async function* executeSessionStartHooks(
     (activeAgentCtx?.agentType === 'subagent'
       ? activeAgentCtx.subagentName
       : undefined)
-  const hookInput: SessionStartHookInput = {
-    ...createBaseHookInput(undefined, sessionId, {
+  const baseSessionStartInput = createBaseHookInput(
+    undefined,
+    sessionId,
+    {
       agentId: resolvedAgentId,
       agentType: resolvedAgentType,
-    }),
+      ...(model ? { options: { mainLoopModel: model } } : {}),
+    },
+    // Official 2.1.345 (#296): SessionStart includes `model` when known,
+    // and omits `context_window`.
+    { omitContextWindow: true },
+  )
+  const hookInput: SessionStartHookInput = {
+    ...baseSessionStartInput,
     hook_event_name: 'SessionStart',
     source,
     agent_type: resolvedAgentType,
-    model,
+    model: model ?? baseSessionStartInput.model,
     session_title: getCurrentSessionTitle(asSessionId(resolvedId)),
     ...resumeFields,
   }
@@ -919,7 +935,7 @@ export async function* executeSessionStartHooks(
     if (orphaned?.aborted) {
       return
     }
-    yield* executeHooks({
+    for await (const result of executeHooks({
       hookInput,
       toolUseID: randomUUID(),
       matchQuery: source,
@@ -928,11 +944,124 @@ export async function* executeSessionStartHooks(
       forceSyncExecution,
       sessionStartOptions,
       storageV5,
-    })
+    })) {
+      recordDeferredSessionStartResultIfActive(resolvedId, result)
+      yield result
+    }
   } finally {
     invalidateSessionEnvCache()
+    // Official 2.1.345 (#312): clear CLAUDE.md / user-context caches after
+    // SessionStart hooks run so a CLAUDE.md created by a SessionStart hook is
+    // immediately read on the first turn.
+    invalidateSessionStartMemoryAndContextCaches()
     stopSessionActivity('hook_exec', STARTUP_HOOK_HOLD)
   }
+}
+
+/**
+ * Official 2.1.345 (#312): invalidate memoized memory files and user context
+ * so a `CLAUDE.md` created during `SessionStart` hooks is read immediately.
+ */
+export function invalidateSessionStartMemoryAndContextCaches(): void {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const claudemd =
+      require('../claudemd.js') as typeof import('../claudemd.js')
+    claudemd.clearMemoryFileCaches?.()
+  } catch {
+    // optional in isolated unit tests
+  }
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const ctx = require('../../context.js') as typeof import('../../context.js')
+    ctx.clearUserContextReadAhead?.()
+    ctx.getUserContext?.cache?.clear?.()
+  } catch {
+    // optional in isolated unit tests
+  }
+}
+
+type DeferredSessionStartState = {
+  deferredSessions: Set<string>
+  deferredResults: Map<string, AggregatedHookResult[]>
+  overdueSessionStartHooks: Map<string, AggregatedHookResult[]>
+}
+
+const deferredSessionStartSlot = new HostSlot<DeferredSessionStartState>(
+  () => ({
+    deferredSessions: new Set(),
+    deferredResults: new Map(),
+    overdueSessionStartHooks: new Map(),
+  }),
+)
+
+function getDeferredSessionStartState(): DeferredSessionStartState {
+  return deferredSessionStartSlot.of(getBootstrapSessionHost())
+}
+
+function recordDeferredSessionStartResultIfActive(
+  sessionId: string,
+  result: AggregatedHookResult,
+): void {
+  const state = getDeferredSessionStartState()
+  if (!state.deferredSessions.has(sessionId)) return
+  let list = state.deferredResults.get(sessionId)
+  if (!list) {
+    list = []
+    state.deferredResults.set(sessionId, list)
+  }
+  list.push(result)
+}
+
+/**
+ * Official 2.1.340 (#141): defer delivery of `SessionStart` hook outputs
+ * while editing an earlier message (e.g. Desktop rewind/edit flow) so they are
+ * retained and re-injected on the edited turn instead of being dropped.
+ */
+export function deferSessionStartHooks(
+  sessionId: string = getSessionId(),
+): void {
+  const state = getDeferredSessionStartState()
+  state.deferredSessions.add(sessionId)
+}
+
+/**
+ * Official 2.1.340 (#141): release deferred `SessionStart` hook outputs for a
+ * session, moving any retained outputs into `overdueSessionStartHooks` and
+ * returning them for immediate injection into the edited turn.
+ */
+export function releaseDeferredSessionStartHooks(
+  sessionId: string = getSessionId(),
+): AggregatedHookResult[] {
+  const state = getDeferredSessionStartState()
+  state.deferredSessions.delete(sessionId)
+  const retained = state.deferredResults.get(sessionId) ?? []
+  state.deferredResults.delete(sessionId)
+  if (retained.length > 0) {
+    const existing = state.overdueSessionStartHooks.get(sessionId) ?? []
+    state.overdueSessionStartHooks.set(sessionId, [...existing, ...retained])
+  }
+  return retained
+}
+
+/**
+ * Official 2.1.340 (#141): consume any overdue `SessionStart` hook results
+ * awaiting re-injection into the next turn after an earlier message edit.
+ */
+export function consumeOverdueSessionStartHooks(
+  sessionId: string = getSessionId(),
+): AggregatedHookResult[] {
+  const state = getDeferredSessionStartState()
+  const overdue = state.overdueSessionStartHooks.get(sessionId) ?? []
+  state.overdueSessionStartHooks.delete(sessionId)
+  return overdue
+}
+
+export function resetDeferredSessionStartHooksForTests(): void {
+  const state = getDeferredSessionStartState()
+  state.deferredSessions.clear()
+  state.deferredResults.clear()
+  state.overdueSessionStartHooks.clear()
 }
 
 export type PreModelSwitchDecision =

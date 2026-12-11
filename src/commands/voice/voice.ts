@@ -105,19 +105,30 @@ export function findVoiceEnabledOverrideMessage(
   return null
 }
 
-export type VoiceCommandModeArg = 'hold' | 'tap' | 'off' | 'invalid' | undefined
+export type VoiceCommandModeArg =
+  | 'hold'
+  | 'tap'
+  | 'on'
+  | 'off'
+  | 'invalid'
+  | undefined
 
 /**
- * Official 2.1.334 (`chunk-2mfpgpq2.js` `M`): parse `/voice [hold|tap|off]`
- * mode argument. Preserves repo-local `doubao`/`anthropic` provider shortcuts
- * separately in `call()`.
+ * Official 2.1.334 (`chunk-2mfpgpq2.js` `M`) + 2.1.345 (#333): parse
+ * `/voice [on|hold|tap|off]` mode argument. Preserves repo-local
+ * `doubao`/`anthropic` provider shortcuts separately in `call()`.
  */
 export function parseVoiceModeArg(
   args: string | undefined,
 ): VoiceCommandModeArg {
   const normalized = args?.trim().toLowerCase() ?? ''
   if (normalized === '') return undefined
-  if (normalized === 'hold' || normalized === 'tap' || normalized === 'off') {
+  if (
+    normalized === 'on' ||
+    normalized === 'hold' ||
+    normalized === 'tap' ||
+    normalized === 'off'
+  ) {
     return normalized
   }
   return 'invalid'
@@ -141,7 +152,7 @@ export const call: LocalCommandCall = async args => {
   if (modeArg === 'invalid') {
     return {
       type: 'text' as const,
-      value: `Unknown mode: "${args?.trim() ?? ''}". Use hold, tap, or off.`,
+      value: `Unknown mode: "${args?.trim() ?? ''}". Use on, hold, tap, or off.`,
     }
   }
 

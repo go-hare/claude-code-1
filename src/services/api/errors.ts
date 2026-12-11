@@ -2060,6 +2060,19 @@ function buildAssistantMessageFromError(
         limits.overageDisabledReason = overageDisabledReason
       }
 
+      // Official 2.1.339 (#25): Surface Team/Enterprise terminal warning when
+      // usage credits will not cover overage (out_of_credits / disabled overage).
+      const teamEnterpriseWarning = extractTeamEnterpriseOverageWarning(
+        error.headers,
+        getSubscriptionType(),
+      )
+      if (teamEnterpriseWarning) {
+        return createAssistantAPIErrorMessage({
+          content: `${API_ERROR_MESSAGE_PREFIX}: ${teamEnterpriseWarning.message}`,
+          error: 'rate_limit',
+        })
+      }
+
       // Use the new message format for all new API rate limits
       const specificErrorMessage = getRateLimitErrorMessage(limits, model)
       if (specificErrorMessage) {
@@ -3339,6 +3352,42 @@ export function categorizeRetryableAPIError(
   return 'unknown'
 }
 
+/**
+ * Official 2.1.345 (#292): Real-time cyber safeguards support article URL and
+ * automatic model switching table for messages flagged as `cryptanalysis`:
+ * - `claude-fable-5-2` -> `claude-fable-5-1`
+ * - `claude-opus-5-5` -> `claude-opus-5`
+ * Preserves `[1m]` suffix when present.
+ */
+export const SAFEGUARD_CYBER_SUPPORT_URL =
+  'https://support.claude.com/en/articles/14604842-real-time-cyber-safeguards-on-claude'
+
+export function resolveCryptanalysisSafeguardFallback(
+  model: string,
+  apiRefusalCategory: unknown,
+): { targetModel: string; notice: string } | null {
+  if (apiRefusalCategory !== 'cryptanalysis') {
+    return null
+  }
+  const has1m = /\[1m\]$/i.test(model.trim())
+  const base = model.trim().replace(/\[1m\]$/i, '')
+  const lower = base.toLowerCase()
+  let targetBase: string | null = null
+  if (lower.includes('fable-5-2')) {
+    targetBase = base.replace(/fable-5-2/i, 'fable-5-1')
+  } else if (lower.includes('opus-5-5')) {
+    targetBase = base.replace(/opus-5-5/i, 'opus-5')
+  }
+  if (!targetBase) {
+    return null
+  }
+  const targetModel = has1m ? `${targetBase}[1m]` : targetBase
+  return {
+    targetModel,
+    notice: `Switching from ${model} to ${targetModel} after a cryptanalysis safeguard flag (${SAFEGUARD_CYBER_SUPPORT_URL}).`,
+  }
+}
+
 export function getErrorMessageIfRefusal(
   stopReason: BetaStopReason | null,
   model: string,
@@ -3350,12 +3399,18 @@ export function getErrorMessageIfRefusal(
 
   logEvent('tengu_refusal_api_response', {})
 
+  const cryptanalysisFallback = resolveCryptanalysisSafeguardFallback(
+    model,
+    stopDetails?.category,
+  )
+
   const baseMessage = getIsNonInteractiveSession()
     ? `${API_ERROR_MESSAGE_PREFIX}: Claude Code is unable to respond to this request, which appears to violate our Usage Policy (https://www.anthropic.com/legal/aup). Try rephrasing the request or attempting a different approach.`
     : `${API_ERROR_MESSAGE_PREFIX}: Claude Code is unable to respond to this request, which appears to violate our Usage Policy (https://www.anthropic.com/legal/aup). Please double press esc to edit your last message or start a new session for Claude Code to assist with a different task.`
 
-  const modelSuggestion =
-    model !== 'claude-sonnet-4-20250514'
+  const modelSuggestion = cryptanalysisFallback
+    ? ` ${cryptanalysisFallback.notice}`
+    : model !== 'claude-sonnet-4-20250514'
       ? ' If you are seeing this refusal repeatedly, try running /model claude-sonnet-4-20250514 to switch models.'
       : ''
 
@@ -3411,6 +3466,60 @@ export function getExpiredClaudeAiAntProfileWarning(): string | null {
     return null
   }
   return formatAntProfileFallbackWarning(active.organization)
+}
+
+export type TeamEnterpriseOverageWarning = {
+  period: string | null
+  disabledReason: string
+  scope: string | null
+  usageCreditsRequired: boolean
+  overageConsentRequired: boolean
+  message: string
+}
+
+/**
+ * Official 2.1.339 (#25): Parse `anthropic-ratelimit-unified-overage-period`,
+ * `anthropic-ratelimit-unified-overage-disabled-reason`, and
+ * `anthropic-ratelimit-unified-overage-scope` for Team/Enterprise members
+ * whose usage credits will not cover overage.
+ */
+export function extractTeamEnterpriseOverageWarning(
+  headers: { get?: (name: string) => string | null } | null | undefined,
+  subscriptionType: string | null | undefined,
+): TeamEnterpriseOverageWarning | null {
+  if (subscriptionType !== 'team' && subscriptionType !== 'enterprise') {
+    return null
+  }
+  const disabledReason = headers?.get?.(
+    'anthropic-ratelimit-unified-overage-disabled-reason',
+  )
+  if (!disabledReason) return null
+  const period =
+    headers?.get?.('anthropic-ratelimit-unified-overage-period') ?? null
+  const scope =
+    headers?.get?.('anthropic-ratelimit-unified-overage-scope') ?? null
+  const usageCreditsRequired =
+    disabledReason === 'out_of_credits' ||
+    disabledReason === 'usage_credits_required' ||
+    disabledReason === 'org_spend_cap_reached'
+  const overageConsentRequired =
+    disabledReason === 'overage_consent_required' ||
+    disabledReason === 'not_enabled'
+  if (!usageCreditsRequired && !overageConsentRequired) {
+    return null
+  }
+  const periodPart = period ? ` (${period})` : ''
+  const message = usageCreditsRequired
+    ? `You've reached your usage limit${periodPart} and your organization's usage credits won't cover extra usage (${disabledReason}). Ask your admin to add credits or raise the limit.`
+    : `You've reached your usage limit${periodPart} and extra usage is not enabled for your organization (${disabledReason}).`
+  return {
+    period,
+    disabledReason,
+    scope,
+    usageCreditsRequired,
+    overageConsentRequired,
+    message,
+  }
 }
 
 /** Official sjr / VO(e) — output blocked by content filtering policy (#14). */

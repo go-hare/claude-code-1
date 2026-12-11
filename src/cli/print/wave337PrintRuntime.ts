@@ -282,6 +282,8 @@ export class StopRetirementTracker {
   private _stopRowsWritten: Promise<void> = Promise.resolve()
   private _parkedPermissionRetirement = false
   private _rescueSuppressed = false
+  private _wasLastTurnStopped = false
+  private _stopAllLatched = false
   private _loadedRewindCut: LoadedRewindCut = undefined
   private readonly writtenRows: DurableStopRow[] = []
 
@@ -295,6 +297,31 @@ export class StopRetirementTracker {
 
   get rescueSuppressed(): boolean {
     return this._rescueSuppressed
+  }
+
+  /** Official 2.1.339 (#37 & #45): true when the previous turn ended via Stop/Stop all tasks. */
+  get wasLastTurnStopped(): boolean {
+    return this._wasLastTurnStopped
+  }
+
+  /** Official 2.1.339 (#37): true after Stop all tasks until a fresh human prompt arrives. */
+  get isStopAllLatched(): boolean {
+    return this._stopAllLatched
+  }
+
+  markStopAll(): void {
+    this._wasLastTurnStopped = true
+    this._stopAllLatched = true
+    this._rescueSuppressed = true
+  }
+
+  markLastTurnStopped(): void {
+    this._wasLastTurnStopped = true
+  }
+
+  clearStopAllOnNewHumanTurn(): void {
+    this._wasLastTurnStopped = false
+    this._stopAllLatched = false
   }
 
   get rows(): readonly DurableStopRow[] {
@@ -475,6 +502,8 @@ export class SendNowAndDrainLatch {
   resultOwed = false
   stopReachedTurn = false
   sendNowCutTurn = false
+  /** Official 2.1.345 (#319): task IDs moved to background by "Send now" that Stop/Esc must still kill. */
+  private readonly sendNowBackgroundedTaskIds = new Set<string>()
 
   beginTurn(): void {
     this.turnUnderWay = true
@@ -485,6 +514,23 @@ export class SendNowAndDrainLatch {
 
   markSendNowCut(): void {
     this.sendNowCutTurn = true
+  }
+
+  /** Official 2.1.345 (#319): link a command backgrounded by "Send now" (`backgroundedToDeliverMessage`) to Stop/Esc kill. */
+  trackSendNowBackgroundedTask(taskId: string): void {
+    if (taskId) {
+      this.sendNowBackgroundedTaskIds.add(taskId)
+    }
+  }
+
+  hasSendNowBackgroundedTasks(): boolean {
+    return this.sendNowBackgroundedTaskIds.size > 0
+  }
+
+  consumeSendNowBackgroundedTasks(): string[] {
+    const ids = [...this.sendNowBackgroundedTaskIds]
+    this.sendNowBackgroundedTaskIds.clear()
+    return ids
   }
 
   /** Clear `sendNowCutTurn` once a subsequent Stop has propagated kill (#202). */
@@ -641,26 +687,96 @@ export class CloudUsageLimitNotificationGuard {
   }
 
   /**
-   * Official 2.1.337 (#329, `chunk-84g9fb67.js@333245` `repeatsUsageLimitAlert`):
-   * Returns true if the session is already at a usage limit and `cmd` is a
-   * background/task notification that would only trigger another refused API call.
+   * Official 2.1.337 (#329) & 2.1.339 (#45):
+   * Suppress background/task notifications after Stop (`wasLastTurnStopped`)
+   * so usage-limit refusals NEVER auto-retrigger a turn after the user pressed
+   * Stop, while preserving usage-limit alert suppression for repeated alerts.
    */
   repeatsUsageLimitAlert(cmd: {
     mode?: string
     isTaskNotification?: boolean
     origin?: string
+    wasLastTurnStopped?: boolean
   }): boolean {
-    if (!this.atUsageLimit) return false
     const isNotification =
       cmd.mode === 'task-notification' ||
       cmd.mode === 'poll-event' ||
       cmd.isTaskNotification === true ||
       cmd.origin === 'task-notification'
+    if (cmd.wasLastTurnStopped === true && isNotification) {
+      this.suppressedCount += 1
+      return true
+    }
+    if (!this.atUsageLimit) return false
     if (isNotification) {
       this.suppressedCount += 1
       return true
     }
     return false
+  }
+}
+
+// ---------------------------------------------------------------------------
+// #228 & #336: Cloud/RC pending action sync, parked response & permission mode pin
+// ---------------------------------------------------------------------------
+
+export function reportCcrPendingActionLate(params: {
+  requestId: string
+  toolName?: string
+  waitMs: number
+}): void {
+  logEvent('tengu_ccr_pending_action_reported_late', {
+    wait_ms: params.waitMs,
+  })
+  logForDebugging(
+    `[print.ts] tengu_ccr_pending_action_reported_late request_id=${params.requestId} tool=${params.toolName ?? 'unknown'} wait_ms=${params.waitMs}`,
+  )
+}
+
+export function noteControlResponseUnreadAtParkEnd(params: {
+  requestId: string
+  toolUseId?: string
+}): void {
+  logEvent('tengu_pending_action_republished', {
+    reason:
+      'control_response_unread_at_park_end' as import('src/services/analytics/index.js').AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+  })
+  logForDebugging(
+    `[print.ts] control_response_unread_at_park_end request_id=${params.requestId} tool_use_id=${params.toolUseId ?? 'unknown'}`,
+  )
+}
+
+/**
+ * Official 2.1.345 (#336): Protect user-chosen permission modes from being
+ * overwritten by stale defaults or worker metadata (`startupModePinned`).
+ */
+export class PermissionModePinTracker {
+  private _startupModePinned = false
+  private _userChosenMode: string | undefined
+
+  get startupModePinned(): boolean {
+    return this._startupModePinned
+  }
+
+  get userChosenMode(): string | undefined {
+    return this._userChosenMode
+  }
+
+  pinUserChosenMode(mode: string): void {
+    this._startupModePinned = true
+    this._userChosenMode = mode
+  }
+
+  shouldRejectStaleModeOverwrite(
+    incomingMode: string,
+    source: 'user' | 'worker_metadata' | 'default',
+  ): boolean {
+    if (source === 'user') return false
+    return (
+      this._startupModePinned &&
+      this._userChosenMode !== undefined &&
+      incomingMode !== this._userChosenMode
+    )
   }
 }
 

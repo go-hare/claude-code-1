@@ -204,9 +204,69 @@ export function resolveAnthropicDefaultModelEnv(): string | null {
 }
 
 /**
+ * Official 2.1.345 (#307): Track which settings layer supplied the initial
+ * `model` setting (`policySettings` | `flagSettings` | `localSettings` |
+ * `projectSettings` | `userSettings` | `none`) so Enterprise org defaults
+ * never clash with a user's previously saved model in `/model` or runtime
+ * default resolution.
+ */
+export type InitialModelSettingLayer =
+  | 'policySettings'
+  | 'flagSettings'
+  | 'localSettings'
+  | 'projectSettings'
+  | 'userSettings'
+  | 'none'
+
+let initialModelSettingLayerState: InitialModelSettingLayer | null = null
+
+export function getInitialModelSettingLayer(): InitialModelSettingLayer {
+  if (initialModelSettingLayerState !== null) {
+    return initialModelSettingLayerState
+  }
+  try {
+    const { getSettingsForSource } =
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      require('../settings/settings.js') as typeof import('../settings/settings.js')
+    const order: readonly Exclude<InitialModelSettingLayer, 'none'>[] = [
+      'policySettings',
+      'flagSettings',
+      'localSettings',
+      'projectSettings',
+      'userSettings',
+    ]
+    for (const source of order) {
+      const m = getSettingsForSource(source)?.model
+      if (typeof m === 'string' && m.trim().length > 0) {
+        initialModelSettingLayerState = source
+        return source
+      }
+    }
+  } catch {
+    // ignore bootstrap/mock failures
+  }
+  initialModelSettingLayerState = 'none'
+  return 'none'
+}
+
+export function replaceInitialModelSettingLayer(
+  layer: InitialModelSettingLayer | null,
+): void {
+  initialModelSettingLayerState = layer
+}
+
+/**
  * Whether the org default should override a user-pinned model selection.
+ * Official 2.1.345 (#307): When the admin configured an org default with
+ * `override_user_selection` (or when only a user-layer pin conflicts with an
+ * org default), return true unless policy/flag explicitly pinned a model.
  */
 export function shouldOrgDefaultOverrideUserSelection(): boolean {
   const cached = getOrgModelDefaultCache()
-  return cached?.override_user_selection === true
+  if (!cached) return false
+  const layer = getInitialModelSettingLayer()
+  if (layer === 'policySettings' || layer === 'flagSettings') {
+    return false
+  }
+  return cached.override_user_selection === true
 }

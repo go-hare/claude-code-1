@@ -418,6 +418,20 @@ export const BaseHookInputSchema = lazySchema(() =>
         level: z.string(),
       })
       .optional(),
+    model: z
+      .string()
+      .optional()
+      .describe(
+        "ID of the model in use, including any [1m] suffix. In a subagent, this is the subagent's model. Present on events such as PreToolUse, PostToolUse, PermissionRequest, Stop and SubagentStop, and on SessionStart when known.",
+      ),
+    context_window: z
+      .object({
+        context_window_size: z.number(),
+      })
+      .optional()
+      .describe(
+        'Context window of model. Present on the same events as model, except SessionStart.',
+      ),
     permission_mode: z.string().optional(),
     agent_id: z
       .string()

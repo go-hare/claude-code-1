@@ -16,6 +16,7 @@ import {
 } from '../services/analytics/index.js'
 import { registerCleanup } from '../utils/cleanupRegistry.js'
 import {
+  buildBridgeCostMetadata,
   createBridgeSideQuestionHandler,
   handleIngressMessage,
   handleServerControlRequest,
@@ -26,6 +27,27 @@ import {
   BoundedUUIDSet,
   type ServerControlRequestHandlers,
 } from './bridgeMessaging.js'
+import {
+  type AccountIdentityCheckResult,
+  type AccountIdentitySnapshot,
+  type BridgeActiveGoalSnapshot,
+  type SafeguardModelFallbackInfo,
+  type TaskOutputPageResponse,
+  type TrackedInboundBridgeMessage,
+  BridgeAccountIdentityWatcher,
+  BridgeTitleSyncCoordinator,
+  InboundBridgeRequeueTracker,
+  RemoteQuestionCardAnswerMerger,
+  buildActiveGoalBridgeFrame,
+  buildLiveTaskOutputBridgeFrame,
+  buildModelFallbackBridgeFrame,
+  buildSessionTitleChangedBridgeFrame,
+  classifyBridgeMessageOrigin,
+  resolveBridgeCodeModePropagation,
+  sharedBridgeClockSkew,
+  sharedTranscriptUploadBarrier,
+  shouldRetryTransientBridgeRefusal,
+} from './wave345BridgeRuntime.js'
 import {
   clearBridgeSessionMeta,
   saveBridgeSessionMeta,
@@ -231,6 +253,44 @@ export type ReplBridgeHandle = {
       },
     ) => Promise<void>
   }
+  /** Official 2.1.339 (#40): mirror `/goal` (`active_goal`) over Remote Control bridge. */
+  sendActiveGoal?(goal: BridgeActiveGoalSnapshot | null): void
+  /** Official 2.1.341 (#236): mirror safeguard model fallback notice to phones/web. */
+  sendModelFallback?(info: SafeguardModelFallbackInfo): void
+  /** Official 2.1.339 (#5): push live running-command output chunk to Remote Control clients. */
+  sendLiveTaskOutput?(page: TaskOutputPageResponse): void
+  /** Official 2.1.341 (#235): propagate session title updates outbound to VS Code / Claude apps. */
+  sendSessionTitleChanged?(
+    title: string,
+    givenBy?: 'user' | 'remote' | 'session_start',
+  ): void
+  /** Official 2.1.341 (#235) & 2.1.345 (#338): reconcile authoritative title across reconnects & offline renames. */
+  reconcileRemoteTitleOnReconnect?(params: {
+    serverTitle?: string | null
+    defaultTitle?: string
+    localTailTitle?: string
+  }): {
+    authoritativeTitle: string | undefined
+    sessionTitleChanged: boolean
+    source: string
+  }
+  /** Official 2.1.340 (#159): mark an inbound message consumed so shutdown does not requeue it. */
+  markInboundMessageConsumed?(uuid: string): void
+  /** Official 2.1.340 (#159): inspect unread inbound messages (`pendingBesidesTop`). */
+  getPendingUnreadInboundMessages?(
+    topUuid?: string,
+  ): TrackedInboundBridgeMessage[]
+  /** Official 2.1.340 (#169): detect account identity change and tear down RC immediately. */
+  checkAccountIdentityChange?(
+    current: AccountIdentitySnapshot | null | undefined,
+  ): AccountIdentityCheckResult
+  /** Official 2.1.340 (#194): wait for session transcript upload acceptance before Open in Terminal / `/teleport`. */
+  waitForTranscriptUploadAccepted?(timeoutMs?: number): Promise<boolean>
+  /** Official 2.1.339 (#39): record partial question card answers before typed final message. */
+  recordQuestionCardAnswers?(
+    requestId: string,
+    answers: Record<string, string>,
+  ): void
 }
 
 /**
@@ -375,6 +435,21 @@ export type BridgeCoreParams = {
   onSideQuestion?: ServerControlRequestHandlers['onSideQuestion']
   /** Official 2.1.336 (#163): fallback CacheSafeParams builder for `/btw` before any turn completes. */
   buildFallbackParams?: ServerControlRequestHandlers['buildFallbackParams']
+  /** Official 2.1.339 (#5): live/paginated task output callback for running commands. */
+  onGetTaskOutput?: ServerControlRequestHandlers['onGetTaskOutput']
+  /** Official 2.1.345 (#392): Fast mode state & toggle callbacks for claude.ai/code model menu. */
+  getFastModeSnapshot?: ServerControlRequestHandlers['getFastModeSnapshot']
+  onSetFastMode?: ServerControlRequestHandlers['onSetFastMode']
+  /** Official 2.1.340 (#195): expandable workspace diff context reader. */
+  onReadDiffContext?: ServerControlRequestHandlers['onReadDiffContext']
+  /** Official 2.1.340 (#159): requeue unread inbound messages on shutdown/restart. */
+  onRequeueUnreadMessages?: (messages: TrackedInboundBridgeMessage[]) => void
+  /** Official 2.1.340 (#169): read current signed-in account identity to detect account switch. */
+  getAccountIdentity?: () => AccountIdentitySnapshot | null | undefined
+  /** Official 2.1.341 (#235) & 2.1.345 (#338): custom title loaded from transcript tail. */
+  initialCustomTitle?: string
+  /** Official 2.1.339 (#4): whether Code Mode opt-in is active for Remote Control propagation. */
+  codeModeOptIn?: boolean
   onStateChange?: (state: BridgeState, detail?: string) => void
   /**
    * Fires on each real user message to flow through writeMessages() until
@@ -496,6 +571,14 @@ export async function initBridgeCore(
     onGetWorkspaceDiff,
     onSideQuestion: onSideQuestionParam,
     buildFallbackParams: buildFallbackParamsParam,
+    onGetTaskOutput,
+    getFastModeSnapshot,
+    onSetFastMode,
+    onReadDiffContext,
+    onRequeueUnreadMessages,
+    getAccountIdentity,
+    initialCustomTitle,
+    codeModeOptIn,
     onStateChange,
     onUserMessage,
     perpetual,
@@ -511,6 +594,23 @@ export async function initBridgeCore(
     ? [...initialMessages]
     : []
   const cancellableControlRequests = new Map<string, AbortController>()
+  // Official 2.1.339–2.1.345 shared bridge trackers (v1 parity with v2)
+  const questionCardMerger = new RemoteQuestionCardAnswerMerger()
+  const inboundRequeueTracker = new InboundBridgeRequeueTracker()
+  const accountIdentityWatcher = new BridgeAccountIdentityWatcher()
+  const titleSyncCoordinator = new BridgeTitleSyncCoordinator()
+  accountIdentityWatcher.recordInitialIdentity(getAccountIdentity?.())
+  titleSyncCoordinator.seedFromTail(initialCustomTitle ?? title)
+  const codeModeDecision = resolveBridgeCodeModePropagation({
+    codeModeOptIn: Boolean(codeModeOptIn),
+    isRemoteControl: true,
+  })
+  if (codeModeDecision.codeModeRouted) {
+    logForDebugging(
+      `[bridge:repl] Code Mode enabled in Remote Control (${codeModeDecision.codeModeWhy})`,
+    )
+  }
+  let transientRefusalAttempts = 0
 
   const seq = nextInitSequence()
 
@@ -1551,8 +1651,23 @@ export async function initBridgeCore(
           onSetMaxThinkingTokens,
           onSetPermissionMode,
           onSetMcpPermissionModeOverride,
-          onRenameSession,
+          onRenameSession: onRenameSession
+            ? rawTitle => {
+                const res = onRenameSession(rawTitle)
+                if (res.ok) {
+                  titleSyncCoordinator.recordAppliedName(rawTitle)
+                }
+                return res
+              }
+            : undefined,
           onGetWorkspaceDiff,
+          onGetTaskOutput,
+          getFastModeSnapshot,
+          onSetFastMode,
+          onReadDiffContext,
+          onRecordQuestionCardAnswers: (reqId, answers) => {
+            questionCardMerger.recordCardAnswers(reqId, answers)
+          },
           onSideQuestion: sideQuestionWiring.onSideQuestion,
           buildFallbackParams: sideQuestionWiring.buildFallbackParams,
           cancellableRequests: cancellableControlRequests,
@@ -1658,6 +1773,9 @@ export async function initBridgeCore(
                       }
                     }
                   }
+                  sharedTranscriptUploadBarrier.noteTranscriptUploadAccepted(
+                    currentSessionId,
+                  )
                 })
                 .catch(e =>
                   logForDebugging(`[bridge:repl] Initial flush failed: ${e}`),
@@ -1710,9 +1828,82 @@ export async function initBridgeCore(
             recentInboundUUIDs,
             onInboundMessage
               ? msg => {
+                  // Official 2.1.340 (#169): stop active RC immediately if machine switched accounts.
+                  const acctCheck = accountIdentityWatcher.checkCurrentIdentity(
+                    getAccountIdentity?.(),
+                  )
+                  if (acctCheck.changed) {
+                    logForDebugging(
+                      `[bridge:repl] Account switched (${acctCheck.remoteControlLockReason}) — stopping Remote Control`,
+                    )
+                    void doTeardownImpl?.({ reason: acctCheck.reason })
+                    return
+                  }
+                  transientRefusalAttempts = 0
                   turnEnded = false
                   hasReceivedUserActivity = true
-                  onInboundMessage(msg)
+                  // Official 2.1.339 (#36): classify synthetic/auto-continue origin.
+                  const rawRec = msg as unknown as Record<string, unknown>
+                  const rawMessage = rawRec.message as
+                    | { content?: unknown }
+                    | undefined
+                  const textContent =
+                    typeof rawMessage?.content === 'string'
+                      ? rawMessage.content
+                      : undefined
+                  const originInfo = classifyBridgeMessageOrigin({
+                    text: textContent,
+                    isSynthetic: rawRec.isSynthetic === true,
+                    isMeta: rawRec.isMeta === true,
+                    hostInitiator:
+                      typeof rawRec.host_initiator === 'string'
+                        ? rawRec.host_initiator
+                        : undefined,
+                    clientPlatform:
+                      typeof rawRec.client_platform === 'string'
+                        ? rawRec.client_platform
+                        : undefined,
+                    autoContinue: rawRec.auto_continue === true,
+                  })
+                  let deliveredMsg: SDKMessage = msg
+                  if (originInfo.synthetic_message) {
+                    deliveredMsg = {
+                      ...rawRec,
+                      synthetic_message: true,
+                      bridge_projects_human_origin:
+                        originInfo.bridge_projects_human_origin,
+                      text_not_typed: originInfo.text_not_typed,
+                    } as unknown as SDKMessage
+                  }
+                  // Official 2.1.339 (#39): merge partial question card answers with typed final message.
+                  if (textContent !== undefined) {
+                    const merged =
+                      questionCardMerger.mergeTypedAnswerIfOpen(textContent)
+                    if (merged.merged) {
+                      deliveredMsg = {
+                        ...rawRec,
+                        message: {
+                          ...(rawMessage ?? {}),
+                          content: merged.formattedText,
+                        },
+                        remoteBrowserCardAnswers: merged.answers,
+                        typeInstead: true,
+                      } as unknown as SDKMessage
+                    }
+                  }
+                  // Official 2.1.340 (#159): track unread inbound message for requeue on shutdown/restart.
+                  const msgUuid =
+                    typeof rawRec.uuid === 'string' ? rawRec.uuid : randomUUID()
+                  const requeueWindow =
+                    typeof rawRec.requeue_if_interrupted_within_ms === 'number'
+                      ? rawRec.requeue_if_interrupted_within_ms
+                      : undefined
+                  inboundRequeueTracker.trackInbound({
+                    uuid: msgUuid,
+                    content: deliveredMsg,
+                    requeue_if_interrupted_within_ms: requeueWindow,
+                  })
+                  onInboundMessage(deliveredMsg)
                 }
               : undefined,
             response => {
@@ -1764,6 +1955,42 @@ export async function initBridgeCore(
               ` state=${newTransport.getStateLabel()}` +
               ` seq=${newTransport.getLastSequenceNum()}`,
           )
+          // Official 2.1.341 (#234) & 2.1.345 (#337): do not end the RC
+          // session on a single transient 401/403 refusal (especially when the
+          // local clock is ahead); attempt OAuth refresh + reconnect first.
+          if (
+            shouldRetryTransientBridgeRefusal({
+              status: closeCode,
+              attempt: transientRefusalAttempts,
+              hasRefreshHandler: Boolean(onAuth401),
+              clockSkewCorrected: sharedBridgeClockSkew.clockSkewCorrected,
+            })
+          ) {
+            transientRefusalAttempts++
+            const stale = getOAuthToken() ?? ''
+            logForDebugging(
+              `[bridge:repl] Retrying transient ${closeCode} refusal (attempt=${transientRefusalAttempts}, clockSkewCorrected=${sharedBridgeClockSkew.clockSkewCorrected})`,
+            )
+            onStateChange?.(
+              'reconnecting',
+              `Refreshing credentials after HTTP ${closeCode}`,
+            )
+            void (onAuth401 ? onAuth401(stale) : Promise.resolve(true))
+              .catch(() => false)
+              .then(() => {
+                if (
+                  transport === newTransport &&
+                  !pollController.signal.aborted
+                ) {
+                  const fresh = getOAuthToken()
+                  if (fresh && !useCcrV2) {
+                    updateSessionIngressAuthToken(fresh)
+                  }
+                  newTransport.connect()
+                }
+              })
+            return
+          }
           handleTransportPermanentClose(closeCode)
         })
 
@@ -2024,6 +2251,16 @@ export async function initBridgeCore(
             skipArchive: skipArchiveLatch,
           })
         ) {
+          // Official 2.1.340 (#159): flush/requeue unread inbound bridge messages
+          // received within requeue_if_interrupted_within_ms before closing.
+          const unreadForRequeue =
+            inboundRequeueTracker.drainForShutdownRequeue()
+          if (unreadForRequeue.length > 0) {
+            logForDebugging(
+              `[bridge:repl] Requeuing ${unreadForRequeue.length} unread inbound message(s) on shutdown`,
+            )
+            onRequeueUnreadMessages?.(unreadForRequeue)
+          }
           unsubscribeViewModeSync()
           setModToolActivityHeartbeat(undefined)
           await archiveSession(currentSessionId)
@@ -2042,6 +2279,15 @@ export async function initBridgeCore(
         // process; the backend times the work-item lease back to pending on
         // its own (TTL 300s). Next daemon start reads the pointer and
         // reconnectSession re-queues work.
+        // Official 2.1.340 (#159): flush/requeue unread inbound bridge messages
+        // received within requeue_if_interrupted_within_ms before closing.
+        const unreadForRequeue = inboundRequeueTracker.drainForShutdownRequeue()
+        if (unreadForRequeue.length > 0) {
+          logForDebugging(
+            `[bridge:repl] Requeuing ${unreadForRequeue.length} unread inbound message(s) on shutdown`,
+          )
+          onRequeueUnreadMessages?.(unreadForRequeue)
+        }
         unsubscribeViewModeSync()
         setModToolActivityHeartbeat(undefined)
         transport = null
@@ -2062,6 +2308,15 @@ export async function initBridgeCore(
       // densable Ks: mzu(reason) then result, then skip or archive.
       // Re-read latch so late To(skipArchive) during this async work is honored
       // when we reach the skip branch (archive race still possible mid-flight).
+      // Official 2.1.340 (#159): flush/requeue unread inbound bridge messages
+      // received within requeue_if_interrupted_within_ms before closing.
+      const unreadForRequeue = inboundRequeueTracker.drainForShutdownRequeue()
+      if (unreadForRequeue.length > 0) {
+        logForDebugging(
+          `[bridge:repl] Requeuing ${unreadForRequeue.length} unread inbound message(s) on shutdown`,
+        )
+        onRequeueUnreadMessages?.(unreadForRequeue)
+      }
       unsubscribeViewModeSync()
       setModToolActivityHeartbeat(undefined)
       const skipNow = skipArchiveLatch
@@ -2447,9 +2702,75 @@ export async function initBridgeCore(
         session_id: currentSessionId,
       } as unknown as TransportMessage
       void transport.write(resultMsg as StdoutMessage)
+      // Official 2.1.340 (#195): report cumulative terminal cost metadata so
+      // claude.ai/code displays real session cost instead of $0.00.
+      const costMetadata = buildBridgeCostMetadata()
+      if (costMetadata.cumulative_cost_usd > 0) {
+        const metaEvent = {
+          type: 'system',
+          subtype: 'session_metadata',
+          metadata: costMetadata,
+          session_id: currentSessionId,
+          uuid: randomUUID(),
+        } as unknown as TransportMessage
+        void transport.write(metaEvent as StdoutMessage)
+      }
+      sharedTranscriptUploadBarrier.noteTranscriptUploadAccepted(
+        currentSessionId,
+      )
       logForDebugging(
         `[bridge:repl] Sent result for session=${currentSessionId}`,
       )
+    },
+    sendActiveGoal(goal) {
+      if (!transport) return
+      const frame = buildActiveGoalBridgeFrame(currentSessionId, goal)
+      void transport.write(frame as unknown as StdoutMessage)
+    },
+    sendModelFallback(info) {
+      if (!transport) return
+      const frame = buildModelFallbackBridgeFrame(currentSessionId, info)
+      void transport.write(frame as unknown as StdoutMessage)
+    },
+    sendLiveTaskOutput(page) {
+      if (!transport) return
+      const frame = buildLiveTaskOutputBridgeFrame(currentSessionId, page)
+      void transport.write(frame as unknown as StdoutMessage)
+    },
+    sendSessionTitleChanged(newTitle, givenBy = 'user') {
+      const applied = titleSyncCoordinator.recordAppliedName(newTitle)
+      if (!applied || !transport) return
+      const frame = buildSessionTitleChangedBridgeFrame(
+        currentSessionId,
+        applied,
+        givenBy,
+      )
+      void transport.write(frame as unknown as StdoutMessage)
+    },
+    reconcileRemoteTitleOnReconnect(reconcileParams) {
+      return titleSyncCoordinator.reconcileOnReconnect(reconcileParams)
+    },
+    markInboundMessageConsumed(uuid) {
+      inboundRequeueTracker.markConsumed(uuid)
+    },
+    getPendingUnreadInboundMessages(topUuid) {
+      return inboundRequeueTracker.pendingBesidesTop(topUuid)
+    },
+    checkAccountIdentityChange(current) {
+      const result = accountIdentityWatcher.checkCurrentIdentity(current)
+      if (result.changed) {
+        void doTeardownImpl?.({ reason: result.reason })
+      }
+      return result
+    },
+    waitForTranscriptUploadAccepted(timeoutMs) {
+      return sharedTranscriptUploadBarrier.waitForTranscriptUploadAccepted(
+        currentSessionId,
+        timeoutMs,
+      )
+    },
+    recordQuestionCardAnswers(requestId, answers) {
+      questionCardMerger.recordCardAnswers(requestId, answers)
     },
     async archive() {
       await archiveSession(currentSessionId)

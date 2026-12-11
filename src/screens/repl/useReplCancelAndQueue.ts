@@ -20,7 +20,10 @@ import {
 } from '../../dialog/index.js'
 import type { HostEngine } from '../../engine/hostEngine.js'
 import { clearPermissionConfirmQueue } from '../../hooks/toolPermission/PermissionContext.js'
-import type { CancelRequestHandler } from '../../hooks/useCancelRequest.js'
+import {
+  cancelPendingWorkflowResumes,
+  type CancelRequestHandler,
+} from '../../hooks/useCancelRequest.js'
 import type { CanUseToolFn } from '../../hooks/useCanUseTool.js'
 import type { IDESelection } from '../../hooks/useIdeSelection.js'
 import { useQueueProcessor } from '../../hooks/useQueueProcessor.js'
@@ -100,6 +103,29 @@ export function shouldWaitForLocalTurnStop(opts: {
   }
   return opts.hasAbortController || opts.isStopWaitTimerActive
 }
+
+/**
+ * Official 2.1.340 (#136): Code Mode blocking-dialog & terminal-only wait
+ * coordination so Code Mode transitions never prematurely close an on-screen
+ * question or permission prompt before the user can answer.
+ */
+export function onScreenBlockingDialog(
+  topDialogKind: string | undefined,
+): boolean {
+  return isPermissionPromptDialog(topDialogKind)
+}
+
+export function holdTerminalOnlyWait(opts: {
+  codeModeActive: boolean
+  topDialogKind: string | undefined
+  isExplicitUserCancel: boolean
+}): boolean {
+  if (!opts.codeModeActive || opts.isExplicitUserCancel) return false
+  return onScreenBlockingDialog(opts.topDialogKind)
+}
+
+export const TOOL_PERMISSION_HELD_BACK_FOR_QUEUED_MESSAGE =
+  'tool permission request held back for a queued message'
 
 /**
  * Manages cancellation (`onCancel` + stop-wait forceEnd timer), queue pop on
@@ -331,6 +357,26 @@ export function useReplCancelAndQueue(params: {
       `[onCancel] focusedInputDialog=${focusedInputDialog} streamMode=${streamMode}`,
     )
     setLastTurnStopTime(Date.now())
+    // Official 2.1.340 (#173): cancel any workflow resume queued while Claude was working.
+    cancelPendingWorkflowResumes(messageQueue)
+    // Official 2.1.345 (#318): reconcile completed background agents orphaned
+    // by a stopped/cancelled turn so Claude does not hang waiting for them.
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const { cancelPendingForStoppedTurn, collectActiveToolUseIds } =
+        require('../../query/turnHelpers.js') as typeof import('../../query/turnHelpers.js')
+      const activeToolUseIds = collectActiveToolUseIds(messagesRef.current)
+      setAppState(prev => {
+        const updated = cancelPendingForStoppedTurn(
+          prev.tasks as Parameters<typeof cancelPendingForStoppedTurn>[0],
+          { activeToolUseIds },
+        )
+        if (!updated.changed) return prev
+        return { ...prev, tasks: updated.nextTasks as typeof prev.tasks }
+      })
+    } catch {
+      // best-effort
+    }
     // Official 2.1.335 (#9): dispatch `session.stop` hook on terminal Stop/Esc.
     void dispatchSessionStopHook({
       isTurnRunning: Boolean(currentAc || isLoading),
@@ -441,7 +487,7 @@ export function useReplCancelAndQueue(params: {
       snapshotOutputTokensForTurn(null)
     }
 
-    if (isPermissionPromptDialog(topDialogKind)) {
+    if (onScreenBlockingDialog(topDialogKind)) {
       toolUseConfirmQueue[0]?.onAbort()
       if (!currentAc?.signal.aborted) {
         currentAc?.abort('user-cancel')
@@ -704,9 +750,16 @@ export function useReplCancelAndQueue(params: {
     ],
   )
 
+  const isHoldingCodeModeBlockingDialog = holdTerminalOnlyWait({
+    codeModeActive: isCodeModeEnabled(),
+    topDialogKind,
+    isExplicitUserCancel: false,
+  })
+
   useQueueProcessor({
     executeQueuedInput,
-    hasActiveLocalJsxUI: isShowingLocalJSXCommand,
+    hasActiveLocalJsxUI:
+      isShowingLocalJSXCommand || isHoldingCodeModeBlockingDialog,
     queryGuard,
     awaitSessionStartHooks: turnController.awaitSessionStartHooks,
     handOverInFlight,

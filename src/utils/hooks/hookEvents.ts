@@ -54,6 +54,8 @@ export type HookResponseEvent = {
   stderr: string
   exitCode?: number
   outcome: 'success' | 'error' | 'cancelled'
+  /** Official 2.1.345 (#361): set on failing/unfinished PreToolUse hook responses. */
+  unchecked_tool_call?: boolean
 }
 
 export type HookExecutionEvent =
@@ -243,6 +245,7 @@ export function emitHookResponse(data: {
   stderr: string
   exitCode?: number
   outcome: 'success' | 'error' | 'cancelled'
+  unchecked_tool_call?: boolean
 }): void {
   // Log hook output to debug log, suppressing multi-MB payloads (#14/#235)
   const outputToLog = data.stdout || data.stderr || data.output

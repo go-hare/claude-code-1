@@ -1,13 +1,24 @@
 import figures from 'figures';
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { useRegisterOverlay } from '../../context/overlayContext.js';
 import { useNotifyAfterTimeout } from '../../hooks/useNotifyAfterTimeout.js';
+import { useExitOnCtrlCDWithKeybindings } from '../../hooks/useExitOnCtrlCDWithKeybindings.js';
 import { useTerminalSize } from '../../hooks/useTerminalSize.js';
 // eslint-disable-next-line custom-rules/prefer-use-keybindings -- raw text input for elicitation form
-import { Box, stringWidth, Text, useInput, useIsInsideModal, useModalOrTerminalSize } from '@anthropic/ink';
+import {
+  AccessibilityContext,
+  announceForScreenReader,
+  Box,
+  stringWidth,
+  Text,
+  useInput,
+  useIsInsideModal,
+  useModalOrTerminalSize,
+} from '@anthropic/ink';
 import { useKeybinding } from '../../keybindings/useKeybinding.js';
 import { useSwarmBanner } from '../PromptInput/useSwarmBanner.js';
 import { isFullscreenActive } from '../../utils/fullscreen.js';
+import { isScreenReaderModeEnabled } from '../../utils/screenReaderGate.js';
 import {
   ELICITATION_H_CHROME,
   ELICITATION_LINES_PER_FIELD,
@@ -232,6 +243,34 @@ function formatDateDisplay(isoValue: string, schema: PrimitiveSchemaDefinition):
   }
 }
 
+/**
+ * Official 2.1.345 (#342): format screen-reader announcement for the selected
+ * field, accordion option, or action button in MCP elicitation dialogs.
+ */
+export function formatElicitationSelectionAnnouncement(params: {
+  kind: 'field' | 'option' | 'button';
+  label: string;
+  valueText?: string;
+  checked?: boolean;
+  index?: number;
+  total?: number;
+}): string {
+  const parts: string[] = [params.label];
+  if (params.valueText !== undefined && params.valueText !== '') {
+    parts.push(params.valueText);
+  }
+  if (params.checked === true) {
+    parts.push('checked');
+  } else if (params.checked === false) {
+    parts.push('unchecked');
+  }
+  if (params.index !== undefined && params.total !== undefined && params.total > 0) {
+    parts.push(`${params.index + 1} of ${params.total}`);
+  }
+  parts.push('selected');
+  return parts.join(', ');
+}
+
 export function ElicitationDialog({
   event,
   onResponse,
@@ -240,6 +279,12 @@ export function ElicitationDialog({
   wouldTakeAnswer,
   escapeAction,
 }: Props): React.ReactNode {
+  // Official 2.1.339 (#18): Ctrl+C and Ctrl+D double-press cancels MCP elicitation dialogs.
+  const handleCtrlCDCancel = useCallback(() => {
+    onResponse('cancel');
+  }, [onResponse]);
+  useExitOnCtrlCDWithKeybindings(handleCtrlCDCancel);
+
   const relatedTask = parseRelatedTaskMetadata((event.params as { _meta?: Record<string, unknown> })._meta);
   const resolvedEscapeAction: 'answer later' | 'cancel' = escapeAction ?? (relatedTask ? 'answer later' : 'cancel');
 
@@ -1019,6 +1064,79 @@ function ElicitationFormDialog({
   const hasFieldsAbove = scrollWindow.start > 0;
   const hasFieldsBelow = scrollWindow.end < schemaFields.length;
 
+  const isScreenReader = useContext(AccessibilityContext) || isScreenReaderModeEnabled();
+  const lastFormAnnouncementRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!isScreenReader) return;
+    let announcement: string | null = null;
+    if (focusedButton !== null) {
+      announcement = formatElicitationSelectionAnnouncement({
+        kind: 'button',
+        label: focusedButton === 'accept' ? 'Accept' : 'Decline',
+      });
+    } else if (currentFieldIndex !== undefined && schemaFields[currentFieldIndex]) {
+      const field = schemaFields[currentFieldIndex]!;
+      const val = formValues[field.name];
+      if (expandedAccordion === field.name && isMultiSelectEnumSchema(field.schema)) {
+        const msValues = getMultiSelectValues(field.schema);
+        const optVal = msValues[accordionOptionIndex];
+        if (optVal !== undefined) {
+          const selectedVals = (val as string[] | undefined) ?? [];
+          announcement = formatElicitationSelectionAnnouncement({
+            kind: 'option',
+            label: getMultiSelectLabel(field.schema, optVal),
+            checked: selectedVals.includes(optVal),
+            index: accordionOptionIndex,
+            total: msValues.length,
+          });
+        }
+      } else if (expandedAccordion === field.name && isEnumSchema(field.schema)) {
+        const enumValues = getEnumValues(field.schema);
+        const optVal = enumValues[accordionOptionIndex];
+        if (optVal !== undefined) {
+          announcement = formatElicitationSelectionAnnouncement({
+            kind: 'option',
+            label: getEnumLabel(field.schema, optVal),
+            checked: val === optVal,
+            index: accordionOptionIndex,
+            total: enumValues.length,
+          });
+        }
+      } else {
+        const valueText =
+          val === undefined
+            ? 'not set'
+            : Array.isArray(val)
+              ? val.join(', ')
+              : typeof val === 'boolean'
+                ? val
+                  ? 'checked'
+                  : 'unchecked'
+                : String(val);
+        announcement = formatElicitationSelectionAnnouncement({
+          kind: 'field',
+          label: field.schema.title || field.name,
+          valueText,
+          index: currentFieldIndex,
+          total: schemaFields.length,
+        });
+      }
+    }
+    if (announcement && lastFormAnnouncementRef.current !== announcement) {
+      lastFormAnnouncementRef.current = announcement;
+      announceForScreenReader(announcement);
+    }
+  }, [
+    isScreenReader,
+    focusedButton,
+    currentFieldIndex,
+    schemaFields,
+    expandedAccordion,
+    accordionOptionIndex,
+    formValues,
+  ]);
+
   function renderFormFields(): React.ReactNode {
     if (!schemaFields.length) return null;
 
@@ -1107,7 +1225,13 @@ function ElicitationFormDialog({
                     const isChecked = selected.includes(optVal);
                     const isFocused = optIdx === accordionOptionIndex;
                     return (
-                      <Box key={optVal} gap={1}>
+                      <Box
+                        key={optVal}
+                        gap={1}
+                        aria-state={
+                          isFocused ? { selected: true, checked: isChecked } : isChecked ? { checked: true } : undefined
+                        }
+                      >
                         <Text color="suggestion">{isFocused ? figures.pointer : ' '}</Text>
                         <Text color={isChecked ? 'success' : undefined}>
                           {isChecked ? figures.checkboxOn : figures.checkboxOff}
@@ -1178,7 +1302,17 @@ function ElicitationFormDialog({
                     const isSelected = value === optVal;
                     const isFocused = optIdx === accordionOptionIndex;
                     return (
-                      <Box key={optVal} gap={1}>
+                      <Box
+                        key={optVal}
+                        gap={1}
+                        aria-state={
+                          isFocused
+                            ? { selected: true, checked: isSelected }
+                            : isSelected
+                              ? { checked: true }
+                              : undefined
+                        }
+                      >
                         <Text color="suggestion">{isFocused ? figures.pointer : ' '}</Text>
                         <Text color={isSelected ? 'success' : undefined}>
                           {isSelected ? figures.radioOn : figures.radioOff}
@@ -1275,7 +1409,7 @@ function ElicitationFormDialog({
           }
 
           return (
-            <Box key={name} flexDirection="column">
+            <Box key={name} flexDirection="column" aria-state={isActive ? { selected: true } : undefined}>
               <Box gap={1}>
                 <Text color={selectionColor}>{isActive ? figures.pointer : ' '}</Text>
                 {checkbox}
@@ -1368,22 +1502,26 @@ function ElicitationFormDialog({
       <Box flexDirection="column">
         {renderFormFields()}
         <Box>
-          <Text color="success">{focusedButton === 'accept' ? figures.pointer : ' '}</Text>
-          <Text
-            bold={focusedButton === 'accept'}
-            color={focusedButton === 'accept' ? 'success' : undefined}
-            dimColor={focusedButton !== 'accept'}
-          >
-            {' Accept  '}
-          </Text>
-          <Text color="error">{focusedButton === 'decline' ? figures.pointer : ' '}</Text>
-          <Text
-            bold={focusedButton === 'decline'}
-            color={focusedButton === 'decline' ? 'error' : undefined}
-            dimColor={focusedButton !== 'decline'}
-          >
-            {' Decline'}
-          </Text>
+          <Box aria-state={focusedButton === 'accept' ? { selected: true } : undefined}>
+            <Text color="success">{focusedButton === 'accept' ? figures.pointer : ' '}</Text>
+            <Text
+              bold={focusedButton === 'accept'}
+              color={focusedButton === 'accept' ? 'success' : undefined}
+              dimColor={focusedButton !== 'accept'}
+            >
+              {' Accept  '}
+            </Text>
+          </Box>
+          <Box aria-state={focusedButton === 'decline' ? { selected: true } : undefined}>
+            <Text color="error">{focusedButton === 'decline' ? figures.pointer : ' '}</Text>
+            <Text
+              bold={focusedButton === 'decline'}
+              color={focusedButton === 'decline' ? 'error' : undefined}
+              dimColor={focusedButton !== 'decline'}
+            >
+              {' Decline'}
+            </Text>
+          </Box>
         </Box>
       </Box>
     </Dialog>
@@ -1474,6 +1612,37 @@ function ElicitationURLDialog({
         : 'decline',
   );
   const [openedInBrowser, setOpenedInBrowser] = useState(false);
+  const isScreenReader = useContext(AccessibilityContext) || isScreenReaderModeEnabled();
+  const lastUrlAnnouncementRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!isScreenReader) return;
+    const actionLabel = waitingState?.actionLabel ?? 'Continue without waiting';
+    const label =
+      phase === 'waiting'
+        ? focusedButton === 'open'
+          ? 'Reopen URL'
+          : focusedButton === 'cancel'
+            ? 'Cancel'
+            : actionLabel
+        : focusedButton === 'open'
+          ? openedInBrowser
+            ? 'Open again'
+            : 'Open in browser'
+          : focusedButton === 'accept'
+            ? userConfirmsCompletion
+              ? "I'm done, continue"
+              : 'Accept'
+            : 'Decline';
+    const announcement = formatElicitationSelectionAnnouncement({
+      kind: 'button',
+      label,
+    });
+    if (lastUrlAnnouncementRef.current !== announcement) {
+      lastUrlAnnouncementRef.current = announcement;
+      announceForScreenReader(announcement);
+    }
+  }, [isScreenReader, phase, focusedButton, openedInBrowser, userConfirmsCompletion, waitingState?.actionLabel]);
 
   useEffect(() => {
     if (!oneClick || overflows) {

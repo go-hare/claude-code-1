@@ -25,6 +25,23 @@ export function resetTrustDialogAcceptedCacheForTesting(): void {
 }
 
 /**
+ * Official 2.1.341 (#249): Demo mode (`IS_DEMO`) and background sessions no
+ * longer bypass folder trust. They require folder trust like normal sessions
+ * unless `projects["<path>"].hasTrustDialogAccepted === true` in `~/.claude.json`
+ * (using `/` in Windows paths).
+ */
+export function requiresFolderTrustForSession(opts?: {
+  isDemo?: boolean
+  isBgSession?: boolean
+  alreadyTrusted?: boolean
+}): boolean {
+  const trusted = opts?.alreadyTrusted ?? checkHasTrustDialogAccepted()
+  if (trusted) return false
+  // Explicitly do NOT skip trust when opts.isDemo or opts.isBgSession is true
+  return true
+}
+
+/**
  * Check if the user has already accepted the trust dialog for the cwd.
  *
  * densable 2.1.232 #15 (`ged`/`yed`/`TR_`): accepting trust for a directory
@@ -53,9 +70,10 @@ export function checkHasTrustDialogAccepted(): boolean {
 }
 
 function normalizeDriveLetterForCompare(pathKey: string): string {
-  return /^[a-zA-Z]:/.test(pathKey)
-    ? pathKey[0]!.toLowerCase() + pathKey.slice(1)
-    : pathKey
+  // Official 2.1.341 (#238): normalize Windows separators and case consistently
+  // between VS Code and terminal sessions.
+  const slashed = pathKey.replace(/\\/g, '/')
+  return /^[a-zA-Z]:/.test(slashed) ? slashed.toLowerCase() : slashed
 }
 
 function parentConfigPathKey(pathKey: string): string {

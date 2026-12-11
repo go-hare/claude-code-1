@@ -991,6 +991,10 @@ export function buildPlanApprovalOptions({
     value: 'no',
     placeholder: 'Tell Claude what to change',
     description: 'shift+tab to approve with this feedback',
+    // Official 2.1.341 (#242): typing while any "Yes" option is selected
+    // immediately enters feedback input so words go to Claude as feedback.
+    takesTypingFromOtherRows: true,
+    takesPasteFromOtherRows: true,
     onChange: onFeedbackChange,
   });
 

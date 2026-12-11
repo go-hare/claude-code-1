@@ -21,6 +21,7 @@ import {
   listNumberRange,
 } from '../utils/markdown.js';
 import type { ThemeName } from '../utils/theme.js';
+import { MarkdownTable } from './MarkdownTable.js';
 
 type WrapMode =
   | 'wrap'
@@ -114,7 +115,8 @@ function MarkdownListItems({
 type Segment =
   | { kind: 'inline'; text: string }
   | { kind: 'block'; text: string; code: boolean }
-  | { kind: 'list'; token: Tokens.List };
+  | { kind: 'list'; token: Tokens.List }
+  | { kind: 'table'; token: Tokens.Table };
 
 function MarkdownListItem({
   item,
@@ -141,6 +143,12 @@ function MarkdownListItem({
     }
     if (child.type === 'list') {
       segments.push({ kind: 'list', token: child as Tokens.List });
+      continue;
+    }
+    // Official 2.1.341 (#233): render tables nested inside list items via
+    // MarkdownTable instead of falling through to plain-text formatToken.
+    if (child.type === 'table') {
+      segments.push({ kind: 'table', token: child as Tokens.Table });
       continue;
     }
     const rendered = formatToken(child, shared.theme, listDepth + 1, null, item, shared.highlight);
@@ -210,6 +218,18 @@ function MarkdownListItem({
           <Ansi dimColor={shared.dimColor} italic={shared.italic} wrap={wrap}>
             {body}
           </Ansi>
+        </Box>
+      );
+      marginPending = false;
+      return node;
+    }
+    if (segment.kind === 'table') {
+      const node = (
+        <Box key={index} flexDirection="row" marginTop={marginPending ? 1 : 0}>
+          {nestedIndent > 0 && <Box flexShrink={1} width={nestedIndent} />}
+          <Box flexDirection="column" flexShrink={1}>
+            <MarkdownTable token={segment.token} highlight={shared.highlight} />
+          </Box>
         </Box>
       );
       marginPending = false;

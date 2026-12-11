@@ -10,7 +10,10 @@ import {
   teleportResumeCodeSession,
   validateGitState,
 } from '../../utils/teleport.js'
-import { fetchCodeSessionsFromSessionsAPI } from '../../utils/teleport/api.js'
+import {
+  extractTeleportSessionId,
+  fetchCodeSessionsFromSessionsAPI,
+} from '../../utils/teleport/api.js'
 
 // Minimum length for a UUID-like session ID (8 hex chars with dashes allowed)
 const SESSION_ID_MIN_LENGTH = 8
@@ -102,9 +105,11 @@ export const callTeleport: LocalJSXCommandCall = async (
   const rawArgs = args.trim()
   // --print flag: headless / non-interactive output
   const isPrintMode = rawArgs === '--print' || rawArgs.startsWith('--print ')
-  const sessionId = isPrintMode
+  const rawSessionArg = isPrintMode
     ? rawArgs.replace(/^--print\s*/, '').trim()
     : rawArgs
+  // Official 2.1.341 (#226): accept full https://claude.ai/code/session_... links.
+  const sessionId = extractTeleportSessionId(rawSessionArg)
 
   logEvent('tengu_teleport_started', {
     has_session_id: meta(sessionId ? 'true' : 'false'),
@@ -214,16 +219,16 @@ export const callTeleport: LocalJSXCommandCall = async (
     return null
   }
 
-  // ── Basic format guard ──
+  // ── Basic format guard (accept UUIDs, session_*, cse_*, or extracted URL IDs, #226) ──
   if (
     sessionId.length < SESSION_ID_MIN_LENGTH ||
-    !/^[0-9a-f-]{8,}$/i.test(sessionId)
+    !/^(?:(?:session_|cse_)[A-Za-z0-9_-]+|[0-9a-f-]{8,})$/i.test(sessionId)
   ) {
     logEvent('tengu_teleport_error_bad_status', {
       error: meta(`invalid_session_id: ${sessionId.slice(0, 40)}`),
     })
     onDone(
-      `Invalid session id "${sessionId}". Expected a UUID-like string (e.g. 12345678-abcd-...).`,
+      `Invalid session id "${sessionId}". Expected a session ID (e.g. session_... or UUID) or a claude.ai/code session link.`,
       { display: 'system' },
     )
     return null

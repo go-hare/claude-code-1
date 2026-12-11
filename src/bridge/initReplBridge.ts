@@ -16,7 +16,19 @@
 import { feature } from 'bun:bundle'
 import { hostname } from 'os'
 import { basename } from 'path'
-import { getOriginalCwd, getSessionId } from '../bootstrap/state.js'
+import {
+  getInitialMainLoopModel,
+  getMainLoopModelOverride,
+  getOriginalCwd,
+  getSessionId,
+} from '../bootstrap/state.js'
+import {
+  buildBridgeFastModeSnapshot,
+  sliceTaskOutputPage,
+  type TaskOutputPageRequest,
+} from './wave345BridgeRuntime.js'
+import { readWorkspaceDiffContextLines } from './buildWorkspaceDiffResponse.js'
+import { setGoalReportedListener } from '../utils/sessionState.js'
 import {
   logEvent,
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -1206,8 +1218,67 @@ export async function initReplBridge(
     if (!handle) return null
     handleRef = handle
     const originalTeardown = handle.teardown.bind(handle)
+    // Official 2.1.339 (#40): mirror `/goal` (`active_goal`) updates over Remote Control bridge.
+    const prevGoalListener = setGoalReportedListener(goal => {
+      if (teardownStarted) return
+      handle.sendActiveGoal?.(
+        goal
+          ? {
+              goal: goal.condition,
+              status: goal.met ? 'met' : 'active',
+              updatedAt: new Date().toISOString(),
+            }
+          : null,
+      )
+    })
+    // Official 2.1.341 (#235) & 2.1.345 (#338): when reattaching after terminal/VS Code
+    // was closed, sync any remote rename from claude.ai/code into local transcript/state.
+    if (reattachSessionId && handle.reconcileRemoteTitleOnReconnect) {
+      const localTailTitle = sessionTitleUnlessHistorySuppressed(
+        getCurrentSessionTitle,
+      )
+      void getBridgeSession(handle.bridgeSessionId, {
+        baseUrl,
+        getAccessToken: getBridgeAccessToken,
+      })
+        .then(remote => {
+          if (teardownStarted || !remote?.title) return
+          const reconciled = handle.reconcileRemoteTitleOnReconnect?.({
+            serverTitle: remote.title,
+            defaultTitle: neutralFallbackTitle,
+            localTailTitle,
+          })
+          if (
+            reconciled?.sessionTitleChanged &&
+            reconciled.authoritativeTitle
+          ) {
+            const applied = reconciled.authoritativeTitle
+            title = applied
+            hasTitle = true
+            hasExplicitTitle = true
+            handle.selfTitle = applied
+            titleWriter.noteRemoteTitle(handle.bridgeSessionId, applied)
+            const sid = isForeignSessionBinding()
+              ? getForeignBoundSid()
+              : getSessionId()
+            if (sid) {
+              void saveCustomTitle(
+                sid as import('crypto').UUID,
+                applied,
+                isForeignSessionBinding()
+                  ? getTranscriptPathForSession(sid)
+                  : undefined,
+                'remote',
+                getPinnedStorageV5(),
+              ).catch(() => {})
+            }
+          }
+        })
+        .catch(() => {})
+    }
     handle.teardown = async opts => {
       teardownStarted = true
+      setGoalReportedListener(prevGoalListener ?? null)
       titleWriter.forget(handle.bridgeSessionId)
       await originalTeardown(opts)
     }
@@ -1280,6 +1351,110 @@ export async function initReplBridge(
     }
     return { ok: true }
   }
+
+  // Official 2.1.339–2.1.345 shared v1 + v2 callbacks (#4, #5, #169, #195, #235, #338, #392)
+  const onGetTaskOutput = async (req: TaskOutputPageRequest) => {
+    const { getTaskOutput } = await import('../utils/task/diskOutput.js')
+    const fullOutput = await getTaskOutput(req.task_id)
+    return sliceTaskOutputPage({
+      taskId: req.task_id,
+      fullOutput,
+      after: req.after,
+      maxBytes: req.max_bytes,
+      follow: req.follow,
+      isTaskRunning: false,
+    })
+  }
+  let fastModeUserEnabled: boolean | undefined
+  const getFastModeSnapshot = () => {
+    try {
+      const {
+        getFastModeState,
+        getFastModeUnavailableReason,
+        getInitialFastModeSetting,
+      } =
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        require('../utils/fastMode.js') as typeof import('../utils/fastMode.js')
+      const activeModel =
+        getMainLoopModelOverride() ?? getInitialMainLoopModel()
+      const userEnabled =
+        fastModeUserEnabled ?? getInitialFastModeSetting(activeModel)
+      const state = getFastModeState(activeModel, userEnabled)
+      const disabledReason =
+        state === 'off'
+          ? (getFastModeUnavailableReason() ?? undefined)
+          : undefined
+      return buildBridgeFastModeSnapshot({
+        fastModeState: state,
+        fastModeDisabledReason: disabledReason,
+      })
+    } catch {
+      return buildBridgeFastModeSnapshot({ fastModeState: 'off' })
+    }
+  }
+  const onSetFastMode = (enabled: boolean) => {
+    try {
+      const {
+        getFastModeState,
+        getFastModeUnavailableReason,
+        isFastModeSupportedByModel,
+      } =
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        require('../utils/fastMode.js') as typeof import('../utils/fastMode.js')
+      const activeModel =
+        getMainLoopModelOverride() ?? getInitialMainLoopModel()
+      if (
+        enabled &&
+        typeof isFastModeSupportedByModel === 'function' &&
+        !isFastModeSupportedByModel(activeModel)
+      ) {
+        return {
+          ok: false as const,
+          error: `Fast mode is not supported by model ${activeModel ?? 'default'}`,
+        }
+      }
+      fastModeUserEnabled = enabled
+      const state = getFastModeState(activeModel, enabled)
+      const disabledReason =
+        state === 'off'
+          ? (getFastModeUnavailableReason() ?? undefined)
+          : undefined
+      return {
+        ok: true as const,
+        fast_mode_state: state,
+        ...(disabledReason
+          ? { fast_mode_disabled_reason: disabledReason }
+          : {}),
+      }
+    } catch (err) {
+      return { ok: false as const, error: errorMessage(err) }
+    }
+  }
+  const onReadDiffContext = getToolPermissionContext
+    ? async (params: {
+        rootId: string
+        path: string
+        startLine?: number
+        endLine?: number
+      }) =>
+        readWorkspaceDiffContextLines({
+          ...params,
+          permissionContext: getToolPermissionContext(),
+        })
+    : undefined
+  const getAccountIdentity = () => {
+    const acct = getOauthAccountInfoFromDisk()
+    return acct
+      ? {
+          accountUuid: acct.accountUuid,
+          organizationUuid: acct.organizationUuid,
+          emailAddress: acct.emailAddress,
+        }
+      : null
+  }
+  const initialCustomTitle =
+    sessionTitleUnlessHistorySuppressed(getCurrentSessionTitle) ?? undefined
+  const codeModeOptIn = isEnvTruthy(process.env.CLAUDE_CODE_MODE_OPT_IN)
 
   const initialHistoryCap = getFeatureValue_CACHED_WITH_REFRESH(
     'tengu_bridge_initial_history_cap',
@@ -1392,6 +1567,13 @@ export async function initReplBridge(
         onSetMcpPermissionModeOverride,
         onRenameSession,
         onGetWorkspaceDiff,
+        onGetTaskOutput,
+        getFastModeSnapshot,
+        onSetFastMode,
+        onReadDiffContext,
+        getAccountIdentity,
+        initialCustomTitle,
+        codeModeOptIn,
         getInitializeCommands,
         onStateChange,
         outboundOnly,
@@ -1543,6 +1725,13 @@ export async function initReplBridge(
       onSetMcpPermissionModeOverride,
       onRenameSession,
       onGetWorkspaceDiff,
+      onGetTaskOutput,
+      getFastModeSnapshot,
+      onSetFastMode,
+      onReadDiffContext,
+      getAccountIdentity,
+      initialCustomTitle,
+      codeModeOptIn,
       onStateChange,
       perpetual,
       // densable classic Qt: B / He pass-through for left-arrow rit

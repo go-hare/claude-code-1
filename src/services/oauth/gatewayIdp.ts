@@ -54,7 +54,11 @@ export class GatewayIdpError extends Error {
   }
 }
 
-export type GatewayIdpProviderKind = 'firstParty' | 'bedrock'
+export type GatewayIdpProviderKind =
+  | 'firstParty'
+  | 'bedrock'
+  | 'vertex'
+  | 'foundry'
 
 export type GatewayIdpOidcConfig = {
   issuer?: string
@@ -1261,6 +1265,137 @@ export async function refreshGatewayIdpOn401(
 }
 
 export function clearActiveGatewayIdpSessionsForTesting(): void {
+  const slot = gatewayIdpSessionSlot.of(getBootstrapSessionHost())
+  slot.byProvider.clear()
+  slot.inFlightRefresh.clear()
+}
+
+// ---------------------------------------------------------------------------
+// Official 2.1.340 (#125) + 2.1.345 (#293, #358, #153):
+// Enterprise Admin Console Google / Workforce Identity Federation (Vertex AI)
+// and Microsoft Entra ID (Foundry) sign-in + `/gateway-sign-in/callback`
+// redirect URI enforcement and `/logout` support on Bedrock/Vertex/Foundry.
+// ---------------------------------------------------------------------------
+
+export const WORKFORCE_IDENTITY_IDP_LABEL = 'Workforce Identity IdP (OIDC)'
+export const WORKFORCE_IDENTITY_AUDIENCE_LABEL = 'Workforce Identity audience'
+export const GCP_STS_TOKEN_EXCHANGE_FAILED_PREFIX =
+  'GCP STS token exchange failed:'
+export const FOUNDRY_BASE_URL_LABEL = 'Azure AI Foundry base URL'
+export const ENTRA_BROKER_LABEL =
+  'system browser (default) or the OS Microsoft Entra broker'
+
+export type WorkforceIdentityEnvQuad = {
+  audience: string
+  projectNumber?: string
+  poolId?: string
+  providerId?: string
+  stsEndpoint?: string
+}
+
+export function buildWorkforceIdentityCallbackUri(port: number): string {
+  return `http://127.0.0.1:${port}${GATEWAY_IDP_CALLBACK_PATH}`
+}
+
+export function formatWorkforceRedirectError(detail: string): string {
+  return `${detail}\n${GATEWAY_IDP_REDIRECT_HINT}`
+}
+
+export async function exchangeWorkforceIdentityStsToken(opts: {
+  subjectToken: string
+  subjectTokenType?: string
+  wif: WorkforceIdentityEnvQuad
+  fetch?: typeof globalThis.fetch
+}): Promise<{ accessToken: string; expiresInSec: number }> {
+  const fetchFn = opts.fetch ?? globalThis.fetch
+  const endpoint = opts.wif.stsEndpoint ?? 'https://sts.googleapis.com/v1/token'
+  const body = JSON.stringify({
+    grantType: 'urn:ietf:params:oauth:grant-type:token-exchange',
+    audience: opts.wif.audience,
+    scope: 'https://www.googleapis.com/auth/cloud-platform',
+    requestedTokenType: 'urn:ietf:params:oauth:token-type:access_token',
+    subjectToken: opts.subjectToken,
+    subjectTokenType:
+      opts.subjectTokenType ?? 'urn:ietf:params:oauth:token-type:id_token',
+  })
+  const resp = await fetchFn(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body,
+  })
+  if (!resp.ok) {
+    const text = await resp.text().catch(() => resp.statusText)
+    throw new GatewayIdpError(
+      'token_exchange',
+      `${GCP_STS_TOKEN_EXCHANGE_FAILED_PREFIX} HTTP ${resp.status} ${text}`,
+    )
+  }
+  const data = (await resp.json()) as {
+    access_token?: string
+    expires_in?: number
+  }
+  if (!data.access_token) {
+    throw new GatewayIdpError(
+      'token_exchange',
+      `${GCP_STS_TOKEN_EXCHANGE_FAILED_PREFIX} missing access_token in response`,
+    )
+  }
+  return {
+    accessToken: data.access_token,
+    expiresInSec:
+      typeof data.expires_in === 'number' && data.expires_in > 0
+        ? data.expires_in
+        : 3600,
+  }
+}
+
+export type EntraIdFoundrySignInConfig = {
+  tenantId: string
+  clientId: string
+  foundryBaseUrl: string
+  scope?: string
+  useOsBroker?: boolean
+}
+
+export function buildEntraIdFoundryAuthUrl(opts: {
+  config: EntraIdFoundrySignInConfig
+  port: number
+  state: string
+  codeChallenge: string
+}): string {
+  const redirectUri = buildWorkforceIdentityCallbackUri(opts.port)
+  const scope =
+    opts.config.scope ??
+    'https://cognitiveservices.azure.com/.default openid profile offline_access'
+  const url = new URL(
+    `https://login.microsoftonline.com/${encodeURIComponent(opts.config.tenantId)}/oauth2/v2.0/authorize`,
+  )
+  url.searchParams.set('client_id', opts.config.clientId)
+  url.searchParams.set('response_type', 'code')
+  url.searchParams.set('redirect_uri', redirectUri)
+  url.searchParams.set('response_mode', 'query')
+  url.searchParams.set('scope', scope)
+  url.searchParams.set('state', opts.state)
+  url.searchParams.set('code_challenge', opts.codeChallenge)
+  url.searchParams.set('code_challenge_method', 'S256')
+  return url.toString()
+}
+
+/**
+ * Official 2.1.340 (#153): Returns true when an Enterprise Admin Console
+ * gateway/IdP sign-in session is active for Bedrock, Vertex, or Foundry, so
+ * `/logout` is enabled on 3P cloud providers and clears org IdP credentials.
+ */
+export function hasEnterpriseAdminConsole3PIdpSession(): boolean {
+  const providers: readonly GatewayIdpProviderKind[] = [
+    'bedrock',
+    'vertex',
+    'foundry',
+  ]
+  return providers.some(p => getActiveGatewayIdpSession(p) !== undefined)
+}
+
+export function clearEnterpriseAdminConsoleIdpSessions(): void {
   const slot = gatewayIdpSessionSlot.of(getBootstrapSessionHost())
   slot.byProvider.clear()
   slot.inFlightRefresh.clear()

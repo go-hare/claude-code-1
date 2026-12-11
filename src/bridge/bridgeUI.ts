@@ -1,6 +1,7 @@
 import chalk from 'chalk'
 import { fstatSync } from 'fs'
 import { toString as qrToString } from 'qrcode'
+import stripAnsi from 'strip-ansi'
 import {
   BRIDGE_FAILED_INDICATOR,
   BRIDGE_READY_INDICATOR,
@@ -68,12 +69,22 @@ export function createBridgeLogger(options: {
   write?: (s: string) => void
   /** Official 2.1.333 #295: override file/journal unchanged-block deduplication (for tests). */
   dedupeUnchanged?: boolean
+  /** Official 2.1.345 (#337): override TTY detection for stripping ANSI screen codes in log files. */
+  isTTY?: boolean
 }): BridgeLogger {
-  let write = options.write ?? ((s: string) => process.stdout.write(s))
+  const rawWrite = options.write ?? ((s: string) => process.stdout.write(s))
   const verbose = options.verbose
   const dedupeUnchanged =
     options.dedupeUnchanged ??
     (options.write === undefined ? isStdoutFileOrJournal() : false)
+  // Official 2.1.345 (#337): when stdout is redirected to a log file or is not
+  // a TTY, strip ANSI color & cursor/screen escape codes so log files stay clean.
+  const isTty =
+    options.isTTY ??
+    (options.write === undefined
+      ? process.stdout.isTTY === true && !dedupeUnchanged
+      : !dedupeUnchanged)
+  let write = isTty ? rawWrite : (s: string) => rawWrite(stripAnsi(s))
 
   // Track how many status lines are currently displayed at the bottom
   let statusLineCount = 0
@@ -157,9 +168,13 @@ export function createBridgeLogger(options: {
     lastRenderedBlock = undefined
     if (statusLineCount <= 0) return
     logForDebugging(`[bridge:ui] clearStatusLines count=${statusLineCount}`)
-    // Move cursor up to the start of the status block, then erase everything below
-    write(`\x1b[${statusLineCount}A`) // cursor up N lines
-    write('\x1b[J') // erase from cursor to end of screen
+    // Official 2.1.345 (#337): never emit cursor-up / erase-screen ANSI codes
+    // when writing to a log file or non-TTY stream.
+    if (isTty) {
+      // Move cursor up to the start of the status block, then erase everything below
+      write(`\x1b[${statusLineCount}A`) // cursor up N lines
+      write('\x1b[J') // erase from cursor to end of screen
+    }
     statusLineCount = 0
   }
 

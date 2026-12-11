@@ -113,6 +113,7 @@ import {
 import {
   getInitialSettings,
   getSettingsForSource,
+  readRulesDirEntriesSafe,
 } from './settings/settings.js'
 import { isSafeGlobPattern } from './settings/validation.js'
 import type { ToolPermissionContext } from '../Tool.js'
@@ -1016,6 +1017,19 @@ function extractIncludePathsFromTokens(
       }
       if (!path) continue
 
+      // Official 2.1.339 (#29): strip trailing sentence punctuation (`,` / `.`)
+      // from @path imports (e.g. `@./guide.md,` or `@./guide.md.`) without
+      // clobbering relative directory paths like `./` or `..`.
+      if (
+        path !== '.' &&
+        path !== '..' &&
+        !path.endsWith('/.') &&
+        !path.endsWith('/..')
+      ) {
+        path = path.replace(/[.,]+$/, '')
+      }
+      if (!path) continue
+
       // Unescape the spaces in the path
       path = path.replace(/\\ /g, ' ')
 
@@ -1390,33 +1404,70 @@ export async function processMdRules({
     }
 
     const result: MemoryFileInfo[] = []
-    let entries: import('fs').Dirent[]
-    try {
-      entries = await fs.readdir(resolvedRulesDir)
-    } catch (e: unknown) {
-      const code = getErrnoCode(e)
-      if (code === 'ENOENT' || code === 'EACCES' || code === 'ENOTDIR') {
-        return []
+    // Official 2.1.345 (#313): enumerate rules entries with per-entry try/catch
+    // via `readRulesDirEntriesSafe` so a single broken or unreadable symlink in
+    // `~/.claude/rules` never aborts sibling rules.
+    const direntByPath = new Map<string, import('fs').Dirent>()
+    const resolvedByPath = new Map<
+      string,
+      {
+        resolvedPath: string
+        isDirectory: boolean
+        isFile: boolean
       }
-      throw e
-    }
+    >()
+    const { readableEntries } = await readRulesDirEntriesSafe({
+      dirPath: resolvedRulesDir,
+      readdirFn: async dir => {
+        const list = await fs.readdir(dir)
+        for (const d of list) {
+          direntByPath.set(join(dir, d.name), d)
+        }
+        return list
+      },
+      statFn: async fullPath => {
+        const dirent = direntByPath.get(fullPath)
+        const entryPath = dirent ? join(rulesDir, dirent.name) : fullPath
+        const resolvedEntry = safeResolvePath(fs, entryPath)
+        const { resolvedPath: resolvedEntryPath, isSymlink: entryIsSymlink } =
+          resolvedEntry
+        if (
+          isUnsafeNetworkOrNtIncludePath(resolvedEntryPath) ||
+          isUnresolvedSymlink(resolvedEntry)
+        ) {
+          return { isFile: () => false, isDirectory: () => false }
+        }
+        // Use Dirent methods for non-symlinks to avoid extra stat calls.
+        // For symlinks, we need stat to determine what the target is.
+        const stats = entryIsSymlink ? await fs.stat(resolvedEntryPath) : null
+        const isDirectory = stats
+          ? stats.isDirectory()
+          : Boolean(dirent?.isDirectory())
+        const isFile = stats ? stats.isFile() : Boolean(dirent?.isFile())
+        resolvedByPath.set(fullPath, {
+          resolvedPath: resolvedEntryPath,
+          isDirectory,
+          isFile,
+        })
+        return { isFile: () => isFile, isDirectory: () => isDirectory }
+      },
+      onPermissionError: (_entryPath, err) => {
+        const code = getErrnoCode(err)
+        if (code === 'EACCES' || code === 'EPERM') {
+          logEvent('tengu_claude_rules_md_permission_error', {
+            is_access_error: 1,
+            has_home_dir: rulesDir.includes(getClaudeConfigHomeDir()) ? 1 : 0,
+          })
+        }
+      },
+    })
 
-    for (const entry of entries) {
+    for (const fullPath of readableEntries) {
+      const entry = direntByPath.get(fullPath)
+      const info = resolvedByPath.get(fullPath)
+      if (!entry || !info) continue
       const entryPath = join(rulesDir, entry.name)
-      const resolvedEntry = safeResolvePath(fs, entryPath)
-      const { resolvedPath: resolvedEntryPath, isSymlink } = resolvedEntry
-      if (
-        isUnsafeNetworkOrNtIncludePath(resolvedEntryPath) ||
-        isUnresolvedSymlink(resolvedEntry)
-      ) {
-        continue
-      }
-
-      // Use Dirent methods for non-symlinks to avoid extra stat calls.
-      // For symlinks, we need stat to determine what the target is.
-      const stats = isSymlink ? await fs.stat(resolvedEntryPath) : null
-      const isDirectory = stats ? stats.isDirectory() : entry.isDirectory()
-      const isFile = stats ? stats.isFile() : entry.isFile()
+      const { resolvedPath: resolvedEntryPath, isDirectory, isFile } = info
 
       if (isDirectory) {
         result.push(

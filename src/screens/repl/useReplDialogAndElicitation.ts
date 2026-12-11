@@ -530,8 +530,11 @@ export function useReplDialogAndElicitation(params: {
   const tipOverlay = getTipNonGoldOverlay()
   const anyInputOverlay = focusedInputDialog ?? tipOverlay
 
+  // Official 2.1.339 (#53): hold permission prompts and questions while the
+  // user has an unsent message in the composer so they can send, clear, or
+  // stash (Ctrl+S) it before answering.
   const hasSuppressedDialogs = Boolean(
-    isPromptInputActive &&
+    (hasDraft || isPromptInputActive) &&
       (hasBlockingOpenDialogs ||
         workerSandboxPermissions.queue[0] ||
         elicitation.queue[0]),

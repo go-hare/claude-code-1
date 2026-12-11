@@ -22,6 +22,7 @@ import {
   coerceDescriptionToString,
   parseFrontmatter,
   parsePositiveIntFromFrontmatter,
+  recordFrontmatterTooLargeFile,
 } from '../frontmatterParser.js'
 import { validateAgentMarkdownName } from 'src/tools/AgentTool/loadAgentsDir.js'
 import { parseAgentFrontmatterCacheTtl } from '../promptCacheTtl.js'
@@ -139,10 +140,16 @@ function parsePluginAgentMarkdown(params: {
     pluginPath,
     pluginManifest,
   } = params
-  const { frontmatter, content: markdownContent } = parseFrontmatter(
-    content,
-    filePath,
-  )
+  const {
+    frontmatter,
+    asWrittenProblem,
+    frontmatterTooLarge,
+    content: markdownContent,
+  } = parseFrontmatter(content, filePath)
+  if (frontmatterTooLarge) {
+    recordFrontmatterTooLargeFile(filePath, asWrittenProblem)
+    return null
+  }
 
   const baseAgentName =
     (frontmatter.name as string) || basename(filePath).replace(/\.md$/, '')

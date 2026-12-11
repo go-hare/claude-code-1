@@ -58,6 +58,7 @@ import { getUdsStartFailureReason } from './udsMessaging.js';
 import type { Command } from '../commands.js';
 import { getIsNonInteractiveSession, getIsRemoteMode } from '../bootstrap/state.js';
 import { getAuthTokenSource, getAnthropicApiKeyWithSource } from './auth.js';
+import { getFrontmatterTooLargeFiles } from './frontmatterParser.js';
 
 const FEATURE_DOCS_BASE_URL = 'https://code.claude.com/docs/en';
 
@@ -869,6 +870,18 @@ export function buildConfigAndFileDiagnostics(opts?: {
     if (cmd.type === 'prompt' && cmd.skillFile?.frontmatterProblem) {
       entries.push([`/${cmd.name} frontmatter`, cmd.skillFile.frontmatterProblem]);
     }
+  }
+
+  // 5b. Official 2.1.340 (#172): Skipped project/plugin skills, commands, and
+  // agents whose frontmatter exceeded 64 KB.
+  try {
+    const reportedAgentPaths = new Set((opts?.failedAgentFiles ?? []).map(f => f.path));
+    for (const skipped of getFrontmatterTooLargeFiles()) {
+      if (reportedAgentPaths.has(skipped.path)) continue;
+      entries.push([`${getDisplayPath(skipped.path)} not loaded`, skipped.problem]);
+    }
+  } catch {
+    // best-effort
   }
 
   // 6. Keybinding warnings/errors

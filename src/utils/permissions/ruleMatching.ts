@@ -994,6 +994,24 @@ export function isSandboxAutoAllowSuspended(
   context?: Pick<ToolUseContext, 'permissionLayers'>,
   opts?: { ignoreAllowOnly?: boolean },
 ): boolean {
+  // Official 2.1.345 (#352): In auto mode, `sandbox.autoAllowBashIfSandboxed`
+  // never auto-approves sandboxed Bash commands; route them through the auto
+  // mode safety classifier like any other command.
+  if (toolPermissionContext.mode === 'auto') {
+    return true
+  }
+  // Official 2.1.345 (#352): A blanket `Bash` ask rule also asks for sandboxed
+  // Bash commands instead of being bypassed by `autoAllowBashIfSandboxed`.
+  const allAskRules = Object.values(
+    toolPermissionContext.alwaysAskRules ?? {},
+  ).flat()
+  if (
+    allAskRules.some(
+      rule => rule === 'Bash' || rule === 'Bash(*)' || rule === 'Bash(:*)',
+    )
+  ) {
+    return true
+  }
   if (
     (toolPermissionContext as { sandboxAutoAllowSuspended?: boolean })
       .sandboxAutoAllowSuspended === true

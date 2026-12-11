@@ -30,6 +30,7 @@ import {
 import { SERVER_PLUGIN_ID_RE } from '../plugins/syncedPluginHydrate.js'
 import { HostSlot } from '../hostSlot.js'
 import { getBootstrapSessionHost } from '../sessionRoot.js'
+import { logOTelEvent } from './events.js'
 
 // builtinPlugins.ts:BUILTIN_MARKETPLACE_NAME — inlined to avoid the cycle
 // through commands.js. Marketplace schemas.ts enforces 'builtin' is reserved.
@@ -381,6 +382,13 @@ export function logPluginLoadErrors(
           marketplace as AnalyticsMetadata_I_VERIFIED_THIS_IS_PII_TAGGED,
       }),
       ...buildPluginTelemetryFields(pluginName, marketplace, managedNames),
+    })
+    // Official 2.1.345 (#297): Emit OTel `plugin_load_failed` log event alongside
+    // 1P `tengu_plugin_load_failed` for plugins that fail to load.
+    void logOTelEvent('plugin_load_failed', {
+      error_category: err.type,
+      plugin_name: pluginName,
+      ...(marketplace ? { marketplace_name: marketplace } : {}),
     })
   }
 }

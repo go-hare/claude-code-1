@@ -42,8 +42,10 @@ import {
 } from './hostState.js'
 
 /**
- * Official 2.1.335 (#35) `s$` / `a$`: errno codes indicating a transient
- * drive/network I/O fault or timeout at startup, plus unreadable mode check.
+ * Official 2.1.335 (#35) + 2.1.339 (#41) `s$` / `a$`: errno codes indicating
+ * a transient drive/network/cloud-drive I/O fault or timeout at startup, plus
+ * unreadable mode check. On Windows, OneDrive/iCloud online-only placeholders
+ * can fail with EBUSY/ENOTCONN/EAGAIN/EACCES/EPERM/UNKNOWN/EINVAL/ENODEV.
  */
 const STARTUP_READ_FAULT_ERRNOS = new Set([
   'EIO',
@@ -52,11 +54,33 @@ const STARTUP_READ_FAULT_ERRNOS = new Set([
   'EDEADLK',
 ])
 
+const WINDOWS_CLOUD_READ_FAULT_ERRNOS = new Set([
+  'EBUSY',
+  'ENOTCONN',
+  'EAGAIN',
+  'EACCES',
+  'EPERM',
+  'UNKNOWN',
+  'EINVAL',
+  'ENODEV',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+])
+
 export function classifyStartupUnreadReason(
   stats: { isFile?: () => boolean; uid?: number; mode?: number } | null,
   errno: string | undefined,
+  platform: NodeJS.Platform = process.platform,
 ): StartupUnreadReason | undefined {
   if (errno !== undefined && STARTUP_READ_FAULT_ERRNOS.has(errno)) {
+    return 'fault'
+  }
+  if (
+    platform === 'win32' &&
+    errno !== undefined &&
+    errno !== 'ENOENT' &&
+    (WINDOWS_CLOUD_READ_FAULT_ERRNOS.has(errno) || errno.startsWith('E'))
+  ) {
     return 'fault'
   }
   const currentUid =
@@ -71,6 +95,54 @@ export function classifyStartupUnreadReason(
     return 'mode'
   }
   return undefined
+}
+
+/**
+ * Official 2.1.340 (#154): Sanitize parsed `~/.claude.json` fields against
+ * default shapes so an invalid value for an individual key (e.g. non-object
+ * `projects`, non-number `numStartups`, non-boolean flag) falls back per-key
+ * to its default without crashing Claude Code or discarding valid keys.
+ */
+export function sanitizeConfigFieldsAgainstDefaults<A extends object>(
+  parsed: unknown,
+  defaults: A,
+): A {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ...defaults }
+  }
+  const src = parsed as Record<string, unknown>
+  const def = defaults as Record<string, unknown>
+  const out: Record<string, unknown> = { ...def }
+  for (const key of Object.keys(src)) {
+    const val = src[key]
+    if (val === undefined) continue
+    if (Object.hasOwn(def, key)) {
+      const defVal = def[key]
+      if (defVal !== undefined && defVal !== null) {
+        if (Array.isArray(defVal)) {
+          if (!Array.isArray(val)) continue
+        } else if (typeof defVal === 'object') {
+          if (typeof val !== 'object' || val === null || Array.isArray(val)) {
+            continue
+          }
+        } else if (typeof defVal !== typeof val) {
+          continue
+        }
+      }
+    }
+    // Guard common record/map keys even if optional on defaults
+    if (
+      (key === 'projects' ||
+        key === 'mcpServers' ||
+        key === 'tipsHistory' ||
+        key === 'approvedAccountMoves') &&
+      (typeof val !== 'object' || val === null || Array.isArray(val))
+    ) {
+      continue
+    }
+    out[key] = val
+  }
+  return out as A
 }
 import { migrateConfigFields, removeProjectHistory } from './migrations.js'
 import {
@@ -423,7 +495,7 @@ function sleepSyncMs(ms: number): void {
   }
 }
 
-export function getConfig<A>(
+export function getConfig<A extends object>(
   file: string,
   createDefault: () => A,
   throwOnInvalid?: boolean,
@@ -474,10 +546,10 @@ export function getConfig<A>(
         }
         hostState.lastGetConfigOutcome = 'parsed'
         hostState.lastReadErrno = undefined
-        return {
-          ...createDefault(),
-          ...parsedConfig,
-        }
+        return sanitizeConfigFieldsAgainstDefaults(
+          parsedConfig,
+          createDefault(),
+        )
       } catch (error) {
         const delayMs = CONFIG_PARSE_RETRY_DELAYS_MS[attempt]
         if (delayMs === undefined) {

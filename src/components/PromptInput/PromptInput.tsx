@@ -841,7 +841,10 @@ function PromptInput({
       )}
       {hasSuppressedDialogs && (
         <Box marginTop={1} marginLeft={2}>
-          <Text dimColor>Waiting for permission…</Text>
+          <Text dimColor>
+            Waiting for your answer — send, clear, or stash (ctrl+s) your unsent message. Your unsent message will still
+            be there after you answer.
+          </Text>
         </Box>
       )}
       <PromptInputBoxFrame

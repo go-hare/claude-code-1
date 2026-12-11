@@ -432,12 +432,64 @@ export function usePeerInboundUdsDrain(
       // optional when UDS idle notify module unavailable
     }
 
+    // Official 2.1.339 (#35): deliver peer_session_ended receipts back to Claude
+    // when a local peer session exits before reading a delivered message.
+    try {
+      const { setOnPeerMessageStatus } =
+        require('../utils/peerReceipts.js') as typeof import('../utils/peerReceipts.js')
+      const { formatPeerSessionEndedReceiptNotice } =
+        require('../utils/messages/attachmentNormalizer.js') as typeof import('../utils/messages/attachmentNormalizer.js')
+      const { getInitialSettings } =
+        require('../utils/settings/settings.js') as typeof import('../utils/settings/settings.js')
+      let receiptSeq = 0
+      setOnPeerMessageStatus((status, destination, extra) => {
+        if (
+          status !== 'dropped' ||
+          extra?.dropReason !== 'peer-session-ended'
+        ) {
+          return
+        }
+        if (getInitialSettings().remoteMessageReceipts === 'off') {
+          return
+        }
+        const noticeText = formatPeerSessionEndedReceiptNotice({
+          target: destination,
+        })
+        receiptSeq += 1
+        addNotification({
+          key: `peer-session-ended-${Date.now()}-${receiptSeq}`,
+          text: noticeText,
+          color: 'warning',
+          priority: 'high',
+        })
+        messageQueue.enqueue({
+          mode: 'prompt',
+          value: noticeText,
+          uuid: randomUUID(),
+          priority: 'later',
+          origin: { kind: 'peer', from: 'peer_session_ended' },
+          skipSlashCommands: true,
+          skipAttachments: true,
+          isMeta: true,
+        })
+      })
+    } catch {
+      // optional when peerReceipts unavailable
+    }
+
     return () => {
       setOnEnqueue(null)
       try {
         const { setIdleNoticeHandler } =
           require('../utils/udsIdleNotify.js') as typeof import('../utils/udsIdleNotify.js')
         setIdleNoticeHandler(null)
+      } catch {
+        // ignore
+      }
+      try {
+        const { setOnPeerMessageStatus } =
+          require('../utils/peerReceipts.js') as typeof import('../utils/peerReceipts.js')
+        setOnPeerMessageStatus(null)
       } catch {
         // ignore
       }

@@ -33,11 +33,19 @@ import {
 } from './storage.js'
 
 /**
- * Official 2.1.325 #2339: on Windows, a resumed session may record a path with
- * a different drive-letter case (`c:/Users/...` vs `C:/Users/...`) than the
- * saved key in `config.projects`. Look up the exact key first, then fall back
- * to swapping the drive-letter case so saved trust is preserved.
+ * Official 2.1.325 #2339 + 2.1.341 #238: on Windows, VS Code and terminal
+ * sessions may differ in drive-letter case (`c:/` vs `C:/`), subpath casing,
+ * or separator (`\` vs `/`). Match exact key first, then fall back to
+ * slash-normalized case-insensitive lookup on Windows-style paths.
  */
+function normalizeWindowsProjectLookupKey(key: string): string {
+  return key.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+}
+
+function isWindowsStylePathKey(key: string): boolean {
+  return /^[a-zA-Z]:/.test(key) || key.includes('\\')
+}
+
 export function getProjectConfigEntryForPath(
   projects: Record<string, ProjectConfig | undefined> | null | undefined,
   pathKey: string,
@@ -45,12 +53,17 @@ export function getProjectConfigEntryForPath(
   if (!projects) return undefined
   const exact = projects[pathKey]
   if (exact !== undefined) return exact
-  if (/^[a-zA-Z]:/.test(pathKey)) {
-    const ch = pathKey[0]!
-    const flipped =
-      (ch === ch.toUpperCase() ? ch.toLowerCase() : ch.toUpperCase()) +
-      pathKey.slice(1)
-    return projects[flipped]
+  if (isWindowsStylePathKey(pathKey)) {
+    const targetNorm = normalizeWindowsProjectLookupKey(pathKey)
+    for (const [k, v] of Object.entries(projects)) {
+      if (v === undefined) continue
+      if (
+        isWindowsStylePathKey(k) &&
+        normalizeWindowsProjectLookupKey(k) === targetNorm
+      ) {
+        return v
+      }
+    }
   }
   return undefined
 }
@@ -120,7 +133,9 @@ export function getCurrentProjectConfig(): ProjectConfig {
     return DEFAULT_PROJECT_CONFIG
   }
 
-  const projectConfig = config.projects[absolutePath] ?? DEFAULT_PROJECT_CONFIG
+  const projectConfig =
+    getProjectConfigEntryForPath(config.projects, absolutePath) ??
+    DEFAULT_PROJECT_CONFIG
   // Not sure how this became a string
   // TODO: Fix upstream
   if (typeof projectConfig.allowedTools === 'string') {
@@ -264,4 +279,44 @@ export function saveCurrentProjectConfig(
       return false
     }
   }
+}
+
+/**
+ * Official 2.1.339 (#16): On encrypted Linux home folders (eCryptfs 143-byte
+ * filename limit / fscrypt), long sanitized project directory names trigger
+ * `ENAMETOOLONG`. Cap shortened project dir names to `<= 143` UTF-8 bytes with
+ * a deterministic hash suffix and return both candidate names for dual lookup.
+ */
+export const ECRYPTFS_MAX_FILENAME_BYTES = 143
+
+export function shortenProjectDirForEncryptedHome(
+  sanitizedName: string,
+  maxBytes: number = ECRYPTFS_MAX_FILENAME_BYTES,
+): string {
+  if (Buffer.byteLength(sanitizedName, 'utf8') <= maxBytes) {
+    return sanitizedName
+  }
+  const { createHash } =
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    require('crypto') as typeof import('crypto')
+  const hash = createHash('sha256')
+    .update(sanitizedName)
+    .digest('hex')
+    .slice(0, 12)
+  const suffix = `-${hash}`
+  const budget = Math.max(1, maxBytes - Buffer.byteLength(suffix, 'utf8'))
+  let prefix = sanitizedName
+  while (Buffer.byteLength(prefix, 'utf8') > budget && prefix.length > 0) {
+    prefix = prefix.slice(0, -1)
+  }
+  return `${prefix}${suffix}`
+}
+
+export function getProjectDirCandidateNamesForLookup(
+  sanitizedName: string,
+): string[] {
+  const shortened = shortenProjectDirForEncryptedHome(sanitizedName)
+  return shortened === sanitizedName
+    ? [sanitizedName]
+    : [sanitizedName, shortened]
 }

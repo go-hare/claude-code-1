@@ -457,6 +457,18 @@ export function buildWindowsOverlengthHookResult(
   }
 }
 
+/**
+ * Official 2.1.345 (#312) `resolveOwnProjectDir`: resolve `$CLAUDE_PROJECT_DIR`
+ * for a command hook, preferring the project directory where the hook's
+ * `.claude/settings.json` lives (`hookProjectRoot`) over the mutable session
+ * project root (which `/cd` can change).
+ */
+export function resolveOwnProjectDir(hookProjectRoot?: string): string {
+  return hookProjectRoot && hookProjectRoot.trim() !== ''
+    ? hookProjectRoot
+    : getProjectRoot()
+}
+
 export async function execCommandHook(
   hook: HookCommand & { type: 'command' },
   hookEvent: HookEvent | 'StatusLine' | 'FileSuggestion',
@@ -472,6 +484,7 @@ export async function execCommandHook(
   requestPrompt?: (request: PromptRequest) => Promise<PromptResponse>,
   storageV5?: unknown,
   credentials?: unknown,
+  hookProjectRoot?: string,
 ): Promise<HookCommandResult> {
   // Gated to once-per-session events to keep diag_log volume bounded.
   // started/completed live inside the try/finally so setup-path throws
@@ -522,10 +535,10 @@ export async function execCommandHook(
       ? (p: string) => windowsPathToPosixPath(p)
       : (p: string) => p
 
-  // Set CLAUDE_PROJECT_DIR to the stable project root (not the worktree path).
-  // getProjectRoot() is never updated when entering a worktree, so hooks that
-  // reference $CLAUDE_PROJECT_DIR always resolve relative to the real repo root.
-  const projectDir = getProjectRoot()
+  // Set CLAUDE_PROJECT_DIR to the hook's own declaring project root when
+  // available (#312, so `/cd` does not rewrite `$CLAUDE_PROJECT_DIR` for
+  // project settings hooks), falling back to the stable project root.
+  const projectDir = resolveOwnProjectDir(hookProjectRoot)
 
   // Substitute ${CLAUDE_PLUGIN_ROOT} and ${user_config.X} in the command string.
   // Order matches MCP/LSP (plugin vars FIRST, then user config) so a user-

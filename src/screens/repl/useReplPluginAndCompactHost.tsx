@@ -35,6 +35,7 @@ import { pruneDisplayedMessageContent } from '../../utils/messageDisplayTransfor
 import type { SetAppState } from '../../utils/messageQueueManager.js';
 import { createAssistantMessage, createSystemMessage } from '../../utils/messages.js';
 import { getDenyRuleForTool } from '../../utils/permissions/permissions.js';
+import { watchAndAutoLoadNewPlugins } from '../../utils/plugins/activateAfterInstall.js';
 import {
   setAgentSpawnHandler,
   setFunctionHooksAppStateReader,
@@ -236,6 +237,39 @@ export function useReplPluginAndCompactHost(params: {
 
   const { removeNotification: contextRemoveNotification } = useNotifications();
   const removeNotification = removeNotificationParam ?? contextRemoveNotification;
+  const mainLoopModelRef = useRef(mainLoopModel);
+  mainLoopModelRef.current = mainLoopModel;
+
+  // Official 2.1.339 (#59): Watch installed_plugins.json and auto-load newly
+  // installed plugins in open sessions without requiring /reload-plugins.
+  useEffect(() => {
+    const stopWatching = watchAndAutoLoadNewPlugins({
+      getContext: () => ({
+        model: mainLoopModelRef.current,
+        mcpClients: store.getState().mcp.clients,
+        dynamicMcpConfig: dynamicMcpConfigRef.current,
+      }),
+      setAppState,
+      onAutoLoaded: (newlyInstalledIds, outcome) => {
+        if (outcome === 'activated') {
+          const count = newlyInstalledIds.length;
+          addNotification({
+            key: `plugin-auto-loaded-${newlyInstalledIds.join(',')}`,
+            kind: 'event',
+            text:
+              count === 1
+                ? `Loaded newly installed plugin: ${newlyInstalledIds[0]}`
+                : `Loaded ${count} newly installed plugins`,
+            priority: 'low',
+            timeoutMs: 4000,
+          });
+        }
+      },
+    });
+    return () => {
+      stopWatching();
+    };
+  }, [store, setAppState, dynamicMcpConfigRef, addNotification]);
 
   // densable `$.ui.ask` / `$.ui.toast` / `$.tool.register` host bindings
   useEffect(() => {

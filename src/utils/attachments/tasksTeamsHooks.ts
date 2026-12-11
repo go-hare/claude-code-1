@@ -631,6 +631,9 @@ export async function getAsyncHookResponseAttachments(
       exitCode,
     } = r
     const command = (r as { command?: string }).command
+    const hookFailed =
+      (r as { hookFailed?: boolean }).hookFailed === true ||
+      (typeof exitCode === 'number' && exitCode !== 0)
     if (
       hookEvent === 'SessionStart' &&
       isDuplicateSessionStartHookResponse(
@@ -657,6 +660,7 @@ export async function getAsyncHookResponseAttachments(
       stdout,
       stderr,
       exitCode,
+      ...(hookFailed ? { hookFailed: true } : {}),
     }
     attachments.push(attachment)
     priorAttachments.push(attachment)

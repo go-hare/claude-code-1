@@ -388,6 +388,12 @@ export const SandboxSigv4ConfigSchema = lazySchema(() =>
 export const SandboxCredentialsConfigSchema = lazySchema(() =>
   z
     .object({
+      preset: z
+        .enum(['standard', 'none'])
+        .optional()
+        .describe(
+          'Controls default hiding of saved SSH and cloud login folders inside sandboxed commands ("standard" hides by default; "none" allows reading them).',
+        ),
       files: z
         .array(SandboxCredentialFileSchema())
         .optional()

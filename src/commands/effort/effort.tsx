@@ -16,6 +16,7 @@ import {
   clampEffortForModel,
   getEffortEnvOverride,
   getEffortValueDescription,
+  getLockedEffortLevel,
   getOrgDefaultEffort,
   getOrgOverrideStartupEffort,
   getSupportedEffortLevels,
@@ -91,6 +92,15 @@ function setEffortValue(
   const persistAsDefault = opts?.persistAsDefault ?? true;
   const model = opts?.model ?? '';
   const ultracode = opts?.ultracode === true;
+
+  // Official 2.1.340 (#124): Managed `lockedEffortLevel` prevents changing effort.
+  const lockedLevel = getLockedEffortLevel(model || undefined);
+  if (lockedLevel !== null && !ultracode) {
+    const effectiveLocked = model.length > 0 ? (resolveAppliedEffort(model, lockedLevel) ?? lockedLevel) : lockedLevel;
+    return {
+      message: `Effort level is locked to ${effectiveLocked} by your organization's managed settings (lockedEffortLevel).`,
+    };
+  }
   // densable QLr: if (t) N9(); sLy non-interactive pin rejects earlier.
   // Session-only `s` still unpins when writing session effort (N9 on write).
   const shouldUnpin = opts?.unpin ?? interactive;

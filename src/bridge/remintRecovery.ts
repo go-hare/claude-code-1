@@ -758,3 +758,40 @@ export function noteRecoverySuccess(
     consecutiveRecoveries: 0,
   }
 }
+
+/**
+ * Official 2.1.341 (#234) & 2.1.345 (#337): evaluate whether a single 401/403
+ * refusal should trigger clock-skew-aware token remint recovery rather than
+ * tearing down the Remote Control connection.
+ */
+export function evaluateClockSkewAwareRemint(params: {
+  status: number | undefined
+  serverDateHeader?: string | null
+  attempt: number
+  hasRefreshHandler: boolean
+  localNowMs?: number
+}): {
+  shouldRemint: boolean
+  clockSkewMs: number
+  clockSkewCorrected: boolean
+} {
+  const { BridgeClockSkewTracker, shouldRetryTransientBridgeRefusal } =
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    require('./wave345BridgeRuntime.js') as typeof import('./wave345BridgeRuntime.js')
+  const tracker = new BridgeClockSkewTracker()
+  const skew = tracker.observeServerDateHeader(
+    params.serverDateHeader,
+    params.localNowMs,
+  )
+  const shouldRemint = shouldRetryTransientBridgeRefusal({
+    status: params.status,
+    attempt: params.attempt,
+    hasRefreshHandler: params.hasRefreshHandler,
+    clockSkewCorrected: skew.clockSkewCorrected,
+  })
+  return {
+    shouldRemint,
+    clockSkewMs: skew.offsetMs,
+    clockSkewCorrected: skew.clockSkewCorrected,
+  }
+}

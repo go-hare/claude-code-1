@@ -106,6 +106,33 @@ export function createInitialEnvelopeState(): StreamEnvelopeState {
   }
 }
 
+/**
+ * Official 2.1.339 (#12): When partial assistant text has already been shown
+ * (`text_shown`) and the connection drops before `message_stop`, preserve the
+ * partially shown assistant message (`keepOnError: true`) instead of dropping
+ * it when emitting the stream error.
+ */
+export function shouldKeepPartialAssistantReplyOnDisconnect(opts: {
+  hasShownText: boolean
+  streamCompleted: boolean
+}): boolean {
+  return opts.hasShownText && !opts.streamCompleted
+}
+
+export function annotatePartialAssistantMessageKeepOnError<
+  T extends AssistantMessage,
+>(
+  message: T,
+  hasShownText: boolean,
+): T & { keepOnError?: boolean; text_shown?: boolean } {
+  if (!hasShownText) return message
+  return {
+    ...message,
+    keepOnError: true,
+    text_shown: true,
+  }
+}
+
 export function* closeAbandonedStreamEnvelope(
   envelope: StreamEnvelopeState,
   {

@@ -28,6 +28,7 @@ import {
   applyFastModeOnModelSwitch,
   clearFastModeCooldown,
   isFastModeAvailable,
+  isFastModeCooldown,
   isFastModeEnabled,
   isFastModeSupportedByModel,
   resolveFastModeAfterModelSwitch,
@@ -282,7 +283,15 @@ function ModelPickerWrapper({
   const mainLoopModelForSession = useAppState(s => s.mainLoopModelForSession);
   const currentEffort = useAppState(s => pdSessionEffort(s));
   const permissionMode = useAppState(s => s.toolPermissionContext.mode);
-  const isFastMode = useAppState(s => s.fastMode);
+  const rawFastMode = useAppState(s => s.fastMode);
+  // Official 2.1.341 (#212): Only treat fast mode as active in `/model` when
+  // available, not in cooldown, and supported by the active model.
+  const activeModelForFastCheck = mainLoopModelForSession ?? mainLoopModel ?? getDefaultMainLoopModel();
+  const isFastMode =
+    rawFastMode &&
+    isFastModeAvailable() &&
+    !isFastModeCooldown() &&
+    isFastModeSupportedByModel(activeModelForFastCheck);
   const setAppState = useSetAppState();
   // densable 2.1.289: Enter → onSetDefault then select; s → select only.
   const saveAsDefaultRef = React.useRef(false);

@@ -27,6 +27,7 @@ import {
 import { connectToServer, getMcpServerConnectionBatchSize } from '../../services/mcp/client.js';
 import {
   addMcpConfig,
+  importMcpServersBatched,
   getAllMcpConfigs,
   getMcpConfigByName,
   getMcpConfigsByScope,
@@ -773,6 +774,23 @@ export async function mcpAddFromDesktopHandler(options: { scope?: string }): Pro
 
     if (leftOutMsg) {
       process.stderr.write(`${formatCliWarning(leftOutMsg, '')}\n`);
+    }
+
+    // Official 2.1.341 (#217): In non-interactive / piped sessions, batch-import
+    // MCP servers with event-loop yields instead of blocking on an interactive TUI.
+    if (!process.stdin.isTTY) {
+      const entries = Object.entries(servers).map(([name, config]) => ({
+        name,
+        config,
+      }));
+      const { imported, failed } = await importMcpServersBatched(entries, scope);
+      if (failed.length > 0) {
+        for (const item of failed) {
+          process.stderr.write(`${formatCliWarning(`Failed to import ${item.name}: ${item.error}`, '')}\n`);
+        }
+      }
+      cliOk(formatCliSuccess(`Imported ${imported} MCP server(s) into ${scope} config`, ''));
+      return;
     }
 
     const { unmount } = await render(

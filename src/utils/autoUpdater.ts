@@ -685,11 +685,14 @@ async function getInstallationPrefix(
 ): Promise<string | null> {
   // Run from home directory to avoid reading project-level .npmrc/.bunfig.toml
   const isBun = packageManager === 'bun'
+  // Official 2.1.341 (#216): bound npm/bun subprocesses so updater never hangs indefinitely
   const prefixResult = isBun
     ? await execFileNoThrowWithCwd('bun', ['pm', 'bin', '-g'], {
+        abortSignal: AbortSignal.timeout(15_000),
         cwd: homedir(),
       })
     : await execFileNoThrowWithCwd('npm', ['-g', 'config', 'get', 'prefix'], {
+        abortSignal: AbortSignal.timeout(15_000),
         cwd: homedir(),
       })
   if (prefixResult.code !== 0) {
@@ -1557,11 +1560,12 @@ To fix this issue:
     }
 
     // Run from home directory to avoid reading project-level .npmrc/.bunfig.toml
-    // which could be maliciously crafted to redirect to an attacker's registry
+    // which could be maliciously crafted to redirect to an attacker's registry.
+    // Official 2.1.341 (#216): bounded timeout prevents hung npm/bun installs.
     const installResult = await execFileNoThrowWithCwd(
       packageManager,
       ['install', '-g', packageSpec],
-      { cwd: homedir() },
+      { abortSignal: AbortSignal.timeout(120_000), cwd: homedir() },
     )
     if (renamedBackups.length > 0 && installResult.code !== 0) {
       let firstRestoreFailure: UpdateRestoreFailure | null = null

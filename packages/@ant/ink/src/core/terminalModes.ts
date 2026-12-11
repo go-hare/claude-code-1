@@ -198,6 +198,16 @@ export class TerminalModes {
       .reduce((acc, entry) => acc + entry.on, '')
   }
 
+  /**
+   * Official 2.1.341 (#230): re-emit all currently active mode sequences in
+   * canonical order (used when pressing Enter after an external program exits
+   * and leaves terminal keyboard/mouse modes out of sync).
+   */
+  reassertAll(): string {
+    if (this.suspended) return ''
+    return this.entries.reduce((acc, entry) => acc + entry.on, '')
+  }
+
   suspend(kept?: TerminalModeName): string {
     if (this.suspended) return ''
     this.suspended = true

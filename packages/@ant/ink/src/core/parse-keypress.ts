@@ -5,6 +5,8 @@
  * then interprets sequences as keypresses.
  */
 import { Buffer } from 'buffer'
+import { StringDecoder } from 'string_decoder'
+import { SPECIAL_KEY_NAMES } from './events/keyboard-event.js'
 import { familyFromTerm } from './terminalCapabilities.js'
 import { attacherCaps } from './termio/osc.js'
 import { FOCUS_IN, FOCUS_OUT, PASTE_END, PASTE_START } from './termio/csi.js'
@@ -361,6 +363,12 @@ export type KeyParseState = {
   // Internal tokenizer instance — incomplete CSI stays in tokenizer.buffer()
   // until App NORMAL_TIMEOUT / mousePrefixDropAt flush (densable Qyf).
   _tokenizer?: Tokenizer
+  /**
+   * Official 2.1.340 (#133): persistent UTF-8 StringDecoder so multibyte
+   * non-English sequences split across Buffer chunks are decoded without U+FFFD
+   * garbling or bogus high-bit ESC rewrites.
+   */
+  _utf8Decoder?: StringDecoder
 }
 
 export const INITIAL_STATE: KeyParseState = {
@@ -467,14 +475,12 @@ function isReassembledTerminalOrPasteSequence(combined: string): boolean {
   )
 }
 
-function inputToString(input: Buffer | string): string {
+function inputToString(input: Buffer | string, decoder: StringDecoder): string {
   if (Buffer.isBuffer(input)) {
-    if (input[0]! > 127 && input[1] === undefined) {
-      ;(input[0] as unknown as number) -= 128
-      return '\x1b' + String(input)
-    } else {
-      return String(input)
-    }
+    // Official 2.1.340 (#133): decode Buffer chunks through a stateful UTF-8
+    // StringDecoder so multibyte CJK / non-English characters split across
+    // chunks never garble into U+FFFD or bogus ESC+char meta sequences.
+    return decoder.write(input)
   } else if (input !== undefined && typeof input !== 'string') {
     return String(input)
   } else if (!input) {
@@ -517,7 +523,9 @@ export function parseMultipleKeypresses(
   input: Buffer | string | null = '',
 ): [ParsedInput[], KeyParseState] {
   const isFlush = input === null
-  const inputString = isFlush ? '' : inputToString(input)
+  const utf8Decoder = prevState._utf8Decoder ?? new StringDecoder('utf8')
+  const trailingUtf8 = isFlush ? utf8Decoder.end() : ''
+  const inputString = isFlush ? trailingUtf8 : inputToString(input, utf8Decoder)
 
   // densable Qyf: `$me({x10Mouse:!0,escPrefixedKeyIsAlt:px})`
   const tokenizer =
@@ -532,21 +540,23 @@ export function parseMultipleKeypresses(
   let flushedEscapeWorking = prevState.flushedEscapePrefix ?? ''
   let tokens: Token[]
   if (isFlush && prevState.mode !== 'IN_PASTE') {
+    const trailingTokens = inputString ? tokenizer.feed(inputString) : []
     const held = tokenizer.buffer()
     if (isHeldIncompleteSequence(held)) {
-      tokens = []
+      tokens = trailingTokens
     } else if (INCOMPLETE_SGR_MOUSE_PREFIX_RE.test(held)) {
       tokenizer.reset()
       droppedMousePrefix = held
-      tokens = []
+      tokens = trailingTokens
     } else {
       if (FLUSHABLE_ESCAPE_PREFIX_RE.test(held)) {
         flushedEscapePrefix = held
       }
-      tokens = tokenizer.flush()
+      tokens = trailingTokens.concat(tokenizer.flush())
     }
   } else if (isFlush) {
-    tokens = tokenizer.flush()
+    const trailingTokens = inputString ? tokenizer.feed(inputString) : []
+    tokens = trailingTokens.concat(tokenizer.flush())
   } else {
     // Official 2.1.328 (#559): if a slow connection cut a bracketed paste
     // (`ESC[200~`) or a terminal reply (OSC/DCS/APC/DECRPM/etc.) right after
@@ -646,6 +656,12 @@ export function parseMultipleKeypresses(
       flushedEscapeWorking = ''
       if (token.value === PASTE_START) {
         flushPendingBytes()
+        // Official 2.1.340 (#133): if a second PASTE_START arrives while still
+        // holding buffered text from an unclosed paste, flush the first paste
+        // instead of silently discarding it.
+        if (inPaste && pasteBuffer.length > 0) {
+          keys.push(createPaste(pasteBuffer))
+        }
         inPaste = true
         pasteBuffer = ''
       } else if (token.value === PASTE_END) {
@@ -790,6 +806,7 @@ export function parseMultipleKeypresses(
     flushedEscapePrefix,
     win32HighSurrogate,
     _tokenizer: tokenizer,
+    _utf8Decoder: utf8Decoder,
   }
 
   return [keys, newState]
@@ -1450,12 +1467,28 @@ function parseMouseEvent(s: string): ParsedMouse | null {
  * A long read of text plus CR stays one text token; split CR/LF so
  * parseKeypress still sees a lone CR/LF and names return/enter.
  */
+/**
+ * Official 2.1.341 (#231): emit a literal text slice, splitting multi-char
+ * strings whose exact value matches a special key name (such as "down", "up",
+ * "escape", "return", "tab") into individual character keypresses so fast
+ * typing or voice dictation never triggers menu/question navigation or cancel.
+ */
+function pushLiteralTextKey(keys: ParsedInput[], slice: string): void {
+  if (slice.length > 1 && SPECIAL_KEY_NAMES.has(slice.toLowerCase())) {
+    for (const ch of slice) {
+      keys.push(parseKeypress(ch))
+    }
+    return
+  }
+  keys.push(parseKeypress(slice))
+}
+
 function emitParsedTextKeys(keys: ParsedInput[], text: string): void {
   let start = 0
   for (let i = 0; i < text.length; i++) {
     const code = text.charCodeAt(i)
     if (code !== 13 && code !== 10) continue
-    if (i > start) keys.push(parseKeypress(text.slice(start, i)))
+    if (i > start) pushLiteralTextKey(keys, text.slice(start, i))
     if (code === 13 && text.charCodeAt(i + 1) === 10) {
       keys.push(parseKeypress('\r'))
       i++
@@ -1464,7 +1497,7 @@ function emitParsedTextKeys(keys: ParsedInput[], text: string): void {
     }
     start = i + 1
   }
-  if (start < text.length) keys.push(parseKeypress(text.slice(start)))
+  if (start < text.length) pushLiteralTextKey(keys, text.slice(start))
 }
 
 function parseKeypress(s: string = ''): ParsedKey {

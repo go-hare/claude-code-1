@@ -7,6 +7,16 @@
  */
 
 export { getTranscriptWriterDegraded } from './transcriptWriterHealth.js'
+export {
+  resetTranscriptWriteFailureWarningForTests,
+  warnTranscriptWriteFailureInPrint,
+} from './sessionStorage/transcriptWriter.js'
+export {
+  AGENT_CALL_INTERRUPTED_RECOVERY_MESSAGE,
+  synthesizeInterruptedCallRecovery,
+  TOOL_CALL_INTERRUPTED_RECOVERY_MESSAGE,
+  unfinishedCallsOfResponse,
+} from './sessionStorage/transcriptChain.js'
 
 export {
   AGENT_METADATA_PRESERVE_KEYS,

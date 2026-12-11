@@ -123,6 +123,14 @@ export type SelectionState = {
    *  were on, xterm.js would have consumed the event for native selection
    *  and we'd never receive it. Used by the footer to show the right hint. */
   lastPressHadAlt: boolean
+  /**
+   * Official 2.1.345 (#290): remembered click point for Shift-click range
+   * selection (`keepRangeStart` -> `selectRangeTo` -> `finishRange`).
+   * Preserved across bare clicks when `anchor` is cleared so a subsequent
+   * Shift-click extends from the clicked cell without dragging.
+   */
+  rangeStart?: Point | null
+  rangeStartScope?: SelectionScope
 }
 
 export function createSelectionState(): SelectionState {
@@ -136,7 +144,77 @@ export function createSelectionState(): SelectionState {
     scrolledOffAboveSW: [],
     scrolledOffBelowSW: [],
     lastPressHadAlt: false,
+    rangeStart: null,
+    rangeStartScope: undefined,
   }
+}
+
+/**
+ * Official 2.1.345 (#290): true when fullscreen Shift-click range selection
+ * is supported (alt-screen mouse tracking enabled).
+ */
+export function selectsOnShiftClick(altScreenActive = true): boolean {
+  return altScreenActive
+}
+
+/**
+ * Official 2.1.345 (#290): remember the start cell of a bare click so a
+ * subsequent Shift-click selects from this cell to the Shift-clicked cell.
+ */
+export function keepRangeStart(
+  s: SelectionState,
+  col: number,
+  row: number,
+  scope?: SelectionScope,
+): void {
+  const clampedCol = scope ? clamp(col, scope.x1, scope.x2 - 1) : col
+  s.rangeStart = { col: clampedCol, row }
+  s.rangeStartScope = scope
+}
+
+/**
+ * Official 2.1.345 (#290): extend selection from the existing anchor or
+ * remembered `rangeStart` to `(col, row)` on Shift-click without dragging.
+ * Returns true if a range selection was created/updated.
+ */
+export function selectRangeTo(
+  s: SelectionState,
+  col: number,
+  row: number,
+  scope?: SelectionScope,
+): boolean {
+  const start = s.anchor ?? s.rangeStart
+  if (!start) return false
+  const effectiveScope = s.anchor ? s.scope : (s.rangeStartScope ?? scope)
+  s.scope = effectiveScope
+  s.anchor = { col: clampSelectionCol(s, start.col), row: start.row }
+  s.focus = { col: clampSelectionCol(s, col), row }
+  s.isDragging = true
+  s.anchorSpan = null
+  s.virtualAnchorRow = undefined
+  s.virtualFocusRow = undefined
+  s.virtualAnchorCol = undefined
+  s.virtualFocusCol = undefined
+  return true
+}
+
+/**
+ * Official 2.1.345 (#290): continue dragging from the end of a Shift-click
+ * range selection.
+ */
+export function dragFromRangeEnd(
+  s: SelectionState,
+  col: number,
+  row: number,
+): void {
+  if (!s.anchor) return
+  s.isDragging = true
+  updateSelection(s, col, row)
+}
+
+/** Official 2.1.345 (#290): finish a Shift-click range selection on release. */
+export function finishRange(s: SelectionState): void {
+  finishSelection(s)
 }
 
 /** densable r9r — clamp a col through optional scope. */
@@ -190,6 +268,8 @@ export function startSelection(
   s.virtualAnchorCol = undefined
   s.virtualFocusCol = undefined
   s.lastPressHadAlt = false
+  s.rangeStart = null
+  s.rangeStartScope = undefined
 }
 
 export function updateSelection(
@@ -230,6 +310,8 @@ export function clearSelection(s: SelectionState): void {
   s.virtualAnchorCol = undefined
   s.virtualFocusCol = undefined
   s.lastPressHadAlt = false
+  s.rangeStart = null
+  s.rangeStartScope = undefined
 }
 
 // Unicode-aware word character matcher: letters (any script), digits,
@@ -789,19 +871,47 @@ export function shiftAnchor(
   maxRow: number,
 ): void {
   if (!s.anchor) return
-  // Same virtual-row tracking as shiftSelection/shiftSelectionForFollow: the
-  // drag→follow transition hands off to shiftSelectionForFollow, which reads
-  // (virtualAnchorRow ?? anchor.row). Without this, drag-phase clamping
-  // leaves virtual undefined → follow initializes from the already-clamped
-  // row, under-counting total drift → shiftSelection's invariant-restore
-  // prematurely clears valid drag-phase accumulator entries.
-  const raw = (s.virtualAnchorRow ?? s.anchor.row) + dRow
+  // Official 2.1.345 (#329): reconcile scrolledOffAbove/Below against the
+  // anchor's logical virtual row when scrolling during an active drag so rows
+  // that scroll back into view are popped instead of repeated, and accumulators
+  // on the wrong side after a direction flip are dropped instead of out-of-order.
+  const prevVirtual = s.virtualAnchorRow ?? s.anchor.row
+  const raw = prevVirtual + dRow
+  const oldAbove = Math.max(0, minRow - prevVirtual)
+  const oldBelow = Math.max(0, prevVirtual - maxRow)
+  const newAbove = Math.max(0, minRow - raw)
+  const newBelow = Math.max(0, raw - maxRow)
+
+  if (newAbove < oldAbove && s.scrolledOffAbove.length > 0) {
+    const drop = Math.min(oldAbove - newAbove, s.scrolledOffAbove.length)
+    s.scrolledOffAbove.length -= drop
+    s.scrolledOffAboveSW.length = s.scrolledOffAbove.length
+  }
+  if (newBelow < oldBelow && s.scrolledOffBelow.length > 0) {
+    const drop = Math.min(oldBelow - newBelow, s.scrolledOffBelow.length)
+    s.scrolledOffBelow.splice(0, drop)
+    s.scrolledOffBelowSW.splice(0, drop)
+  }
+  if (s.scrolledOffAbove.length > newAbove) {
+    s.scrolledOffAbove = newAbove > 0 ? s.scrolledOffAbove.slice(-newAbove) : []
+    s.scrolledOffAboveSW =
+      newAbove > 0 ? s.scrolledOffAboveSW.slice(-newAbove) : []
+  }
+  if (s.scrolledOffBelow.length > newBelow) {
+    s.scrolledOffBelow = s.scrolledOffBelow.slice(0, newBelow)
+    s.scrolledOffBelowSW = s.scrolledOffBelowSW.slice(0, newBelow)
+  }
+
   const out = raw < minRow || raw > maxRow
   const vCol = s.virtualAnchorCol ?? s.anchor.col
   // densable _bf: in-bounds uses stored col; clamped keeps current edge col.
   s.anchor = { col: out ? s.anchor.col : vCol, row: clamp(raw, minRow, maxRow) }
   s.virtualAnchorRow = out ? raw : undefined
   s.virtualAnchorCol = out ? vCol : undefined
+  // Also keep rangeStart aligned with scrollback when anchored.
+  if (s.rangeStart) {
+    s.rangeStart = { col: s.rangeStart.col, row: s.rangeStart.row + dRow }
+  }
   // anchorSpan not virtual-tracked (word/line extend, irrelevant to
   // keyboard-scroll round-trip) — plain clamp from current row.
   if (s.anchorSpan) {
@@ -1022,13 +1132,24 @@ export function getSelectedText(s: SelectionState, screen: Screen): string {
     joinRows(lines, s.scrolledOffAbove[i]!, s.scrolledOffAboveSW[i])
   }
 
-  if (!leftoverGsSelectionBothEndsOff(s)) {
+  if (
+    !leftoverGsSelectionBothEndsOff(s) &&
+    screen.height > 0 &&
+    screen.width > 0
+  ) {
     const range = selectionColRange(s, screen.width)
-    for (let row = start.row; row <= end.row; row++) {
+    const firstRow = clamp(start.row, 0, screen.height - 1)
+    const lastRow = clamp(end.row, 0, screen.height - 1)
+    for (let row = firstRow; row <= lastRow; row++) {
       // densable Ur: middle rows stay in the Cy pane, not 0..width-1.
       const rowStart =
-        row === start.row ? Math.max(start.col, range.lo) : range.lo
-      const rowEnd = row === end.row ? Math.min(end.col, range.hi) : range.hi
+        row === start.row
+          ? clamp(Math.max(start.col, range.lo), 0, screen.width - 1)
+          : range.lo
+      const rowEnd =
+        row === end.row
+          ? clamp(Math.min(end.col, range.hi), 0, screen.width - 1)
+          : range.hi
       joinRows(
         lines,
         extractRowText(screen, row, rowStart, rowEnd, lines.length > 0, range),

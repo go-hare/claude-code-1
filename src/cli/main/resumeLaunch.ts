@@ -34,6 +34,13 @@ import { errorMessage, isENOENT } from '../../utils/errors.js'
 import { getWorktreePaths } from '../../utils/getWorktreePaths.js'
 import { gracefulShutdown } from '../../utils/gracefulShutdown.js'
 import { logError } from '../../utils/log.js'
+import {
+  evaluateSessionOwnerMismatch,
+  type SessionOwnerInfo,
+} from '../../utils/accountSwitch.js'
+import { getGlobalConfig } from '../../utils/config.js'
+import { resolveResumedSessionModelForGateway } from '../../utils/model/model.js'
+import { isCustomAnthropicBaseUrlProxy } from '../../utils/model/providers.js'
 import { createSystemMessage } from '../../utils/messages.js'
 import { ensurePluginAgentLoadedForResume } from '../../utils/plugins/refresh.js'
 import {
@@ -90,6 +97,84 @@ async function prepareResumeContextWithPluginAgent(
   }
 }
 
+async function enforceSessionOwnerOnResume(params: {
+  root: InteractiveRenderHandles['root']
+  result: unknown
+  sessionId: string
+  options: RootCliOptions
+  isNonInteractiveSession: boolean
+  initialNotifications: StartupNotification[]
+}): Promise<boolean> {
+  const {
+    root,
+    result,
+    sessionId,
+    options,
+    isNonInteractiveSession,
+    initialNotifications,
+  } = params
+  const recordedOwner = (result as { sessionOwner?: SessionOwnerInfo })
+    .sessionOwner
+  if (!recordedOwner || options.forkSession) {
+    return true
+  }
+  const oauthAcct = getGlobalConfig().oauthAccount
+  const currentOwner: SessionOwnerInfo = oauthAcct
+    ? {
+        authKind: 'claudeai',
+        accountUuid: oauthAcct.accountUuid,
+        accountEmail: oauthAcct.emailAddress,
+        organizationUuid: oauthAcct.organizationUuid,
+        workspaceName: oauthAcct.organizationName ?? undefined,
+      }
+    : { authKind: 'apiKey' }
+  const ownerEval = evaluateSessionOwnerMismatch({
+    sessionId,
+    sessionOwner: recordedOwner,
+    currentOwner,
+    allowAccountSwitch: Boolean(options.allowAccountSwitch),
+  })
+  if (!ownerEval.mismatch || ownerEval.bypassed) {
+    return true
+  }
+  if (isNonInteractiveSession) {
+    await exitWithError(
+      root,
+      `${ownerEval.interactiveNotice}\n${ownerEval.printGuidance}`,
+    )
+    return false
+  }
+  if (process.env.NODE_ENV !== 'test') {
+    const { promptAccountSwitchDialog } = await import(
+      '../../components/AccountSwitchDialog.js'
+    )
+    const choice = await promptAccountSwitchDialog(root, {
+      sessionId,
+      sessionOwner: recordedOwner,
+      currentOwner,
+    })
+    if (choice === 'exit') {
+      await exitWithError(root, ownerEval.forkGuidance)
+      return false
+    }
+    if (choice === 'change-login') {
+      await exitWithError(
+        root,
+        `Run \`claude /login\` to switch accounts, or ${ownerEval.forkGuidance}`,
+      )
+      return false
+    }
+    return true
+  }
+  initialNotifications.push({
+    key: 'session-owner-mismatch',
+    text: `${ownerEval.interactiveNotice} ${ownerEval.forkGuidance}`,
+    color: 'warning',
+    priority: 'high',
+  })
+  return true
+}
+
 export async function launchContinueSession(params: {
   options: RootCliOptions
   handles: InteractiveRenderHandles
@@ -141,6 +226,20 @@ export async function launchContinueSession(params: {
       return
     }
 
+    // Official 2.1.339 (#2, #3) + 2.1.341 (#251): Check session owner before
+    // continuing a resumed session on a different account/org/API key.
+    const ownerAllowed = await enforceSessionOwnerOnResume({
+      root,
+      result,
+      sessionId: (result as { sessionId?: string }).sessionId ?? getSessionId(),
+      options,
+      isNonInteractiveSession,
+      initialNotifications,
+    })
+    if (!ownerAllowed) {
+      return
+    }
+
     // Official 2.1.323 #1964 & 2.1.325 #2316: reconcile Code Mode state
     // with resumed session, and wait for the next user prompt if it ended mid-script.
     const continueCodeModePlan = planCodeModeFromSession(
@@ -161,13 +260,30 @@ export async function launchContinueSession(params: {
         })
       },
     )
+    // Official 2.1.339 (#60): When resuming a Code Mode session while Code Mode
+    // is off, move permanently onto ordinary tools instead of refusing unless
+    // strict policy explicitly forbids it.
     if (continueCodeModePlan.refused) {
-      await exitWithError(root, continueCodeModePlan.refused)
-      return
-    }
-    applyCodeModePlan(continueCodeModePlan)
-    if (continueCodeModePlan.switched) {
-      await rebuildToolsForCodeModeSwitch()
+      const isCodeModeOffRefusal = /resumed only with Code Mode on/i.test(
+        continueCodeModePlan.refused,
+      )
+      if (isCodeModeOffRefusal) {
+        initialNotifications.push({
+          key: 'code-mode-resume-downgrade',
+          text: 'Code Mode is off; this session has moved to ordinary tools.',
+          color: 'warning',
+          priority: 'high',
+        })
+        await rebuildToolsForCodeModeSwitch()
+      } else {
+        await exitWithError(root, continueCodeModePlan.refused)
+        return
+      }
+    } else {
+      applyCodeModePlan(continueCodeModePlan)
+      if (continueCodeModePlan.switched) {
+        await rebuildToolsForCodeModeSwitch()
+      }
     }
     const skipAutoResumeForCodeModeContinue =
       continueCodeModePlan.waitForNextPrompt === true
@@ -204,6 +320,15 @@ export async function launchContinueSession(params: {
 
     if (loaded.restoredAgentDef) {
       mainThreadAgentDefinition = loaded.restoredAgentDef
+    }
+    // Official 2.1.345 (#308): Behind an ANTHROPIC_BASE_URL gateway, preserve
+    // the resumed session's recorded gateway model ID verbatim.
+    if (isCustomAnthropicBaseUrlProxy()) {
+      const recordedModel = (result as { model?: string | null }).model
+      const preserved = resolveResumedSessionModelForGateway(recordedModel)
+      if (preserved && loaded.initialState) {
+        loaded.initialState.mainLoopModel = preserved
+      }
     }
 
     maybeActivateProactive(options)
@@ -441,6 +566,18 @@ export async function launchResumeLikeSession(params: {
             },
           )
           if (result) {
+            const ownerAllowed = await enforceSessionOwnerOnResume({
+              root,
+              result,
+              sessionId:
+                (result as { sessionId?: string }).sessionId ?? getSessionId(),
+              options,
+              isNonInteractiveSession,
+              initialNotifications,
+            })
+            if (!ownerAllowed) {
+              return
+            }
             const fileResumeCodeModePlan = planCodeModeFromSession(
               {
                 replMode: (result as { replMode?: boolean }).replMode,
@@ -559,6 +696,18 @@ export async function launchResumeLikeSession(params: {
           root,
           `No conversation found with session ID: ${sessionId}`,
         )
+        return
+      }
+
+      const ownerAllowed = await enforceSessionOwnerOnResume({
+        root,
+        result,
+        sessionId,
+        options,
+        isNonInteractiveSession,
+        initialNotifications,
+      })
+      if (!ownerAllowed) {
         return
       }
 

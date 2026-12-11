@@ -381,3 +381,25 @@ export function querySourceSkipsModelFactsReuse(
 ): boolean {
   return querySource === 'auto_mode' || querySource === 'auto_mode_investigator'
 }
+
+/**
+ * Official 2.1.341 (#208): Models supported by the auto-mode safety classifier,
+ * explicitly including `claude-sonnet-5-5` and `claude-haiku-5-5` so auto mode
+ * does not falsely deny actions on those models.
+ */
+export function modelSupportsAutoModeClassifier(model: string): boolean {
+  if (!model) return false
+  const canonical = settingsKeyFor(model)
+  if (
+    canonical === 'claude-sonnet-5-5' ||
+    canonical === 'claude-haiku-5-5' ||
+    canonical.startsWith('claude-sonnet-5') ||
+    canonical.startsWith('claude-haiku-5') ||
+    canonical.startsWith('claude-opus-') ||
+    canonical.startsWith('claude-sonnet-4') ||
+    canonical.startsWith('claude-fable-')
+  ) {
+    return true
+  }
+  return false
+}

@@ -8,6 +8,7 @@ import type { z } from 'zod/v4'
 import type { AnyObject, Tool, ToolPermissionContext } from '../../../Tool.js'
 import { walkPermissionPaths } from '../../fsOperations.js'
 import { expandPath } from '../../path.js'
+import { isPathInLocalMarketplacePluginSync } from '../../plugins/marketplaceManager.js'
 import { SETTING_SOURCES } from '../../settings/constants.js'
 import { getSettingsForSource } from '../../settings/settings.js'
 import { isEvalConfined } from '../evalConfined.js'
@@ -862,6 +863,24 @@ function nsWritePermissionForTool<Input extends AnyObject>(
         toolPermissionContext,
         pathsToCheck,
       ),
+    }
+  }
+
+  // Official 2.1.339 (#57): Ask before editing files inside a plugin loaded from
+  // a local marketplace folder in `default` and `acceptEdits` modes.
+  if (
+    (toolPermissionContext.mode === 'default' ||
+      toolPermissionContext.mode === 'acceptEdits') &&
+    pathsToCheck.some(p => isPathInLocalMarketplacePluginSync(p))
+  ) {
+    return {
+      behavior: 'ask',
+      message: `Claude requested permissions to edit ${path}, which is inside a plugin loaded from a local marketplace folder.`,
+      decisionReason: {
+        type: 'other',
+        reason:
+          'Editing a file inside a local marketplace plugin requires confirmation',
+      },
     }
   }
 
