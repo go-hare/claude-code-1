@@ -114,10 +114,15 @@ export type WorktreeSession = {
   worktreeName: string
   worktreeBranch?: string
   originalBranch?: string
+  /** Official 2.1.345 (#38): base branch/ref the worktree was created from (for RC Changes / Create PR). */
+  baseBranch?: string
+  baseRef?: string
   originalHeadCommit?: string
   sessionId: string
   tmuxSessionName?: string
   hookBased?: boolean
+  /** Official 2.1.345 (#10): true when the session was launched directly inside this worktree. */
+  launchedInsideWorktree?: boolean
   /**
    * densable `enteredExisting` — guest / enter into an existing tree.
    * Owner sessions that successfully `Cjr` leave this unset; guests set `true`
@@ -135,6 +140,32 @@ export type WorktreeSession = {
   extensionRoot?: string
   /** Per-host/session owner token recorded in the git worktree lock reason. */
   lockOwnerToken?: string
+}
+
+/**
+ * Official 2.1.345 (#38) — resolve the recorded origin/base branch for the
+ * active worktree session so Remote Control Changes (`get_workspace_diff`) and
+ * Create PR diff against the branch the worktree was made from rather than
+ * always falling back to `origin/HEAD`.
+ */
+export function resolveWorktreeBaseBranchForDiff(
+  cwd?: string,
+): { baseBranch: string; baseRef?: string } | null {
+  const session = getCurrentWorktreeSession()
+  if (!session) return null
+  if (cwd && session.worktreePath) {
+    const normCwd = cwd.replace(/\\/g, '/').replace(/\/+$/, '')
+    const normWt = session.worktreePath.replace(/\\/g, '/').replace(/\/+$/, '')
+    if (normCwd !== normWt && !normCwd.startsWith(`${normWt}/`)) {
+      return null
+    }
+  }
+  const baseBranch = session.baseBranch ?? session.originalBranch
+  if (!baseBranch) return null
+  return {
+    baseBranch,
+    baseRef: session.baseRef ?? session.originalHeadCommit,
+  }
 }
 
 type WorktreeHostState = {

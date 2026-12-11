@@ -11,6 +11,70 @@
  * `throwOnAbort: true`). Useful for retry loops that catch a specific
  * error class (e.g. `APIUserAbortError`).
  */
+/**
+ * Official 2.1.345 (#340): monotonic clock in milliseconds (using
+ * `performance.now()` with safe `Date.now()` fallback) + sleep-aware elapsed
+ * tracker so Windows wake-from-sleep wall-clock jumps do not spuriously expire
+ * subagent or workflow idle/stall timeouts.
+ */
+export function monotonicNowMs(): number {
+  return typeof performance !== 'undefined' &&
+    typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now()
+}
+
+export type SleepAwareElapsedTracker = {
+  /** Sample the clock; excludes any jump exceeding `maxTickJumpMs` (sleep). */
+  sample: () => number
+  /** Total active (sleep-excluded) elapsed milliseconds. */
+  elapsedMs: () => number
+  /** Total detected sleep milliseconds excluded so far (`slept_ms`). */
+  sleptMs: () => number
+}
+
+export function createSleepAwareElapsedTracker(opts?: {
+  nowMonotonic?: () => number
+  nowWall?: () => number
+  maxTickJumpMs?: number
+}): SleepAwareElapsedTracker {
+  const getMono = opts?.nowMonotonic ?? monotonicNowMs
+  const getWall = opts?.nowWall ?? Date.now
+  const maxTickJumpMs = opts?.maxTickJumpMs ?? 60_000
+  let lastMono = getMono()
+  let lastWall = getWall()
+  let activeElapsed = 0
+  let totalSlept = 0
+
+  const sample = (): number => {
+    const curMono = getMono()
+    const curWall = getWall()
+    const monoDelta = Math.max(0, curMono - lastMono)
+    const wallDelta = Math.max(0, curWall - lastWall)
+    lastMono = curMono
+    lastWall = curWall
+    // On Windows, QPC/monotonic counters may count sleep (`monotonicCountsSleep`);
+    // detect a sleep wake when wallDelta jumps far past monoDelta OR when both
+    // jump past maxTickJumpMs in a single tick.
+    if (wallDelta > monoDelta + 5_000) {
+      totalSlept += wallDelta - monoDelta
+      activeElapsed += monoDelta
+    } else if (monoDelta > maxTickJumpMs) {
+      totalSlept += monoDelta - maxTickJumpMs
+      activeElapsed += maxTickJumpMs
+    } else {
+      activeElapsed += monoDelta
+    }
+    return activeElapsed
+  }
+
+  return {
+    sample,
+    elapsedMs: () => sample(),
+    sleptMs: () => totalSlept,
+  }
+}
+
 export function sleep(
   ms: number,
   signal?: AbortSignal,

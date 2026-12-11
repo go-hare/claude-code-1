@@ -660,7 +660,10 @@ export async function findReviewMd(
   const projectSettingsEnabled =
     overrides?.projectSettingsEnabled ??
     isSettingSourceEnabled('projectSettings')
-  const isUntrusted = overrides?.isUntrusted ?? !checkHasTrustDialogAccepted()
+  const isRemoteCloudSession = isEnvTruthy(process.env.CLAUDE_CODE_REMOTE)
+  const isUntrusted =
+    overrides?.isUntrusted ??
+    (!isRemoteCloudSession && !checkHasTrustDialogAccepted())
   const timeOrigin = overrides?.timeOrigin ?? performance.timeOrigin
 
   const preconditionError =
@@ -670,11 +673,13 @@ export async function findReviewMd(
         ? "this folder isn't trusted in this session. If you trust it, start a new session there to follow a REVIEW.md on its default branch"
         : repo === null
           ? "Claude Code couldn't confirm where this repository keeps its git data"
-          : origRepo === null || repo.commonDir !== origRepo.commonDir
+          : !isRemoteCloudSession &&
+              (origRepo === null || repo.commonDir !== origRepo.commonDir)
             ? "this session didn't start in this repository. Start a session there to follow a REVIEW.md on its default branch"
-            : commonDirBirth === null ||
-                (commonDirBirth !== undefined &&
-                  Number(commonDirBirth) / 1e6 >= timeOrigin)
+            : !isRemoteCloudSession &&
+                (commonDirBirth === null ||
+                  (commonDirBirth !== undefined &&
+                    Number(commonDirBirth) / 1e6 >= timeOrigin))
               ? "Claude Code can't tell that this repository was here before this session started. Start a new session to follow a REVIEW.md on its default branch"
               : undefined
 
@@ -705,13 +710,42 @@ export async function findReviewMd(
     'for-each-ref',
     '--format=%(refname) %(symref) %(objectname)',
     'refs/remotes/origin/HEAD',
+    'refs/code-review/origin-head',
   ])
   if (refRes.code !== 0) return undefined
 
-  const commit =
+  let commit =
     /^refs\/remotes\/origin\/HEAD refs\/remotes\/origin\/\S+ ([0-9a-f]{40,64})$/m.exec(
       refRes.stdout,
+    )?.[1] ??
+    /^refs\/code-review\/origin-head \S* ([0-9a-f]{40,64})$/m.exec(
+      refRes.stdout,
     )?.[1]
+  // Official 2.1.341 (#227): in cloud sessions (which may be shallow clones
+  // without `refs/remotes/origin/HEAD`), fall back to `origin/main` /
+  // `origin/master` or `HEAD` so repository REVIEW.md is followed.
+  if (commit === undefined && isRemoteCloudSession) {
+    const fallbackRefs = await runGit(repo, [
+      'for-each-ref',
+      '--format=%(refname) %(objectname)',
+      'refs/remotes/origin/main',
+      'refs/remotes/origin/master',
+      'refs/heads/main',
+      'refs/heads/master',
+    ])
+    if (fallbackRefs.code === 0) {
+      commit = /^refs\/\S+ ([0-9a-f]{40,64})$/m.exec(fallbackRefs.stdout)?.[1]
+    }
+    if (commit === undefined) {
+      const headRes = await runGit(repo, ['rev-parse', '--verify', 'HEAD'])
+      if (
+        headRes.code === 0 &&
+        /^[0-9a-f]{40,64}$/.test(headRes.stdout.trim())
+      ) {
+        commit = headRes.stdout.trim()
+      }
+    }
+  }
   if (commit === undefined) {
     return headHasReviewMd(
       repo,

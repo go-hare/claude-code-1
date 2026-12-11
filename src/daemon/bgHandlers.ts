@@ -1016,7 +1016,53 @@ async function logRespawnOk(): Promise<void> {
 }
 
 /**
- * densable cEr — `claude respawn <id>|--all`.
+ * Official 2.1.345 (#150) — select jobs for `claude respawn --all`:
+ * - Live non-exec jobs (skipping exec jobs whose shell command already ran so
+ *   commands are never repeated)
+ * - Finished/terminal non-exec jobs left on an older CLI version after an update
+ */
+export function selectJobsForRespawnAll<
+  T extends {
+    short: string
+    state: {
+      state: string
+      cliVersion?: string
+      template?: string
+      respawnFlags: string[]
+      pid?: number
+    }
+  },
+>(
+  allJobs: readonly T[],
+  currentVersion: string,
+  isTerminal: (state: T['state']) => boolean,
+  isExec: (state: T['state']) => boolean,
+): {
+  liveToRespawn: T[]
+  finishedOldVersion: T[]
+  skippedExec: T[]
+} {
+  const liveToRespawn: T[] = []
+  const finishedOldVersion: T[] = []
+  const skippedExec: T[] = []
+  for (const job of allJobs) {
+    if (isExec(job.state)) {
+      skippedExec.push(job)
+      continue
+    }
+    if (!isTerminal(job.state)) {
+      liveToRespawn.push(job)
+    } else if (
+      job.state.cliVersion !== undefined &&
+      job.state.cliVersion !== currentVersion
+    ) {
+      finishedOldVersion.push(job)
+    }
+  }
+  return { liveToRespawn, finishedOldVersion, skippedExec }
+}
+
+/**
  * Restarts background jobs onto the current binary. Does not attach.
  */
 export async function respawnHandler(
@@ -1077,17 +1123,37 @@ export async function respawnHandler(
 
   const { forceRespawnJob } = await import('./forceRespawnJob.js')
   if (target === '--all') {
-    const { isTerminalState, listAllJobs } = await import('./jobState.js')
-    const jobs = (await listAllJobs()).filter(
-      job => !isTerminalState(job.state),
-    )
-    if (jobs.length === 0) {
+    const { isExecJob, isTerminalState, listAllJobs, patchBgJobState } =
+      await import('./jobState.js')
+    const allJobs = await listAllJobs()
+    const currentVersion =
+      typeof MACRO !== 'undefined' && typeof MACRO.VERSION === 'string'
+        ? MACRO.VERSION
+        : ''
+    const { liveToRespawn, finishedOldVersion, skippedExec } =
+      selectJobsForRespawnAll(
+        allJobs,
+        currentVersion,
+        isTerminalState,
+        isExecJob,
+      )
+    for (const skipped of skippedExec) {
+      await logEventAsync('tengu_bg_respawn_unconfirmed_bail', {
+        reason:
+          'exec_already_ran' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+      })
+      process.stdout.write(
+        `skipped ${skipped.short} (shell command already ran)\n`,
+      )
+    }
+    const jobsToHandle = [...liveToRespawn, ...finishedOldVersion]
+    if (jobsToHandle.length === 0) {
       process.stdout.write('no live jobs to respawn\n')
       return
     }
     let restarted = 0
     let stillAlive = 0
-    for (const job of jobs) {
+    for (const job of liveToRespawn) {
       const result = await forceRespawnJob(job.short)
       if (result.ok) {
         restarted++
@@ -1105,7 +1171,37 @@ export async function respawnHandler(
         process.stderr.write(`${job.short}: ${result.error}\n`)
       }
     }
-    if (restarted === jobs.length) await logRespawnOk()
+    // Official 2.1.345 (#150): update finished background sessions left on an
+    // old binary version (respawn if worker pid still live, else re-tag version).
+    for (const job of finishedOldVersion) {
+      if (
+        job.state.pid &&
+        job.state.pid > 0 &&
+        isProcessRunning(job.state.pid)
+      ) {
+        const result = await forceRespawnJob(job.short)
+        if (result.ok) {
+          restarted++
+          const arrow =
+            result.short !== job.short ? ` \u2192 ${result.short}` : ''
+          process.stdout.write(`respawned ${job.short}${arrow}\n`)
+        } else if ('alive' in result && result.alive) {
+          stillAlive++
+          process.exitCode = 1
+          process.stderr.write(
+            `${job.short}: still running — couldn't confirm restart, retry in a moment\n`,
+          )
+        } else {
+          process.exitCode = 1
+          process.stderr.write(`${job.short}: ${result.error}\n`)
+        }
+      } else if (currentVersion) {
+        patchBgJobState(job.short, { cliVersion: currentVersion })
+        restarted++
+        process.stdout.write(`updated ${job.short} to ${currentVersion}\n`)
+      }
+    }
+    if (restarted === jobsToHandle.length) await logRespawnOk()
     else if (restarted > 0 || stillAlive > 0) {
       await logRespawnBad(stillAlive > 0 ? 'still_alive' : 'partial')
     } else await logRespawnBad('spawn_failed')

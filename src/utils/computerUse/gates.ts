@@ -1,9 +1,44 @@
+import { release as osRelease } from 'os'
 import type { CoordinateMode, CuSubGates } from '@ant/computer-use-mcp/types'
 
 import { getDynamicConfig_CACHED_MAY_BE_STALE } from '../../services/analytics/growthbook.js'
 import { isCodeModeEnabled } from '../../services/codeMode/optIn.js'
 import { isEnvTruthy } from '../envUtils.js'
 import { getBootstrapSessionHost, HostSlot } from '../sessionHost.js'
+
+export const MACOS_MIN_COMPUTER_USE_VERSION = 14
+export const SCREEN_CAPTURE_KIT_REQUIRES_MACOS_14 =
+  'ScreenCaptureKit requires macOS 14.0'
+
+/**
+ * Official 2.1.339 (#63): compute macOS major version from `os.release()`
+ * (Darwin 23.x = macOS 14 Sonoma, Darwin 24.x = macOS 15 Sequoia, etc.).
+ * Returns null on non-macOS platforms or unparseable releases.
+ */
+export function getMacOSMajorVersion(
+  releaseStr: string = osRelease(),
+  platform: NodeJS.Platform = process.platform,
+): number | null {
+  if (platform !== 'darwin') return null
+  const darwinMajor = Number.parseInt(releaseStr.split('.')[0] ?? '', 10)
+  if (!Number.isFinite(darwinMajor) || darwinMajor < 20) {
+    return null
+  }
+  return darwinMajor - 9
+}
+
+/**
+ * Official 2.1.339 (#63): macOS Computer Use requires macOS 14.0 or later
+ * (ScreenCaptureKit requirement).
+ */
+export function isMacOSComputerUseSupported(
+  releaseStr: string = osRelease(),
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (platform !== 'darwin') return true
+  const major = getMacOSMajorVersion(releaseStr, platform)
+  return major !== null && major >= MACOS_MIN_COMPUTER_USE_VERSION
+}
 
 type ChicagoConfig = CuSubGates & {
   enabled: boolean
@@ -42,6 +77,10 @@ function hasRequiredSubscription(): boolean {
 }
 
 export function getChicagoEnabled(): boolean {
+  // Official 2.1.339 (#63): Computer Use on macOS requires macOS 14.0 or later.
+  if (process.platform === 'darwin' && !isMacOSComputerUseSupported()) {
+    return false
+  }
   // Official 2.1.328: Computer Use is disabled while Code Mode is active.
   if (isCodeModeEnabled()) {
     return false
@@ -79,4 +118,13 @@ export function getChicagoCoordinateMode(): CoordinateMode {
   const hostState = gatesHostSlot.of(getBootstrapSessionHost())
   hostState.frozenCoordinateMode ??= readConfig().coordinateMode
   return hostState.frozenCoordinateMode
+}
+
+/**
+ * Official 2.1.340 (#135): unfreeze per-host Computer Use gate state after
+ * sign-in/credentials change so Computer Use can be re-evaluated without restart.
+ */
+export function resetComputerUseGatesOnCredentialsChange(): void {
+  const hostState = gatesHostSlot.of(getBootstrapSessionHost())
+  hostState.frozenCoordinateMode = undefined
 }

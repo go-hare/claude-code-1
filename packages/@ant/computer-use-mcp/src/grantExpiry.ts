@@ -35,17 +35,33 @@ export type ExpiringCuGrantFlag =
  * only grants older than `maxAgeMs` expire; otherwise grants older than
  * `min(idle, maxAgeMs)` expire.
  */
+export interface GrantExpiryCutoffOptions {
+  /**
+   * Official 2.1.345 (#355): on macOS, when the user submits a new prompt,
+   * apps granted within the last 24 hours (`maxAgeMs`) remain usable again
+   * even if more than `appIdleMs` (2h) elapsed since the last Computer Use call.
+   */
+  readonly onNewUserPrompt?: boolean
+  readonly platform?: NodeJS.Platform
+}
+
 export function computeGrantExpiryCutoffs(
   lastUseAt: number | undefined,
   now: number = Date.now(),
   cfg: ComputerUseGrantTtlConfig = COMPUTER_USE_GRANT_TTL,
+  options?: GrantExpiryCutoffOptions,
 ): { apps: number; others: number } {
   const cutoff = (idle: number): number =>
     lastUseAt !== undefined && now - lastUseAt < idle
       ? now - cfg.maxAgeMs
       : now - Math.min(idle, cfg.maxAgeMs)
+  const effectivePlatform = options?.platform ?? process.platform
+  const appsCutoff =
+    options?.onNewUserPrompt === true && effectivePlatform === 'darwin'
+      ? now - cfg.maxAgeMs
+      : cutoff(cfg.appIdleMs)
   return {
-    apps: cutoff(cfg.appIdleMs),
+    apps: appsCutoff,
     others: cutoff(cfg.otherIdleMs),
   }
 }
@@ -75,11 +91,13 @@ export function pruneExpiredComputerUseGrants(
   snapshot: ComputerUseGrantSnapshot,
   now: number = Date.now(),
   cfg: ComputerUseGrantTtlConfig = COMPUTER_USE_GRANT_TTL,
+  options?: GrantExpiryCutoffOptions,
 ): PrunedComputerUseGrants {
   const cutoffs = computeGrantExpiryCutoffs(
     snapshot.lastComputerUseAt,
     now,
     cfg,
+    options,
   )
   const keptApps: AppGrant[] = []
   const expiredAppBundleIds: string[] = []

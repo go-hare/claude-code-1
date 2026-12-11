@@ -26,8 +26,11 @@ import type { HooksSettings } from '../../settings/types.js'
 import { jsonStringify } from '../../slowOperations.js'
 import { getAddDirEnabledPlugins } from '../addDirPluginSettings.js'
 import {
+  applyPinnedMarketplaceListing,
   getInMemoryInstalledPlugins,
   isInstallationRelevantToCurrentProject,
+  reconcileEnabledPluginSpellings,
+  resolvePluginRenameWhenMarketplaceReadable,
 } from '../installedPluginsManager.js'
 import {
   getMarketplaceCacheOnly,
@@ -73,7 +76,12 @@ import {
   probeSeedCacheAnyVersion,
 } from './cachePaths.js'
 import { loadPluginManifest } from './manifest.js'
-import { createPluginFromPath, validatePluginPaths } from './pluginBuilder.js'
+import {
+  createPluginFromPath,
+  createPluginLoadFastCache,
+  type PluginLoadFastCache,
+  validatePluginPaths,
+} from './pluginBuilder.js'
 import { cachePlugin } from './sourceInstaller.js'
 
 /**
@@ -131,11 +139,25 @@ export async function loadPluginsFromMarketplaces({
   warnings: PluginWarning[]
 }> {
   const settings = getSettings_DEPRECATED()
-  // Merge --add-dir plugins at lowest priority; standard settings win on conflict
-  const enabledPlugins = {
+  // Look up installed versions once so spelling reconciliation (#149) and
+  // first-pass ZIP cache check can use them without extra disk reads.
+  const installedPluginsData = getInMemoryInstalledPlugins()
+  // #149 (2.1.340): Reconcile plugin ID spelling variants so updates never
+  // turn off enabled plugins due to spelling/casing mismatches.
+  const rawEnabledPlugins = {
     ...getAddDirEnabledPlugins(),
     ...(settings.enabledPlugins || {}),
   }
+  const { resolved: enabledPlugins } = reconcileEnabledPluginSpellings(
+    rawEnabledPlugins,
+    Object.keys(installedPluginsData.plugins),
+  )
+  // #240 (2.1.341): Share a per-pass fast cache (`pluginAssetCache`,
+  // `marketplaceTree`, `skipScopeStats`, `skipKeyStats`) across all plugins.
+  const fastCache = createPluginLoadFastCache({
+    skipScopeStats: true,
+    skipKeyStats: true,
+  })
   const plugins: LoadedPlugin[] = []
   const errors: PluginError[] = []
   const warnings: PluginWarning[] = []
@@ -211,9 +233,7 @@ export async function loadPluginsFromMarketplaces({
     }),
   )
 
-  // Look up installed versions once so the first-pass ZIP cache check
-  // can hit even when the marketplace entry omits `version`.
-  const installedPluginsData = getInMemoryInstalledPlugins()
+  // installedPluginsData already loaded above for #149 spelling reconciliation.
 
   // Load all marketplace plugins in parallel for faster startup
   const results = await Promise.allSettled(
@@ -297,6 +317,27 @@ export async function loadPluginsFromMarketplaces({
             entry,
             marketplaceInstallLocation: marketplaceConfig.installLocation,
           }
+        } else {
+          // #303 (2.1.345): Follow `renamedTo` / `renames` only when the
+          // marketplace catalog is readable.
+          const renameRes = resolvePluginRenameWhenMarketplaceReadable({
+            pluginId,
+            marketplace,
+          })
+          if (renameRes.action === 'rename' && renameRes.renamedPluginId) {
+            const renamedName = parsePluginIdentifier(
+              renameRes.renamedPluginId,
+            ).name
+            const renamedEntry = marketplace.plugins.find(
+              p => p.name === renamedName,
+            )
+            if (renamedEntry) {
+              result = {
+                entry: renamedEntry,
+                marketplaceInstallLocation: marketplaceConfig.installLocation,
+              }
+            }
+          }
         }
       } else {
         result = await getPluginByIdCacheOnly(pluginId)
@@ -320,6 +361,14 @@ export async function loadPluginsFromMarketplaces({
       const installEntry =
         installations.find(isInstallationRelevantToCurrentProject) ??
         installations[0]
+      // #170 (2.1.340): For third-party marketplaces, apply pinned listing
+      // metadata captured at install/version time so remote edits to
+      // marketplace.json do not mutate already-installed plugins.
+      const effectiveEntry = applyPinnedMarketplaceListing(
+        result.entry,
+        installEntry,
+        marketplaceName,
+      )
       // densable archive auth: url marketplace source headers + origin URL
       const mktSource = marketplaceConfig?.source
       const marketplaceHeaders =
@@ -347,7 +396,7 @@ export async function loadPluginsFromMarketplaces({
 
       return cacheOnly
         ? loadPluginFromMarketplaceEntryCacheOnly(
-            result.entry,
+            effectiveEntry,
             result.marketplaceInstallLocation,
             pluginId,
             enabledValue === true,
@@ -356,9 +405,10 @@ export async function loadPluginsFromMarketplaces({
             warnings,
             mktSource,
             enabledOnlyByProjectSettings,
+            fastCache,
           )
         : loadPluginFromMarketplaceEntry(
-            result.entry,
+            effectiveEntry,
             result.marketplaceInstallLocation,
             pluginId,
             enabledValue === true,
@@ -409,33 +459,46 @@ async function loadPluginFromMarketplaceEntryCacheOnly(
   warningsOut?: PluginWarning[],
   marketplaceSource?: MarketplaceSource,
   enabledOnlyByProjectSettings?: boolean,
+  fastCache?: PluginLoadFastCache,
 ): Promise<LoadedPlugin | null> {
   let pluginPath: string
 
   if (typeof entry.source === 'string') {
     // Local relative path — read from the marketplace source dir directly.
     // Skip copyPluginToVersionedCache; startup doesn't need a fresh copy.
+    // #240: Cache `stat(marketplaceInstallLocation).isDirectory()` in `marketplaceTree`.
     let marketplaceDir: string
-    try {
-      marketplaceDir = (await stat(marketplaceInstallLocation)).isDirectory()
+    const cachedIsDir = fastCache?.marketplaceTree.get(
+      marketplaceInstallLocation,
+    )
+    if (cachedIsDir !== undefined) {
+      marketplaceDir = cachedIsDir
         ? marketplaceInstallLocation
         : join(marketplaceInstallLocation, '..')
-    } catch {
-      if (enabledOnlyByProjectSettings) {
-        errorsOut.push({
-          type: 'plugin-not-installed',
-          source: pluginId,
-          plugin: entry.name,
-        })
-      } else {
-        errorsOut.push({
-          type: 'plugin-cache-miss',
-          source: pluginId,
-          plugin: entry.name,
-          installPath: marketplaceInstallLocation,
-        })
+    } else {
+      try {
+        const isDir = (await stat(marketplaceInstallLocation)).isDirectory()
+        fastCache?.marketplaceTree.set(marketplaceInstallLocation, isDir)
+        marketplaceDir = isDir
+          ? marketplaceInstallLocation
+          : join(marketplaceInstallLocation, '..')
+      } catch {
+        if (enabledOnlyByProjectSettings) {
+          errorsOut.push({
+            type: 'plugin-not-installed',
+            source: pluginId,
+            plugin: entry.name,
+          })
+        } else {
+          errorsOut.push({
+            type: 'plugin-cache-miss',
+            source: pluginId,
+            plugin: entry.name,
+            installPath: marketplaceInstallLocation,
+          })
+        }
+        return null
       }
-      return null
     }
     pluginPath = join(marketplaceDir, entry.source)
     // finishLoadingPluginFromPath reads pluginPath — its error handling
@@ -498,6 +561,7 @@ async function loadPluginFromMarketplaceEntryCacheOnly(
       source: marketplaceSource,
       installLocation: marketplaceInstallLocation,
     },
+    fastCache,
   )
 }
 
@@ -787,6 +851,7 @@ async function finishLoadingPluginFromPath(
   pluginPath: string,
   warningsOut?: PluginWarning[],
   marketplace?: { source?: MarketplaceSource; installLocation?: string },
+  fastCache?: PluginLoadFastCache,
 ): Promise<LoadedPlugin | null> {
   const errors: PluginError[] = []
 
@@ -804,6 +869,7 @@ async function finishLoadingPluginFromPath(
     enabled,
     entry.name,
     entry.strict ?? true, // Respect marketplace entry's strict setting
+    fastCache,
   )
   errors.push(...pluginErrors)
   warningsOut?.push(...pluginWarnings)

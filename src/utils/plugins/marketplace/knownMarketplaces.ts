@@ -46,12 +46,14 @@ import {
   shouldSkipWorktreeRepoPluginSettings,
 } from '../worktreePluginSettings.js'
 import isEqual from 'lodash-es/isEqual.js'
-import { join } from 'path'
+import { readFileSync, realpathSync } from 'fs'
+import { join, relative, resolve, sep } from 'path'
 import { readCachedMarketplace } from './catalogParser.js'
 import {
   asKnownMarketplacesStorage,
   type DeclaredMarketplace,
   getKnownMarketplacesFile,
+  getMarketplacesCacheDir,
   getOwnMarketplaceEntry,
   type KnownMarketplacesConfig,
   knownMarketplacesRegistryKey,
@@ -103,6 +105,90 @@ export function getDeclaredMarketplaces(): Record<string, DeclaredMarketplace> {
       ? getNonRepoExtraKnownMarketplaces()
       : (getInitialSettings().extraKnownMarketplaces ?? {})),
   } as unknown as Record<string, DeclaredMarketplace>
+}
+
+function normalizePathForContainment(targetPath: string): string {
+  const abs = resolve(targetPath)
+  try {
+    return realpathSync(abs)
+  } catch {
+    return abs
+  }
+}
+
+function isPathInsideDir(targetPath: string, baseDir: string): boolean {
+  const normTarget = normalizePathForContainment(targetPath)
+  const normBase = normalizePathForContainment(baseDir)
+  const rel = relative(normBase, normTarget)
+  return rel === '' || (!rel.startsWith('..') && !rel.startsWith(sep))
+}
+
+function collectLocalMarketplaceRoots(
+  config: KnownMarketplacesConfig,
+): string[] {
+  const roots: string[] = []
+  for (const entry of Object.values(config)) {
+    if (!entry) continue
+    if (
+      entry.source &&
+      (entry.source.source === 'directory' || entry.source.source === 'file') &&
+      typeof entry.source.path === 'string' &&
+      entry.source.path !== ''
+    ) {
+      roots.push(entry.source.path)
+    }
+    if (
+      entry.source &&
+      (entry.source.source === 'directory' || entry.source.source === 'file') &&
+      typeof entry.installLocation === 'string' &&
+      entry.installLocation !== ''
+    ) {
+      roots.push(entry.installLocation)
+    }
+  }
+  roots.push(getMarketplacesCacheDir())
+  return roots
+}
+
+/**
+ * #57 (2.1.339): Synchronous check whether `filePath` falls inside a plugin
+ * directory loaded from a local marketplace folder (`known_marketplaces.json`
+ * directory/file sources or `plugins/marketplaces/`). Used by Edit/Write
+ * permission evaluation to ask first in `default` and `acceptEdits` modes.
+ */
+export function isPathInLocalMarketplacePluginSync(
+  filePath: string,
+  knownMarketplacesOverride?: KnownMarketplacesConfig,
+): boolean {
+  if (!filePath) return false
+  let config: KnownMarketplacesConfig = knownMarketplacesOverride ?? {}
+  if (knownMarketplacesOverride === undefined) {
+    try {
+      const raw = readFileSync(getKnownMarketplacesFile(), 'utf-8')
+      config = jsonParse(raw) as KnownMarketplacesConfig
+    } catch {
+      config = {}
+    }
+  }
+  for (const root of collectLocalMarketplaceRoots(config)) {
+    if (isPathInsideDir(filePath, root)) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * #57 (2.1.339): Async check whether `filePath` falls inside a plugin
+ * directory loaded from a local marketplace folder.
+ */
+export async function isPathInLocalMarketplacePlugin(
+  filePath: string,
+  storageV5?: unknown,
+): Promise<boolean> {
+  if (!filePath) return false
+  const config = await loadKnownMarketplacesConfigSafe(storageV5)
+  return isPathInLocalMarketplacePluginSync(filePath, config)
 }
 
 /**

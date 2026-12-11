@@ -6,7 +6,12 @@ import {
 } from '../history.js'
 import { Ns } from '@anthropic/ink'
 import type { PastedContent } from './config.js'
-import { classifyGuiEditor, getExternalEditor } from './editor.js'
+import {
+  classifyGuiEditor,
+  getExternalEditor,
+  splitEditorCommandArgs,
+} from './editor.js'
+export { splitEditorCommandArgs }
 import { getFsImplementation } from './fsOperations.js'
 import { toIDEDisplayName } from './ide.js'
 import { writeFileSync_DEPRECATED } from './slowOperations.js'
@@ -65,9 +70,10 @@ export function editFileInEditor(filePath: string): EditorResult {
   }
 
   try {
-    // densable Wut: spawnSync argv (not shell) + EDITOR_OVERRIDES for -w/--wait
+    // densable Wut + 2.1.339 (#30): POSIX shell-word split (handles quotes in
+    // $EDITOR/$VISUAL on macOS/Linux) + EDITOR_OVERRIDES for -w/--wait.
     const editorCommand = EDITOR_OVERRIDES[editor] ?? editor
-    const parts = editorCommand.split(' ')
+    const parts = splitEditorCommandArgs(editorCommand)
     const bin = parts[0] ?? editorCommand
     const args = [...parts.slice(1), filePath]
     const result = spawnSync(bin, args, { stdio: 'inherit' })

@@ -25,7 +25,9 @@ import {
 import {
   getAutoMemPath,
   isAutoMemoryEnabled,
+  isAutoMemoryOffThisSession,
   isAutoMemPath,
+  MEMORY_PAUSED_THIS_SESSION_MESSAGE,
 } from '../../memdir/paths.js'
 import type { Tool } from '../../Tool.js'
 import { BASH_TOOL_NAME } from 'src/tools/BashTool/toolName.js'
@@ -230,6 +232,15 @@ function denyAutoMemTool(tool: Tool, reason: string) {
  */
 export function createAutoMemCanUseTool(memoryDir: string): CanUseToolFn {
   return async (tool: Tool, input: Record<string, unknown>) => {
+    // Official 2.1.345 (#325): immediately block memory writes when auto-memory
+    // has been turned off in this open conversation.
+    if (
+      (tool.name === FILE_WRITE_TOOL_NAME ||
+        tool.name === FILE_EDIT_TOOL_NAME) &&
+      (isAutoMemoryOffThisSession() || !isAutoMemoryEnabled())
+    ) {
+      return denyAutoMemTool(tool, MEMORY_PAUSED_THIS_SESSION_MESSAGE)
+    }
     // Allow REPL — when REPL mode is enabled (ant-default), primitive tools
     // are hidden from the tool list so the forked agent calls REPL instead.
     // REPL's VM context re-invokes this canUseTool for each inner primitive

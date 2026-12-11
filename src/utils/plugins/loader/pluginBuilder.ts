@@ -30,7 +30,7 @@ import {
   PluginMonitorsArraySchema,
 } from '../schemas.js'
 import { folderShadowedByManifestWarnings } from '../zpfLoad.js'
-import { readFile, realpath } from 'fs/promises'
+import { readdir, readFile, realpath } from 'fs/promises'
 import { join, relative, resolve, sep } from 'path'
 import {
   formatManifestFieldIgnoredMessage,
@@ -178,12 +178,59 @@ export async function validatePluginPaths(
  * @param strict - When true, adds errors for duplicate hook files (default: true)
  * @returns Object containing the LoadedPlugin and any errors encountered
  */
+/**
+ * #240 (2.1.341): Per-load-pass asset & directory cache that replaces redundant
+ * per-plugin synchronous/repeated `stat`/`pathExists` syscalls with a single
+ * `readdir` per plugin root (especially impactful on Windows NTFS).
+ */
+export type PluginLoadFastCache = {
+  pluginAssetCache: Map<string, Set<string> | null>
+  marketplaceTree: Map<string, boolean>
+  pluginCache: Map<string, LoadedPlugin>
+  marketplaceCache: Map<string, unknown>
+  skipScopeStats?: boolean
+  skipKeyStats?: boolean
+}
+
+export function createPluginLoadFastCache(options?: {
+  skipScopeStats?: boolean
+  skipKeyStats?: boolean
+}): PluginLoadFastCache {
+  return {
+    pluginAssetCache: new Map(),
+    marketplaceTree: new Map(),
+    pluginCache: new Map(),
+    marketplaceCache: new Map(),
+    skipScopeStats: options?.skipScopeStats ?? true,
+    skipKeyStats: options?.skipKeyStats ?? true,
+  }
+}
+
+async function listPluginTopLevelEntries(
+  pluginPath: string,
+  fastCache?: PluginLoadFastCache,
+): Promise<Set<string> | null> {
+  if (fastCache?.pluginAssetCache.has(pluginPath)) {
+    return fastCache.pluginAssetCache.get(pluginPath) ?? null
+  }
+  try {
+    const entries = await readdir(pluginPath)
+    const set = new Set(entries)
+    fastCache?.pluginAssetCache.set(pluginPath, set)
+    return set
+  } catch {
+    fastCache?.pluginAssetCache.set(pluginPath, null)
+    return null
+  }
+}
+
 export async function createPluginFromPath(
   pluginPath: string,
   source: string,
   enabled: boolean,
   fallbackName: string,
   strict = true,
+  fastCache?: PluginLoadFastCache,
 ): Promise<{
   plugin: LoadedPlugin
   errors: PluginError[]
@@ -191,6 +238,10 @@ export async function createPluginFromPath(
 }> {
   const errors: PluginError[] = []
   const warnings: PluginWarning[] = []
+
+  // #240 (2.1.341): Single `readdir(pluginPath)` replaces 6 separate `pathExists`
+  // stat syscalls per plugin (major speedup on Windows with many plugins).
+  const topLevelEntries = await listPluginTopLevelEntries(pluginPath, fastCache)
 
   // Step 1: Load or create the plugin manifest
   // This provides metadata about the plugin (name, version, etc.)
@@ -221,7 +272,7 @@ export async function createPluginFromPath(
     enabled, // Current enabled state
   }
 
-  // Step 3: Auto-detect optional directories in parallel
+  // Step 3: Auto-detect optional directories using cached single readdir when available
   // densable JAi: always probe folders, then auto-assign only when the
   // manifest does not set the field (`b=!l.commands&&p`).
   const [
@@ -231,14 +282,24 @@ export async function createPluginFromPath(
     outputStylesDirExists,
     themesDirExists,
     workflowsDirExists,
-  ] = await Promise.all([
-    pathExists(join(pluginPath, 'commands')),
-    pathExists(join(pluginPath, 'agents')),
-    pathExists(join(pluginPath, 'skills')),
-    pathExists(join(pluginPath, 'output-styles')),
-    pathExists(join(pluginPath, 'themes')),
-    pathExists(join(pluginPath, 'workflows')),
-  ])
+  ] =
+    topLevelEntries !== null
+      ? [
+          topLevelEntries.has('commands'),
+          topLevelEntries.has('agents'),
+          topLevelEntries.has('skills'),
+          topLevelEntries.has('output-styles'),
+          topLevelEntries.has('themes'),
+          topLevelEntries.has('workflows'),
+        ]
+      : await Promise.all([
+          pathExists(join(pluginPath, 'commands')),
+          pathExists(join(pluginPath, 'agents')),
+          pathExists(join(pluginPath, 'skills')),
+          pathExists(join(pluginPath, 'output-styles')),
+          pathExists(join(pluginPath, 'themes')),
+          pathExists(join(pluginPath, 'workflows')),
+        ])
   warnings.push(
     ...folderShadowedByManifestWarnings(
       pluginPath,

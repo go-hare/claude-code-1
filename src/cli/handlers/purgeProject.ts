@@ -3,7 +3,15 @@
  * Plan + delete project-scoped Claude Code state using existing path helpers.
  */
 import { closeSync, openSync } from 'fs'
-import { lstat, readdir, readFile, rm, stat, writeFile } from 'fs/promises'
+import {
+  lstat,
+  readdir,
+  readFile,
+  readlink,
+  rm,
+  stat,
+  writeFile,
+} from 'fs/promises'
 import { join, resolve } from 'path'
 import { createInterface } from 'readline'
 import type { Readable, Writable } from 'stream'
@@ -55,16 +63,172 @@ function fileHistoryRoot(): string {
   return join(getClaudeConfigHomeDir(), 'file-history')
 }
 
-async function pathExists(p: string): Promise<boolean> {
+export type PurgeSymlinkCheckDeps = {
+  platform?: NodeJS.Platform
+  lstatImpl?: typeof lstat
+  readlinkImpl?: typeof readlink
+}
+
+/**
+ * Official 2.1.345 (#360): detect Windows UNC / network share symlink targets
+ * (`\\server\share`, `//server/share`, `\\?\UNC\server\share`, `\??\UNC\...`).
+ */
+export function isWindowsNetworkShareTarget(target: string): boolean {
+  const trimmed = target.trim()
+  if (trimmed.length === 0) return false
+  return (
+    /^\\\\[^\\/?]+\\[^\\]+/.test(trimmed) ||
+    /^\/\/[^/?]+\/[^/]+/.test(trimmed) ||
+    /^\\\\[.?]\\UNC\\/i.test(trimmed) ||
+    /^\\\?\?\\UNC\\/i.test(trimmed)
+  )
+}
+
+async function isSymlinkPath(
+  p: string,
+  lstatImpl: typeof lstat = lstat,
+): Promise<boolean> {
   try {
-    await stat(p)
-    return true
+    return (await lstatImpl(p)).isSymbolicLink()
   } catch {
     return false
   }
 }
 
+/**
+ * Official 2.1.345 (#326 & #360): inspect a single path with `lstat` before
+ * `claude purge` follows or deletes it. Refuses symlinks (and reports
+ * `ERR_SYMLINK_TO_NETWORK_PATH` on Windows when targeting a UNC/network share)
+ * so external targets are left untouched.
+ */
+export async function inspectPurgeSymlinkFailure(
+  targetPath: string,
+  whatLabel: string,
+  deps?: PurgeSymlinkCheckDeps,
+): Promise<PurgeFailure | null> {
+  const lstatImpl = deps?.lstatImpl ?? lstat
+  const readlinkImpl = deps?.readlinkImpl ?? readlink
+  const platform = deps?.platform ?? process.platform
+
+  let st
+  try {
+    st = await lstatImpl(targetPath)
+  } catch {
+    return null
+  }
+  if (!st.isSymbolicLink()) return null
+
+  let linkTarget = ''
+  try {
+    linkTarget = await readlinkImpl(targetPath)
+  } catch {
+    // unreadable link target — still refuse to follow/delete the symlink
+  }
+
+  if (platform === 'win32' && isWindowsNetworkShareTarget(linkTarget)) {
+    return {
+      message: `${targetPath} was not removed because it is a symlink to a network share (${linkTarget}). Delete those files by hand from the folder that it points to.`,
+      code: 'delete_failed_ERR_SYMLINK_TO_NETWORK_PATH',
+    }
+  }
+
+  return {
+    message: `${targetPath} was not removed because it is a symlink. Remove the ${whatLabel} from the folder that it points to.`,
+    code: 'delete_failed_SYMLINK',
+  }
+}
+
+/**
+ * Official 2.1.345 (#326 & #360): check `~/.claude` (for Windows network share
+ * symlinks), `~/.claude/projects`, the target item path itself, and nested
+ * memory/memory-backup folders before deleting a directory or file.
+ */
+export async function checkPurgePathSymlinkSafety(
+  itemPath: string,
+  itemLabel: string,
+  deps?: PurgeSymlinkCheckDeps,
+): Promise<PurgeFailure | null> {
+  const homeDir = getClaudeConfigHomeDir()
+  const platform = deps?.platform ?? process.platform
+
+  if (platform === 'win32') {
+    const homeFailure = await inspectPurgeSymlinkFailure(
+      homeDir,
+      'Claude Code files',
+      deps,
+    )
+    if (homeFailure?.code === 'delete_failed_ERR_SYMLINK_TO_NETWORK_PATH') {
+      return homeFailure
+    }
+  }
+
+  const projectsDir = getProjectsDir()
+  const resolvedItem = resolve(itemPath)
+  const resolvedProjects = resolve(projectsDir)
+  if (
+    resolvedItem === resolvedProjects ||
+    resolvedItem.startsWith(`${resolvedProjects}/`) ||
+    resolvedItem.startsWith(`${resolvedProjects}\\`)
+  ) {
+    const projectsFailure = await inspectPurgeSymlinkFailure(
+      projectsDir,
+      'project files',
+      deps,
+    )
+    if (projectsFailure) return projectsFailure
+  }
+
+  const whatLabel = /memory[\s-]*backup/i.test(itemLabel)
+    ? 'memory backups'
+    : /memory/i.test(itemLabel)
+      ? 'project files and memory'
+      : 'files'
+  const selfFailure = await inspectPurgeSymlinkFailure(
+    itemPath,
+    whatLabel,
+    deps,
+  )
+  if (selfFailure) return selfFailure
+
+  // Also guard memory-backups/ or memory/ symlink children inside a project dir
+  // before recursively removing the parent project directory.
+  const childChecks: Array<[string, string]> = [
+    [join(itemPath, 'memory-backups'), 'memory backups'],
+    [join(itemPath, 'memory'), 'memory backups'],
+  ]
+  for (const [childPath, childWhat] of childChecks) {
+    const childFailure = await inspectPurgeSymlinkFailure(
+      childPath,
+      childWhat,
+      deps,
+    )
+    if (childFailure) return childFailure
+  }
+
+  return null
+}
+
+async function pathExists(p: string): Promise<boolean> {
+  try {
+    await lstat(p)
+    return true
+  } catch {
+    try {
+      await stat(p)
+      return true
+    } catch {
+      return false
+    }
+  }
+}
+
 async function listSessionIds(projectDir: string): Promise<string[]> {
+  if (
+    (await isSymlinkPath(getProjectsDir())) ||
+    (await isSymlinkPath(projectDir))
+  ) {
+    return []
+  }
   try {
     const ents = await readdir(projectDir)
     return ents
@@ -253,6 +417,7 @@ export type PurgeTerminalDeps = {
   stderrIsTTY?: boolean
   openTty?: () => Readable | null
   openTtyWrite?: () => Writable | null
+  symlinkDeps?: PurgeSymlinkCheckDeps
 }
 
 function defaultOpenDevTtyWrite(): Writable | null {
@@ -483,8 +648,17 @@ export type PurgeFailure = {
 async function deleteItem(
   item: PurgePlanItem,
   projectPath: string | null,
+  symlinkDeps?: PurgeSymlinkCheckDeps,
 ): Promise<PurgeFailure | null> {
   if (item.kind === 'dir' || item.kind === 'file') {
+    const symlinkFailure = await checkPurgePathSymlinkSafety(
+      item.path,
+      item.label,
+      symlinkDeps,
+    )
+    if (symlinkFailure) {
+      return symlinkFailure
+    }
     try {
       if (item.kind === 'dir') {
         await removeDirectoryTreeWithRetry(item.path)
@@ -805,7 +979,11 @@ export async function purgeProjectHandler(
             action = 'delete'
           }
           if (action === 'skip') continue
-          const failure = await deleteItem(item, plan.projectPath)
+          const failure = await deleteItem(
+            item,
+            plan.projectPath,
+            terminalDeps?.symlinkDeps,
+          )
           if (failure) {
             failures.push(failure)
             continue
@@ -847,9 +1025,39 @@ export async function purgeProjectHandler(
       }
     }
 
+    // Official 2.1.345 (#360): on Windows, if ~/.claude itself is a symlink to
+    // a network share, refuse to touch any data, report all paths to delete by
+    // hand, and exit with code 1.
+    const symlinkDeps = terminalDeps?.symlinkDeps
+    if ((symlinkDeps?.platform ?? process.platform) === 'win32') {
+      const homeNetworkFailure = await inspectPurgeSymlinkFailure(
+        getClaudeConfigHomeDir(),
+        'Claude Code files',
+        symlinkDeps,
+      )
+      if (
+        homeNetworkFailure?.code === 'delete_failed_ERR_SYMLINK_TO_NETWORK_PATH'
+      ) {
+        const pathFailures: PurgeFailure[] = [
+          homeNetworkFailure,
+          ...plan.items
+            .filter(
+              i =>
+                i.kind === 'dir' || i.kind === 'file' || i.kind === 'history',
+            )
+            .map(i => ({
+              message: `${i.path} (${i.label}) — delete by hand`,
+              code: 'delete_failed_ERR_SYMLINK_TO_NETWORK_PATH',
+            })),
+        ]
+        finishPurge(pathFailures, '', mirrorOutput)
+        return
+      }
+    }
+
     const failures: PurgeFailure[] = []
     for (const item of plan.items) {
-      const failure = await deleteItem(item, plan.projectPath)
+      const failure = await deleteItem(item, plan.projectPath, symlinkDeps)
       if (failure) {
         failures.push(failure)
       }

@@ -408,8 +408,13 @@ export async function waitUntilUsageLimitReset(
   nowMs: () => number = Date.now,
 ): Promise<boolean> {
   if (signal.aborted) return false
-  let remainingMs = Math.max(0, resetsAtMs - nowMs())
+  const initialWall = nowMs()
+  let remainingMs = Math.max(0, resetsAtMs - initialWall)
   if (remainingMs === 0) return !signal.aborted
+  let lastMono =
+    typeof performance !== 'undefined' && typeof performance.now === 'function'
+      ? performance.now()
+      : initialWall
   while (remainingMs > 0) {
     // Segment sleeps exceeding 32-bit signed int max to avoid setTimeout overflow.
     const chunkMs = Math.min(remainingMs, MAX_SETTIMEOUT_MS)
@@ -426,8 +431,21 @@ export async function waitUntilUsageLimitReset(
       signal.addEventListener('abort', onAbort, { once: true })
     })
     if (!completed || signal.aborted) return false
-    const nextRemaining = Math.max(0, resetsAtMs - nowMs())
-    remainingMs = Math.min(remainingMs - chunkMs, nextRemaining)
+    const curWall = nowMs()
+    const curMono =
+      typeof performance !== 'undefined' &&
+      typeof performance.now === 'function'
+        ? performance.now()
+        : curWall
+    const monoElapsed = Math.max(0, curMono - lastMono)
+    lastMono = curMono
+    const nextRemaining = Math.max(0, resetsAtMs - curWall)
+    // Official 2.1.345 (#340): handle wake-from-sleep cleanly without negative
+    // underflow or spurious failure when wall clock jumps past reset.
+    remainingMs = Math.max(
+      0,
+      Math.min(remainingMs - Math.max(chunkMs, monoElapsed), nextRemaining),
+    )
   }
   return !signal.aborted
 }

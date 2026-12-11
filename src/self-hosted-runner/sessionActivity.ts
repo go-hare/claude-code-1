@@ -94,6 +94,8 @@ export type ActivityPipeState = {
   turnBeganBeforeInitOnTee: boolean
   /** Official `Es` (#1504/#1561) — pre-init parked prompt seen on session_state_changed */
   sawPreInitParked: boolean
+  /** Official 2.1.345 (#364) — log malformed/oversized stdout line warning once per stream */
+  malformedLineWarned?: boolean
 }
 
 function watchdogQuarterMs(limitMs: number): number {
@@ -242,6 +244,10 @@ type ActivityHandlers = {
   onReadyIdle?: (ready: boolean, isResumed?: boolean) => void
   /** Official 2.1.337 (#390): worker epoch (>1 means resumed session) */
   workerEpoch?: number
+  /** Official 2.1.345 (#260): called when child reports a refused/failed model API request */
+  onTurnApiError?: (errorKind: string) => void
+  /** Official 2.1.345 (#361): called when a tool call was unchecked by a failing PreToolUse hook */
+  onPreToolUseUnchecked?: () => void
 }
 
 function logSession(handlers: ActivityHandlers, msg: string): void {
@@ -431,19 +437,72 @@ export function handleActivityLine(
   state: ActivityPipeState,
   handlers: ActivityHandlers,
 ): void {
+  try {
+    handleActivityLineInner(line, state, handlers)
+  } catch (err) {
+    if (!state.malformedLineWarned) {
+      state.malformedLineWarned = true
+      logSession(
+        handlers,
+        `skipped an unhandled activity line (${err instanceof Error ? err.message : String(err)}). The runner goes on, but it may release the session early or keep its slot too long. Logged once for each stream of this session's process; --log-level debug logs each failure.`,
+      )
+    } else {
+      handlers.onDebug?.(
+        `[runner:session] skipped unhandled activity line: ${err instanceof Error ? err.message : String(err)}`,
+      )
+    }
+  }
+}
+
+function handleActivityLineInner(
+  line: string,
+  state: ActivityPipeState,
+  handlers: ActivityHandlers,
+): void {
   let parsed: unknown
   try {
     parsed = JSON.parse(line)
   } catch {
     return
   }
-  if (!parsed || typeof parsed !== 'object') return
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return
   const msg = parsed as Record<string, unknown>
   if (typeof msg.type === 'string') {
     handlers.startupSilenceWatchdog?.heard()
   }
   const emit = handlers.onSessionActivity
   const debug = handlers.onDebug
+
+  // Official 2.1.345 (#260): track refused/failed model API requests on turns
+  if (
+    msg.type === 'result' &&
+    msg.is_error === true &&
+    typeof msg.subtype === 'string'
+  ) {
+    const errKind =
+      typeof msg.error_kind === 'string'
+        ? msg.error_kind
+        : typeof msg.error === 'string'
+          ? msg.error
+          : msg.subtype
+    handlers.onTurnApiError?.(errKind)
+  } else if (
+    msg.type === 'system' &&
+    msg.subtype === 'api_error' &&
+    typeof msg.error_kind === 'string'
+  ) {
+    handlers.onTurnApiError?.(msg.error_kind)
+  }
+
+  // Official 2.1.345 (#361): track tool calls a failing PreToolUse hook didn't check
+  if (
+    msg.type === 'system' &&
+    msg.subtype === 'hook_response' &&
+    msg.hook_event === 'PreToolUse' &&
+    (msg.outcome === 'error' || msg.unchecked_tool_call === true)
+  ) {
+    handlers.onPreToolUseUnchecked?.()
+  }
 
   // Official 2.1.337 (#390): clear ready_idle when child starts work or writes a message before init
   if (

@@ -972,30 +972,49 @@ export async function writeWorkOrderFile(
   return path
 }
 
-/** densable `sqv` — debug-dir artifacts + prune */
+/** Official 2.1.345 (#177) — strip email from debug-dir JSON claims */
+function sanitizeOrchDebugClaims(
+  claims: SpawnHintClaims,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(claims)) {
+    if (k === 'email' || k === 'ccr:email') continue
+    out[k] = v
+  }
+  return out
+}
+
+const ORCH_DEBUG_ARTIFACT_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(jwt|json|stderr)$/
+const ORCH_DEBUG_JSON_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.json$/
+
+/**
+ * densable `sqv` + Official 2.1.345 (#177) — write `<dir>/<jti>.{json,stderr}`
+ * without `email` and without `.jwt`, and prune artifacts older than 5m while running.
+ */
 export async function writeOrchDebugArtifacts(
   debugDir: string,
   claims: SpawnHintClaims,
-  jwt: string,
+  _jwt: string,
   stderr: string,
   onDebug: (msg: string) => void,
 ): Promise<void> {
   const base = join(debugDir, claims.jti)
   try {
-    await writeFile(`${base}.jwt`, jwt, { mode: 0o600 })
-    await writeFile(`${base}.json`, JSON.stringify(claims, null, 2), {
-      mode: 0o600,
-    })
+    await writeFile(
+      `${base}.json`,
+      JSON.stringify(sanitizeOrchDebugClaims(claims), null, 2),
+      { mode: 0o600 },
+    )
     await writeFile(`${base}.stderr`, stderr, { mode: 0o600 })
   } catch (err) {
     onDebug(`[runner:orchestrator] debug-dir write failed: ${errMsg(err)}`)
   }
   try {
     const cutoff = Date.now() - ORCH_DEBUG_PRUNE_MS
-    const re =
-      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(jwt|json|stderr)$/
     for (const name of await readdir(debugDir)) {
-      if (!re.test(name)) continue
+      if (!ORCH_DEBUG_ARTIFACT_RE.test(name)) continue
       const p = join(debugDir, name)
       const st = await stat(p).catch(() => null)
       if (st?.isFile() && st.mtimeMs < cutoff) {
@@ -1005,6 +1024,38 @@ export async function writeOrchDebugArtifacts(
   } catch {
     /* best-effort prune */
   }
+}
+
+/**
+ * Official 2.1.345 (#177) — on orchestrator exit, delete `.json` debug artifacts
+ * written to `--debug-dir` while keeping `.stderr` files for post-mortem inspection.
+ */
+export async function cleanupOrchDebugArtifactsOnExit(
+  debugDir: string | undefined,
+  onDebug?: (msg: string) => void,
+): Promise<number> {
+  if (!debugDir) return 0
+  let removed = 0
+  try {
+    for (const name of await readdir(debugDir)) {
+      if (!ORCH_DEBUG_JSON_RE.test(name)) continue
+      const p = join(debugDir, name)
+      const st = await stat(p).catch(() => null)
+      if (st?.isFile()) {
+        try {
+          await unlink(p)
+          removed++
+        } catch (err) {
+          onDebug?.(
+            `[runner:orchestrator] failed to remove debug-dir file ${p}: ${errMsg(err)}`,
+          )
+        }
+      }
+    }
+  } catch {
+    /* best-effort cleanup */
+  }
+  return removed
 }
 
 export type RunSpawnRunnerHookOpts = {
@@ -1574,6 +1625,25 @@ export function startOrchestratorHealthServer(
       res.end(body)
       return
     }
+    if (req.method === 'GET' && req.url === '/readyz') {
+      if (state.connected) {
+        const body = 'ok\n'
+        res.writeHead(200, {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Content-Length': Buffer.byteLength(body),
+        })
+        res.end(body)
+      } else {
+        const body =
+          'not connected to Anthropic: no poll has succeeded yet, or the last one failed (see last_error on /healthz)\n'
+        res.writeHead(503, {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Content-Length': Buffer.byteLength(body),
+        })
+        res.end(body)
+      }
+      return
+    }
     if (req.method !== 'GET' || req.url !== '/healthz') {
       res.writeHead(404, { 'Content-Type': 'text/plain' })
       res.end('not found\n')
@@ -1725,7 +1795,11 @@ export async function runOrchestratorLoop(
   ): Promise<void> => {
     const res = await apiClient.nackSpawnHint(body, sig)
     if (res?.gave_up) {
-      sessionsGivenUp[body.retryable ? 'retries_exhausted' : 'hook_declined']++
+      const cause = body.retryable ? 'retries_exhausted' : 'hook_declined'
+      sessionsGivenUp[cause]++
+      onStatus(
+        `[runner:warn] Anthropic stopped trying to start a runner for session=${body.session_uuid} (cause=${cause}, attempt=${body.attempt})`,
+      )
     }
   }
 
@@ -1801,7 +1875,27 @@ export async function runOrchestratorLoop(
       poll.pool_pending_session_count ?? null
     healthState.pool_active_session_count =
       poll.pool_active_session_count ?? null
-    sessionsGivenUp.lease_expiry += poll.given_up_count ?? 0
+    const givenUpDelta = poll.given_up_count ?? 0
+    if (givenUpDelta > 0) {
+      sessionsGivenUp.lease_expiry += givenUpDelta
+      const rawGivenUp = (
+        poll as unknown as { given_up_session_uuids?: unknown }
+      ).given_up_session_uuids
+      const givenUpIds = Array.isArray(rawGivenUp)
+        ? rawGivenUp.filter((s): s is string => typeof s === 'string')
+        : []
+      if (givenUpIds.length > 0) {
+        for (const sid of givenUpIds) {
+          onStatus(
+            `[runner:warn] Anthropic stopped trying to start a runner for session=${sid} (cause=lease_expiry)`,
+          )
+        }
+      } else {
+        onStatus(
+          `[runner:warn] Anthropic stopped trying to start a runner for session=<unknown> (cause=lease_expiry, given_up_count=${givenUpDelta})`,
+        )
+      }
+    }
 
     const take = poll.hints.slice(0, args.hookConcurrency)
     const over = poll.hints.slice(args.hookConcurrency)
@@ -2305,6 +2399,7 @@ export async function selfHostedRunnerOrchestratorMain(
     )
   } finally {
     if (drainTimer) clearTimeout(drainTimer)
+    await cleanupOrchDebugArtifactsOnExit(args.debugDir, onDebug)
     scmHandle?.stop()
     try {
       healthServer?.closeAllConnections?.()

@@ -22,12 +22,14 @@ import { getSettings_DEPRECATED } from '../settings/settings.js'
 import type { ShellProvider } from './shellProvider.js'
 
 /**
- * densable 2.1.214 Erg — UTF-8 redirect + OutputEncoding + PSStyle PlainText.
+ * densable 2.1.214 Erg + 2.1.345 (#339): UTF-8 redirect + ProgressPreference
+ * SilentlyContinue (fixes slow Invoke-WebRequest/downloads & Expand-Archive/zip)
+ * + UTF-8 OutputEncoding & Console::OutputEncoding (fixes garbled CJK output)
+ * + PSStyle PlainText.
  * Prepended to user command unless shouldSkipPowerShellEncodingPreamble.
- * Fixes #23 (non-ASCII / raw ANSI) and #25 (PS 5.1 `>`/`>>` UTF-16LE).
  */
 export const POWERSHELL_ENCODING_PREAMBLE =
-  "try { $PSDefaultParameterValues['Out-File:Encoding'] = 'utf8' } catch {}; if ($ExecutionContext.SessionState.LanguageMode -eq 'FullLanguage') { try { $OutputEncoding = [System.Text.UTF8Encoding]::new() } catch {}; if ($null -ne $PSStyle) { try { $PSStyle.OutputRendering = 'PlainText' } catch {} } }; "
+  "try { $PSDefaultParameterValues['Out-File:Encoding'] = 'utf8' } catch {}; try { $global:ProgressPreference = 'SilentlyContinue' } catch {}; if ($ExecutionContext.SessionState.LanguageMode -eq 'FullLanguage') { try { $OutputEncoding = [System.Text.UTF8Encoding]::new(); [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new() } catch {}; if ($null -ne $PSStyle) { try { $PSStyle.OutputRendering = 'PlainText' } catch {} } }; "
 
 const PLAIN_ASSIGNMENT_RE =
   /^(?:\s*(?:#.*)?|(?:export +|declare -x +)?([A-Za-z_]\w*)=((?:[\w@%+=:,./-]|'[^'\0]*'|"(?:[^"\\$`\0]|\\[^\0])*")*))$/

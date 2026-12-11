@@ -14,7 +14,7 @@ import {
   execFileNoThrowWithCwd,
 } from '../../execFileNoThrow.js'
 import { getFsImplementation } from '../../fsOperations.js'
-import { gitExe } from '../../git.js'
+import { buildHardenedGitArgs, buildHardenedGitEnv, gitExe } from '../../git.js'
 import {
   rewritePluginGitUrlPreferHttps,
   shouldKeepMarketplaceOnFailure,
@@ -27,8 +27,12 @@ import {
   withMarketplaceCacheLock,
 } from '../marketplaceMoveRetry.js'
 import { isValidGitHubRepoSlug, type MarketplaceSource } from '../schemas.js'
+import { existsSync, readFileSync } from 'fs'
 import { join } from 'path'
-import { marketplaceJsonExistsViaV5 } from './catalogParser.js'
+import {
+  marketplaceJsonExistsViaV5,
+  readCachedMarketplace,
+} from './catalogParser.js'
 import {
   buildSparseCheckoutCommands,
   checkUppercaseCommitShaRefError,
@@ -87,18 +91,18 @@ export async function gitPull(
   },
 ): Promise<{ code: number; stderr: string }> {
   logForDebugging(`git pull: cwd=${cwd} ref=${ref ?? 'default'}`)
-  const env = {
+  const env = buildHardenedGitEnv({
     ...process.env,
     ...GIT_NO_PROMPT_ENV,
     ...(options?.skipLfs ? { GIT_LFS_SKIP_SMUDGE: '1' } : {}),
-  }
+  })
   const remoteOrigin = await isRemoteOriginRepo(cwd, env)
-  const credentialArgs = [
+  const credentialArgs = buildHardenedGitArgs([
     ...GIT_LONGPATHS_ARGS,
     ...GIT_HARDENED_CONFIG_ARGS,
     ...(remoteOrigin ? GIT_NO_FILE_PROTOCOL_ARGS : []),
     ...(options?.disableCredentialHelper ? ['-c', 'credential.helper='] : []),
-  ]
+  ])
 
   // Official 2.1.328 SHA-pin preservation (`chunk@284022131.js@78700`):
   // uppercase SHA refs are refused; full lowercase commit SHAs hold the
@@ -384,6 +388,96 @@ function formatHttpsCredentialHelperHint(gitUrl: string): string {
 }
 
 /**
+ * #305 (2.1.345): Exact official diagnostic when both `bitbucket.org` and
+ * `ssh.bitbucket.org` SSH attempts fail after Bitbucket's SSH migration.
+ */
+export const BITBUCKET_SSH_MIGRATION_DIAGNOSTIC =
+  'Bitbucket has moved SSH from bitbucket.org to ssh.bitbucket.org. Claude Code tried both. If this works in your terminal, use ssh.bitbucket.org in the address: ssh -T git@ssh.bitbucket.org'
+
+const BITBUCKET_SCP_RE = /^git@bitbucket\.org:(.+)$/i
+const BITBUCKET_SSH_URL_RE =
+  /^ssh:\/\/git@(?:altssh\.)?bitbucket\.org(?::\d+)?\/(.+)$/i
+
+/**
+ * #305 (2.1.345): Rewrite `bitbucket.org` / `altssh.bitbucket.org` SSH URLs
+ * to `ssh.bitbucket.org` for retry during Bitbucket's SSH host migration.
+ */
+export function rewriteBitbucketSshUrl(gitUrl: string): string | null {
+  const trimmed = gitUrl.trim()
+  const scp = BITBUCKET_SCP_RE.exec(trimmed)
+  if (scp?.[1]) {
+    return `git@ssh.bitbucket.org:${scp[1]}`
+  }
+  const ssh = BITBUCKET_SSH_URL_RE.exec(trimmed)
+  if (ssh?.[1]) {
+    return `ssh://git@ssh.bitbucket.org/${ssh[1]}`
+  }
+  return null
+}
+
+/**
+ * #171 (2.1.340): Inspect a user's git template config (`GIT_TEMPLATE_DIR` /
+ * `GIT_CONFIG_PARAMETERS`) for `url.<base>.insteadOf` rules that match `gitUrl`.
+ * Because hardened plugin git invocations isolate template config, if a template
+ * defines an `insteadOf` rewrite for `gitUrl` that git cannot apply, fail closed
+ * instead of silently downloading from the unrewritten URL.
+ */
+export function checkGitTemplateInsteadOfFailure(
+  gitUrl: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  const templateDir = env.GIT_TEMPLATE_DIR?.trim()
+  const configCandidates: string[] = []
+  if (templateDir) {
+    configCandidates.push(join(templateDir, 'config'))
+  }
+  const rawParams = env.GIT_CONFIG_PARAMETERS ?? ''
+  if (/insteadOf/i.test(rawParams)) {
+    const paramMatches = rawParams.matchAll(
+      /'url\.([^']+)\.insteadOf=([^']+)'/gi,
+    )
+    for (const m of paramMatches) {
+      const targetPrefix = m[1]
+      const matchPrefix = m[2]
+      if (matchPrefix && gitUrl.startsWith(matchPrefix)) {
+        if (targetPrefix && /^(?:file:|ext::)/i.test(targetPrefix.trim())) {
+          return `Plugin download failed: git could not apply url "${matchPrefix}" insteadOf rewrite "${targetPrefix}" from your git config/template.`
+        }
+      }
+    }
+  }
+  for (const cfgPath of configCandidates) {
+    if (!existsSync(cfgPath)) continue
+    let text: string
+    try {
+      text = readFileSync(cfgPath, 'utf-8')
+    } catch (err) {
+      return `Plugin download failed: could not read git template config at ${cfgPath} to apply insteadOf rewrite (${errorMessage(err)}).`
+    }
+    let currentUrlBase: string | null = null
+    for (const rawLine of text.split(/\r?\n/)) {
+      const line = rawLine.trim()
+      const section = /^\[url\s+"([^"]+)"\]$/i.exec(line)
+      if (section?.[1]) {
+        currentUrlBase = section[1]
+        continue
+      }
+      if (line.startsWith('[')) {
+        currentUrlBase = null
+        continue
+      }
+      if (!currentUrlBase) continue
+      const insteadMatch = /^insteadOf\s*=\s*(.+)$/i.exec(line)
+      const prefix = insteadMatch?.[1]?.trim().replace(/^"(.*)"$/, '$1')
+      if (prefix && gitUrl.startsWith(prefix)) {
+        return `Plugin download failed: git cannot apply the insteadOf address rewrite (${prefix} -> ${currentUrlBase}) from your git template (${cfgPath}). Configure url."${currentUrlBase}".insteadOf in your global git config instead of init.templateDir.`
+      }
+    }
+  }
+  return null
+}
+
+/**
  * Git clone operation
  *
  * Clones a git repository with a configurable timeout (default 120s, override via CLAUDE_CODE_PLUGIN_GIT_TIMEOUT_MS)
@@ -430,11 +524,11 @@ async function gitClone(
   }
   const isRemoteUrl = isRemoteGitUrl(gitUrl)
   const commitShaPin = isFullLowercaseCommitSha(ref) ? ref : undefined
-  const hardenedGitArgs = [
+  const hardenedGitArgs = buildHardenedGitArgs([
     ...GIT_LONGPATHS_ARGS,
     ...GIT_HARDENED_CONFIG_ARGS,
     ...(isRemoteUrl ? GIT_NO_FILE_PROTOCOL_ARGS : []),
-  ]
+  ])
 
   const useSparse = sparsePaths && sparsePaths.length > 0
   const args = [
@@ -468,16 +562,63 @@ async function gitClone(
     `git clone: url=${redactUrlCredentials(gitUrl)} ref=${ref ?? 'default'} timeout=${timeoutMs}ms`,
   )
 
-  const cloneEnv = {
+  const rawCloneEnv: NodeJS.ProcessEnv = {
     ...process.env,
     ...GIT_NO_PROMPT_ENV,
     ...(skipLfs ? { GIT_LFS_SKIP_SMUDGE: '1' } : {}),
   }
+
+  // #171 (2.1.340): Fail closed if git cannot apply an `insteadOf` rewrite
+  // configured in the user's git template instead of silently downloading from
+  // the unrewritten URL. Inspect before buildHardenedGitEnv clears GIT_CONFIG_PARAMETERS.
+  const templateInsteadOfErr = checkGitTemplateInsteadOfFailure(
+    gitUrl,
+    rawCloneEnv,
+  )
+  if (templateInsteadOfErr !== null) {
+    return { code: 1, stderr: templateInsteadOfErr }
+  }
+
+  const cloneEnv = buildHardenedGitEnv(rawCloneEnv)
+
   let result = await execFileNoThrowWithCwd(gitExe(), args, {
     timeout: timeoutMs,
     stdin: 'ignore',
     env: cloneEnv,
   })
+
+  // #305 (2.1.345): Bitbucket SSH migration (`bitbucket.org` -> `ssh.bitbucket.org`).
+  // Retry once against `ssh.bitbucket.org`, and if both fail return the exact
+  // Bitbucket migration diagnostic.
+  let bitbucketBothFailed = false
+  if (result.code !== 0) {
+    const bitbucketRetryUrl = rewriteBitbucketSshUrl(gitUrl)
+    if (bitbucketRetryUrl !== null) {
+      logForDebugging(
+        `Bitbucket SSH clone failed for ${redactUrlCredentials(gitUrl)}; retrying with ${redactUrlCredentials(bitbucketRetryUrl)}`,
+        { level: 'warn' },
+      )
+      await getFsImplementation()
+        .rm(targetPath, { recursive: true, force: true })
+        .catch(() => {})
+      const retryArgs = [...args.slice(0, -2), bitbucketRetryUrl, targetPath]
+      const retryResult = await execFileNoThrowWithCwd(gitExe(), retryArgs, {
+        timeout: timeoutMs,
+        stdin: 'ignore',
+        env: cloneEnv,
+      })
+      if (retryResult.code === 0) {
+        result = retryResult
+        gitUrl = bitbucketRetryUrl
+      } else {
+        bitbucketBothFailed = true
+        result = {
+          ...retryResult,
+          stderr: `${BITBUCKET_SSH_MIGRATION_DIAGNOSTIC}\n\nOriginal error: ${retryResult.stderr || result.stderr}`,
+        }
+      }
+    }
+  }
 
   // Official 2.1.325 #2378 (`z7t`): when `ref` is a full commit SHA, fetch
   // all branches and tags, verify that a branch or tag holds the commit via
@@ -619,11 +760,11 @@ async function gitClone(
       // Official 2.1.325 #2310 (`b6` + `T6`): preserve repository root files
       // on older git versions (e.g. git 2.34) where `sparse-checkout set --cone`
       // needs `core.sparseCheckoutCone=true` + `sparse-checkout init --cone`.
-      const sparseEnv = {
+      const sparseEnv = buildHardenedGitEnv({
         ...process.env,
         ...GIT_NO_PROMPT_ENV,
         ...(skipLfs ? { GIT_LFS_SKIP_SMUDGE: '1' } : {}),
-      }
+      })
       const supportsConeSet = await detectGitSparseConeSetSupport(
         targetPath,
         sparseEnv,
@@ -692,6 +833,11 @@ async function gitClone(
       ...result,
       stderr: `Git clone timed out after ${Math.round(timeoutMs / 1000)}s. The repository may be too large for the current timeout. Set CLAUDE_CODE_PLUGIN_GIT_TIMEOUT_MS to increase it (e.g., 300000 for 5 minutes).\n\nOriginal error: ${result.stderr}`,
     }
+  }
+
+  // #305: If both Bitbucket SSH hosts failed, preserve the exact migration diagnostic.
+  if (bitbucketBothFailed) {
+    return result
   }
 
   // Enhance error messages for common scenarios
@@ -871,15 +1017,15 @@ async function reconcileSparseCheckout(
   cwd: string,
   sparsePaths: string[] | undefined,
 ): Promise<{ code: number; stderr: string }> {
-  const env = { ...process.env, ...GIT_NO_PROMPT_ENV }
+  const env = buildHardenedGitEnv({ ...process.env, ...GIT_NO_PROMPT_ENV })
 
   if (sparsePaths && sparsePaths.length > 0) {
     const remoteOrigin = await isRemoteOriginRepo(cwd, env)
-    const sparseHardenedArgs = [
+    const sparseHardenedArgs = buildHardenedGitArgs([
       ...GIT_LONGPATHS_ARGS,
       ...GIT_HARDENED_CONFIG_ARGS,
       ...(remoteOrigin ? GIT_NO_FILE_PROTOCOL_ARGS : []),
-    ]
+    ])
     // Official 2.1.325 #2310: preserve repository root files on git < 2.35 (e.g. 2.34)
     const supportsConeSet = await detectGitSparseConeSetSupport(cwd, env)
     for (const sparseArgs of buildSparseCheckoutCommands(
@@ -927,7 +1073,7 @@ export async function setMarketplaceGitOriginUrl(
   await execFileNoThrowWithCwd(
     gitExe(),
     ['--git-dir=.git', 'remote', 'set-url', '--', 'origin', url],
-    { cwd, stdin: 'ignore' },
+    { cwd, stdin: 'ignore', timeout: getPluginGitTimeoutMs() },
   )
 }
 
@@ -977,6 +1123,15 @@ export async function cacheMarketplaceFromGit(
   // to the rm+clone fallback.
   const reconcileResult = await reconcileSparseCheckout(cachePath, sparsePaths)
   if (reconcileResult.code === 0) {
+    // #303 (2.1.345): Snapshot HEAD before pulling so if the update brings a
+    // malformed marketplace.json we can roll back instead of breaking loaded plugins.
+    const prevHeadRes = await execFileNoThrowWithCwd(
+      gitExe(),
+      ['rev-parse', 'HEAD'],
+      { cwd: cachePath, timeout: 10_000, stdin: 'ignore' },
+    )
+    const prevHead =
+      prevHeadRes.code === 0 ? prevHeadRes.stdout.trim() : undefined
     const pullStarted = performance.now()
     const pullResult = await gitPull(cachePath, ref, {
       disableCredentialHelper: options?.disableCredentialHelper,
@@ -991,7 +1146,29 @@ export async function cacheMarketplaceFromGit(
       performance.now() - pullStarted,
       pullResult.code === 0 ? undefined : classifyFetchError(pullResult.stderr),
     )
-    if (pullResult.code === 0) return
+    if (pullResult.code === 0) {
+      // #303 (2.1.345): Validate updated marketplace.json before accepting the pull.
+      try {
+        await readCachedMarketplace(cachePath)
+        return
+      } catch (validationErr) {
+        if (prevHead && /^[0-9a-f]{40}$/i.test(prevHead)) {
+          logForDebugging(
+            `Updated marketplace.json at ${cachePath} is invalid (${errorMessage(validationErr)}); rolling back to ${prevHead}`,
+            { level: 'warn' },
+          )
+          await execFileNoThrowWithCwd(
+            gitExe(),
+            ['reset', '--hard', prevHead],
+            { cwd: cachePath, timeout: 10_000, stdin: 'ignore' },
+          ).catch(() => {})
+        }
+        throw new TelemetrySafeError_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS(
+          `Marketplace update rejected: invalid marketplace.json (${errorMessage(validationErr)}). Kept previous working marketplace.`,
+          'Marketplace update rejected: invalid marketplace.json',
+        )
+      }
+    }
     // Official KEEP_MARKETPLACE_ON_FAILURE — keep existing clone when
     // marketplace.json is still present (skip re-clone wipe).
     if (shouldKeepMarketplaceOnFailure()) {
@@ -1126,7 +1303,25 @@ export async function cacheMarketplaceFromGit(
         `Failed to clone marketplace repository: ${classifyFetchError(result.stderr)} (exit ${result.code})`,
       )
     }
+    // #303 (2.1.345): Validate newly cloned marketplace.json before discarding
+    // backupPath so a bad marketplace.json never breaks already-loaded plugins.
     if (movedAside) {
+      try {
+        await readCachedMarketplace(cachePath)
+      } catch (validationErr) {
+        logForDebugging(
+          `Cloned marketplace.json at ${cachePath} is invalid (${errorMessage(validationErr)}); restoring previous backup`,
+          { level: 'warn' },
+        )
+        await rmWithWindowsRetry(cachePath, { rmFn }).catch(() => {})
+        await renameWithWindowsRetry(backupPath, cachePath, { renameFn }).catch(
+          () => {},
+        )
+        throw new TelemetrySafeError_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS(
+          `Marketplace update rejected: invalid marketplace.json (${errorMessage(validationErr)}). Kept previous working marketplace.`,
+          'Marketplace update rejected: invalid marketplace.json',
+        )
+      }
       try {
         await rmWithWindowsRetry(backupPath, { rmFn })
       } catch {

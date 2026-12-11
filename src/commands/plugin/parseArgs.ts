@@ -152,6 +152,14 @@ export function parsePluginArgs(args?: string): ParsedCommand {
       if (directInstall?.kind === 'address') {
         return { type: 'install', marketplace: directInstall.address }
       }
+      if (directInstall?.kind === 'pluginId') {
+        const atIdx = directInstall.pluginId.lastIndexOf('@')
+        return {
+          type: 'install',
+          plugin: directInstall.pluginId.slice(0, atIdx),
+          marketplace: directInstall.pluginId.slice(atIdx + 1),
+        }
+      }
       if (isDirectGitInstallAddress(target)) {
         return { type: 'install', marketplace: target }
       }

@@ -2,7 +2,9 @@
  * densable 2.1.224 session child spawn helpers (sjv / Njv / tBh / fff / xWl / AFi).
  * Pure recovered surface — full process lifecycle lives in sessionHandler.
  */
-import { join } from 'node:path'
+import { readFileSync } from 'node:fs'
+import { writeFile } from 'node:fs/promises'
+import { isAbsolute, join, resolve, sep } from 'node:path'
 import {
   isAnthropicManagedGitActiveForPhase,
   shouldSkipAgentProxyGitSetupInChildSession,
@@ -10,6 +12,342 @@ import {
   type WrapperScriptPhase,
 } from '../utils/agentProxy/ghShim.js'
 import { sessionChildProxyEnvOverlay } from './egressProxyAuth.js'
+
+/** Official 2.1.345 (#262, #267) — threshold above which bulky CLI args spill to --session-args-file */
+export const SESSION_ARGS_FILE_THRESHOLD_BYTES = 32_768
+export const SESSION_ARGS_FILE_NAME = 'session-args.json'
+
+/** Official 2.1.345 (#267) — exact error prefix when --session-args-file cannot be used */
+export function formatSessionArgsFileError(detail: string): string {
+  return `Claude Code did not start: It could not use the file that --session-args-file names, an option that only a self-hosted runner sets. A wrapper script or command hook that starts Claude Code must pass on --session-args-file, --sdk-url, and CLAUDE_CONFIG_DIR unchanged, must let Claude Code read the file, and must start this version of Claude Code or newer. (${detail})`
+}
+
+const SPILLABLE_SESSION_FLAGS = new Set([
+  '--tools',
+  '--allowedTools',
+  '--allowed-tools',
+  '--disallowedTools',
+  '--disallowed-tools',
+  '--append-system-prompt',
+  '--system-prompt',
+  '--agents',
+])
+
+/**
+ * Official 2.1.345 (#262, #267) — write bulky child args (e.g. very long tool
+ * lists that would exceed OS ARG_MAX / E2BIG) into `<configDir>/session-args.json`
+ * and return a compact argv containing `--session-args-file <path>`.
+ */
+export async function maybeSpillArgsToSessionArgsFile(opts: {
+  configDir: string
+  argv: string[]
+  thresholdBytes?: number
+  onDebug?: (msg: string) => void
+}): Promise<string[]> {
+  const threshold = opts.thresholdBytes ?? SESSION_ARGS_FILE_THRESHOLD_BYTES
+  const totalBytes = opts.argv.reduce((n, a) => n + Buffer.byteLength(a) + 1, 0)
+  if (totalBytes <= threshold) {
+    return opts.argv
+  }
+  const kept: string[] = []
+  const spilled: string[] = []
+  for (let i = 0; i < opts.argv.length; i++) {
+    const arg = opts.argv[i]!
+    const eqIdx = arg.indexOf('=')
+    const flagName = eqIdx > 0 ? arg.slice(0, eqIdx) : arg
+    if (SPILLABLE_SESSION_FLAGS.has(flagName)) {
+      if (eqIdx > 0) {
+        spilled.push(arg)
+      } else if (i + 1 < opts.argv.length) {
+        spilled.push(arg, opts.argv[++i]!)
+      } else {
+        spilled.push(arg)
+      }
+    } else {
+      kept.push(arg)
+    }
+  }
+  if (spilled.length === 0) {
+    return opts.argv
+  }
+  const filePath = join(opts.configDir, SESSION_ARGS_FILE_NAME)
+  await writeFile(filePath, JSON.stringify({ version: 1, args: spilled }), {
+    mode: 0o600,
+  })
+  opts.onDebug?.(
+    `[runner:session] Spilled ${spilled.length} arg token(s) (${totalBytes} total argv bytes) to --session-args-file ${filePath}`,
+  )
+  return [...kept, '--session-args-file', filePath]
+}
+
+/**
+ * Official 2.1.345 (#267) — expand `--session-args-file` in CLI argv before
+ * Commander parses flags. Validates `--sdk-url` and `CLAUDE_CONFIG_DIR` are
+ * present and that the file lives inside `CLAUDE_CONFIG_DIR` and is valid JSON.
+ */
+export function expandSessionArgsFileInArgv(
+  argv: string[],
+  env: NodeJS.ProcessEnv = process.env,
+): { argv: string[]; error?: string } {
+  let flagIdx = -1
+  let flagValue: string | undefined
+  let flagConsumesNext = false
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]!
+    if (a === '--session-args-file') {
+      flagIdx = i
+      flagValue = argv[i + 1]
+      flagConsumesNext = true
+      break
+    }
+    if (a.startsWith('--session-args-file=')) {
+      flagIdx = i
+      flagValue = a.slice('--session-args-file='.length)
+      flagConsumesNext = false
+      break
+    }
+  }
+  if (flagIdx === -1) {
+    return { argv }
+  }
+  if (!flagValue) {
+    return {
+      argv,
+      error: formatSessionArgsFileError(
+        'missing path after --session-args-file',
+      ),
+    }
+  }
+  const hasSdkUrl = argv.some(
+    a => a === '--sdk-url' || a.startsWith('--sdk-url='),
+  )
+  if (!hasSdkUrl) {
+    return {
+      argv,
+      error: formatSessionArgsFileError('--sdk-url was not passed'),
+    }
+  }
+  const configDir = env.CLAUDE_CONFIG_DIR?.trim()
+  if (!configDir) {
+    return {
+      argv,
+      error: formatSessionArgsFileError('CLAUDE_CONFIG_DIR is not set'),
+    }
+  }
+  const resolvedConfigDir = resolve(configDir)
+  const resolvedFile = isAbsolute(flagValue)
+    ? resolve(flagValue)
+    : resolve(resolvedConfigDir, flagValue)
+  if (
+    resolvedFile !== resolvedConfigDir &&
+    !resolvedFile.startsWith(resolvedConfigDir + sep)
+  ) {
+    return {
+      argv,
+      error: formatSessionArgsFileError(
+        `${flagValue} is outside CLAUDE_CONFIG_DIR (${configDir})`,
+      ),
+    }
+  }
+  let raw: string
+  try {
+    raw = readFileSync(resolvedFile, 'utf8')
+  } catch (err) {
+    return {
+      argv,
+      error: formatSessionArgsFileError(
+        `could not read ${resolvedFile}: ${err instanceof Error ? err.message : String(err)}`,
+      ),
+    }
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch (err) {
+    return {
+      argv,
+      error: formatSessionArgsFileError(
+        `invalid JSON in ${resolvedFile}: ${err instanceof Error ? err.message : String(err)}`,
+      ),
+    }
+  }
+  const extraArgs = Array.isArray(parsed)
+    ? parsed
+    : parsed !== null &&
+        typeof parsed === 'object' &&
+        Array.isArray((parsed as { args?: unknown }).args)
+      ? (parsed as { args: unknown[] }).args
+      : null
+  if (!extraArgs || !extraArgs.every(x => typeof x === 'string')) {
+    return {
+      argv,
+      error: formatSessionArgsFileError(
+        `${resolvedFile} must be a JSON array of strings or { args: string[] }`,
+      ),
+    }
+  }
+  const next = [
+    ...argv.slice(0, flagIdx),
+    ...extraArgs,
+    ...argv.slice(flagIdx + (flagConsumesNext ? 2 : 1)),
+  ]
+  return { argv: next }
+}
+
+/**
+ * Official 2.1.345 (#369) — wrapper `--system-prompt` / `--append-system-prompt`
+ * text adds to the server's prompt, whereas `--system-prompt-file` /
+ * `--append-system-prompt-file` replaces the server's prompt slot
+ * (`@internal Replaces the custom system prompt (the --system-prompt / initialize systemPrompt slot)`).
+ */
+export function resolveRunnerSystemPromptSemantics(opts: {
+  serverSystemPrompt?: string
+  wrapperSystemPrompt?: string
+  wrapperAppendSystemPrompt?: string
+  wrapperSystemPromptFileContent?: string
+  wrapperAppendSystemPromptFileContent?: string
+}): {
+  systemPrompt?: string
+  appendSystemPrompt?: string
+  replacedServerSlot: boolean
+} {
+  const replacedServerSlot =
+    opts.wrapperSystemPromptFileContent !== undefined ||
+    opts.wrapperAppendSystemPromptFileContent !== undefined
+  if (opts.wrapperSystemPromptFileContent !== undefined) {
+    return {
+      systemPrompt: opts.wrapperSystemPromptFileContent,
+      appendSystemPrompt: opts.wrapperAppendSystemPromptFileContent,
+      replacedServerSlot: true,
+    }
+  }
+  if (opts.wrapperAppendSystemPromptFileContent !== undefined) {
+    return {
+      systemPrompt: opts.serverSystemPrompt,
+      appendSystemPrompt: opts.wrapperAppendSystemPromptFileContent,
+      replacedServerSlot: true,
+    }
+  }
+  const parts = [
+    opts.serverSystemPrompt,
+    opts.wrapperSystemPrompt,
+    opts.wrapperAppendSystemPrompt,
+  ].filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+  return {
+    systemPrompt: opts.serverSystemPrompt,
+    appendSystemPrompt:
+      parts.length > 0
+        ? parts.slice(opts.serverSystemPrompt ? 1 : 0).join('\n\n') || undefined
+        : undefined,
+    replacedServerSlot,
+  }
+}
+
+/**
+ * Official 2.1.345 (#367) — on macOS and Linux, protect a self-hosted runner's
+ * `--base-dir` from writes by other sandboxed sessions unless the sandboxed
+ * session starts inside `--base-dir` or `--base-dir` is explicitly allowed in
+ * user or managed settings.
+ */
+export function isRunnerBaseDirWriteProtected(opts: {
+  targetPath: string
+  runnerBaseDir: string | undefined
+  sessionCwd: string
+  allowedWriteRoots?: readonly string[]
+  platform?: NodeJS.Platform
+}): boolean {
+  const plat = opts.platform ?? process.platform
+  if (plat !== 'darwin' && plat !== 'linux') return false
+  if (!opts.runnerBaseDir) return false
+  const base = resolve(opts.runnerBaseDir)
+  const target = resolve(opts.targetPath)
+  const cwd = resolve(opts.sessionCwd)
+  const isUnder = (p: string, dir: string): boolean =>
+    p === dir || p.startsWith(dir.endsWith(sep) ? dir : dir + sep)
+  if (!isUnder(target, base)) return false
+  if (isUnder(cwd, base)) return false
+  for (const allowed of opts.allowedWriteRoots ?? []) {
+    if (isUnder(base, resolve(allowed)) || isUnder(target, resolve(allowed))) {
+      return false
+    }
+  }
+  return true
+}
+
+const MANAGED_CLOUD_PROVIDER_ENV_KEYS = [
+  'CLAUDE_CODE_USE_BEDROCK',
+  'CLAUDE_CODE_USE_VERTEX',
+  'CLAUDE_CODE_USE_FOUNDRY',
+  'CLAUDE_CODE_USE_MANTLE',
+  'CLAUDE_CODE_USE_ANTHROPIC_AWS',
+  'ANTHROPIC_BEDROCK_BASE_URL',
+  'ANTHROPIC_VERTEX_PROJECT_ID',
+  'CLOUD_ML_REGION',
+  'ANTHROPIC_FOUNDRY_RESOURCE',
+  'ANTHROPIC_FOUNDRY_BASE_URL',
+  'ANTHROPIC_BASE_URL',
+  'AWS_REGION',
+  'AWS_PROFILE',
+] as const
+
+export type ManagedRunnerAuthSettings = {
+  env?: Record<string, unknown> | null
+  apiKeyHelper?: string | null
+} | null
+
+/**
+ * Official 2.1.345 (#176) — extract cloud provider env vars and sign-in helper
+ * settings from `managed-settings.json` so self-hosted runner child sessions
+ * honor them (`CLAUDE_CODE_KEEP_LAUNCH_SIGN_IN=1`) instead of stripping them.
+ */
+export function buildManagedCloudProviderEnvOverlay(
+  managedSettings: ManagedRunnerAuthSettings | undefined,
+): Record<string, string> {
+  if (!managedSettings) return {}
+  const out: Record<string, string> = {}
+  let hasProviderOrSignIn = false
+  if (
+    typeof managedSettings.apiKeyHelper === 'string' &&
+    managedSettings.apiKeyHelper.trim() !== ''
+  ) {
+    hasProviderOrSignIn = true
+  }
+  const mEnv = managedSettings.env
+  if (mEnv && typeof mEnv === 'object' && !Array.isArray(mEnv)) {
+    for (const key of MANAGED_CLOUD_PROVIDER_ENV_KEYS) {
+      const val = mEnv[key]
+      if (
+        typeof val === 'string' ||
+        typeof val === 'number' ||
+        typeof val === 'boolean'
+      ) {
+        const str = String(val).trim()
+        if (str !== '') {
+          out[key] = str
+          if (
+            key === 'CLAUDE_CODE_USE_BEDROCK' ||
+            key === 'CLAUDE_CODE_USE_VERTEX' ||
+            key === 'CLAUDE_CODE_USE_FOUNDRY' ||
+            key === 'CLAUDE_CODE_USE_MANTLE' ||
+            key === 'CLAUDE_CODE_USE_ANTHROPIC_AWS'
+          ) {
+            if (
+              str === '1' ||
+              str.toLowerCase() === 'true' ||
+              str.toLowerCase() === 'yes'
+            ) {
+              hasProviderOrSignIn = true
+            }
+          }
+        }
+      }
+    }
+  }
+  if (hasProviderOrSignIn) {
+    out.CLAUDE_CODE_KEEP_LAUNCH_SIGN_IN = '1'
+  }
+  return out
+}
 
 /** densable `ojv` — flags blocked from server-supplied claude_code_args */
 export const BLOCKED_CLAUDE_CODE_ARGS = new Set([
@@ -312,6 +650,10 @@ export type BuildSessionChildEnvOpts = {
   mcpConfigPath?: string
   /** #1781: When false (`--trust-workspace false`), inject `CLAUDE_CODE_IGNORE_PERSISTED_TRUST: '1'`. */
   trustWorkspace?: boolean
+  /** Official 2.1.345 (#367): runner `--base-dir` for sandbox parent-folder write protection. */
+  baseDir?: string
+  /** Official 2.1.345 (#176): managed-settings cloud provider & sign-in command preservation. */
+  managedSettings?: ManagedRunnerAuthSettings
   /** Official 2.1.328 (#679): lifecycle phase controlling whether Anthropic-managed git env is active. */
   phase?: WrapperScriptPhase
 }
@@ -404,6 +746,9 @@ export function buildSessionChildEnv(
   const mergedBaseEnv = managedGitActive
     ? { ...process.env, ...envVars }
     : stripAnthropicManagedGitEnv({ ...process.env, ...envVars })
+  const managedProviderOverlay = buildManagedCloudProviderEnvOverlay(
+    opts.managedSettings,
+  )
 
   const env: NodeJS.ProcessEnv = {
     ...mergedBaseEnv,
@@ -423,6 +768,17 @@ export function buildSessionChildEnv(
     CLAUDE_CODE_ENVIRONMENT_KIND: 'byoc',
     CLAUDE_CODE_IGNORE_PERSISTED_TRUST:
       opts.trustWorkspace === false ? '1' : undefined,
+    ...(opts.trustWorkspace === false
+      ? { CLAUDE_CODE_DROP_UNTRUSTED_REPO_SETTINGS: '1' }
+      : {}),
+    ...(opts.baseDir
+      ? {
+          CLAUDE_CODE_RUNNER_BASE_DIR: opts.baseDir,
+          ...(process.platform === 'darwin' || process.platform === 'linux'
+            ? { CLAUDE_CODE_SANDBOX_LEAVE_PARENT_FOLDERS_ALONE: '1' }
+            : {}),
+        }
+      : {}),
     CLAUDE_CODE_BYOC_ENABLE_DATADOG:
       process.env.CLAUDE_CODE_BYOC_ENABLE_DATADOG,
     DISABLE_TELEMETRY: process.env.DISABLE_TELEMETRY,
@@ -462,6 +818,8 @@ export function buildSessionChildEnv(
     CCR_SESSION_ACCOUNT_EMAIL: email ?? undefined,
     ANTHROPIC_BASE_URL: opts.apiBaseUrl,
     SESSION_INGRESS_URL: opts.apiBaseUrl,
+    CLAUDE_RUNNER_API_BASE_URL: opts.apiBaseUrl,
+    ...managedProviderOverlay,
     ...(opts.apiBaseUrl.includes('staging')
       ? { USE_STAGING_OAUTH: '1' }
       : { USE_STAGING_OAUTH: undefined }),

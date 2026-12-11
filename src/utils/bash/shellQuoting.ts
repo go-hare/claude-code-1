@@ -1,3 +1,4 @@
+import { getPlatform } from '../platform.js'
 import { quote } from './shellQuote.js'
 
 /**
@@ -38,7 +39,17 @@ function containsMultilineString(command: string): boolean {
 }
 
 /**
- * Quotes a shell command appropriately, preserving heredocs and multiline strings
+ * Quotes a shell command using strict POSIX single-quoting so backslashes
+ * (including double backslashes `\\`) are preserved verbatim without
+ * shell-quote double-escaping.
+ */
+export function singleQuoteLiteralForEval(command: string): string {
+  return `'${command.replace(/'/g, "'\"'\"'")}'`
+}
+
+/**
+ * Quotes a shell command appropriately, preserving heredocs, multiline strings,
+ * and Windows Git Bash backslash semantics (#175).
  * @param command The command to quote
  * @param addStdinRedirect Whether to add < /dev/null
  * @returns The properly quoted command
@@ -46,22 +57,31 @@ function containsMultilineString(command: string): boolean {
 export function quoteShellCommand(
   command: string,
   addStdinRedirect: boolean = true,
+  platformOverride?: ReturnType<typeof getPlatform> | NodeJS.Platform,
 ): string {
-  // If command contains heredoc or multiline strings, handle specially
-  // The shell-quote library incorrectly escapes ! to \! in these cases
-  if (containsHeredoc(command) || containsMultilineString(command)) {
-    // For heredocs and multiline strings, we need to quote for eval
-    // but avoid shell-quote's aggressive escaping
-    // We'll use single quotes and escape only single quotes in the command
-    const escaped = command.replace(/'/g, "'\"'\"'")
-    const quoted = `'${escaped}'`
+  // Official 2.1.340 (#175): on Windows Git Bash, preserve backslashes verbatim
+  // using literal POSIX single-quoting (instead of `shell-quote`'s backslash
+  // escaping) so `\\` behaves identically to native Git Bash.
+  const effectivePlatform = platformOverride ?? getPlatform()
+  const preserveBackslashesForGitBash =
+    (effectivePlatform === 'windows' || effectivePlatform === 'win32') &&
+    command.includes('\\')
+
+  // If command contains heredoc, multiline strings, or Windows backslashes,
+  // handle with literal single-quoting so shell-quote cannot mangle `!` or `\\`.
+  if (
+    containsHeredoc(command) ||
+    containsMultilineString(command) ||
+    preserveBackslashesForGitBash
+  ) {
+    const quoted = singleQuoteLiteralForEval(command)
 
     // Don't add stdin redirect for heredocs as they provide their own input
     if (containsHeredoc(command)) {
       return quoted
     }
 
-    // For multiline strings without heredocs, add stdin redirect if needed
+    // For multiline strings / Windows backslash commands, add stdin redirect if needed
     return addStdinRedirect ? `${quoted} < /dev/null` : quoted
   }
 

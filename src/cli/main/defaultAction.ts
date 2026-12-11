@@ -287,6 +287,28 @@ export async function runDefaultAction(params: {
     process.exit(1)
   }
 
+  // Official 2.1.345 (#350): `claude login` and `claude logout` ALWAYS point
+  // users to `claude auth login` / `claude auth logout` in BOTH interactive TTY
+  // and non-TTY invocations, instead of starting a session.
+  if (
+    typeof prompt === 'string' &&
+    !options.print &&
+    !options.continue &&
+    !options.resume
+  ) {
+    const lowerPrompt = prompt.trim().toLowerCase()
+    if (lowerPrompt === 'login' || lowerPrompt === 'logout') {
+      const hint = getCommandWordHint(lowerPrompt)
+      console.error(
+        hint ??
+          (lowerPrompt === 'login'
+            ? 'To log in, run claude auth login'
+            : 'To log out, run claude auth logout'),
+      )
+      process.exit(1)
+    }
+  }
+
   // Official 2.1.331 `Mn`/`Dn` (`Fo`/`Do`): when output is not a TTY and
   // the sole positional argument is a retired/non-command word (e.g. `config`,
   // `migrate-installer`, `login`, `logout`, `status`), print the helpful hint

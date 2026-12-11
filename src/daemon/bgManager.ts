@@ -62,6 +62,10 @@ import {
   MIN_PROTO_VERSION,
   RETIRE_GRACE_MS,
   RETIRE_GRACE_LONG_MS,
+  RETIRE_GRACE_AGENTS_VIEW_MS,
+  CLAUDE_BG_CARRIED_PROMPTS_SHA256_ENV,
+  hashCarriedPrompts,
+  shouldSuppressReplayedRespawnPrompt,
   TICK_INTERVAL_MS,
   shouldMarkGatewayRouted,
   writeGatewayMark,
@@ -104,7 +108,10 @@ import {
   getBgLowMemThresholdBytes,
 } from './bgSpare.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../services/analytics/growthbook.js'
-import { logEvent } from '../services/analytics/index.js'
+import {
+  type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+  logEvent,
+} from '../services/analytics/index.js'
 import { errorMessage } from '../utils/errors.js'
 import { EHOSTDEAD, hostDeadAttachError } from './hostDeath.js'
 // ---------------------------------------------------------------------------
@@ -1311,7 +1318,11 @@ export async function startBgManager(opts?: {
       return
     }
 
-    const graceMs = RETIRE_GRACE_LONG_MS
+    const agentsViewOpen = controlSocket.hasAgentsViewLease()
+    const graceMs = resolveBgRetireGraceMs({
+      isAgentsViewOpen: agentsViewOpen,
+      lowMem: false,
+    })
     const pinned = await readPinnedSessions().catch(() => new Set<string>())
 
     // Respawn stale workers (version mismatch)
@@ -1327,7 +1338,10 @@ export async function startBgManager(opts?: {
       return thresh > 0 && freemem() < thresh
     }
     const lowMem = isLowMem()
-    const effectiveGrace = lowMem ? RETIRE_GRACE_MS : graceMs
+    const effectiveGrace = resolveBgRetireGraceMs({
+      isAgentsViewOpen: agentsViewOpen,
+      lowMem,
+    })
     const retireResults = await Promise.all(
       [...handles.values()].map(w =>
         w
@@ -1716,6 +1730,26 @@ async function handleControlRequest(
             (state.respawnFlags?.length ?? 0) === 0
               ? state.intent
               : undefined
+          // Official 2.1.345 (#150): never replay an exec shell command that has
+          // already run (bail with tengu_bg_respawn_unconfirmed_bail).
+          if (
+            execIntent &&
+            (state?.firstTerminalAt || state?.state === 'done')
+          ) {
+            log(
+              `bg: respawn of ${d.short} bailed — exec command already ran (preventing duplicate shell execution)`,
+            )
+            logEvent('tengu_bg_respawn_unconfirmed_bail', {
+              reason:
+                'exec_already_ran' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+            })
+            return {
+              ok: false,
+              error:
+                'Shell command already ran — refusing to replay on respawn',
+              errorCode: 'exec_already_ran',
+            }
+          }
           const isolation = state?.bgIsolation ?? d.isolation ?? 'none'
           const freshNoTranscript =
             !hasMessages &&
@@ -1731,7 +1765,7 @@ async function handleControlRequest(
               `bg: respawn of ${d.short} — the saved reply starts with / or !, so no restart sends it`,
             )
           }
-          const resolvedPrompt = resolveRespawnLaunchPrompt({
+          const rawResolvedPrompt = resolveRespawnLaunchPrompt({
             initialPrompt: d.initialPrompt,
             queuedPrompt: sanitizedQueued,
             intent:
@@ -1743,6 +1777,32 @@ async function handleControlRequest(
               (d as unknown as Record<string, unknown>).keepQueuedPrompt,
             ),
           })
+          // Official 2.1.345 (#150, #206): suppress replay if prompt matches
+          // CLAUDE_BG_CARRIED_PROMPTS_SHA256 or job was parked_at_restart.
+          const extraMeta = d as unknown as Record<string, unknown>
+          const carriedSha =
+            typeof extraMeta.carriedPromptsSha256 === 'string'
+              ? extraMeta.carriedPromptsSha256
+              : d.env?.[CLAUDE_BG_CARRIED_PROMPTS_SHA256_ENV]
+          const parkedAtRestart = extraMeta.parked_at_restart === true
+          const suppressCheck = shouldSuppressReplayedRespawnPrompt({
+            candidatePrompt: rawResolvedPrompt,
+            carriedPromptsSha256: carriedSha,
+            parkedAtRestart,
+            isExecMode: Boolean(execIntent),
+            hasExecutedBefore: Boolean(state?.firstTerminalAt),
+          })
+          const resolvedPrompt = suppressCheck.suppress
+            ? undefined
+            : rawResolvedPrompt
+          if (resolvedPrompt) {
+            d.env = {
+              ...(d.env ?? {}),
+              [CLAUDE_BG_CARRIED_PROMPTS_SHA256_ENV]: hashCarriedPrompts([
+                resolvedPrompt,
+              ]),
+            }
+          }
           // densable R = w && !x (x=exec). Local: resume when messages and not force-fresh.
           const useResume = hasMessages && !d.forceRefusalRetry && !d.force
           // densable D: only append `-- $` when $ is defined. Never trust
@@ -2805,4 +2865,24 @@ export async function submitDispatch(opts: {
             ? 'ETIMEOUT'
             : undefined,
   })
+}
+
+/**
+ * Official 2.1.345 (#241) — resolve finished-agent warm retire grace window:
+ * - Low memory: `RETIRE_GRACE_MS` (1 min)
+ * - While AgentView is open: `RETIRE_GRACE_AGENTS_VIEW_MS` (4 hours)
+ * - Otherwise: `RETIRE_GRACE_LONG_MS` (1 hour)
+ */
+export function resolveBgRetireGraceMs(opts: {
+  isAgentsViewOpen: boolean
+  lowMem: boolean
+}): number {
+  if (opts.lowMem) return RETIRE_GRACE_MS
+  return opts.isAgentsViewOpen
+    ? RETIRE_GRACE_AGENTS_VIEW_MS
+    : RETIRE_GRACE_LONG_MS
+}
+
+export function getBgRetireHoldHours(isAgentsViewOpen: boolean): 1 | 4 {
+  return isAgentsViewOpen ? 4 : 1
 }

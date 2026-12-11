@@ -20,14 +20,68 @@ export type GatewayMaxEffortLevel =
 
 export type GatewayManagedPolicyEntry = {
   label?: string
+  desktop?: Record<string, unknown>
   payload?: {
     settings?: Record<string, unknown>
+    desktop?: Record<string, unknown>
   }
 }
 
 export type ClaudeAppsGatewayStartupConfig = {
   managedPolicies?: GatewayManagedPolicyEntry[]
+  requireLoadedSettings?: boolean
 }
+
+/**
+ * Official 2.1.345 (#127): exact startup error when `managed.require_loaded_settings`
+ * is enabled without any managed policy containing Claude Code settings.
+ */
+export const REQUIRE_LOADED_SETTINGS_NO_POLICY_ERROR =
+  'managed.require_loaded_settings needs at least one managed policy with Claude Code settings. Add some, or remove require_loaded_settings'
+
+/**
+ * Official 2.1.345 (#129): the four Claude Desktop settings that Claude Desktop
+ * stops accepting on December 17, 2026 (12:00 PM PT), superseded by `desktopHome`.
+ */
+export const DEPRECATED_DESKTOP_SETTINGS_DEC_2026 = [
+  'chatTabEnabled',
+  'chatAdvancedFileAnalysisEnabled',
+  'isChatAdvancedFileAnalysisEnabled',
+  'coworkTabEnabled',
+] as const
+
+/**
+ * Official 2.1.345 (#257): known keys in the apps gateway's bundled Claude Desktop
+ * schema. Keys removed from or newer than this bundled schema emit a startup
+ * warning and are passed through instead of preventing the gateway from starting.
+ */
+export const KNOWN_BUNDLED_DESKTOP_SETTINGS: ReadonlySet<string> = new Set([
+  'desktopHome',
+  'isClaudeCodeForDesktopEnabled',
+  'chatTabEnabled',
+  'chatAdvancedFileAnalysisEnabled',
+  'isChatAdvancedFileAnalysisEnabled',
+  'coworkTabEnabled',
+  'chatSessionRetentionDays',
+  'coworkSessionRetentionDays',
+  'disableAutoUpdates',
+  'dictationEnabled',
+  'sshTransport',
+  'sshHostAllowlist',
+  'sshClientPath',
+  'userPluginMarketplacesEnabled',
+  'codeAllowedRepositories',
+  'allowedRepositories',
+  'otlpEndpoint',
+  'otlpProtocol',
+  'otlpResourceAttributes',
+  'updateViaUpdatesHost',
+  'surfaceOptionLock',
+  'autoModeSurfaces',
+  'chatSurface',
+  'codeSurface',
+  'coworkSurface',
+])
 
 /**
  * Official 2.1.332 #103 (`om` / `im` / `Ofe` / `sut` / `Uo` in `chunk-nwvdh2a9.js`):
@@ -182,13 +236,116 @@ export function assertValidGatewayManagedPolicies(
         `managed policy ${idx} invalid: payload must be an object`,
       )
     }
+    if (entry.desktop !== undefined && !isPlainRecord(entry.desktop)) {
+      throw new Error(
+        `managed policy ${idx} invalid: desktop must be an object`,
+      )
+    }
     const payload = entry.payload as Record<string, unknown> | undefined
     if (payload?.settings !== undefined && !isPlainRecord(payload.settings)) {
       throw new Error(
         `managed policy ${idx} invalid: payload.settings must be an object`,
       )
     }
+    if (payload?.desktop !== undefined && !isPlainRecord(payload.desktop)) {
+      throw new Error(
+        `managed policy ${idx} invalid: payload.desktop must be an object`,
+      )
+    }
   }
+}
+
+/**
+ * Official 2.1.345 (#127): fail fast at startup if `managed.require_loaded_settings`
+ * is enabled without at least one managed policy carrying Claude Code settings.
+ */
+export function assertRequireLoadedSettingsHasPolicy(
+  managedPolicies: GatewayManagedPolicyEntry[] | undefined,
+  requireLoadedSettings: boolean | undefined,
+): void {
+  if (requireLoadedSettings !== true) return
+  const hasClaudeCodeSettings =
+    Array.isArray(managedPolicies) &&
+    managedPolicies.some(
+      policy =>
+        isPlainRecord(policy?.payload?.settings) &&
+        Object.keys(policy.payload.settings).length > 0,
+    )
+  if (!hasClaudeCodeSettings) {
+    throw new Error(REQUIRE_LOADED_SETTINGS_NO_POLICY_ERROR)
+  }
+}
+
+/**
+ * Official 2.1.345 (#129 & #257): validate Desktop settings in managed policies.
+ * - #129: warns about the four Desktop settings Claude Desktop stops accepting on
+ *   December 17, 2026 (12:00 PM PT), plus the November 10, 2026 (12:00 PM PT)
+ *   Cowork notes for `coworkTabEnabled` and `chatSessionRetentionDays`.
+ * - #257: warns (without throwing) when a policy specifies a Desktop setting that
+ *   was removed from or is unknown to the bundled Claude Desktop schema so the
+ *   gateway still starts.
+ */
+export function validateGatewayDesktopSettings(
+  managedPolicies: GatewayManagedPolicyEntry[] | undefined,
+): string[] {
+  const warnings: string[] = []
+  if (!Array.isArray(managedPolicies)) return warnings
+
+  const deprecatedSet = new Set<string>(DEPRECATED_DESKTOP_SETTINGS_DEC_2026)
+
+  for (const [policyIndex, policy] of managedPolicies.entries()) {
+    const label = policy?.label ?? `managed policy ${policyIndex}`
+    const desktopContainers: Array<{
+      obj: Record<string, unknown>
+      checkUnknown: boolean
+    }> = []
+    if (isPlainRecord(policy?.desktop)) {
+      desktopContainers.push({ obj: policy.desktop, checkUnknown: true })
+    }
+    if (isPlainRecord(policy?.payload?.desktop)) {
+      desktopContainers.push({
+        obj: policy.payload.desktop,
+        checkUnknown: true,
+      })
+    }
+    if (isPlainRecord(policy?.payload?.settings)) {
+      desktopContainers.push({
+        obj: policy.payload.settings,
+        checkUnknown: false,
+      })
+    }
+
+    for (const { obj, checkUnknown } of desktopContainers) {
+      const hasDesktopHome = obj.desktopHome !== undefined
+      for (const key of Object.keys(obj)) {
+        if (deprecatedSet.has(key)) {
+          warnings.push(
+            `${label}: Claude Desktop stops accepting ${key} on December 17, 2026 (12:00 PM PT): releases that follow 4.4212 and its hot fixes ignore it from then on, and earlier releases go on reading it. Use desktopHome.`,
+          )
+          if (key === 'coworkTabEnabled' && !hasDesktopHome) {
+            warnings.push(
+              `${label}: from November 10, 2026 (12:00 PM PT), coworkTabEnabled no longer keeps Cowork off while desktopHome is not set: current versions of Claude Desktop then open Unified Claude with Cowork on.`,
+            )
+          }
+        } else if (checkUnknown && !KNOWN_BUNDLED_DESKTOP_SETTINGS.has(key)) {
+          warnings.push(
+            `${label}: desktop.${key}: unknown to the apps gateway's bundled Claude Desktop schema (it may be newer). Sent to Claude Desktop as written. This gateway did not check its value.`,
+          )
+        }
+      }
+      if (
+        obj.chatSessionRetentionDays !== undefined &&
+        !hasDesktopHome &&
+        obj.coworkSessionRetentionDays === undefined
+      ) {
+        warnings.push(
+          `${label}: from November 10, 2026 (12:00 PM PT), while desktopHome is not set, current versions of Claude Desktop start new conversations as Cowork tasks. chatSessionRetentionDays does not delete Cowork tasks. coworkSessionRetentionDays does. To delete chats and Cowork tasks after the same number of days, set both to the same number.`,
+        )
+      }
+    }
+  }
+
+  return warnings
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -249,10 +406,15 @@ export function validateClaudeAppsGatewayStartupConfig(
   config: ClaudeAppsGatewayStartupConfig,
 ): { warnings: string[] } {
   assertValidGatewayManagedPolicies(config.managedPolicies)
+  assertRequireLoadedSettingsHasPolicy(
+    config.managedPolicies,
+    config.requireLoadedSettings,
+  )
   return {
     warnings: [
       ...validateGatewayManagedPolicyEffortLevels(config.managedPolicies),
       ...validateManagedMcpPlaceholders(config.managedPolicies),
+      ...validateGatewayDesktopSettings(config.managedPolicies),
     ],
   }
 }

@@ -6,7 +6,10 @@ import { jsonParse, jsonStringify } from '../../utils/slowOperations.js'
 
 const MCP_AUTH_CACHE_TTL_MS = 15 * 60 * 1000 // 15 min
 
-type McpAuthCacheData = Record<string, { timestamp: number }>
+type McpAuthCacheData = Record<
+  string,
+  { timestamp: number; configHash?: string }
+>
 
 function getMcpAuthCachePath(): string {
   return join(getClaudeConfigHomeDir(), 'mcp-needs-auth-cache.json')
@@ -43,22 +46,41 @@ function getMcpAuthCache(
   return state.authCachePromise
 }
 
-export async function isMcpAuthCached(serverId: string): Promise<boolean> {
+export async function isMcpAuthCached(
+  serverId: string,
+  configHash?: string,
+): Promise<boolean> {
   const cache = await getMcpAuthCache()
   const entry = cache[serverId]
   if (!entry) {
     return false
   }
+  // #301 (2.1.345): If the server's settings changed since the 15-min skip
+  // entry was written, invalidate immediately instead of skipping for 15 min.
+  if (
+    configHash !== undefined &&
+    entry.configHash !== undefined &&
+    entry.configHash !== configHash
+  ) {
+    invalidateMcpAuthCacheForServer(serverId)
+    return false
+  }
   return Date.now() - entry.timestamp < MCP_AUTH_CACHE_TTL_MS
 }
 
-export function setMcpAuthCacheEntry(serverId: string): void {
+export function setMcpAuthCacheEntry(
+  serverId: string,
+  configHash?: string,
+): void {
   const state = getHostMcpAuthCacheState()
   const cachePath = getMcpAuthCachePath()
   state.writeChain = state.writeChain
     .then(async () => {
       const cache = await getMcpAuthCache(state)
-      cache[serverId] = { timestamp: Date.now() }
+      cache[serverId] = {
+        timestamp: Date.now(),
+        ...(configHash !== undefined ? { configHash } : {}),
+      }
       await mkdir(dirname(cachePath), { recursive: true })
       await writeFile(cachePath, jsonStringify(cache))
       // Invalidate the read cache so subsequent reads see the new entry.
@@ -68,6 +90,40 @@ export function setMcpAuthCacheEntry(serverId: string): void {
     })
     .catch(() => {
       // Best-effort cache write
+    })
+}
+
+/**
+ * #301 (2.1.345): Immediately remove a single server's 15-minute failure/auth
+ * skip cache entry when its settings are edited or corrected.
+ */
+export function invalidateMcpAuthCacheForServer(serverId: string): void {
+  const state = getHostMcpAuthCacheState()
+  const cachePath = getMcpAuthCachePath()
+  state.authCachePromise = null
+  state.writeChain = state.writeChain
+    .then(async () => {
+      const cache = await getMcpAuthCache(state)
+      let deleted = false
+      if (Object.hasOwn(cache, serverId)) {
+        delete cache[serverId]
+        deleted = true
+      }
+      // Also match compound cache keys prefixed with `${serverId}|` or `serverId:`
+      for (const key of Object.keys(cache)) {
+        if (key.startsWith(`${serverId}|`) || key.startsWith(`${serverId}:`)) {
+          delete cache[key]
+          deleted = true
+        }
+      }
+      if (deleted) {
+        await mkdir(dirname(cachePath), { recursive: true })
+        await writeFile(cachePath, jsonStringify(cache))
+      }
+      state.authCachePromise = null
+    })
+    .catch(() => {
+      // Best-effort cache invalidation
     })
 }
 

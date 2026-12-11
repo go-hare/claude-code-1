@@ -1,5 +1,5 @@
 /**
- * Gold 2.1.337 SKILL.md & bundled reference files — inlined as strings.
+ * Gold 2.1.345 SKILL.md & bundled reference files — inlined as strings.
  * Loaded into memory on invoke (parseFrontmatter + optional files extract).
  * Not written at CLI boot.
  */
@@ -16,7 +16,29 @@ import artifactPrReviewComposedMd from './artifact-pr-review/SKILL-composed.md' 
 import artifactPrReviewMd from './artifact-pr-review/SKILL.md' with {
   type: 'text',
 }
+import claudeApprovalsClassifiersMd from './claude-approvals/references/classifiers.md' with {
+  type: 'text',
+}
+import claudeApprovalsExplainMd from './claude-approvals/references/explain.md' with {
+  type: 'text',
+}
+import claudeApprovalsOrgMd from './claude-approvals/references/org.md' with {
+  type: 'text',
+}
+import claudeApprovalsResolvesMd from './claude-approvals/references/resolves.md' with {
+  type: 'text',
+}
+import claudeApprovalsTuneMd from './claude-approvals/references/tune.md' with {
+  type: 'text',
+}
+import claudeApprovalsMd from './claude-approvals/SKILL.md' with {
+  type: 'text',
+}
+import coworkPluginComponentSchemasMd from './cowork-plugin/references/component-schemas.md' with {
+  type: 'text',
+}
 import coworkPluginMd from './cowork-plugin/SKILL.md' with { type: 'text' }
+import evalBuilderMd from './eval-builder/SKILL.md' with { type: 'text' }
 import designSyncArtifactCallsBuiltinMd from './design-sync/artifact/calls-builtin.md' with {
   type: 'text',
 }
@@ -291,3 +313,15 @@ export const RUN_FILES: Record<string, string> = {
 export const RUN_SKILL_GENERATOR_MD = runSkillGeneratorMd
 export const SETUP_COWORK_PROMPT_MD = setupCoworkMd
 export const COWORK_PLUGIN_MD = coworkPluginMd
+export const COWORK_PLUGIN_FILES: Record<string, string> = {
+  'references/component-schemas.md': coworkPluginComponentSchemasMd,
+}
+export const CLAUDE_APPROVALS_MD = claudeApprovalsMd
+export const CLAUDE_APPROVALS_FILES: Record<string, string> = {
+  'references/classifiers.md': claudeApprovalsClassifiersMd,
+  'references/explain.md': claudeApprovalsExplainMd,
+  'references/org.md': claudeApprovalsOrgMd,
+  'references/resolves.md': claudeApprovalsResolvesMd,
+  'references/tune.md': claudeApprovalsTuneMd,
+}
+export const EVAL_BUILDER_MD = evalBuilderMd

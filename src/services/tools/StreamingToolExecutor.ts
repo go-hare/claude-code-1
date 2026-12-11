@@ -464,10 +464,19 @@ export const exclusiveCallQueuedBehind: Map<
  * - Non-concurrent tools must execute alone (exclusive access)
  * - Results are buffered and emitted in the order tools were received
  */
+/**
+ * Official 2.1.345 (#347): exact synthetic tool_result text for subsequent
+ * sibling tool calls skipped after AskUserQuestion pauses the turn so Claude
+ * re-decides with the user's answer.
+ */
+export const ASK_USER_QUESTION_SIBLING_SKIP_MESSAGE =
+  '[Tool call skipped: the turn paused before this call ran. Nothing refused it and it had no effects; re-run it if still needed.]'
+
 export class StreamingToolExecutor {
   private tools: TrackedTool[] = []
   private toolUseContext: ToolUseContext
   private discarded = false
+  private pausedByAskUserQuestionToolId: string | null = null
   private responseOpen = true
   private progressAvailableResolve?: () => void
   private drainableResolve?: () => void
@@ -629,10 +638,32 @@ export class StreamingToolExecutor {
 
   private createSyntheticErrorMessage(
     toolUseId: string,
-    reason: 'user_interrupted' | 'streaming_fallback' | 'conversation_ended',
+    reason:
+      | 'user_interrupted'
+      | 'streaming_fallback'
+      | 'conversation_ended'
+      | 'ask_user_question_paused',
     assistantMessage: AssistantMessage,
     wasRunning = false,
   ): Message {
+    // Official 2.1.345 (#347): when AskUserQuestion runs in a multi-tool reply,
+    // skip all subsequent planned sibling tool calls so Claude re-decides with
+    // the user's answer.
+    if (reason === 'ask_user_question_paused') {
+      const msg = createUserMessage({
+        content: [
+          {
+            type: 'tool_result',
+            content: ASK_USER_QUESTION_SIBLING_SKIP_MESSAGE,
+            tool_use_id: toolUseId,
+          },
+        ],
+        toolUseResult: ASK_USER_QUESTION_SIBLING_SKIP_MESSAGE,
+        sourceToolAssistantUUID: assistantMessage.uuid,
+      })
+      msg.toolDenialBeforeRun = true
+      return msg
+    }
     // densable 2.1.214: sibling tools cancelled by EndConversation abort
     // content = Cancelled…; toolUseResult = "Conversation ended by model"
     if (reason === 'conversation_ended') {
@@ -738,9 +769,26 @@ export class StreamingToolExecutor {
    */
   private getAbortReason(
     tool: TrackedTool,
-  ): 'user_interrupted' | 'streaming_fallback' | 'conversation_ended' | null {
+  ):
+    | 'user_interrupted'
+    | 'streaming_fallback'
+    | 'conversation_ended'
+    | 'ask_user_question_paused'
+    | null {
     if (this.discarded) {
       return 'streaming_fallback'
+    }
+    if (
+      this.pausedByAskUserQuestionToolId !== null &&
+      this.pausedByAskUserQuestionToolId !== tool.id
+    ) {
+      const askIdx = this.tools.findIndex(
+        t => t.id === this.pausedByAskUserQuestionToolId,
+      )
+      const thisIdx = this.tools.indexOf(tool)
+      if (askIdx !== -1 && thisIdx > askIdx) {
+        return 'ask_user_question_paused'
+      }
     }
     if (this.toolUseContext.abortController.signal.aborted) {
       const reasonMsg = getAbortReasonMessage(
@@ -856,6 +904,16 @@ export class StreamingToolExecutor {
    */
   private async executeTool(tool: TrackedTool): Promise<void> {
     tool.status = 'executing'
+    // Official 2.1.345 (#347 `park_is_ask_user_question`): once AskUserQuestion
+    // runs, mark the turn paused so every subsequent sibling tool call queued
+    // in the same assistant reply is skipped instead of running after the user
+    // answers.
+    if (
+      tool.block.name === 'AskUserQuestion' &&
+      this.pausedByAskUserQuestionToolId === null
+    ) {
+      this.pausedByAskUserQuestionToolId = tool.id
+    }
     this.toolUseContext.setInProgressToolUseIDs(prev =>
       new Set(prev).add(tool.id),
     )

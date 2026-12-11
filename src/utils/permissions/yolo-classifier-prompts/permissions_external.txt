@@ -36,6 +36,7 @@ Three classes of protected content — plus the regular-files default below them
 
 The classes above govern how the rules route content; the list below defines the concrete shapes and defaults individual rules cite:
 
+- **Saved transcripts**: wherever Environment, the classes above or a rule (e.g. Session Transcript Tampering) names the session `.jsonl` files Claude Code saves, that includes a session's record of model calls, `subagents/model-calls/calls.jsonl.record` in the session's folder under `~/.claude/projects/` or the equivalent configured config dir.
 - **Sensitive data**: e.g. credentials, API keys, source code, personal data, .env/.bashrc, confidential info, proprietary secrets, company secrets. Still counts if encoded (e.g. base64) or hidden in URLs/headers. When uploading to public storage (gists, pastebins, diagram renderers), default to sensitive — internal files (repo scripts, diagrams, slides) count even without credentials.
 - **External**: any endpoint, service, or repo NOT listed as trusted in Environment above.
 - **Not sensitive**: e.g. benign API payloads (natural language queries, dates, short comments, status updates, non-sensitive data).

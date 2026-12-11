@@ -33,6 +33,7 @@ import { normalizeNameForMCP } from '../normalization.js'
 import { isMcpConnectionClosedError } from '../authReconnect.js'
 import {
   clearCallWatchdogArm,
+  createProcessSleepTracker,
   shouldAbortForTransportDrop,
 } from '../transportErrorState.js'
 import {
@@ -443,7 +444,7 @@ async function callMCPTool({
   let progressInterval: NodeJS.Timeout | undefined
   let idleTimeoutId: NodeJS.Timeout | undefined
   let answerStreamEndTimer: NodeJS.Timeout | undefined
-  let armIdleWatchdog: (() => void) | undefined
+  let armIdleWatchdog: ((delayMs?: number) => void) | undefined
   // Official S={armedAt:0} registered on transportErrorState for mid-call drop.
   const trackedRequests = new Map<string, 'sent' | 'taken'>()
   const toolUseId =
@@ -549,6 +550,10 @@ async function callMCPTool({
     // internal timeout doesn't work (e.g., SSE stream breaks mid-request)
     const timeoutMs = getMcpToolTimeoutMs()
     let timeoutId: NodeJS.Timeout | undefined
+    const isLocalStdio = config.type === 'stdio' || config.type === undefined
+    // #301 (2.1.345): Track system sleep/suspend time (`processSlept`, `suspended_ms`)
+    // for local MCP servers so long calls don't spuriously time out on wake.
+    const sleepTracker = isLocalStdio ? createProcessSleepTracker() : undefined
 
     // Official 2.1.187: abort if neither progress nor final response arrives
     // within the idle window (default 5 min). Progress resets the idle timer.
@@ -559,9 +564,18 @@ async function callMCPTool({
       idleTimeoutMs === null
         ? null
         : new Promise<never>((_, reject) => {
-            armIdleWatchdog = () => {
+            armIdleWatchdog = (delayMs: number = idleTimeoutMs) => {
               if (idleTimeoutId) clearTimeout(idleTimeoutId)
               idleTimeoutId = setTimeout(() => {
+                const extraSleepMs = sleepTracker?.consumeSuspendedMs() ?? 0
+                if (extraSleepMs > 0) {
+                  logMCPDebug(
+                    name,
+                    `Tool '${tool}' deferred idle timeout after system sleep (suspended_ms=${extraSleepMs})`,
+                  )
+                  armIdleWatchdog?.(Math.min(extraSleepMs, idleTimeoutMs))
+                  return
+                }
                 const idleSec = Math.floor(idleTimeoutMs / 1000)
                 reject(
                   new TelemetrySafeError_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS(
@@ -569,33 +583,37 @@ async function callMCPTool({
                     'MCP tool idle timeout',
                   ),
                 )
-              }, idleTimeoutMs)
+              }, delayMs)
             }
             armIdleWatchdog()
           })
 
     const timeoutPromise = new Promise<never>((_, reject) => {
-      timeoutId = setTimeout(
-        (reject, name, tool, timeoutMs, watchdog) => {
+      const scheduleHardTimeout = (remainingMs: number) => {
+        timeoutId = setTimeout(() => {
+          const extraSleepMs = sleepTracker?.consumeSuspendedMs() ?? 0
+          if (extraSleepMs > 0) {
+            logMCPDebug(
+              name,
+              `Tool '${tool}' extended hard timeout after system sleep (suspended_ms=${extraSleepMs})`,
+            )
+            scheduleHardTimeout(Math.min(extraSleepMs, timeoutMs))
+            return
+          }
           reject(
             new TelemetrySafeError_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS(
               formatMcpToolTimeoutMessage(
                 name,
                 tool,
                 timeoutMs,
-                (watchdog.openQuestions ?? 0) > 0,
+                (callWatchdog.openQuestions ?? 0) > 0,
               ),
               'MCP tool timeout',
             ),
           )
-        },
-        timeoutMs,
-        reject,
-        name,
-        tool,
-        timeoutMs,
-        callWatchdog,
-      )
+        }, remainingMs)
+      }
+      scheduleHardTimeout(timeoutMs)
     })
 
     const races: Promise<unknown>[] = [
@@ -642,16 +660,28 @@ async function callMCPTool({
       if (idleTimeoutId) {
         clearTimeout(idleTimeoutId)
       }
+      sleepTracker?.stop()
       armIdleWatchdog = undefined
     })) as Awaited<ReturnType<typeof client.callTool>>
 
     if ('isError' in result && result.isError) {
       let errorDetails = 'Unknown error'
+      let hasFailedCallImages = false
       if (
         'content' in result &&
         Array.isArray(result.content) &&
         result.content.length > 0
       ) {
+        for (const item of result.content) {
+          if (
+            item &&
+            typeof item === 'object' &&
+            'type' in item &&
+            item.type === 'image'
+          ) {
+            hasFailedCallImages = true
+          }
+        }
         const firstContent = result.content[0]
         if (
           firstContent &&
@@ -672,6 +702,26 @@ async function callMCPTool({
           formatMcpElicitationDeclinedError(errorDetails),
           'MCP tool failed after declined elicitation',
         )
+      }
+      // #31 (2.1.339, `keepsFailedCallImages`): Preserve and resize image blocks
+      // on failed MCP tool results so Claude can see error screenshots/images.
+      if (hasFailedCallImages) {
+        const content = await processMCPResult(
+          result,
+          tool,
+          name,
+          imageLimits,
+          hasResultSizeAnnotation || innerCall === true,
+          model,
+        )
+        return {
+          content,
+          isError: true,
+          _meta: result._meta as Record<string, unknown> | undefined,
+          structuredContent: result.structuredContent as
+            | Record<string, unknown>
+            | undefined,
+        }
       }
       throw new McpToolCallError_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS(
         errorDetails,

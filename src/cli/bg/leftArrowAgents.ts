@@ -872,6 +872,26 @@ export async function openAgentsViaLeftArrow(
         return
       }
       const { submitDispatch } = await import('../../daemon/bgManager.js')
+      const { CLAUDE_BG_CARRIED_PROMPTS_SHA256_ENV, hashCarriedPrompts } =
+        await import('../../daemon/bgWorker.js')
+      const carriedAgentsJson =
+        options?.checkpoint?.agents && options.checkpoint.agents.length > 0
+          ? JSON.stringify({
+              kind: 'background_handoff',
+              moveRunning: options.checkpoint.agents.map(a => {
+                const entry =
+                  a && typeof a === 'object'
+                    ? (a as { agentId?: string; description?: string })
+                    : {}
+                return {
+                  agentId: entry.agentId ?? '',
+                  description: entry.description,
+                  staysForBackgroundAgentAfterReply: true,
+                }
+              }),
+              endedAgents: [],
+            })
+          : undefined
       await submitDispatch({
         intent: seed.intent ?? '',
         name: seed.name,
@@ -886,6 +906,16 @@ export async function openAgentsViaLeftArrow(
           ...reattachEnv,
           ...restrictedSpawnEnv(),
           ...getScreenReaderChildEnv(),
+          ...(seed.intent && seed.intent.trim()
+            ? {
+                [CLAUDE_BG_CARRIED_PROMPTS_SHA256_ENV]: hashCarriedPrompts([
+                  seed.intent,
+                ]),
+              }
+            : {}),
+          ...(carriedAgentsJson
+            ? { CLAUDE_BG_BACKGROUND_HANDOFF: carriedAgentsJson }
+            : {}),
         },
         // densable yNo: ...c?.replyOnResume?["--reply-on-resume"]:[]
         // official G9: ...Yk()&&{dispatchExtraArgs:["--restricted"]}

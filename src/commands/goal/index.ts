@@ -30,6 +30,9 @@ export const goalNonInteractive = {
   type: 'local',
   name: 'goal',
   supportsNonInteractive: true,
+  // Official 2.1.340 (#145): execute immediately even while Claude is working
+  // in Desktop/SDK/print mode so `/goal clear` takes effect without queueing.
+  immediate: true,
   description: 'Set a goal — keep working until the condition is met',
   get isHidden() {
     return !getIsNonInteractiveSession()

@@ -391,8 +391,26 @@ export async function getPluginById(
   }
 
   try {
-    const config = await loadKnownMarketplacesConfig(storageV5)
-    const marketplaceConfig = getOwnMarketplaceEntry(config, marketplaceName)
+    let config = await loadKnownMarketplacesConfig(storageV5)
+    let marketplaceConfig = getOwnMarketplaceEntry(config, marketplaceName)
+    // #304 (2.1.345): On a fresh machine where Claude Code was never opened
+    // interactively, auto-bootstrap the official marketplace on demand when
+    // resolving an `@claude-plugins-official` plugin.
+    if (!marketplaceConfig) {
+      const { OFFICIAL_MARKETPLACE_NAME } = await import(
+        '../officialMarketplace.js'
+      )
+      if (marketplaceName === OFFICIAL_MARKETPLACE_NAME) {
+        const { ensureOfficialMarketplaceForInstall } = await import(
+          '../officialMarketplaceStartupCheck.js'
+        )
+        const ensured = await ensureOfficialMarketplaceForInstall(pluginId)
+        if (ensured.installed) {
+          config = await loadKnownMarketplacesConfig(storageV5)
+          marketplaceConfig = getOwnMarketplaceEntry(config, marketplaceName)
+        }
+      }
+    }
     if (!marketplaceConfig) {
       return null
     }

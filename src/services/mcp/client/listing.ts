@@ -64,6 +64,7 @@ import {
   coerceMcpToolInputForSchema,
   type DroppedMcpToolRecord,
   filterListedMcpToolsBySchema,
+  isDeferredToolStubGateLatched,
 } from '../mcpToolSchema.js'
 import { wrapDocsConnectorToolForTerminalAutoOpen } from '../docsConnectorAutoOpen.js'
 import { normalizeNameForMCP } from '../normalization.js'
@@ -1039,6 +1040,7 @@ export async function fetchToolsForClientImpl(
       return empty
     }
 
+    const listedAtStart = Date.now()
     // densable 2.1.289: modern `ai` listTools aggregate; else `$n` 20-page walk.
     const listedTools = (
       readClientProtocolEra(client.client) === 'modern'
@@ -1054,6 +1056,7 @@ export async function fetchToolsForClientImpl(
     >
 
     // densable: successful tools/list clears discovery degradation flags
+    const hadPriorError = client.toolsListError !== undefined
     client.toolsListError = undefined
     client.discoveryAuthFailure = undefined
     // Note: discoveryBearerRejected is sticky until reconnect with a good token
@@ -1070,7 +1073,34 @@ export async function fetchToolsForClientImpl(
         )
       : []
 
-    const result = composeMcpToolsFromRawListing(client, validListedTools)
+    let result = composeMcpToolsFromRawListing(client, validListedTools)
+    // #300 (2.1.345): When the PTL deferred-tool stub latch is engaged, force
+    // oversized MCP tools to defer so the conversation never stays stuck in PTL.
+    if (isDeferredToolStubGateLatched()) {
+      result = result.map(tool =>
+        tool.shouldDefer === true ? tool : { ...tool, shouldDefer: true },
+      )
+    }
+    // #140 (2.1.340): Record first tools/list completion (especially after slow
+    // remote replies) and ensure session tools are re-synced so tools do not stay
+    // unavailable after a slow initial reply.
+    const durationMs = Date.now() - listedAtStart
+    const firstListFlag = client as ConnectedMCPServer & {
+      _firstToolsListRecorded?: boolean
+    }
+    if (!firstListFlag._firstToolsListRecorded) {
+      firstListFlag._firstToolsListRecorded = true
+      logEvent('tengu_mcp_first_tools_list', {
+        duration_ms: durationMs,
+        tool_count: result.length,
+        recovered_after_error: hadPriorError,
+        transport_type: (client.config.type ??
+          'stdio') as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+      })
+      if (result.length > 0 && (durationMs > 2_000 || hadPriorError)) {
+        swapMcpServerTools(client.name, result, client.config, client)
+      }
+    }
     if (isMcpDiscoveryCacheEnabled()) {
       recordRawToolsForResult(result, validListedTools)
     }
@@ -1179,6 +1209,62 @@ export async function fetchResourcesForClientImpl(
 }
 
 /**
+ * #31 (2.1.339): Shell-style quote-aware argument tokenizer for MCP prompt
+ * commands so single- and double-quoted arguments containing spaces are kept
+ * intact instead of split on `' '`.
+ */
+export function tokenizeMcpPromptArgs(args: string): string[] {
+  const out: string[] = []
+  let current = ''
+  let inToken = false
+  let quote: '"' | "'" | null = null
+  for (let i = 0; i < args.length; i++) {
+    const ch = args[i]!
+    if (quote !== null) {
+      if (ch === '\\' && quote === '"' && i + 1 < args.length) {
+        const next = args[i + 1]!
+        if (next === '"' || next === '\\') {
+          current += next
+          i++
+          continue
+        }
+      }
+      if (ch === quote) {
+        quote = null
+      } else {
+        current += ch
+      }
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      inToken = true
+      continue
+    }
+    if (ch === '\\' && i + 1 < args.length) {
+      current += args[i + 1]!
+      inToken = true
+      i++
+      continue
+    }
+    if (/\s/.test(ch)) {
+      if (inToken) {
+        out.push(current)
+        current = ''
+        inToken = false
+      }
+      continue
+    }
+    current += ch
+    inToken = true
+  }
+  if (inToken) {
+    out.push(current)
+  }
+  return out
+}
+
+/**
  * Compose Claude Code prompt `Command` entries from raw MCP prompts for either
  * a live `ConnectedMCPServer` or a discovery-cache-hydrated `CachedMCPServer`.
  * Matches official 2.1.331 `Au`.
@@ -1210,7 +1296,7 @@ export function composeMcpCommandsFromRawListing(
         argNames,
         source: 'mcp' as const,
         async getPromptForCommand(args: string) {
-          const argsArray = args.split(' ')
+          const argsArray = tokenizeMcpPromptArgs(args)
           try {
             const connectedClient = await ensureConnectedClient(client)
             const result = await connectedClient.client.getPrompt({

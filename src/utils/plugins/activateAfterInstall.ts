@@ -14,6 +14,8 @@
  * surface is this gate + UI suffixes ("Plugin is now active." / reload notice).
  */
 
+import { watch, type FSWatcher } from 'fs'
+import { basename, dirname } from 'path'
 import { getTotalOutputTokens } from '../../bootstrap/state.js'
 import { hasEverConnected } from '../../services/lsp/manager.js'
 import {
@@ -28,6 +30,11 @@ import { isEnvTruthy } from '../envUtils.js'
 import { errorMessage } from '../errors.js'
 import { logError } from '../log.js'
 import { isToolSearchEnabledForModel } from '../searchExtraTools.js'
+import { clearAllCaches } from './cacheUtils.js'
+import {
+  getInstalledPluginsV2FilePath,
+  loadInstalledPluginsV2,
+} from './installedPluginsManager.js'
 import { extractMcpServersFromPlugins } from './mcpPluginIntegration.js'
 import { loadPluginLspServers } from './lspPluginIntegration.js'
 import { loadAllPlugins } from './pluginLoader.js'
@@ -420,5 +427,128 @@ export function formatPartialBatchInstallActivateSuffix(
       return " Some installed plugins couldn't be loaded — see /plugin for details."
     case 'reload-required':
       return ' Run /reload-plugins to activate successfully installed plugins.'
+  }
+}
+
+/**
+ * #59 (2.1.339): Compare `installed_plugins.json` against a session's known
+ * installed plugin set and automatically load newly installed plugins in open
+ * sessions instead of asking the user to run `/reload-plugins`.
+ */
+export async function syncNewlyInstalledPluginsInOpenSession(options: {
+  getContext: () => ActivatePluginsAfterInstallContext
+  setAppState: SetAppState
+  knownInstalledIds: Set<string>
+  readInstalledIds?: () => string[]
+}): Promise<{
+  newlyInstalledIds: string[]
+  outcome: PluginInstallAutoActivateOutcome | 'none'
+}> {
+  const currentIds = options.readInstalledIds
+    ? options.readInstalledIds()
+    : Object.keys(loadInstalledPluginsV2().plugins)
+  const newlyInstalledIds = currentIds.filter(
+    id => !options.knownInstalledIds.has(id),
+  )
+  for (const id of currentIds) {
+    options.knownInstalledIds.add(id)
+  }
+  if (newlyInstalledIds.length === 0) {
+    return { newlyInstalledIds: [], outcome: 'none' }
+  }
+  clearAllCaches()
+  const outcome = await activatePluginsAfterInstall(
+    options.getContext,
+    options.setAppState,
+    newlyInstalledIds,
+  )
+  return { newlyInstalledIds, outcome }
+}
+
+/**
+ * #59 (2.1.339): Watch `installed_plugins.json` in an open session and
+ * automatically load newly installed plugins (e.g. from another terminal or
+ * `claude plugin install`) without requiring `/reload-plugins`.
+ */
+export function watchAndAutoLoadNewPlugins(options: {
+  getContext: () => ActivatePluginsAfterInstallContext
+  setAppState: SetAppState
+  debounceMs?: number
+  onAutoLoaded?: (
+    newlyInstalledIds: string[],
+    outcome: PluginInstallAutoActivateOutcome,
+  ) => void
+}): () => void {
+  const knownInstalledIds = new Set<string>(
+    Object.keys(loadInstalledPluginsV2().plugins),
+  )
+  const debounceMs = options.debounceMs ?? 250
+  const filePath = getInstalledPluginsV2FilePath()
+  const dirPath = dirname(filePath)
+  const fileName = basename(filePath)
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let inFlight = false
+  let closed = false
+  let watcher: FSWatcher | undefined
+
+  const triggerSync = () => {
+    if (closed || inFlight) return
+    if (timer !== undefined) clearTimeout(timer)
+    timer = setTimeout(() => {
+      timer = undefined
+      if (closed || inFlight) return
+      inFlight = true
+      void syncNewlyInstalledPluginsInOpenSession({
+        getContext: options.getContext,
+        setAppState: options.setAppState,
+        knownInstalledIds,
+      })
+        .then(res => {
+          if (res.outcome !== 'none' && res.newlyInstalledIds.length > 0) {
+            options.onAutoLoaded?.(res.newlyInstalledIds, res.outcome)
+          }
+        })
+        .catch(err => {
+          logForDebugging(
+            `watchAndAutoLoadNewPlugins failed: ${errorMessage(err)}`,
+            { level: 'warn' },
+          )
+        })
+        .finally(() => {
+          inFlight = false
+        })
+    }, debounceMs)
+    timer.unref?.()
+  }
+
+  try {
+    watcher = watch(dirPath, (_eventType, changedName) => {
+      if (
+        !changedName ||
+        changedName.toString() === fileName ||
+        changedName.toString().startsWith(`${fileName}.`)
+      ) {
+        triggerSync()
+      }
+    })
+    watcher.unref?.()
+  } catch (err) {
+    logForDebugging(
+      `watchAndAutoLoadNewPlugins: unable to watch ${dirPath}: ${errorMessage(err)}`,
+      { level: 'debug' },
+    )
+  }
+
+  return () => {
+    closed = true
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      timer = undefined
+    }
+    try {
+      watcher?.close()
+    } catch {
+      // ignore close errors
+    }
   }
 }

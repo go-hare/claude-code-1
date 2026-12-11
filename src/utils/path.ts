@@ -17,6 +17,31 @@ import { getBootstrapSessionHost, HostSlot } from './sessionHost.js'
 import { posixPathToWindowsPath } from './windowsPaths.js'
 
 /**
+ * Official 2.1.339 (#28): strip matching outer single/double quotes and
+ * unescape dragged-in shell escapes (`\ `, `\'`, `\"`, `\\`, etc.) so paths
+ * pasted or dragged into `/add-dir`, `/cd`, and `/export` resolve cleanly.
+ */
+export function unescapeDraggedPath(raw: string): string {
+  const trimmed = raw.trim()
+  if (trimmed.length === 0) return ''
+  if (trimmed.length >= 2) {
+    const first = trimmed[0]
+    const last = trimmed[trimmed.length - 1]
+    if (first === "'" && last === "'") {
+      return trimmed.slice(1, -1)
+    }
+    if (first === '"' && last === '"') {
+      const inner = trimmed.slice(1, -1)
+      return inner.replace(/\\(["\\$`])/g, '$1')
+    }
+  }
+  if (process.platform === 'win32') {
+    return trimmed
+  }
+  return trimmed.replace(/\\([ '"\\()&;[\]{}!$*?#~<>|])/g, '$1')
+}
+
+/**
  * densable `Rwr` — strip Windows extended-length prefixes during path expansion.
  * More aggressive than densable `Xpr` / `stripWindowsLongPathPrefix`: any `\\?\`
  * prefix is removed (not only drive-letter forms).

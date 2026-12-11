@@ -72,9 +72,12 @@ export {
   getPluginByIdCacheOnly,
 } from './marketplace/catalogLookup.js'
 export {
+  BITBUCKET_SSH_MIGRATION_DIAGNOSTIC,
+  checkGitTemplateInsteadOfFailure,
   cloneMarketplaceAtCommit,
   gitPull,
   isAuthenticationError,
+  rewriteBitbucketSshUrl,
 } from './marketplace/gitOps.js'
 export {
   GIT_LONGPATHS_ARGS,
@@ -93,6 +96,8 @@ export {
 export {
   createKeyedSerialQueue,
   getDeclaredMarketplaces,
+  isPathInLocalMarketplacePlugin,
+  isPathInLocalMarketplacePluginSync,
   loadKnownMarketplacesConfig,
   loadKnownMarketplacesConfigSafe,
   registerSeedMarketplaces,

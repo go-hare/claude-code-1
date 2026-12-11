@@ -15,11 +15,6 @@ declare module 'claude-code' {
       mode?: "acceptEdits" | "auto" | "bypassPermissions" | "default" | "dontAsk" | "plan" | "bubble"
       isolation?: "worktree" | "remote"
     }
-    AppifactRepl: {
-      skill?: string
-      artifact?: string
-      code: string
-    }
     Artifact: {
       action?: "publish" | "list" | "read" | "list_types" | "describe_type" | "quickstart" | "comments" | "reply" | "resolve" | "watch" | "unwatch" | "status" | "resume_replies" | "read_db" | "write_db" | "list_files" | "read_file" | "pin" | "unpin"
       type_query?: string
@@ -146,10 +141,6 @@ declare module 'claude-code' {
       description?: string
       run_in_background?: boolean
       dangerouslyDisableSandbox?: boolean
-    }
-    ClaudeDesign: {
-      operation: string
-      arguments: {}
     }
     CronCreate: {
       cron: string
@@ -279,6 +270,18 @@ declare module 'claude-code' {
       line: number
       character: number
       query?: string
+    }
+    MarkChapter: {
+      title: string
+      summary?: string
+    }
+    McpEvents: {
+      server?: string
+      event?: string
+      arguments?: {}
+      description?: string
+      delivery?: "push" | "poll"
+      timeout_ms?: number
     }
     McpTaskCheck: {
       task_id: string
@@ -419,11 +422,6 @@ declare module 'claude-code' {
       pages?: string
       allow_large?: boolean
     }
-    ReadCloudSession: {
-      session_id: string
-      before?: string
-      find?: string
-    }
     ReadMcpResourceDirTool: {
       server: string
       uri: string
@@ -490,7 +488,7 @@ declare module 'claude-code' {
     }
     self_hosted_runner_list_sessions: {
       pool_id: string
-      status_filter?: string
+      status_filter?: "POOL_SESSION_STATUS_PENDING" | "POOL_SESSION_STATUS_STUCK" | "POOL_SESSION_STATUS_RUNNING" | "POOL_SESSION_STATUS_PAUSED" | "POOL_SESSION_STATUS_CIRCUIT_BROKEN"
     }
     self_hosted_runner_read_health: {
       health_port?: number
@@ -643,6 +641,7 @@ declare module 'claude-code' {
       query: string
       max_results?: number
     }
+    wait: {}
     WaitForMcpServers: {
       servers?: string[]
     }
@@ -787,21 +786,6 @@ declare module 'claude-code' {
       prompt: string
       outputFile: string
     }
-    AppifactRepl: {
-      output: string
-      stderr: string
-      exitCode: number | null
-      signal: string | null
-      note?: string
-      seen?: Array<{
-        text: string
-        images: Array<{
-          media_type: "image/png" | "image/jpeg"
-          data: string
-        }>
-      }>
-      toolsUsed?: string[]
-    }
     Artifact: {
       created_from_type: true
       already_created?: true
@@ -873,6 +857,7 @@ declare module 'claude-code' {
           audience?: string
           outsiders_may_have_written?: true
           default?: string
+          pinned?: true
         }[]
         more?: boolean
         overflow?: boolean
@@ -1067,6 +1052,7 @@ declare module 'claude-code' {
           audience?: string
           outsiders_may_have_written?: true
           default?: string
+          pinned?: true
         }[]
         more?: boolean
         overflow?: boolean
@@ -1135,6 +1121,7 @@ declare module 'claude-code' {
             audience?: string
             outsiders_may_have_written?: true
             default?: string
+            pinned?: true
           }[]
           more?: boolean
           overflow?: boolean
@@ -1185,7 +1172,6 @@ declare module 'claude-code' {
           }
           skill_in_result: boolean
           capabilities_skill: boolean
-          repl_tool?: boolean
         }
       }
     } | {
@@ -1543,11 +1529,17 @@ declare module 'claude-code' {
         can_publish?: boolean
         owned?: boolean
         audience?: "owner" | "users" | "org" | "public" | "agent_scoped" | "unknown"
+        audience_group?: {
+          name: string
+          level: "view" | "commenter" | "interact" | "edit"
+          agents?: string
+        }
         cowritten?: true
         outside_writer?: true
         public_read?: true
         narrowed?: true
         single_page?: true
+        assets_undeclared?: true
         from_type?: true
         type?: {
           url: string
@@ -1759,6 +1751,7 @@ declare module 'claude-code' {
           audience?: string
           outsiders_may_have_written?: true
           default?: string
+          pinned?: true
         }[]
         more?: boolean
         overflow?: boolean
@@ -1953,6 +1946,7 @@ declare module 'claude-code' {
           audience?: string
           outsiders_may_have_written?: true
           default?: string
+          pinned?: true
         }[]
         more?: boolean
         overflow?: boolean
@@ -2021,6 +2015,7 @@ declare module 'claude-code' {
             audience?: string
             outsiders_may_have_written?: true
             default?: string
+            pinned?: true
           }[]
           more?: boolean
           overflow?: boolean
@@ -2071,7 +2066,6 @@ declare module 'claude-code' {
           }
           skill_in_result: boolean
           capabilities_skill: boolean
-          repl_tool?: boolean
         }
       }
     } | {
@@ -2429,11 +2423,17 @@ declare module 'claude-code' {
         can_publish?: boolean
         owned?: boolean
         audience?: "owner" | "users" | "org" | "public" | "agent_scoped" | "unknown"
+        audience_group?: {
+          name: string
+          level: "view" | "commenter" | "interact" | "edit"
+          agents?: string
+        }
         cowritten?: true
         outside_writer?: true
         public_read?: true
         narrowed?: true
         single_page?: true
+        assets_undeclared?: true
         from_type?: true
         type?: {
           url: string
@@ -2645,6 +2645,7 @@ declare module 'claude-code' {
           audience?: string
           outsiders_may_have_written?: true
           default?: string
+          pinned?: true
         }[]
         more?: boolean
         overflow?: boolean
@@ -2839,6 +2840,7 @@ declare module 'claude-code' {
           audience?: string
           outsiders_may_have_written?: true
           default?: string
+          pinned?: true
         }[]
         more?: boolean
         overflow?: boolean
@@ -2907,6 +2909,7 @@ declare module 'claude-code' {
             audience?: string
             outsiders_may_have_written?: true
             default?: string
+            pinned?: true
           }[]
           more?: boolean
           overflow?: boolean
@@ -2957,7 +2960,6 @@ declare module 'claude-code' {
           }
           skill_in_result: boolean
           capabilities_skill: boolean
-          repl_tool?: boolean
         }
       }
     } | {
@@ -3315,11 +3317,17 @@ declare module 'claude-code' {
         can_publish?: boolean
         owned?: boolean
         audience?: "owner" | "users" | "org" | "public" | "agent_scoped" | "unknown"
+        audience_group?: {
+          name: string
+          level: "view" | "commenter" | "interact" | "edit"
+          agents?: string
+        }
         cowritten?: true
         outside_writer?: true
         public_read?: true
         narrowed?: true
         single_page?: true
+        assets_undeclared?: true
         from_type?: true
         type?: {
           url: string
@@ -3531,6 +3539,7 @@ declare module 'claude-code' {
           audience?: string
           outsiders_may_have_written?: true
           default?: string
+          pinned?: true
         }[]
         more?: boolean
         overflow?: boolean
@@ -3725,6 +3734,7 @@ declare module 'claude-code' {
           audience?: string
           outsiders_may_have_written?: true
           default?: string
+          pinned?: true
         }[]
         more?: boolean
         overflow?: boolean
@@ -3793,6 +3803,7 @@ declare module 'claude-code' {
             audience?: string
             outsiders_may_have_written?: true
             default?: string
+            pinned?: true
           }[]
           more?: boolean
           overflow?: boolean
@@ -3843,7 +3854,6 @@ declare module 'claude-code' {
           }
           skill_in_result: boolean
           capabilities_skill: boolean
-          repl_tool?: boolean
         }
       }
     } | {
@@ -4201,11 +4211,17 @@ declare module 'claude-code' {
         can_publish?: boolean
         owned?: boolean
         audience?: "owner" | "users" | "org" | "public" | "agent_scoped" | "unknown"
+        audience_group?: {
+          name: string
+          level: "view" | "commenter" | "interact" | "edit"
+          agents?: string
+        }
         cowritten?: true
         outside_writer?: true
         public_read?: true
         narrowed?: true
         single_page?: true
+        assets_undeclared?: true
         from_type?: true
         type?: {
           url: string
@@ -4384,7 +4400,9 @@ declare module 'claude-code' {
       backgroundedByPlugin?: true
       backgroundedToDeliverMessage?: boolean
       backgroundedForAgentReport?: true
+      backgroundedAfterJob?: true
       timedOutAfterMs?: number
+      backgroundTimeoutCutToMs?: number
       subagentCapApplied?: true
       backgroundCwdHint?: string
       backgroundEndsWithFinalResponse?: true
@@ -4447,11 +4465,6 @@ declare module 'claude-code' {
       }
       viewedImagePaths?: string[]
       hiddenRunFailure?: "tests" | "other"
-    }
-    ClaudeDesign: {
-      operation: string
-      content: {}[]
-      isError?: boolean
     }
     CronCreate: {
       id: string
@@ -4804,6 +4817,24 @@ declare module 'claude-code' {
       resultCount?: number
       fileCount?: number
     }
+    MarkChapter: {}
+    McpEvents: {
+      events?: Array<{
+        server: string
+        name: string
+        description?: string
+        inputSchema?: {}
+        payloadSchema?: {}
+      }>
+      unanswered?: string[]
+      notAsked?: string[]
+      subscription?: {
+        taskId: string
+        timeoutMs?: number
+        resumed: boolean
+        delivery?: "push" | "poll"
+      }
+    }
     McpTaskCheck: {
       message: string
       isError: boolean
@@ -4930,6 +4961,7 @@ declare module 'claude-code' {
       backgroundedToDeliverMessage?: boolean
       backgroundedForAgentReport?: true
       timedOutAfterMs?: number
+      backgroundTimeoutCutToMs?: number
       subagentCapApplied?: true
       backgroundEndsWithFinalResponse?: true
       gitOperation?: {
@@ -4956,12 +4988,14 @@ declare module 'claude-code' {
     Projects: {
       method: "project_info"
       notice?: string
+      dates_notice?: string
       name: string
       description: string
       instructions: string
       docs: Array<{
         path: string
         created_at: string | null
+        updated_at?: string
       }>
       files?: Array<{
         path: string
@@ -4986,6 +5020,8 @@ declare module 'claude-code' {
       local_file?: string
       size_bytes?: number
       created_at: string | null
+      updated_at?: string
+      dates_notice?: string
     } | {
       method: "project_search"
       notice?: string
@@ -4994,6 +5030,7 @@ declare module 'claude-code' {
         name?: string
         doc_uuid?: string
         text?: string
+        updated_at?: string
         image_attached?: boolean
         page?: number
       }[]
@@ -5111,16 +5148,13 @@ declare module 'claude-code' {
       }>
       pageTexts?: string[]
     }
-    ReadCloudSession: {
-      ok: boolean
-      text: string
-    }
     ReadMcpResourceDirTool: {
       resources: Array<{
         uri: string
         name: string
         mimeType?: string
       }>
+      leftOut?: number
       error?: string
     }
     ReadMcpResourceTool: {
@@ -5255,6 +5289,8 @@ declare module 'claude-code' {
       disabled?: boolean
       unreachable?: boolean
       error?: string
+      trial_runner?: "stopped" | "free" | "busy" | "unknown"
+      trial_pid?: number
     }
     self_hosted_runner_read_metrics: {
       gauges?: {}
@@ -5276,6 +5312,7 @@ declare module 'claude-code' {
       health_port: number
       command: string
       locked_to_account?: string
+      runner_id?: string
     }
     self_hosted_runner_tail_log: {
       lines: string
@@ -5357,6 +5394,12 @@ declare module 'claude-code' {
         opens_by_path?: boolean
       }[]
       rendered_locally?: boolean
+      hidden_parts?: {
+        comments?: number
+        tracked_changes?: number
+        hidden_sheets?: number
+        hidden_slides?: number
+      }[]
     }
     SendUserMessage: {
       message: string
@@ -5507,6 +5550,7 @@ declare module 'claude-code' {
     }
     ToolSearch: {
       matches: string[]
+      being_defined?: string[]
       query: string
       total_deferred_tools: number
       pending_mcp_servers?: string[]
@@ -5515,6 +5559,9 @@ declare module 'claude-code' {
         errorCode?: string
         error?: string
       }[]
+    }
+    wait: {
+      said: string
     }
     WaitForMcpServers: {
       ready: boolean
@@ -5536,6 +5583,7 @@ declare module 'claude-code' {
       url: string
       citable?: true
       pageText?: true
+      siteStatus?: number
       artifactRead?: {
         slug: string
         ver?: string

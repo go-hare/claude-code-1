@@ -2,12 +2,81 @@
  * densable 2.1.224 host config snapshot (Q2h / Z2h) + MCP entry filter (ejv).
  * Recovered from SEA `/tmp/shr-extract-224/host-*.js`.
  */
-import { readdir, readFile, stat } from 'node:fs/promises'
+import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { join, relative, resolve, sep } from 'node:path'
 
 /** densable `jUi` — 64 MiB host config snapshot cap */
 export const HOST_CONFIG_MAX_BYTES = 67_108_864
+/** Official 2.1.345 (#9) — 5-minute copy timeout for host config seeding */
+export const HOST_CONFIG_SEED_TIMEOUT_MS = 300_000
+
+export class HostConfigSeedTimeoutError extends Error {
+  readonly sourceDir: string
+  readonly timeoutMs: number
+  constructor(sourceDir: string, timeoutMs: number, detail?: string) {
+    super(
+      `Host config copy from ${sourceDir} timed out after ${timeoutMs}ms${detail ? `: ${detail}` : ''}`,
+    )
+    this.name = 'HostConfigSeedTimeoutError'
+    this.sourceDir = sourceDir
+    this.timeoutMs = timeoutMs
+  }
+}
+
+export class HostConfigSnapshotReadError extends Error {
+  readonly sourcePath: string
+  readonly code?: string
+  constructor(sourcePath: string, cause: unknown) {
+    const code =
+      cause !== null &&
+      typeof cause === 'object' &&
+      'code' in cause &&
+      typeof (cause as { code?: unknown }).code === 'string'
+        ? (cause as { code: string }).code
+        : undefined
+    const permHint =
+      code === 'EACCES' || code === 'EPERM'
+        ? " — the runner may not read it: see the volume's defaultMode and fsGroup"
+        : ''
+    const msg = cause instanceof Error ? cause.message : String(cause)
+    super(`Could not read host config at ${sourcePath}: ${msg}${permHint}`)
+    this.name = 'HostConfigSnapshotReadError'
+    this.sourcePath = sourcePath
+    this.code = code
+  }
+}
+
+export class HostConfigSnapshotTamperedError extends Error {
+  readonly sourcePath: string
+  constructor(sourcePath: string, reason: string) {
+    super(`Host config snapshot tampered at ${sourcePath}: ${reason}`)
+    this.name = 'HostConfigSnapshotTamperedError'
+    this.sourcePath = sourcePath
+  }
+}
+
+export class HostConfigSeedTargetError extends Error {
+  readonly targetPath: string
+  readonly code?: string
+  constructor(targetPath: string, reason: string, code?: string) {
+    super(`Host config seed target error at ${targetPath}: ${reason}`)
+    this.name = 'HostConfigSeedTargetError'
+    this.targetPath = targetPath
+    this.code = code
+  }
+}
+
+/**
+ * Official 2.1.345 (#9) — startup/session warning when host config cannot be copied.
+ */
+export function formatHostConfigSeedFailureWarning(
+  sourceDir: string,
+  reason?: string,
+): string {
+  const detail = reason ? ` (${reason})` : ''
+  return `Host config from ${sourceDir} could not be copied${detail}. Some of the runner operator's user-level settings, skills, plugins or MCP servers may be missing from this session. Operators: read the runner's log, and check free space and health of its --base-dir.`
+}
 
 /** densable `Qqv` — top-level names excluded from host config walk */
 export const HOST_CONFIG_SKIP_NAMES = new Set([
@@ -47,6 +116,45 @@ export type HostConfigSnapshot = {
   sourceDir: string
   files: Map<string, HostConfigFile>
   mcpServers?: Record<string, unknown>
+  warnings?: string[]
+}
+
+/**
+ * Official 2.1.345 (#67) — Kubernetes ConfigMap/Secret projected mounts create
+ * `..data` and `..YYYY_MM_DD_...` internal projection directories alongside the
+ * user-visible symlinks. Skip these internal entries while following user-facing
+ * symlinks cleanly on read-only mounts.
+ */
+export function isKubernetesProjectionEntry(name: string): boolean {
+  return name === '..data' || /^\.\.\d{4}_\d{2}_\d{2}_/.test(name)
+}
+
+function getErrnoCode(err: unknown): string | undefined {
+  if (
+    err !== null &&
+    typeof err === 'object' &&
+    'code' in err &&
+    typeof (err as { code?: unknown }).code === 'string'
+  ) {
+    return (err as { code: string }).code
+  }
+  return undefined
+}
+
+function isHookScriptRelPath(rel: string): boolean {
+  const normalized = rel.split(sep).join('/')
+  if (!normalized.startsWith('hooks/')) return false
+  const lower = normalized.toLowerCase()
+  if (
+    lower.endsWith('.json') ||
+    lower.endsWith('.md') ||
+    lower.endsWith('.txt') ||
+    lower.endsWith('.yaml') ||
+    lower.endsWith('.yml')
+  ) {
+    return false
+  }
+  return true
 }
 
 /**
@@ -54,6 +162,7 @@ export type HostConfigSnapshot = {
  * skip Qqv + `.claude(-…).json(.backup)?` + `.config.json*` + `.claude*.json.*`
  */
 export function shouldIncludeHostConfigTopName(name: string): boolean {
+  if (isKubernetesProjectionEntry(name)) return false
   if (HOST_CONFIG_SKIP_NAMES.has(name)) return false
   if (/^\.claude(-[a-z-]+)?\.json(\.backup)?$/.test(name)) return false
   if (/^\.config\.json(\.|$)/.test(name)) return false
@@ -81,8 +190,16 @@ export function mcpServerEntryProblem(entry: unknown): string | undefined {
   return undefined
 }
 
+export type WalkHostConfigOpts = {
+  warnings?: string[]
+  visitedDirs?: Set<string>
+  rootReal?: string
+}
+
 /**
- * densable `Z2h` — recursive walk into `files` map with size accounting.
+ * densable `Z2h` + Official 2.1.345 (#9, #67, #68, #261) — recursive walk into
+ * `files` map with size accounting, Kubernetes ConfigMap/Secret `..data` symlink
+ * resolution on read-only mounts, permission/executable checks, and tamper guards.
  */
 export async function walkHostConfigDir(
   rootDir: string,
@@ -90,30 +207,176 @@ export async function walkHostConfigDir(
   files: Map<string, HostConfigFile>,
   bytes: { bytes: number },
   topFilter?: (name: string) => boolean,
+  opts?: WalkHostConfigOpts,
 ): Promise<void> {
-  const entries = await readdir(join(rootDir, rel), { withFileTypes: true })
+  const dirPath = join(rootDir, rel)
+  const warnings = opts?.warnings
+  const visitedDirs = opts?.visitedDirs ?? new Set<string>()
+  let rootReal = opts?.rootReal
+  if (rel === '' && rootReal === undefined) {
+    try {
+      rootReal = await realpath(rootDir)
+      visitedDirs.add(rootReal)
+    } catch (err) {
+      if (isNotFound(err)) throw err
+      throw new HostConfigSnapshotReadError(rootDir, err)
+    }
+  }
+
+  let entries
+  try {
+    entries = await readdir(dirPath, { withFileTypes: true })
+  } catch (err) {
+    if (isNotFound(err)) {
+      if (rel === '') throw err
+      return
+    }
+    const code = getErrnoCode(err)
+    if (rel === '') {
+      throw new HostConfigSnapshotReadError(dirPath, err)
+    }
+    if (code === 'EACCES' || code === 'EPERM') {
+      warnings?.push(
+        `[runner:warn] ${dirPath}: the runner may not read it: see the volume's defaultMode and fsGroup`,
+      )
+      return
+    }
+    throw new HostConfigSnapshotReadError(dirPath, err)
+  }
+
   for (const ent of entries) {
+    if (isKubernetesProjectionEntry(ent.name)) continue
     if (rel === '' && topFilter && !topFilter(ent.name)) continue
     const a = rel === '' ? ent.name : join(rel, ent.name)
-    if (ent.isDirectory()) {
-      await walkHostConfigDir(rootDir, a, files, bytes)
-    } else if (ent.isFile()) {
-      const full = join(rootDir, a)
-      const st = await stat(full)
+    const full = join(rootDir, a)
+
+    let isDir = ent.isDirectory()
+    let isFile = ent.isFile()
+
+    if (ent.isSymbolicLink()) {
+      let targetSt
+      try {
+        targetSt = await stat(full)
+      } catch (err) {
+        const code = getErrnoCode(err)
+        if (code === 'ENOENT' || code === 'ELOOP') {
+          warnings?.push(
+            `[runner:warn] host config symlink ${full} could not be resolved (${code}) — skipping`,
+          )
+          continue
+        }
+        if (code === 'EACCES' || code === 'EPERM') {
+          warnings?.push(
+            `[runner:warn] ${full}: the runner may not read it: see the volume's defaultMode and fsGroup`,
+          )
+          continue
+        }
+        throw new HostConfigSnapshotReadError(full, err)
+      }
+      isDir = targetSt.isDirectory()
+      isFile = targetSt.isFile()
+      if (isDir) {
+        let resolvedDir: string
+        try {
+          resolvedDir = await realpath(full)
+        } catch (err) {
+          throw new HostConfigSnapshotReadError(full, err)
+        }
+        if (visitedDirs.has(resolvedDir)) {
+          throw new HostConfigSnapshotTamperedError(
+            full,
+            `symlink loop detected pointing to ${resolvedDir}`,
+          )
+        }
+        visitedDirs.add(resolvedDir)
+      }
+    }
+
+    if (isDir) {
+      await walkHostConfigDir(rootDir, a, files, bytes, undefined, {
+        warnings,
+        visitedDirs,
+        rootReal,
+      })
+    } else if (isFile) {
+      let st
+      try {
+        st = await stat(full)
+      } catch (err) {
+        const code = getErrnoCode(err)
+        if (code === 'ENOENT') continue
+        if (code === 'EACCES' || code === 'EPERM') {
+          warnings?.push(
+            `[runner:warn] ${full}: the runner may not read it: see the volume's defaultMode and fsGroup`,
+          )
+          continue
+        }
+        throw new HostConfigSnapshotReadError(full, err)
+      }
+      if (!st.isFile()) {
+        throw new HostConfigSnapshotTamperedError(
+          full,
+          'entry changed to a non-regular file during snapshot',
+        )
+      }
       bytes.bytes += st.size
       if (bytes.bytes > HOST_CONFIG_MAX_BYTES) {
         throw new Error(
           `host config exceeds ${HOST_CONFIG_MAX_BYTES} bytes at ${a} — reduce ~/.claude size or set SELF_HOSTED_RUNNER_HOST_CONFIG_DIR to a slimmer dir`,
         )
       }
-      const buf = await readFile(full)
+      let buf: Buffer
+      try {
+        buf = await readFile(full)
+      } catch (err) {
+        const code = getErrnoCode(err)
+        if (code === 'EACCES' || code === 'EPERM') {
+          bytes.bytes -= st.size
+          warnings?.push(
+            `[runner:warn] ${full}: the runner may not read it: see the volume's defaultMode and fsGroup`,
+          )
+          continue
+        }
+        throw new HostConfigSnapshotReadError(full, err)
+      }
+      // Verify entry wasn't swapped to a non-file/symlink-escape mid-read
+      const postLstat = await lstat(full).catch(() => undefined)
+      if (!postLstat || (!postLstat.isFile() && !postLstat.isSymbolicLink())) {
+        throw new HostConfigSnapshotTamperedError(
+          full,
+          'entry type changed while reading host config snapshot',
+        )
+      }
+      if (rootReal && postLstat.isSymbolicLink()) {
+        // Ensure K8s ..data symlinks still resolve cleanly
+        const targetReal = await realpath(full).catch(() => undefined)
+        if (!targetReal) {
+          throw new HostConfigSnapshotTamperedError(
+            full,
+            'symlink target vanished while reading host config snapshot',
+          )
+        }
+        const relFromRoot = relative(rootReal, targetReal)
+        if (
+          relFromRoot.startsWith('..') &&
+          !resolve(targetReal).startsWith(resolve(rootDir))
+        ) {
+          // Symlink points outside rootDir (allowed for user dotfiles, note if non-regular)
+        }
+      }
       bytes.bytes += buf.length - st.size
       if (bytes.bytes > HOST_CONFIG_MAX_BYTES) {
         throw new Error(
           `host config exceeds ${HOST_CONFIG_MAX_BYTES} bytes at ${a} — reduce ~/.claude size or set SELF_HOSTED_RUNNER_HOST_CONFIG_DIR to a slimmer dir`,
         )
       }
-      files.set(a, { buf, mode: st.mode & 0o777 })
+      const mode = st.mode & 0o777
+      if (isHookScriptRelPath(a) && (mode & 0o111) === 0) {
+        warnings?.push(
+          `[runner:warn] host hook script "${full}" is not executable (chmod +x ${full}; for Kubernetes ConfigMap/Secret mounts set defaultMode: 0755)`,
+        )
+      }
+      files.set(a, { buf, mode })
     }
   }
 }
@@ -352,6 +615,7 @@ export async function snapshotHostConfig(
     join(homedir(), '.claude')
   const files = new Map<string, HostConfigFile>()
   const bytes = { bytes: 0 }
+  const warnings: string[] = []
   try {
     await walkHostConfigDir(
       sourceDir,
@@ -359,13 +623,44 @@ export async function snapshotHostConfig(
       files,
       bytes,
       shouldIncludeHostConfigTopName,
+      { warnings },
     )
   } catch (err) {
     if (!isNotFound(err)) {
+      const reason = err instanceof Error ? err.message : String(err)
       onStatus(
         `[runner:startup] host config snapshot from ${sourceDir} failed (sessions will start with empty config): ${err}`,
       )
+      onStatus(
+        `[runner:warn] ${formatHostConfigSeedFailureWarning(sourceDir, reason)}`,
+      )
       return undefined
+    }
+  }
+
+  for (const w of warnings) {
+    onStatus(w)
+  }
+
+  // Official 2.1.345 (#67): validate settings.json (settings/rules/hooks/env)
+  // read from a host or read-only Kubernetes ConfigMap/Secret mount.
+  const settingsFile = files.get('settings.json')
+  if (settingsFile) {
+    try {
+      const parsed: unknown = JSON.parse(settingsFile.buf.toString('utf8'))
+      if (
+        parsed === null ||
+        typeof parsed !== 'object' ||
+        Array.isArray(parsed)
+      ) {
+        onStatus(
+          `[runner:warn] ${join(sourceDir, 'settings.json')} is not a JSON object — review its settings, rules, hooks and env`,
+        )
+      }
+    } catch (parseErr) {
+      onStatus(
+        `[runner:warn] ${join(sourceDir, 'settings.json')} is not valid JSON (${parseErr instanceof Error ? parseErr.message : String(parseErr)}) — review its settings, rules, hooks and env`,
+      )
     }
   }
 
@@ -421,5 +716,10 @@ export async function snapshotHostConfig(
       mcpServers ? `, ${Object.keys(mcpServers).length} mcpServer(s)` : ''
     }`,
   )
-  return { sourceDir, files, mcpServers }
+  return {
+    sourceDir,
+    files,
+    mcpServers,
+    ...(warnings.length > 0 ? { warnings } : {}),
+  }
 }

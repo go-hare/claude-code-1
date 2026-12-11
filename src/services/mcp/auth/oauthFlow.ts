@@ -174,28 +174,21 @@ export async function performMCPOAuthFlow(
   let authorizationCodeObtained = false
 
   try {
-    // densable FLv redirect selection (2.1.231 #1 pre-registered / Slack):
-    //   h = oauth.callbackPort (config)
-    //   g = !!options.redirectUri (custom — no localhost listener)
-    //   y = g ? 0 : h ?? gIt(u)   // u = preferred port from stored redirect
-    //   S = options.redirectUri ?? JFr(y)
-    //   v = !clientId || y===u || stored.redirectUri===S  → preserveClientRegistration
+    // #254 (2.1.341): Pick an OS-assigned ephemeral port by default; only use a
+    // fixed port when `--callback-port` (`oauth.callbackPort`) or
+    // `MCP_OAUTH_CALLBACK_PORT` is explicitly configured.
     const configuredCallbackPort = serverConfig.oauth?.callbackPort
     const hasCustomRedirectUri = Boolean(options?.redirectUri)
     const port = hasCustomRedirectUri
       ? 0
-      : (configuredCallbackPort ?? (await findAvailablePort(preferredPort)))
+      : (configuredCallbackPort ?? (await findAvailablePort()))
     const redirectUri = options?.redirectUri ?? buildRedirectUri(port)
     logMCPDebug(
       serverName,
       hasCustomRedirectUri
         ? `Using custom redirectUri: ${redirectUri} (no localhost listener)`
         : `Using redirect port: ${port}${
-            configuredCallbackPort
-              ? ' (from config)'
-              : preferredPort !== undefined && port === preferredPort
-                ? ' (reusing registered port)'
-                : ''
+            configuredCallbackPort ? ' (from --callback-port)' : ' (ephemeral)'
           }`,
     )
 

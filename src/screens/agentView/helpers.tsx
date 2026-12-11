@@ -820,3 +820,75 @@ export function getAgentViewGroupHeaderLabel(group: string): string {
   if (group.startsWith('group:')) return group.slice(6);
   return FLEET_STATE_GROUP_LABELS[group as FleetStateGroup] ?? group;
 }
+
+/**
+ * Official 2.1.345 (#320) — hint displayed when `/stop` is typed in `claude agents`
+ * instead of falling through to `parseDispatch` and starting a new session.
+ */
+export function getAgentViewStopSlashHint(): string {
+  return 'Open the session you mean and run /stop there.';
+}
+
+/** Official 2.1.345 (#219) — env var carrying /model, /effort, and /fast across AgentView update relaunch. */
+export const CLAUDE_AGENTS_RELAUNCH_CHOICES_ENV = 'CLAUDE_AGENTS_RELAUNCH_CHOICES';
+
+export type AgentViewRelaunchChoices = {
+  model?: string;
+  effort?: string;
+  fastMode?: boolean;
+};
+
+/**
+ * Official 2.1.345 (#219) — serialize AgentView `/model`, `/effort`, and `/fast`
+ * new-session choices into JSON for `CLAUDE_AGENTS_RELAUNCH_CHOICES`.
+ */
+export function serializeAgentViewRelaunchChoices(choices: AgentViewRelaunchChoices): string | undefined {
+  const payload: AgentViewRelaunchChoices = {};
+  if (typeof choices.model === 'string' && choices.model.trim() !== '') {
+    payload.model = choices.model.trim();
+  }
+  if (typeof choices.effort === 'string' && choices.effort.trim() !== '') {
+    payload.effort = choices.effort.trim();
+  }
+  if (typeof choices.fastMode === 'boolean') {
+    payload.fastMode = choices.fastMode;
+  }
+  return Object.keys(payload).length > 0 ? JSON.stringify(payload) : undefined;
+}
+
+/**
+ * Official 2.1.345 (#219) — consume one-shot `CLAUDE_AGENTS_RELAUNCH_CHOICES`
+ * (and `CLAUDE_CODE_AGENT_VIEW_RELAUNCH`) on AgentView boot so `/model`,
+ * `/effort`, and `/fast` choices survive an update relaunch.
+ */
+export function consumeAgentViewRelaunchMarker(env: NodeJS.ProcessEnv = process.env): {
+  relaunched: boolean;
+  choices: AgentViewRelaunchChoices;
+} {
+  const rawMarker = env.CLAUDE_CODE_AGENT_VIEW_RELAUNCH;
+  const rawChoices = env[CLAUDE_AGENTS_RELAUNCH_CHOICES_ENV];
+  delete env.CLAUDE_CODE_AGENT_VIEW_RELAUNCH;
+  delete env[CLAUDE_AGENTS_RELAUNCH_CHOICES_ENV];
+  const choices: AgentViewRelaunchChoices = {};
+  if (typeof rawChoices === 'string' && rawChoices.trim().length > 0) {
+    try {
+      const parsed: unknown = JSON.parse(rawChoices);
+      if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const obj = parsed as Record<string, unknown>;
+        if (typeof obj.model === 'string' && obj.model.trim() !== '') {
+          choices.model = obj.model.trim();
+        }
+        if (typeof obj.effort === 'string' && obj.effort.trim() !== '') {
+          choices.effort = obj.effort.trim();
+        }
+        if (typeof obj.fastMode === 'boolean') {
+          choices.fastMode = obj.fastMode;
+        }
+      }
+    } catch {
+      // ignore malformed relaunch payload
+    }
+  }
+  const relaunched = rawMarker === '1' || rawMarker === 'true' || Object.keys(choices).length > 0;
+  return { relaunched, choices };
+}

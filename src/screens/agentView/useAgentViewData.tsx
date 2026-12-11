@@ -1,7 +1,11 @@
+import { createConnection } from 'net';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { handleBgStart } from '../../cli/bg.js';
 import type { SessionEntry } from '../../cli/bg/engine.js';
+import { detectMacOsLogoutTokenLost, getControlSocketPath } from '../../daemon/bgWorker.js';
+import { forceRespawnJob } from '../../daemon/forceRespawnJob.js';
 import { listAllJobs, type BgJobState } from '../../daemon/jobState.js';
+import { logEvent } from '../../services/analytics/index.js';
 import { isEnvTruthy } from '../../utils/envUtils.js';
 import { listAllLiveSessions } from '../../utils/udsClient.js';
 import {
@@ -624,6 +628,67 @@ export function useAgentViewData({
 
     pinnedSessionsRef.current = nextPinned;
   }, [sessions, refresh, fleetSpawnExtraArgs]);
+
+  // Official 2.1.345 (#241): hold a lightweight daemon presence lease while
+  // AgentView is open so finished agents stay warm for 4h instead of 1h.
+  useEffect(() => {
+    let closed = false;
+    let leaseSocket: ReturnType<typeof createConnection> | null = null;
+    try {
+      const sock = createConnection(getControlSocketPath());
+      leaseSocket = sock;
+      sock.unref?.();
+      sock.on('connect', () => {
+        if (closed) {
+          sock.destroy();
+          return;
+        }
+        try {
+          sock.write(`${JSON.stringify({ op: 'lease', client: 'agents-view', proto: 1 })}\n`);
+        } catch {
+          // best-effort lease
+        }
+      });
+      sock.on('error', () => {
+        // daemon may not be running yet; ignore
+      });
+    } catch {
+      // best-effort lease
+    }
+    return () => {
+      closed = true;
+      try {
+        leaseSocket?.destroy();
+      } catch {
+        // ignore
+      }
+    };
+  }, []);
+
+  // Official 2.1.345 (#207): on macOS, detect background sessions that lost
+  // Keychain / login-session sign-in or network access after macOS logout and
+  // respawn them cleanly once when `claude agents` opens.
+  const tokenLostRespawnedRef = useRef(new Set<string>());
+  useEffect(() => {
+    if (process.platform !== 'darwin' || jobStatesBySessionId.size === 0) return;
+    const toRespawn: string[] = [];
+    for (const job of jobStatesBySessionId.values()) {
+      const short = job.sessionId.slice(0, 8);
+      if (!short || tokenLostRespawnedRef.current.has(short)) continue;
+      if (detectMacOsLogoutTokenLost({ platform: 'darwin', jobState: job })) {
+        tokenLostRespawnedRef.current.add(short);
+        toRespawn.push(short);
+      }
+    }
+    if (toRespawn.length === 0) return;
+    void (async () => {
+      for (const short of toRespawn) {
+        logEvent('tengu_bg_adopt_token_lost_respawn', {});
+        await forceRespawnJob(short).catch(() => {});
+      }
+      void refresh();
+    })();
+  }, [jobStatesBySessionId, refresh]);
 
   return {
     sessions,

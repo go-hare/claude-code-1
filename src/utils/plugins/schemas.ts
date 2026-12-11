@@ -2284,6 +2284,14 @@ export const PluginMarketplaceEntrySchema = lazySchema(() =>
         .describe(
           'Declares when this plugin is relevant to the user\'s work. Consumed by the spinner tip ("Working with {topic}?"), session-start auto-suggest, and marketplace browse ranking.',
         ),
+      // Official 2.1.345 (#303): optional rename pointer on marketplace entry.
+      renamedTo: z
+        .string()
+        .min(1)
+        .optional()
+        .describe(
+          'New plugin name when this entry has been renamed in the marketplace.',
+        ),
     }),
 )
 
@@ -2605,6 +2613,16 @@ export const PluginInstallationEntrySchema = lazySchema(() =>
       .describe(
         'Producer directories this installation was resolved to before the current one (most recent last, bounded). A concurrent older session may still serve one of them, so the sandbox keeps write-denying them too.',
       ),
+    // Official 2.1.340 (#170): pinned snapshot of third-party marketplace
+    // listing metadata captured at install/version time so remote edits to
+    // third-party marketplace.json do not mutate already-installed plugins.
+    pinnedListing: z
+      .object({
+        version: z.string().optional(),
+        strict: z.boolean().optional(),
+        manifestFields: z.record(z.string(), z.unknown()).optional(),
+      })
+      .optional(),
   }),
 )
 

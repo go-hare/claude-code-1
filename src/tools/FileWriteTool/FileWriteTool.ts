@@ -8,7 +8,10 @@ import { clearDeliveredDiagnosticsForFile } from 'src/services/lsp/LSPDiagnostic
 import { getLspServerManager } from 'src/services/lsp/manager.js'
 import { notifyVscodeFileUpdated } from 'src/services/mcp/vscodeSdkMcp.js'
 import { checkTeamMemSecrets } from 'src/services/teamMemorySync/teamMemSecretGuard.js'
-import { discoverAndActivateSkillsForFilePath } from 'src/skills/loadSkillsDir.js'
+import {
+  discoverAndActivateSkillsForFilePath,
+  refreshSkillsAfterFileWrite,
+} from 'src/skills/loadSkillsDir.js'
 import {
   buildTool,
   isNativeToolDisabledInThisProcess,
@@ -50,6 +53,11 @@ import { fetchSingleFileGitDiff, type ToolUseDiff } from 'src/utils/gitDiff.js'
 import { lazySchema } from 'src/utils/lazySchema.js'
 import { logError } from 'src/utils/log.js'
 import { stampNewMemoryContent } from 'src/memdir/stampNewMemoryContent.js'
+import {
+  isAutoMemoryOffThisSession,
+  isAutoMemPath,
+  MEMORY_PAUSED_THIS_SESSION_MESSAGE,
+} from 'src/memdir/paths.js'
 import { expandPath } from 'src/utils/path.js'
 import { remoteHostForwardRefusal } from 'src/services/tools/remoteToolHost.js'
 import { checkBgIsolationWriteBlock } from 'src/utils/bgIsolationContainment.js'
@@ -678,6 +686,12 @@ export const FileWriteTool = buildTool({
         const { userModified, parentMessage, toolUseId } = callCtx
         const fullFilePath = expandPath(file_path, deps.cwd?.())
 
+        // Official 2.1.345 (#325): block memory writes immediately when the user
+        // turned auto-memory off in this open conversation.
+        if (isAutoMemoryOffThisSession() && isAutoMemPath(fullFilePath)) {
+          throw new Error(MEMORY_PAUSED_THIS_SESSION_MESSAGE)
+        }
+
         // Official 2.1.326 #307 / #309 & bg isolation: defense-in-depth at call() time too.
         if (isClaudeSignInFilePath(fullFilePath)) {
           throw new Error(
@@ -736,18 +750,6 @@ export const FileWriteTool = buildTool({
         let contentToWrite = content
         let memdirStamped = false
         try {
-          if (
-            fileHistoryEnabled() &&
-            updateFileHistoryState &&
-            parentMessage?.uuid
-          ) {
-            await fileHistoryTrackEdit(
-              updateFileHistoryState,
-              fullFilePath,
-              parentMessage.uuid,
-            )
-          }
-
           try {
             openedRead = await openApprovedRead(fullFilePath, approved)
             meta = readFileSyncWithMetadata(openedRead.ioPath)
@@ -834,10 +836,35 @@ export const FileWriteTool = buildTool({
           contentToWrite = preserveBom(oldContent, contentToWrite)
 
           await openedWrite.recheckBeforeWrite()
+
+          // Official 2.1.345 (#309): track file history strictly AFTER all
+          // read/validation/refusal checks pass, immediately before writing,
+          // so refused writes never record a rewind backup.
+          if (
+            fileHistoryEnabled() &&
+            updateFileHistoryState &&
+            parentMessage?.uuid
+          ) {
+            await fileHistoryTrackEdit(
+              updateFileHistoryState,
+              fullFilePath,
+              parentMessage.uuid,
+            )
+          }
+
           writeTextContent(openedWrite.ioPath, contentToWrite, enc, 'LF')
         } finally {
           await openedRead?.close()
           await openedWrite.close()
+        }
+
+        // Official 2.1.345 (#323): after writing a file in a skills folder,
+        // clear skill caches and reload so SkillTool resolves it immediately.
+        if (!isBareMode()) {
+          await refreshSkillsAfterFileWrite(
+            fullFilePath,
+            dynamicSkillDirTriggers,
+          )
         }
 
         // Notify LSP servers about file modification (didChange) and save (didSave)

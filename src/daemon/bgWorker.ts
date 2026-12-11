@@ -14,6 +14,7 @@
  *   - Adopt / claim / unverified static constructors
  */
 
+import { createHash } from 'crypto'
 import { Socket } from 'net'
 import { join, resolve, dirname } from 'path'
 import {
@@ -227,6 +228,221 @@ export const RETIRE_GRACE_MS = 60_000
 
 /** Retire grace for non-low-mem (ms) — official WmO */
 export const RETIRE_GRACE_LONG_MS = 3_600_000
+
+/** Official 2.1.345 (#241): retire grace while AgentView is open (4 hours). */
+export const RETIRE_GRACE_AGENTS_VIEW_MS = 14_400_000
+
+/** Official 2.1.345 (#150, #206): env var carrying SHA-256 of already-carried/executed prompts across respawn. */
+export const CLAUDE_BG_CARRIED_PROMPTS_SHA256_ENV =
+  'CLAUDE_BG_CARRIED_PROMPTS_SHA256'
+
+/** Official 2.1.345 (#321): bounded max wait (ms) for turn-handoff hydration on long restarted sessions. */
+export const TURN_HANDOFF_FLAG_WAIT_MAX_MS = 2_000
+
+/**
+ * Official 2.1.345 (#150, #206) — compute stable SHA-256 digest of carried
+ * prompts so a restarted/respawned background session never replays its initial
+ * prompt or an already-executed shell command.
+ */
+export function hashCarriedPrompts(prompts: readonly string[]): string {
+  const normalized = prompts
+    .map(p => p.trim())
+    .filter(p => p.length > 0)
+    .join('\0')
+  return createHash('sha256').update(normalized).digest('hex')
+}
+
+/**
+ * Official 2.1.345 (#150, #206) — check whether a respawned prompt or exec
+ * command matches an already-carried/executed prompt hash or `parked_at_restart`
+ * marker and must be suppressed.
+ */
+export function shouldSuppressReplayedRespawnPrompt(opts: {
+  candidatePrompt?: string
+  carriedPromptsSha256?: string
+  parkedAtRestart?: boolean
+  isExecMode?: boolean
+  hasExecutedBefore?: boolean
+}): { suppress: boolean; reason?: string } {
+  if (opts.isExecMode && opts.hasExecutedBefore) {
+    return { suppress: true, reason: 'exec_already_ran' }
+  }
+  if (opts.parkedAtRestart) {
+    return { suppress: true, reason: 'parked_at_restart' }
+  }
+  if (
+    opts.candidatePrompt &&
+    opts.carriedPromptsSha256 &&
+    hashCarriedPrompts([opts.candidatePrompt]) === opts.carriedPromptsSha256
+  ) {
+    return { suppress: true, reason: 'carried_prompts_sha256_match' }
+  }
+  return { suppress: false }
+}
+
+/**
+ * Official 2.1.345 (#205) — build `cronCarryNote` carried across background
+ * session restart/respawn so session crons are re-armed cleanly without
+ * firing concurrently across multiple sessions.
+ */
+export type CarriedCronTaskSummary = {
+  id: string
+  cron: string
+  prompt: string
+  recurring?: boolean
+}
+
+export function formatCronCarryNote(
+  tasks: readonly CarriedCronTaskSummary[],
+): string | undefined {
+  if (tasks.length === 0) return undefined
+  const lines = tasks.map(
+    t =>
+      `- [${t.id}] (${t.cron}${t.recurring ? ', recurring' : ''}): ${t.prompt}`,
+  )
+  return `Carried scheduled tasks from before restart (${tasks.length}):\n${lines.join('\n')}`
+}
+
+const activeScheduledTaskLeases = new Map<
+  string,
+  { ownerSessionId: string; expiresAtMs: number }
+>()
+
+/**
+ * Official 2.1.345 (#205) — deduplicate scheduled task execution across
+ * concurrent sessions via a per-task/fire-bucket lease so a scheduled task
+ * never fires in several sessions at once.
+ */
+export function tryAcquireScheduledTaskLease(opts: {
+  taskId: string
+  fireBucket: string | number
+  sessionId: string
+  ttlMs?: number
+  nowMs?: number
+}): boolean {
+  const now = opts.nowMs ?? Date.now()
+  const ttl = opts.ttlMs ?? 60_000
+  const key = `${opts.taskId}\0${opts.fireBucket}`
+  const existing = activeScheduledTaskLeases.get(key)
+  if (existing && existing.expiresAtMs > now) {
+    return existing.ownerSessionId === opts.sessionId
+  }
+  activeScheduledTaskLeases.set(key, {
+    ownerSessionId: opts.sessionId,
+    expiresAtMs: now + ttl,
+  })
+  return true
+}
+
+export function releaseScheduledTaskLease(
+  taskId: string,
+  fireBucket: string | number,
+  sessionId: string,
+): void {
+  const key = `${taskId}\0${fireBucket}`
+  const existing = activeScheduledTaskLeases.get(key)
+  if (existing && existing.ownerSessionId === sessionId) {
+    activeScheduledTaskLeases.delete(key)
+  }
+}
+
+export function resetScheduledTaskLeasesForTests(): void {
+  activeScheduledTaskLeases.clear()
+}
+
+/**
+ * Official 2.1.345 (#207) — on macOS, detect when a background session's
+ * login session / Keychain / network bootstrap was invalidated by macOS logout
+ * so it is cleanly respawned when `claude agents` is next opened.
+ */
+export function detectMacOsLogoutTokenLost(opts: {
+  platform?: NodeJS.Platform
+  jobState?: {
+    state?: string
+    detail?: string
+    needs?: string
+    createdAt?: string
+    updatedAt?: string
+    darwinBootSessionId?: string
+  }
+  currentDarwinBootSessionId?: string
+}): boolean {
+  const platform = opts.platform ?? process.platform
+  if (platform !== 'darwin') return false
+  const st = opts.jobState
+  if (!st) return false
+  if (
+    opts.currentDarwinBootSessionId &&
+    st.darwinBootSessionId &&
+    st.darwinBootSessionId !== opts.currentDarwinBootSessionId
+  ) {
+    return true
+  }
+  const text = `${st.detail ?? ''} ${st.needs ?? ''}`.toLowerCase()
+  return (
+    /keychain|securityd|errsecinteractionnotallowed|login session|bootstrap_look_up|enotconn|network.*down|not logged in|oauth.*token.*lost/i.test(
+      text,
+    ) && st.state !== 'done'
+  )
+}
+
+/**
+ * Official 2.1.345 (#321) — wait for initial turn-handoff hydration on a
+ * restarted long background session with an explicit upper bound so long
+ * JSONL transcripts never stall the first turn after restart.
+ */
+export async function waitForTurnHandoffWithBound(opts: {
+  hydratePromise: Promise<void>
+  msgsLoaded: () => number
+  msgsInJsonl: number
+  maxWaitMs?: number
+}): Promise<{
+  timedOut: boolean
+  waitedMs: number
+  msgsLoaded: number
+  msgsInJsonl: number
+}> {
+  const maxWaitMs = opts.maxWaitMs ?? TURN_HANDOFF_FLAG_WAIT_MAX_MS
+  const start = Date.now()
+  let timedOut = false
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    await Promise.race([
+      opts.hydratePromise,
+      new Promise<void>(resolve => {
+        timer = setTimeout(() => {
+          timedOut = true
+          resolve()
+        }, maxWaitMs)
+        timer.unref?.()
+      }),
+    ])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+  const waitedMs = Date.now() - start
+  const msgsLoaded = opts.msgsLoaded()
+  logEvent('tengu_turn_handoff_flag_wait', {
+    msgsLoaded,
+    msgsInJsonl: opts.msgsInJsonl,
+    waitedMs,
+    timedOut,
+  })
+  return { timedOut, waitedMs, msgsLoaded, msgsInJsonl: opts.msgsInJsonl }
+}
+
+/**
+ * Official 2.1.345 (#218) — finished subagent routing metadata serialized across
+ * `background_handoff` so messages directed to finished subagents continue to
+ * be delivered after a session is moved to the background.
+ */
+export type BackgroundHandoffSubagentRecord = {
+  agentId: string
+  description?: string
+  status: 'running' | 'completed' | 'failed' | 'killed'
+  worktreePath?: string
+  staysForBackgroundAgentAfterReply?: boolean
+}
 
 /** Tick interval (ms) — official G3q */
 export const TICK_INTERVAL_MS = 60_000

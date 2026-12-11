@@ -78,3 +78,77 @@ export function shouldAbortForTransportDrop(
 ): boolean {
   return watchdog.armedAt > 0 && now - watchdog.armedAt > timeoutMs
 }
+
+/**
+ * #301 (2.1.345): Detect system sleep/suspend wall-clock jumps (`processSlept` /
+ * `suspended_ms`) so long-running calls to local MCP servers do not spuriously
+ * time out when the computer wakes from sleep.
+ */
+export const MCP_SLEEP_SAMPLE_INTERVAL_MS = 2_000
+export const MCP_SLEEP_JUMP_THRESHOLD_MS = 5_000
+
+export type ProcessSleepTracker = {
+  readonly processSlept: boolean
+  readonly suspendedMs: number
+  sample: (now?: number) => number
+  consumeSuspendedMs: () => number
+  stop: () => void
+}
+
+export function createProcessSleepTracker(options?: {
+  sampleIntervalMs?: number
+  jumpThresholdMs?: number
+  startTimer?: boolean
+  now?: () => number
+}): ProcessSleepTracker {
+  const intervalMs = options?.sampleIntervalMs ?? MCP_SLEEP_SAMPLE_INTERVAL_MS
+  const thresholdMs = options?.jumpThresholdMs ?? MCP_SLEEP_JUMP_THRESHOLD_MS
+  const nowFn = options?.now ?? Date.now
+  let lastTick = nowFn()
+  let slept = false
+  let totalSuspendedMs = 0
+  let unconsumedSuspendedMs = 0
+
+  const sample = (now: number = nowFn()): number => {
+    const delta = now - lastTick
+    lastTick = now
+    const excess = delta - intervalMs
+    if (excess > thresholdMs) {
+      slept = true
+      totalSuspendedMs += excess
+      unconsumedSuspendedMs += excess
+      return excess
+    }
+    return 0
+  }
+
+  let timer: ReturnType<typeof setInterval> | undefined
+  if (options?.startTimer !== false) {
+    timer = setInterval(() => {
+      sample()
+    }, intervalMs)
+    timer.unref?.()
+  }
+
+  return {
+    get processSlept(): boolean {
+      return slept
+    },
+    get suspendedMs(): number {
+      return totalSuspendedMs
+    },
+    sample,
+    consumeSuspendedMs(): number {
+      sample()
+      const delta = unconsumedSuspendedMs
+      unconsumedSuspendedMs = 0
+      return delta
+    },
+    stop(): void {
+      if (timer !== undefined) {
+        clearInterval(timer)
+        timer = undefined
+      }
+    },
+  }
+}

@@ -1,4 +1,7 @@
 import { spawnSync } from 'node:child_process'
+import { readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import {
   type AppGrant,
   setComputerUseSessionHostResolver,
@@ -363,11 +366,90 @@ ensureComputerUseSessionHostResolver()
  * here via the executor factory, which throws on load failure — there is no
  * degraded mode.
  */
+/**
+ * Official 2.1.339 (#63 `desktopDeniedAppsRead`): read Claude Desktop's user
+ * denied-apps list on macOS (`~/Library/Application Support/Claude/`) so CLI
+ * Computer Use refuses apps denied in the Claude Desktop app.
+ */
+export function readClaudeDesktopDeniedBundleIds(
+  homeDir: string = homedir(),
+  platform: NodeJS.Platform = process.platform,
+): string[] {
+  if (platform !== 'darwin') return []
+  const claudeSupportDir = join(
+    homeDir,
+    'Library',
+    'Application Support',
+    'Claude',
+  )
+  const candidateFiles = [
+    join(claudeSupportDir, 'config.json'),
+    join(claudeSupportDir, 'claude_desktop_config.json'),
+  ]
+  const denied = new Set<string>()
+  const addIds = (raw: unknown): void => {
+    if (!Array.isArray(raw)) return
+    for (const item of raw) {
+      if (typeof item === 'string' && item.trim().length > 0) {
+        denied.add(item.trim())
+      } else if (
+        item &&
+        typeof item === 'object' &&
+        typeof (item as { bundleId?: unknown }).bundleId === 'string'
+      ) {
+        const id = (item as { bundleId: string }).bundleId.trim()
+        if (id.length > 0) denied.add(id)
+      }
+    }
+  }
+  for (const filePath of candidateFiles) {
+    try {
+      const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as Record<
+        string,
+        unknown
+      >
+      addIds(parsed.deniedBundleIds)
+      addIds(parsed.deniedApps)
+      const cu = parsed.computerUse as Record<string, unknown> | undefined
+      if (cu && typeof cu === 'object') {
+        addIds(cu.deniedBundleIds)
+        addIds(cu.deniedApps)
+        addIds(cu.userDeniedBundleIds)
+      }
+      const prefs = parsed.preferences as Record<string, unknown> | undefined
+      if (prefs && typeof prefs === 'object') {
+        addIds(prefs.computerUseDeniedApps)
+        addIds(prefs.deniedBundleIds)
+      }
+    } catch {
+      // Missing or unreadable desktop config is normal when Desktop isn't installed
+    }
+  }
+  return [...denied]
+}
+
+const lastUserPromptAtSlot = new HostSlot<{ lastPromptAt: number | undefined }>(
+  () => ({ lastPromptAt: undefined }),
+)
+
+/**
+ * Official 2.1.345 (#355): on macOS, record when the user submits a new prompt
+ * so apps allowed within the last 24 hours remain usable again.
+ */
+export function notifyComputerUseNewUserPrompt(now: number = Date.now()): void {
+  if (process.platform !== 'darwin') return
+  lastUserPromptAtSlot.of(getBootstrapSessionHost()).lastPromptAt = now
+}
+
+export function getComputerUseLastUserPromptAt(): number | undefined {
+  return lastUserPromptAtSlot.peek(getBootstrapSessionHost())?.lastPromptAt
+}
+
 export function getComputerUseHostAdapter(): ComputerUseHostAdapter {
   ensureComputerUseSessionHostResolver()
   const hostState = getHostAdapterHostState()
   if (hostState.cached) return hostState.cached
-  hostState.cached = {
+  const adapter: ComputerUseHostAdapter = {
     serverName: COMPUTER_USE_MCP_SERVER_NAME,
     logger: new DebugLogger(),
     executor: createCliExecutor({
@@ -406,6 +488,7 @@ export function getComputerUseHostAdapter(): ComputerUseHostAdapter {
     },
     isDisabled: () => !getChicagoEnabled(),
     getSubGates: getChicagoSubGates,
+    getUserDeniedBundleIds: () => readClaudeDesktopDeniedBundleIds(),
     // cleanup.ts always unhides at turn end — no user preference to disable it.
     getAutoUnhideEnabled: () => true,
 
@@ -417,5 +500,6 @@ export function getComputerUseHostAdapter(): ComputerUseHostAdapter {
     // The sub-gate defaults to false anyway.
     cropRawPatch: () => null,
   }
-  return hostState.cached
+  hostState.cached = adapter
+  return adapter
 }

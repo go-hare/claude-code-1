@@ -30,7 +30,7 @@ import {
   EMPTY_HOOK_TRACE,
   ENGINE_HOOK_ORIGIN,
   HOOK_BUDGET_MS,
-  HOOK_CATCH_GRACE_MS,
+  getHookCatchGraceMs,
   MAX_PASSED_BY_ENTRIES_PER_SESSION,
   MAX_PASSED_BY_SESSIONS,
   UNAPPLIED_REWRITE_EFFECT,
@@ -1131,7 +1131,8 @@ export async function runFunctionHookChain(
           throw err
         }
         const catchHandler = step.hook.catch
-        const catchDeadline = Date.now() + HOOK_CATCH_GRACE_MS
+        const catchGraceMs = getHookCatchGraceMs()
+        const catchDeadline = Date.now() + catchGraceMs
         const catchTo = async (passed: unknown, ...tiers: string[]) =>
           inFlightDownstream ?? runDownstream(passed, nextFloorsForTo(tiers))
         const catchNext = Object.assign(
@@ -1149,7 +1150,7 @@ export async function runFunctionHookChain(
             error: Object.freeze({
               kind: 'throw' as const,
               ...(thrown !== '' && { message: thrown }),
-              budget: HOOK_CATCH_GRACE_MS,
+              budget: catchGraceMs,
             }),
             called: nextCalled,
           },
@@ -1159,7 +1160,7 @@ export async function runFunctionHookChain(
           enumerable: true,
         })
         Object.defineProperty(catchNext, 'budget', {
-          get: () => makeStepBudget(HOOK_CATCH_GRACE_MS, catchDeadline),
+          get: () => makeStepBudget(catchGraceMs, catchDeadline),
           enumerable: true,
         })
         return Promise.resolve()
@@ -1740,7 +1741,8 @@ export async function runFunctionHookHop(
           throw err
         }
         const catchHandler = step.catch
-        const catchDeadline = Date.now() + HOOK_CATCH_GRACE_MS
+        const catchGraceMs = getHookCatchGraceMs()
+        const catchDeadline = Date.now() + catchGraceMs
         const catchTo = async (passed: unknown, ...tiers: string[]) =>
           inFlightDownstream ?? runDownstream(passed, nextFloorsForTo(tiers))
         const catchNext = Object.assign(
@@ -1756,7 +1758,7 @@ export async function runFunctionHookHop(
             error: Object.freeze({
               kind: 'throw' as const,
               ...(thrown !== '' && { message: thrown }),
-              budget: HOOK_CATCH_GRACE_MS,
+              budget: catchGraceMs,
             }),
             called: nextCalled,
           },
@@ -1766,7 +1768,7 @@ export async function runFunctionHookHop(
           enumerable: true,
         })
         Object.defineProperty(catchNext, 'budget', {
-          get: () => makeStepBudget(HOOK_CATCH_GRACE_MS, catchDeadline),
+          get: () => makeStepBudget(catchGraceMs, catchDeadline),
           enumerable: true,
         })
         return Promise.resolve()

@@ -7,7 +7,13 @@ import { hasActiveSessionAls } from '../sessionRoot.js'
 import { errorMessage } from '../errors.js'
 import { execFileNoThrowWithCwd } from '../execFileNoThrow.js'
 import { readWorktreeHeadSha, resolveGitDir } from '../git/gitFilesystem.js'
-import { findCanonicalGitRoot, findGitRoot, getBranch, gitExe } from '../git.js'
+import {
+  DEFAULT_GIT_SUBPROCESS_TIMEOUT_MS,
+  findCanonicalGitRoot,
+  findGitRoot,
+  getBranch,
+  gitExe,
+} from '../git.js'
 import {
   assertIsolationWorktreeAllowed,
   liveLaunchDirs,
@@ -107,13 +113,21 @@ export async function enterExistingWorktreeSession(
   const { stdout: branchOut } = await execFileNoThrowWithCwd(
     gitExe(),
     ['rev-parse', '--abbrev-ref', 'HEAD'],
-    { cwd: worktreePath, env: gitWorktreeEnv() },
+    {
+      cwd: worktreePath,
+      env: gitWorktreeEnv(),
+      timeout: DEFAULT_GIT_SUBPROCESS_TIMEOUT_MS,
+    },
   )
   const worktreeBranch = branchOut.trim() || undefined
   const { stdout: headOut } = await execFileNoThrowWithCwd(
     gitExe(),
     ['rev-parse', 'HEAD'],
-    { cwd: worktreePath, env: gitWorktreeEnv() },
+    {
+      cwd: worktreePath,
+      env: gitWorktreeEnv(),
+      timeout: DEFAULT_GIT_SUBPROCESS_TIMEOUT_MS,
+    },
   )
   const worktreeName = basename(worktreePath)
 
@@ -262,11 +276,14 @@ export async function createWorktreeForSession(
     const originalBranch = await getBranch()
 
     const createStart = Date.now()
-    const { worktreePath, worktreeBranch, headCommit, existed } =
-      await getOrCreateWorktree(gitRoot, slug, {
-        ...options,
-        fromCwd: getCwd(),
-      })
+    const created = await getOrCreateWorktree(gitRoot, slug, {
+      ...options,
+      fromCwd: getCwd(),
+    })
+    const { worktreePath, worktreeBranch, headCommit, existed } = created
+    const recordedBaseBranch = !created.existed
+      ? created.baseBranch
+      : originalBranch || undefined
 
     let creationDurationMs: number | undefined
     if (existed) {
@@ -292,15 +309,22 @@ export async function createWorktreeForSession(
     if (locked) {
       lockedGitRoot = gitRoot
     }
+    const normOriginal = resolve(originalCwd)
+    const normWt = resolve(worktreePath)
+    const launchedInsideWorktree =
+      normOriginal === normWt || normOriginal.startsWith(`${normWt}/`)
     session = {
       originalCwd,
       worktreePath,
       worktreeName: slug,
       worktreeBranch,
       originalBranch,
+      baseBranch: recordedBaseBranch,
+      baseRef: headCommit,
       originalHeadCommit: headCommit,
       sessionId,
       tmuxSessionName,
+      launchedInsideWorktree: launchedInsideWorktree || undefined,
       creationDurationMs,
       enteredExisting: locked ? undefined : true,
       usedSparsePaths:
@@ -391,13 +415,141 @@ export async function keepWorktree(): Promise<void> {
   }
 }
 
+export type WorktreeKeepCheckTask = {
+  type: string
+  status: string
+  cwd?: string
+  worktreePath?: string
+}
+
+export type WorktreeKeepDecision =
+  | { keep: false }
+  | {
+      keep: true
+      reason:
+        | 'launched_inside_worktree'
+        | 'active_workflow_in_worktree'
+        | 'uncommitted_or_saved_work'
+    }
+
+function isPathWithinDir(candidate: string, dir: string): boolean {
+  const normCandidate = resolve(candidate)
+    .replace(/\\/g, '/')
+    .replace(/\/+$/, '')
+  const normDir = resolve(dir).replace(/\\/g, '/').replace(/\/+$/, '')
+  return normCandidate === normDir || normCandidate.startsWith(`${normDir}/`)
+}
+
 /**
- * densable emr @216891333.
+ * Official 2.1.345 (#10) — prevent worktree removal when:
+ * 1. The current session was launched directly inside that worktree (`worktree_resume_refused`),
+ * 2. A workflow (`local_workflow`) is actively running inside the worktree, or
+ * 3. Uncommitted changes or newly saved commits exist in the worktree (unless `force` is true).
+ */
+export async function shouldKeepWorktreeBeforeRemoval(opts: {
+  session: Pick<
+    WorktreeSession,
+    | 'originalCwd'
+    | 'worktreePath'
+    | 'originalHeadCommit'
+    | 'launchedInsideWorktree'
+  >
+  activeTasks?: Iterable<WorktreeKeepCheckTask>
+  force?: boolean
+}): Promise<WorktreeKeepDecision> {
+  const { session, activeTasks, force = false } = opts
+  if (
+    session.launchedInsideWorktree === true ||
+    isPathWithinDir(session.originalCwd, session.worktreePath)
+  ) {
+    return { keep: true, reason: 'launched_inside_worktree' }
+  }
+  if (activeTasks) {
+    for (const task of activeTasks) {
+      if (
+        task.type === 'local_workflow' &&
+        task.status !== 'completed' &&
+        task.status !== 'failed' &&
+        task.status !== 'killed'
+      ) {
+        const taskDir = task.worktreePath ?? task.cwd
+        if (!taskDir || isPathWithinDir(taskDir, session.worktreePath)) {
+          return { keep: true, reason: 'active_workflow_in_worktree' }
+        }
+      }
+    }
+  }
+  if (!force) {
+    const statusRes = await execFileNoThrowWithCwd(
+      gitExe(),
+      ['--no-optional-locks', 'status', '--porcelain'],
+      {
+        cwd: session.worktreePath,
+        env: gitWorktreeEnv(),
+        timeout: DEFAULT_GIT_SUBPROCESS_TIMEOUT_MS,
+      },
+    )
+    if (statusRes.code === 0 && statusRes.stdout.trim().length > 0) {
+      return { keep: true, reason: 'uncommitted_or_saved_work' }
+    }
+    if (session.originalHeadCommit) {
+      const headRes = await execFileNoThrowWithCwd(
+        gitExe(),
+        ['rev-parse', 'HEAD'],
+        {
+          cwd: session.worktreePath,
+          env: gitWorktreeEnv(),
+          timeout: DEFAULT_GIT_SUBPROCESS_TIMEOUT_MS,
+        },
+      )
+      if (
+        headRes.code === 0 &&
+        headRes.stdout.trim().length > 0 &&
+        headRes.stdout.trim() !== session.originalHeadCommit
+      ) {
+        return { keep: true, reason: 'uncommitted_or_saved_work' }
+      }
+    }
+  }
+  return { keep: false }
+}
+
+/**
+ * Official 2.1.345 (#214) — after rewinding or editing a message in a worktree
+ * session (e.g. desktop app), preserve/restore the session's active worktree
+ * `cwd` instead of reverting `cwd` back to the main checkout outside the worktree.
+ */
+export function ensureWorktreeCwdPreservedAfterRewind(
+  session: WorktreeSession | null = getCurrentWorktreeSession(),
+): string | null {
+  if (!session?.worktreePath) return null
+  if (!isExistingDirectorySync(session.worktreePath)) return null
+  const curCwd = getCwd()
+  if (!isPathWithinDir(curCwd, session.worktreePath)) {
+    setCwd(session.worktreePath)
+    if (!hasActiveSessionAls() && !hasScopedCwd()) {
+      try {
+        process.chdir(session.worktreePath)
+      } catch {
+        // best-effort process cwd sync
+      }
+    }
+  }
+  if (getCurrentWorktreeSession() === null) {
+    setCurrentWorktreeSession(session)
+  }
+  return session.worktreePath
+}
+
+/**
+ * densable emr @216891333 + Official 2.1.345 (#10).
  * Returns false when the worktree was kept. Official `!n` → true.
  */
 export async function cleanupWorktree(persist?: {
   storageV5?: unknown
   credentials?: unknown
+  activeTasks?: Iterable<WorktreeKeepCheckTask>
+  force?: boolean
 }): Promise<boolean> {
   const session = getCurrentWorktreeSession()
   if (!session) {
@@ -406,6 +558,27 @@ export async function cleanupWorktree(persist?: {
 
   try {
     const { worktreePath, worktreeBranch, hookBased } = session
+    if (!hookBased) {
+      const keepCheck = await shouldKeepWorktreeBeforeRemoval({
+        session,
+        activeTasks: persist?.activeTasks,
+        force: persist?.force ?? true,
+      })
+      if (
+        keepCheck.keep &&
+        (keepCheck.reason === 'launched_inside_worktree' ||
+          keepCheck.reason === 'active_workflow_in_worktree' ||
+          (persist?.force === false &&
+            keepCheck.reason === 'uncommitted_or_saved_work'))
+      ) {
+        logForDebugging(
+          `cleanupWorktree: kept ${worktreePath} (${keepCheck.reason})`,
+          { level: 'warn' },
+        )
+        await keepWorktree()
+        return false
+      }
+    }
     // 2.1.323 #1988: resolve fallback dir when originalCwd was deleted
     const { targetDir } = resolveWorktreeExitTargetDir(session)
     const gitRoot =

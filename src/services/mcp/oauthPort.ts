@@ -12,6 +12,7 @@
  * so redirect_uri matches the prior DCR registration (see performMCPOAuthFlow).
  */
 import { createServer } from 'http'
+import type { AddressInfo } from 'net'
 import { getPlatform } from '../../utils/platform.js'
 import { HostSlot, getBootstrapSessionHost } from '../../utils/sessionRoot.js'
 
@@ -168,15 +169,36 @@ export async function isOAuthRedirectPortAvailable(
 }
 
 /**
- * densable gIt(preferred?) — pick callback port:
- * 1. MCP_OAUTH_CALLBACK_PORT env (if set)
- * 2. preferred port if free (stored redirect from prior registration)
- * 3. random free port in platform range (≤100 attempts)
- * 4. fallback 3118 if free
- * 5. throw
+ * #254 (2.1.341): Bind port `0` on `127.0.0.1` to let the OS assign an
+ * ephemeral free callback port instead of reusing fixed/fallback ports.
+ */
+export async function bindEphemeralOAuthPort(): Promise<number> {
+  return await new Promise<number>((resolve, reject) => {
+    const testServer = createServer()
+    testServer.once('error', reject)
+    testServer.listen(0, '127.0.0.1', () => {
+      const addr = testServer.address() as AddressInfo | null
+      const assigned = addr?.port
+      testServer.close(() => {
+        if (typeof assigned === 'number' && assigned > 0) {
+          resolve(assigned)
+        } else {
+          reject(new Error('Failed to obtain ephemeral OAuth callback port'))
+        }
+      })
+    })
+  })
+}
+
+/**
+ * #254 (2.1.341): Pick OAuth callback port:
+ * 1. `MCP_OAUTH_CALLBACK_PORT` env (if explicitly set)
+ * 2. `explicitCallbackPort` (`--callback-port` / `oauth.callbackPort`) if set
+ * 3. OS-assigned ephemeral free port (`port 0` via `bindEphemeralOAuthPort`)
+ * 4. fallback random scan if OS ephemeral bind fails
  */
 export async function findAvailablePort(
-  preferredPort?: number,
+  explicitCallbackPort?: number,
 ): Promise<number> {
   const configuredPort = getMcpOAuthCallbackPort()
   if (configuredPort !== undefined) {
@@ -184,13 +206,19 @@ export async function findAvailablePort(
   }
 
   if (
-    preferredPort !== undefined &&
-    Number.isInteger(preferredPort) &&
-    preferredPort > 0 &&
-    preferredPort <= 65535 &&
-    (await isOAuthRedirectPortAvailable(preferredPort))
+    explicitCallbackPort !== undefined &&
+    Number.isInteger(explicitCallbackPort) &&
+    explicitCallbackPort > 0 &&
+    explicitCallbackPort <= 65535 &&
+    (await isOAuthRedirectPortAvailable(explicitCallbackPort))
   ) {
-    return preferredPort
+    return explicitCallbackPort
+  }
+
+  try {
+    return await bindEphemeralOAuthPort()
+  } catch {
+    // Fall back to bounded random range probe if port 0 binding failed
   }
 
   const { min, max } = REDIRECT_PORT_RANGE
@@ -202,10 +230,6 @@ export async function findAvailablePort(
     if (await isOAuthRedirectPortAvailable(port)) {
       return port
     }
-  }
-
-  if (await isOAuthRedirectPortAvailable(REDIRECT_PORT_FALLBACK)) {
-    return REDIRECT_PORT_FALLBACK
   }
 
   throw new Error(`No available ports for OAuth redirect`)

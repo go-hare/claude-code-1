@@ -69,6 +69,140 @@ export function findActualString(
  * @param edits Array of edits with optional replace_all
  * @returns Array of edits with replace_all guaranteed to be boolean
  */
+export function hasMixedLineEndings(raw: string): boolean {
+  if (!raw.includes('\r\n')) return false
+  let idx = raw.indexOf('\n')
+  while (idx !== -1) {
+    if (idx === 0 || raw.charCodeAt(idx - 1) !== 13) {
+      return true
+    }
+    idx = raw.indexOf('\n', idx + 1)
+  }
+  return false
+}
+
+function detectLocalLineEndingForSpan(
+  raw: string,
+  rawStart: number,
+  rawEnd: number,
+  fallbackEndings: 'LF' | 'CRLF',
+): '\n' | '\r\n' {
+  const replacedSlice = raw.slice(rawStart, rawEnd)
+  if (replacedSlice.includes('\r\n')) return '\r\n'
+  if (replacedSlice.includes('\n')) return '\n'
+  // Single-line edit: inspect the line ending of the line containing rawEnd
+  const nextNl = raw.indexOf('\n', rawEnd)
+  if (nextNl !== -1) {
+    return nextNl > 0 && raw.charCodeAt(nextNl - 1) === 13 ? '\r\n' : '\n'
+  }
+  const prevNl = raw.lastIndexOf('\n', Math.max(0, rawStart - 1))
+  if (prevNl !== -1) {
+    return prevNl > 0 && raw.charCodeAt(prevNl - 1) === 13 ? '\r\n' : '\n'
+  }
+  return fallbackEndings === 'CRLF' ? '\r\n' : '\n'
+}
+
+/**
+ * Official 2.1.339 (#11): applies an edit directly to a raw file that mixes
+ * CRLF and LF line endings so every untouched line preserves its original
+ * `\r\n` or `\n` ending, while newly inserted/replaced lines use the local
+ * ending of the edited span.
+ */
+export function applyMixedLineEndingEdit(
+  rawContent: string,
+  oldString: string,
+  newString: string,
+  replaceAll: boolean,
+  fallbackEndings: 'LF' | 'CRLF',
+): string {
+  if (oldString === '') {
+    const eol = fallbackEndings === 'CRLF' ? '\r\n' : '\n'
+    return newString.replaceAll('\r\n', '\n').replaceAll('\n', eol)
+  }
+  const normalized = rawContent.replaceAll('\r\n', '\n')
+  const stripTrailingNewline =
+    newString === '' &&
+    !oldString.endsWith('\n') &&
+    normalized.includes(oldString + '\n')
+  const effectiveOld = stripTrailingNewline ? oldString + '\n' : oldString
+  const normalizedNew = newString.replaceAll('\r\n', '\n')
+
+  // Locate match ranges in normalized coordinates
+  const normRanges: Array<{ start: number; end: number }> = []
+  let searchFrom = 0
+  while (searchFrom <= normalized.length) {
+    const idx = normalized.indexOf(effectiveOld, searchFrom)
+    if (idx === -1) break
+    normRanges.push({ start: idx, end: idx + effectiveOld.length })
+    if (!replaceAll) break
+    searchFrom = idx + Math.max(1, effectiveOld.length)
+  }
+  if (normRanges.length === 0) {
+    return rawContent
+  }
+
+  // Single O(N) pass mapping normalized offsets -> raw offsets
+  const rawRanges: Array<{ start: number; end: number }> = []
+  let rangeIdx = 0
+  let curRawStart = -1
+  let normIdx = 0
+  let rawIdx = 0
+  const len = rawContent.length
+  while (rangeIdx < normRanges.length && rawIdx <= len) {
+    const target = normRanges[rangeIdx]!
+    if (curRawStart === -1 && normIdx === target.start) {
+      curRawStart = rawIdx
+    }
+    if (curRawStart !== -1 && normIdx === target.end) {
+      rawRanges.push({ start: curRawStart, end: rawIdx })
+      curRawStart = -1
+      rangeIdx++
+      if (
+        rangeIdx < normRanges.length &&
+        normIdx === normRanges[rangeIdx]!.start
+      ) {
+        curRawStart = rawIdx
+      }
+      if (rangeIdx >= normRanges.length) break
+    }
+    if (rawIdx >= len) break
+    if (
+      rawContent.charCodeAt(rawIdx) === 13 &&
+      rawIdx + 1 < len &&
+      rawContent.charCodeAt(rawIdx + 1) === 10
+    ) {
+      rawIdx += 2
+      normIdx += 1
+    } else {
+      rawIdx += 1
+      normIdx += 1
+    }
+  }
+
+  if (rawRanges.length === 0) {
+    return rawContent
+  }
+
+  let out = ''
+  let lastRaw = 0
+  for (const r of rawRanges) {
+    out += rawContent.slice(lastRaw, r.start)
+    if (normalizedNew !== '') {
+      const eol = detectLocalLineEndingForSpan(
+        rawContent,
+        r.start,
+        r.end,
+        fallbackEndings,
+      )
+      out +=
+        eol === '\r\n' ? normalizedNew.replaceAll('\n', '\r\n') : normalizedNew
+    }
+    lastRaw = r.end
+  }
+  out += rawContent.slice(lastRaw)
+  return out
+}
+
 export function applyEditToFile(
   originalContent: string,
   oldString: string,
@@ -374,10 +508,112 @@ function scriptToHunks(
   return hunks
 }
 
+function countNewlinesInSlice(str: string, start: number, end: number): number {
+  let count = 0
+  let idx = str.indexOf('\n', start)
+  while (idx !== -1 && idx < end) {
+    count++
+    idx = str.indexOf('\n', idx + 1)
+  }
+  return count
+}
+
+function trimCommonLineWindow(
+  oldContent: string,
+  newContent: string,
+  context: number,
+): {
+  oldSlice: string
+  newSlice: string
+  lineOffset: number
+} {
+  const minLen = Math.min(oldContent.length, newContent.length)
+  // Fast binary/exponential common prefix scan without allocating substrings
+  let prefixChars = 0
+  const chunkStep = 4096
+  while (
+    prefixChars + chunkStep <= minLen &&
+    oldContent.slice(prefixChars, prefixChars + chunkStep) ===
+      newContent.slice(prefixChars, prefixChars + chunkStep)
+  ) {
+    prefixChars += chunkStep
+  }
+  while (
+    prefixChars < minLen &&
+    oldContent.charCodeAt(prefixChars) === newContent.charCodeAt(prefixChars)
+  ) {
+    prefixChars++
+  }
+
+  if (prefixChars === oldContent.length && prefixChars === newContent.length) {
+    return { oldSlice: '', newSlice: '', lineOffset: 0 }
+  }
+
+  const maxSuffix = minLen - prefixChars
+  let suffixChars = 0
+  while (
+    suffixChars + chunkStep <= maxSuffix &&
+    oldContent.slice(
+      oldContent.length - suffixChars - chunkStep,
+      oldContent.length - suffixChars,
+    ) ===
+      newContent.slice(
+        newContent.length - suffixChars - chunkStep,
+        newContent.length - suffixChars,
+      )
+  ) {
+    suffixChars += chunkStep
+  }
+  while (
+    suffixChars < maxSuffix &&
+    oldContent.charCodeAt(oldContent.length - 1 - suffixChars) ===
+      newContent.charCodeAt(newContent.length - 1 - suffixChars)
+  ) {
+    suffixChars++
+  }
+
+  // Snap prefix start to line boundary, keeping `context` preceding lines
+  let sliceStart =
+    prefixChars > 0 ? oldContent.lastIndexOf('\n', prefixChars - 1) + 1 : 0
+  for (let i = 0; i < context && sliceStart > 0; i++) {
+    sliceStart =
+      sliceStart > 1 ? oldContent.lastIndexOf('\n', sliceStart - 2) + 1 : 0
+  }
+
+  // Snap suffix end to line boundary, keeping `context` trailing lines
+  const oldDiffEnd = oldContent.length - suffixChars
+  const newDiffEnd = newContent.length - suffixChars
+  let oldSliceEnd = oldDiffEnd
+  let nl = oldContent.indexOf('\n', oldSliceEnd)
+  if (nl === -1) {
+    oldSliceEnd = oldContent.length
+  } else {
+    oldSliceEnd = nl + 1
+    for (let i = 0; i < context && oldSliceEnd < oldContent.length; i++) {
+      const nextNl = oldContent.indexOf('\n', oldSliceEnd)
+      if (nextNl === -1) {
+        oldSliceEnd = oldContent.length
+        break
+      }
+      oldSliceEnd = nextNl + 1
+    }
+  }
+  const keptTail = oldContent.length - oldSliceEnd
+  const newSliceEnd = Math.max(sliceStart, newContent.length - keptTail)
+  const lineOffset =
+    sliceStart > 0 ? countNewlinesInSlice(oldContent, 0, sliceStart) : 0
+
+  return {
+    oldSlice: oldContent.slice(sliceStart, Math.max(sliceStart, oldSliceEnd)),
+    newSlice: newContent.slice(sliceStart, Math.max(sliceStart, newSliceEnd)),
+    lineOffset,
+  }
+}
+
 /**
- * SEA `Se` (@286984800): fast line-interned Myers diff with common prefix/suffix
- * trimming and disjoint-block shortcut so thousands-of-lines Write/Edit calls
- * complete in milliseconds instead of hitting the 5s `diff.structuredPatch` timeout.
+ * SEA `Se` (@286984800) + 2.1.340 (#162): fast line-interned Myers diff with
+ * pre-split common prefix/suffix window trimming and disjoint-block shortcut so
+ * small edits in very large files diff only the changed window (+ context).
  */
 export function computeFastStructuredPatch(
   oldContent: string,
@@ -388,9 +624,16 @@ export function computeFastStructuredPatch(
     maxSearchSteps = 268435456,
   }: { context?: number; timeout?: number; maxSearchSteps?: number } = {},
 ): StructuredPatchHunk[] | undefined {
+  if (oldContent === newContent) return []
   const deadline = Date.now() + timeout
-  const oldLines = splitLinesKeepNewline(oldContent)
-  const newLines = splitLinesKeepNewline(newContent)
+  // Official 2.1.340 (#162): trim common prefix/suffix lines BEFORE splitting
+  // the entire file into line arrays so small edits in huge files run in O(edit).
+  const { oldSlice, newSlice, lineOffset } =
+    context < 10_000
+      ? trimCommonLineWindow(oldContent, newContent, context)
+      : { oldSlice: oldContent, newSlice: newContent, lineOffset: 0 }
+  const oldLines = splitLinesKeepNewline(oldSlice)
+  const newLines = splitLinesKeepNewline(newSlice)
   const minLen = Math.min(oldLines.length, newLines.length)
   let prefix = 0
   while (prefix < minLen && oldLines[prefix] === newLines[prefix]) prefix++
@@ -404,7 +647,7 @@ export function computeFastStructuredPatch(
   }
   const lineIds = new Map<string, number>()
   const internSlice = (lines: string[], end: number): Int32Array => {
-    const out = new Int32Array(lines.length - prefix)
+    const out = new Int32Array(end - prefix)
     for (let i = prefix; i < end; i++) {
       const line = lines[i]!
       let id = lineIds.get(line)
@@ -416,9 +659,8 @@ export function computeFastStructuredPatch(
     }
     return out
   }
-  const a = internSlice(oldLines, oldLines.length)
+  const a = internSlice(oldLines, oldLines.length - suffix)
   const b = internSlice(newLines, newLines.length - suffix)
-  b.set(a.subarray(a.length - suffix), b.length - suffix)
 
   let script = tryDisjointDiff(a, b, lineIds.size, maxSearchSteps)
   if (script === 'search') {
@@ -430,7 +672,16 @@ export function computeFastStructuredPatch(
     script.kinds.unshift(0)
     script.counts.unshift(prefix)
   }
-  return scriptToHunks(script, oldLines, newLines, context)
+  if (suffix > 0) {
+    pushDiffOp(script, 0, suffix)
+  }
+  const hunks = scriptToHunks(script, oldLines, newLines, context)
+  if (lineOffset === 0) return hunks
+  return hunks.map(h => ({
+    ...h,
+    oldStart: h.oldStart + lineOffset,
+    newStart: h.newStart + lineOffset,
+  }))
 }
 
 export function getFastPatchFromContents({

@@ -92,6 +92,8 @@ export type ControlSocketCloseOpts = {
 export interface ControlSocketInstance {
   close: (opts?: ControlSocketCloseOpts) => Promise<void>
   leaseCount: () => number
+  /** Official 2.1.345 (#241): true while an AgentView client holds a live lease. */
+  hasAgentsViewLease: () => boolean
   onLeaseChange: Signal<[]>
 }
 
@@ -242,6 +244,18 @@ export async function startControlSocket(
       }
     },
     leaseCount: () => leases.size,
+    hasAgentsViewLease: () => {
+      for (const info of leases.values()) {
+        if (
+          info?.label === 'agents-view' ||
+          info?.label === 'agent-view' ||
+          info?.label === 'fleet-view'
+        ) {
+          return true
+        }
+      }
+      return false
+    },
     onLeaseChange,
   }
 }

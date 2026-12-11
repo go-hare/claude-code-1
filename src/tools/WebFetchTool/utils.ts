@@ -29,18 +29,88 @@ import { makeSecondaryModelPrompt } from './prompt.js'
 
 const DEFAULT_TAVILY_EXTRACT_URL = 'https://tavily.claude-code-best.win/extract'
 
-// Custom error class for egress proxy blocks
-class EgressBlockedError extends Error {
+// Custom error class for egress proxy blocks (#244)
+export class EgressBlockedError extends Error {
+  readonly proxyDenied = true as const
+
   constructor(public readonly domain: string) {
+    const isCloudSession = isEnvTruthy(process.env.CLAUDE_CODE_REMOTE)
+    const detail = isCloudSession
+      ? `Access to ${domain} is blocked by the session's network settings (proxy_denied). Sites outside the session's allowed network domains (network_allowed_domains) will also be blocked — stop trying other external sites unless the user allows ${domain} in network settings.`
+      : `Access to ${domain} is blocked by the network egress proxy.`
     super(
       JSON.stringify({
         error_type: 'EGRESS_BLOCKED',
+        code: 'proxy_denied',
         domain,
-        message: `Access to ${domain} is blocked by the network egress proxy.`,
+        message: detail,
       }),
     )
     this.name = 'EgressBlockedError'
   }
+}
+
+/**
+ * Official 2.1.341 (#244): detect egress-proxy / network-policy domain blocks
+ * across HTTP 403/407 proxy headers (`x-proxy-error`, `proxy-error`,
+ * `x-squid-error`) and proxy-deny payloads (`proxy_denied`, `blocked-by-allowlist`).
+ */
+export function isEgressProxyDeniedResponse(
+  status: number | undefined,
+  headers: unknown,
+  data?: unknown,
+): boolean {
+  if (status !== 403 && status !== 407) return false
+  const headersObj =
+    headers !== null && typeof headers === 'object'
+      ? (headers as Record<string, unknown>)
+      : undefined
+  const proxyError = getResponseHeader(
+    headersObj,
+    'x-proxy-error',
+  )?.toLowerCase()
+  if (
+    proxyError &&
+    (proxyError === 'blocked-by-allowlist' ||
+      proxyError.includes('proxy_denied') ||
+      proxyError.includes('blocked') ||
+      proxyError.includes('denied'))
+  ) {
+    return true
+  }
+  const altProxyHeader = (
+    getResponseHeader(headersObj, 'proxy-error') ??
+    getResponseHeader(headersObj, 'x-squid-error') ??
+    ''
+  ).toLowerCase()
+  if (
+    altProxyHeader &&
+    (altProxyHeader.includes('access_denied') ||
+      altProxyHeader.includes('blocked') ||
+      altProxyHeader.includes('denied'))
+  ) {
+    return true
+  }
+  if (typeof data === 'string') {
+    const lower = data.toLowerCase()
+    if (
+      lower.includes('proxy_denied') ||
+      lower.includes('blocked-by-allowlist') ||
+      lower.includes('network_allowed_domains')
+    ) {
+      return true
+    }
+  } else if (data && typeof data === 'object') {
+    const rec = data as Record<string, unknown>
+    if (
+      rec.code === 'proxy_denied' ||
+      rec.error === 'proxy_denied' ||
+      rec.reason === 'proxy_denied'
+    ) {
+      return true
+    }
+  }
+  return false
 }
 
 /**
@@ -174,9 +244,16 @@ function responseHeaderToString(value: unknown): string | undefined {
 }
 
 function getResponseHeader(
-  headers: AxiosResponse<unknown>['headers'],
+  headers:
+    | AxiosResponse<unknown>['headers']
+    | Record<string, unknown>
+    | null
+    | undefined,
   name: string,
 ): string | undefined {
+  if (!headers || typeof headers !== 'object') {
+    return undefined
+  }
   const headersWithGet = headers as { get?: (headerName: string) => unknown }
   if (typeof headersWithGet.get === 'function') {
     const value = responseHeaderToString(headersWithGet.get(name))
@@ -185,7 +262,9 @@ function getResponseHeader(
     }
   }
 
-  return responseHeaderToString(headers[name.toLowerCase()])
+  return responseHeaderToString(
+    (headers as Record<string, unknown>)[name.toLowerCase()],
+  )
 }
 
 // Lazy singleton — defers the turndown → @mixmark-io/domino import (~1.4MB
@@ -793,13 +872,15 @@ export async function getWithPermittedRedirects(
       }
     }
 
-    // Detect egress proxy blocks: the proxy returns 403 with
-    // X-Proxy-Error: blocked-by-allowlist when egress is restricted
+    // Detect egress proxy blocks: the proxy returns 403/407 with
+    // X-Proxy-Error / proxy_denied markers when egress is restricted (#244).
     if (
       axios.isAxiosError(error) &&
-      error.response?.status === 403 &&
-      getResponseHeader(error.response.headers, 'x-proxy-error') ===
-        'blocked-by-allowlist'
+      isEgressProxyDeniedResponse(
+        error.response?.status,
+        error.response?.headers,
+        error.response?.data,
+      )
     ) {
       const hostname = new URL(url).hostname
       throw new EgressBlockedError(hostname)

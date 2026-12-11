@@ -445,3 +445,27 @@ export async function checkAndInstallOfficialMarketplace(): Promise<OfficialMark
     }
   }
 }
+
+/**
+ * #304 (2.1.345): Ensure the official marketplace (`claude-plugins-official`)
+ * is installed when running `claude plugin install` for an official plugin on
+ * a computer where Claude Code was never opened interactively.
+ */
+export async function ensureOfficialMarketplaceForInstall(
+  pluginIdentifier: string,
+): Promise<OfficialMarketplaceCheckResult> {
+  const atIdx = pluginIdentifier.lastIndexOf('@')
+  const requestedMarketplace =
+    atIdx > 0 ? pluginIdentifier.slice(atIdx + 1) : undefined
+  if (
+    requestedMarketplace !== undefined &&
+    requestedMarketplace !== OFFICIAL_MARKETPLACE_NAME
+  ) {
+    return { installed: false, skipped: true, reason: 'already_installed' }
+  }
+  const known = await loadKnownMarketplacesConfig()
+  if (known[OFFICIAL_MARKETPLACE_NAME]) {
+    return { installed: false, skipped: true, reason: 'already_installed' }
+  }
+  return checkAndInstallOfficialMarketplace()
+}

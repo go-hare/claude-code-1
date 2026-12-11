@@ -1878,3 +1878,200 @@ export function createInstalledPluginsAdoptionWatcher(
     },
   }
 }
+
+/**
+ * #149 (2.1.340): Canonicalize a plugin identifier (`name@marketplace`) for
+ * spelling comparison (case-folded and trimmed) so updates never silently turn
+ * off enabled plugins due to capitalization or spelling variants.
+ */
+export function canonicalizePluginIdSpelling(pluginId: string): string {
+  const { name, marketplace } = parsePluginIdentifier(pluginId)
+  const normName = name.trim().toLowerCase()
+  const normMarket = marketplace?.trim().toLowerCase()
+  return normMarket ? `${normName}@${normMarket}` : normName
+}
+
+export type ReconciledEnabledPluginsResult = {
+  resolved: Record<string, unknown>
+  plugins_with_other_spelling: number
+  plugins_with_both_spellings: number
+}
+
+/**
+ * #149 (2.1.340): Reconcile `enabledPlugins` keys against installed plugin IDs
+ * so an update that changes plugin ID spelling preserves `enabledPlugins[id] = true`
+ * rather than turning the plugin off.
+ */
+export function reconcileEnabledPluginSpellings(
+  enabledPlugins: Record<string, unknown>,
+  installedPluginIds: Iterable<string>,
+): ReconciledEnabledPluginsResult {
+  const resolved: Record<string, unknown> = { ...enabledPlugins }
+  const canonicalToInstalled = new Map<string, string>()
+  for (const id of installedPluginIds) {
+    canonicalToInstalled.set(canonicalizePluginIdSpelling(id), id)
+  }
+
+  let otherSpellingCount = 0
+  let bothSpellingsCount = 0
+
+  for (const [key, value] of Object.entries(enabledPlugins)) {
+    const canonical = canonicalizePluginIdSpelling(key)
+    const installedId = canonicalToInstalled.get(canonical)
+    if (!installedId || installedId === key) continue
+    if (Object.hasOwn(enabledPlugins, installedId)) {
+      bothSpellingsCount += 1
+      // Preserve enabled=true if either spelling was enabled before update
+      if (value === true && resolved[installedId] !== true) {
+        resolved[installedId] = true
+      }
+    } else {
+      otherSpellingCount += 1
+      resolved[installedId] = value
+    }
+  }
+
+  return {
+    resolved,
+    plugins_with_other_spelling: otherSpellingCount,
+    plugins_with_both_spellings: bothSpellingsCount,
+  }
+}
+
+const PINNED_THIRD_PARTY_LISTING_FIELDS = [
+  'description',
+  'author',
+  'homepage',
+  'repository',
+  'license',
+  'keywords',
+  'commands',
+  'agents',
+  'skills',
+  'hooks',
+  'mcpServers',
+  'lspServers',
+  'outputStyles',
+  'themes',
+  'workflows',
+  'monitors',
+  'userConfig',
+  'channels',
+] as const
+
+/**
+ * #170 (2.1.340): Snapshot a third-party marketplace plugin listing at install
+ * or version-upgrade time so subsequent remote edits to `marketplace.json` do
+ * not mutate already-installed plugins until the user upgrades or reinstalls.
+ */
+export function snapshotThirdPartyMarketplaceListing(
+  marketplaceName: string | undefined,
+  entry: Record<string, unknown>,
+  version?: string,
+): PluginInstallationEntry['pinnedListing'] {
+  if (
+    !marketplaceName ||
+    marketplaceName === 'claude-plugins-official' ||
+    marketplaceName === 'builtin'
+  ) {
+    return undefined
+  }
+  const manifestFields: Record<string, unknown> = {}
+  for (const field of PINNED_THIRD_PARTY_LISTING_FIELDS) {
+    if (entry[field] !== undefined) {
+      manifestFields[field] = entry[field]
+    }
+  }
+  return {
+    ...(version !== undefined
+      ? { version }
+      : typeof entry.version === 'string'
+        ? { version: entry.version }
+        : {}),
+    ...(typeof entry.strict === 'boolean' ? { strict: entry.strict } : {}),
+    manifestFields,
+  }
+}
+
+/**
+ * #170 (2.1.340): Apply pinned third-party marketplace listing metadata onto a
+ * loaded marketplace entry while the installed version matches the pinned
+ * snapshot (so remote marketplace.json edits only reach the user on a new
+ * version or reinstall).
+ */
+export function applyPinnedMarketplaceListing<
+  T extends Record<string, unknown>,
+>(
+  entry: T,
+  installEntry: PluginInstallationEntry | undefined,
+  marketplaceName: string | undefined,
+): T {
+  if (
+    !marketplaceName ||
+    marketplaceName === 'claude-plugins-official' ||
+    marketplaceName === 'builtin'
+  ) {
+    return entry
+  }
+  const pinned = installEntry?.pinnedListing
+  if (!pinned) return entry
+  if (
+    pinned.version !== undefined &&
+    installEntry?.version !== undefined &&
+    pinned.version !== installEntry.version
+  ) {
+    return entry
+  }
+  return {
+    ...entry,
+    ...(pinned.strict !== undefined ? { strict: pinned.strict } : {}),
+    ...(pinned.manifestFields ?? {}),
+  }
+}
+
+/**
+ * #303 (2.1.345): Resolve a plugin rename (`renamedTo` or marketplace `renames`
+ * map) ONLY when the marketplace catalog is readable. When the marketplace
+ * cannot be read (`marketplace === null`), preserve the installed plugin rather
+ * than uninstalling it.
+ */
+export function resolvePluginRenameWhenMarketplaceReadable(options: {
+  pluginId: string
+  marketplace: {
+    plugins: ReadonlyArray<{ name: string; renamedTo?: string }>
+    renames?: Record<string, string | null>
+  } | null
+}): {
+  action: 'keep' | 'rename' | 'missing'
+  renamedPluginId?: string
+} {
+  if (options.marketplace === null) {
+    // Marketplace unreadable — NEVER uninstall; keep the installed plugin intact.
+    return { action: 'keep' }
+  }
+  const { name, marketplace: mktName } = parsePluginIdentifier(options.pluginId)
+  if (!mktName) return { action: 'keep' }
+  const direct = options.marketplace.plugins.find(p => p.name === name)
+  if (direct) {
+    if (direct.renamedTo && direct.renamedTo !== name) {
+      return {
+        action: 'rename',
+        renamedPluginId: `${direct.renamedTo}@${mktName}`,
+      }
+    }
+    return { action: 'keep' }
+  }
+  const mapped = options.marketplace.renames?.[name]
+  if (typeof mapped === 'string' && mapped !== '' && mapped !== name) {
+    const targetExists = options.marketplace.plugins.some(
+      p => p.name === mapped,
+    )
+    if (targetExists) {
+      return {
+        action: 'rename',
+        renamedPluginId: `${mapped}@${mktName}`,
+      }
+    }
+  }
+  return { action: 'missing' }
+}

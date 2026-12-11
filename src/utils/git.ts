@@ -111,18 +111,82 @@ export function buildStrictGitEnv(
 }
 
 /**
- * 2.1.309 #1127 & #1161 (SEA V / Es / j5t) + 2.1.323 #2169:
+ * Official 2.1.345 (#132, #315) — default bounded timeouts for git subprocesses
+ * so an unresponsive git binary or slow repo never hangs Claude Code on quit,
+ * session resume, worktree inspection, or parallel subagent Bash execution.
+ */
+export const DEFAULT_GIT_SUBPROCESS_TIMEOUT_MS = 10_000
+export const FAST_GIT_STATUS_TIMEOUT_MS = 5_000
+export const FAST_GIT_STATUS_CACHE_TTL_MS = 2_000
+
+/**
+ * 2.1.309 #1127 & #1161 (SEA V / Es / j5t) + 2.1.323 #2169 + 2.1.345 (#132, #315):
  * Force English git messages (`LC_ALL=C`, `LANGUAGE=C`), ignore replace
- * refs (`GIT_NO_REPLACE_OBJECTS=1`), and strip Claude Code's own sign-in
- * tokens and API keys so a credential helper or git hook cannot read them.
+ * refs (`GIT_NO_REPLACE_OBJECTS=1`), never prompt interactively (`GIT_TERMINAL_PROMPT=0`),
+ * never contend on optional index locks (`GIT_OPTIONAL_LOCKS=0`), and strip
+ * Claude Code's own sign-in tokens and API keys.
  */
 export function gitSubprocessEnv(extra?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return internalToolSubprocessEnv({
     LC_ALL: 'C',
     LANGUAGE: 'C',
     GIT_NO_REPLACE_OBJECTS: '1',
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_OPTIONAL_LOCKS: '0',
     ...extra,
   })
+}
+
+/**
+ * Official 2.1.345 (#366) — uniform hardened git argument & environment
+ * builders shared across self-hosted runner and plugin git invocations.
+ */
+export function buildHardenedGitArgs(
+  subcommandArgs: readonly string[],
+  opts?: {
+    literalPathspecs?: boolean
+    configEntries?: ReadonlyArray<readonly [string, string]>
+  },
+): string[] {
+  const args: string[] = [
+    '-c',
+    'core.hooksPath=/dev/null',
+    '-c',
+    'safe.bareRepository=explicit',
+  ]
+  if (opts?.literalPathspecs) {
+    args.push('--literal-pathspecs')
+  }
+  for (const [k, v] of opts?.configEntries ?? []) {
+    args.push('-c', `${k}=${v}`)
+  }
+  args.push(...subcommandArgs)
+  return args
+}
+
+export function buildHardenedGitEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  configEntries: ReadonlyArray<readonly [string, string]> = [],
+): NodeJS.ProcessEnv {
+  const next: NodeJS.ProcessEnv = {
+    ...gitSubprocessEnv(baseEnv),
+    GIT_CONFIG_PARAMETERS: undefined,
+  }
+  const existingCount = Number.parseInt(baseEnv.GIT_CONFIG_COUNT ?? '0', 10)
+  let idx =
+    Number.isFinite(existingCount) && existingCount > 0 ? existingCount : 0
+  const allEntries: Array<readonly [string, string]> = [
+    ['core.hooksPath', '/dev/null'],
+    ['safe.bareRepository', 'explicit'],
+    ...configEntries,
+  ]
+  for (const [key, value] of allEntries) {
+    next[`GIT_CONFIG_KEY_${idx}`] = key
+    next[`GIT_CONFIG_VALUE_${idx}`] = value
+    idx++
+  }
+  next.GIT_CONFIG_COUNT = String(idx)
+  return next
 }
 
 /**
@@ -152,6 +216,7 @@ async function execGit(
   options?: Parameters<typeof execFileNoThrow>[2],
 ) {
   return execFileNoThrow(gitExe(), [...gitFastConfigArgs(), ...args], {
+    timeout: DEFAULT_GIT_SUBPROCESS_TIMEOUT_MS,
     ...options,
     env: gitSubprocessEnv(options?.env),
   })
@@ -309,6 +374,22 @@ export function refreshFindGitRoot(startPath: string): string | null {
  *
  * densable `Ydu` (uncached). Memoized wrapper is {@link resolveCanonicalRoot}.
  */
+/**
+ * Official 2.1.345 (#42) — normalize paths for Windows worktree `.git` /
+ * `commondir` / `gitdir` backlink comparison so VS Code lowercase drive letters
+ * (`c:\repo`) match git's uppercase/forward-slash paths (`C:/repo`).
+ */
+export function normalizeGitPathForComparison(
+  p: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const nfc = p.normalize('NFC')
+  if (platform === 'win32') {
+    return nfc.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase()
+  }
+  return nfc
+}
+
 function resolveCanonicalRootImpl(gitRoot: string): string {
   try {
     // In a worktree, .git is a file containing: gitdir: <path>
@@ -341,7 +422,10 @@ function resolveCanonicalRootImpl(gitRoot: string): string {
     //        entry by guessing its path
     // Both are required: (1) alone fails if victim has a worktree of the
     // trusted repo; (2) alone fails because attacker controls worktreeGitDir.
-    if (resolve(dirname(worktreeGitDir)) !== join(commonDir, 'worktrees')) {
+    if (
+      normalizeGitPathForComparison(resolve(dirname(worktreeGitDir))) !==
+      normalizeGitPathForComparison(join(commonDir, 'worktrees'))
+    ) {
       return gitRoot
     }
     // Git writes gitdir with strbuf_realpath() (symlinks resolved), but
@@ -350,15 +434,20 @@ function resolveCanonicalRootImpl(gitRoot: string): string {
     // /tmp → /private/tmp) aren't rejected. Realpath the directory then join
     // '.git' — realpathing the .git file itself would follow a symlinked .git
     // and let an attacker borrow a victim's back-link.
-    const backlink = realpathSync(
-      readFileSync(join(worktreeGitDir, 'gitdir'), 'utf-8').trim(),
-    )
-    if (backlink !== join(realpathSync(gitRoot), '.git')) {
+    const backlinkRaw = readFileSync(
+      join(worktreeGitDir, 'gitdir'),
+      'utf-8',
+    ).trim()
+    const backlink = realpathSync(resolve(worktreeGitDir, backlinkRaw))
+    if (
+      normalizeGitPathForComparison(backlink) !==
+      normalizeGitPathForComparison(join(realpathSync(gitRoot), '.git'))
+    ) {
       return gitRoot
     }
     // Bare-repo worktrees: the common dir isn't inside a working directory.
     // Use the common dir itself as the stable identity (anthropics/claude-code#27994).
-    if (basename(commonDir) !== '.git') {
+    if (basename(commonDir).toLowerCase() !== '.git') {
       return commonDir.normalize('NFC')
     }
     return dirname(commonDir).normalize('NFC')
@@ -586,6 +675,7 @@ export async function getBranchForDir(cwd: string): Promise<string> {
       cwd,
       env: gitSubprocessEnv(),
       preserveOutputOnError: false,
+      timeout: DEFAULT_GIT_SUBPROCESS_TIMEOUT_MS,
     },
   )
   if (code !== 0) return ''
@@ -624,7 +714,12 @@ export async function getDefaultBranchForDir(cwd: string): Promise<string> {
   const { stdout, code } = await execFileNoThrowWithCwd(
     gitExe(),
     [...gitFastConfigArgs(), 'symbolic-ref', 'refs/remotes/origin/HEAD'],
-    { cwd, env: gitSubprocessEnv(), preserveOutputOnError: false },
+    {
+      cwd,
+      env: gitSubprocessEnv(),
+      preserveOutputOnError: false,
+      timeout: DEFAULT_GIT_SUBPROCESS_TIMEOUT_MS,
+    },
   )
   if (code === 0) {
     const trimmed = stdout.trim()
@@ -800,26 +895,100 @@ export const hasUnpushedCommits = async (): Promise<boolean> => {
   return code === 0 && parseInt(stdout.trim(), 10) > 0
 }
 
+type FastGitStatusCacheEntry = {
+  stdout: string
+  timedOut: boolean
+  code: number
+  fetchedAt: number
+}
+
+const fastGitStatusInFlight = new Map<
+  string,
+  Promise<FastGitStatusCacheEntry>
+>()
+const fastGitStatusCache = new Map<string, FastGitStatusCacheEntry>()
+
+/**
+ * Official 2.1.345 (#315, #132) — deduplicated, short-TTL, bounded-timeout
+ * `git --no-optional-locks status --porcelain` snapshot with `GIT_OPTIONAL_LOCKS=0`.
+ * Prevents parallel subagents' Bash commands from serializing or waiting minutes
+ * behind repeated slow `git status` calls in large repositories.
+ */
+export async function getFastGitStatusSnapshot(options?: {
+  cwd?: string
+  ignoreUntracked?: boolean
+  timeoutMs?: number
+  cacheTtlMs?: number
+}): Promise<{ stdout: string; code: number; timedOut: boolean }> {
+  const cwd = options?.cwd ?? getCwd()
+  const ignoreUntracked = options?.ignoreUntracked === true
+  const timeoutMs = options?.timeoutMs ?? FAST_GIT_STATUS_TIMEOUT_MS
+  const cacheTtlMs = options?.cacheTtlMs ?? FAST_GIT_STATUS_CACHE_TTL_MS
+  const cacheKey = `${cwd}\0${ignoreUntracked ? 'uno' : 'all'}`
+  const now = Date.now()
+  const cached = fastGitStatusCache.get(cacheKey)
+  if (cached && cacheTtlMs > 0 && now - cached.fetchedAt < cacheTtlMs) {
+    return {
+      stdout: cached.stdout,
+      code: cached.code,
+      timedOut: cached.timedOut,
+    }
+  }
+  let inFlight = fastGitStatusInFlight.get(cacheKey)
+  if (!inFlight) {
+    const args = ['--no-optional-locks', 'status', '--porcelain']
+    if (ignoreUntracked) {
+      args.push('-uno')
+    }
+    inFlight = execFileNoThrowWithCwd(
+      gitExe(),
+      [...gitFastConfigArgs(), ...args],
+      {
+        cwd,
+        env: gitSubprocessEnv(),
+        preserveOutputOnError: false,
+        timeout: timeoutMs,
+      },
+    )
+      .then(res => {
+        const entry: FastGitStatusCacheEntry = {
+          stdout: res.stdout,
+          code: res.code,
+          timedOut: res.code !== 0 && /timed out/i.test(res.stderr ?? ''),
+          fetchedAt: Date.now(),
+        }
+        fastGitStatusCache.set(cacheKey, entry)
+        return entry
+      })
+      .finally(() => {
+        fastGitStatusInFlight.delete(cacheKey)
+      })
+    fastGitStatusInFlight.set(cacheKey, inFlight)
+  }
+  const result = await inFlight
+  return {
+    stdout: result.stdout,
+    code: result.code,
+    timedOut: result.timedOut,
+  }
+}
+
+export function clearFastGitStatusCacheForTests(): void {
+  fastGitStatusCache.clear()
+  fastGitStatusInFlight.clear()
+}
+
 export const getIsClean = async (options?: {
   ignoreUntracked?: boolean
 }): Promise<boolean> => {
-  const args = ['--no-optional-locks', 'status', '--porcelain']
-  if (options?.ignoreUntracked) {
-    args.push('-uno')
-  }
-  const { stdout } = await execGit(args, {
-    preserveOutputOnError: false,
+  const { stdout } = await getFastGitStatusSnapshot({
+    ignoreUntracked: options?.ignoreUntracked,
   })
   return stdout.trim().length === 0
 }
 
 export const getChangedFiles = async (): Promise<string[]> => {
-  const { stdout } = await execGit(
-    ['--no-optional-locks', 'status', '--porcelain'],
-    {
-      preserveOutputOnError: false,
-    },
-  )
+  const { stdout } = await getFastGitStatusSnapshot()
   return stdout
     .trim()
     .split('\n')
@@ -833,12 +1002,7 @@ export type GitFileStatus = {
 }
 
 export const getFileStatus = async (): Promise<GitFileStatus> => {
-  const { stdout } = await execGit(
-    ['--no-optional-locks', 'status', '--porcelain'],
-    {
-      preserveOutputOnError: false,
-    },
-  )
+  const { stdout } = await getFastGitStatusSnapshot()
 
   const tracked: string[] = []
   const untracked: string[] = []

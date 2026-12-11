@@ -11,6 +11,23 @@ import { lazySchema } from 'src/utils/lazySchema.js'
 import { REPORT_FINDINGS_TOOL_NAME } from './constants.js'
 import { DESCRIPTION, PROMPT } from './prompt.js'
 
+const REPORT_FINDINGS_SHORT_SUMMARY_DISPLAY_MAX = 60
+
+/**
+ * Official 2.1.339 (#33): normalize over-length `short_summary` labels at
+ * display/storage time instead of rejecting the tool call with Zod `.max(60)`.
+ */
+export function normalizeFindingShortSummary(
+  shortSummary: string | undefined,
+): string | undefined {
+  if (shortSummary === undefined) return undefined
+  const trimmed = shortSummary.trim()
+  if (trimmed.length <= REPORT_FINDINGS_SHORT_SUMMARY_DISPLAY_MAX) {
+    return trimmed
+  }
+  return `${trimmed.slice(0, REPORT_FINDINGS_SHORT_SUMMARY_DISPLAY_MAX - 1)}…`
+}
+
 const findingSchema = lazySchema(() =>
   z.object({
     file: z
@@ -23,6 +40,12 @@ const findingSchema = lazySchema(() =>
       .optional()
       .describe('1-indexed line the finding anchors to'),
     summary: z.string().describe('One-sentence statement of the defect'),
+    short_summary: z
+      .string()
+      .optional()
+      .describe(
+        'Concise label for the finding (aim for <=60 chars; longer labels are accepted and trimmed for display)',
+      ),
     failure_scenario: z
       .string()
       .describe(
@@ -34,6 +57,10 @@ const findingSchema = lazySchema(() =>
       .describe(
         'Short kebab-case slug of the finding type, e.g. "correctness", "simplification", "efficiency", "test-coverage"',
       ),
+    severity: z
+      .enum(['important', 'pre_existing', 'nit'])
+      .optional()
+      .describe('Severity classification of the finding'),
     verdict: z
       .enum(['CONFIRMED', 'PLAUSIBLE'])
       .optional()
@@ -47,10 +74,12 @@ const findingSchema = lazySchema(() =>
   }),
 )
 
+const REVIEW_LEVEL_VALUES = ['low', 'medium', 'high', 'xhigh', 'max'] as const
+
 const inputSchema = lazySchema(() =>
   z.strictObject({
     level: z
-      .enum(['medium', 'high', 'xhigh'])
+      .enum(REVIEW_LEVEL_VALUES)
       .optional()
       .describe('Effort level the review ran at'),
     findings: z
@@ -66,7 +95,7 @@ export type Finding = z.infer<ReturnType<typeof findingSchema>>
 const outputSchema = lazySchema(() =>
   z.object({
     count: z.number(),
-    level: z.enum(['medium', 'high', 'xhigh']).optional(),
+    level: z.enum(REVIEW_LEVEL_VALUES).optional(),
     findings: z.array(findingSchema()),
   }),
 )
@@ -152,7 +181,14 @@ export const ReportFindingsTool = buildTool({
   create() {
     return {
       async call(input: Input) {
-        const findings = input.findings ?? []
+        const findings = (input.findings ?? []).map(f =>
+          f.short_summary !== undefined
+            ? {
+                ...f,
+                short_summary: normalizeFindingShortSummary(f.short_summary),
+              }
+            : f,
+        )
         const output: Output = {
           count: findings.length,
           level: input.level,

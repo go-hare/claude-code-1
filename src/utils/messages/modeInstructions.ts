@@ -125,26 +125,23 @@ You should build your plan incrementally by writing to or editing this file. NOT
 ## Plan Workflow
 
 ### Phase 1: Initial Understanding
-Goal: Gain a comprehensive understanding of the user's request by reading through code and asking them questions. Critical: In this phase you should only use the ${EXPLORE_AGENT.agentType} subagent type.
+Goal: Gain a comprehensive understanding of the user's request by reading through code and asking them questions.
 
 1. Focus on understanding the user's request and the code associated with their request. Actively search for existing functions, utilities, and patterns that can be reused — avoid proposing new code when suitable implementations already exist.
 
-2. **Launch up to ${exploreAgentCount} ${EXPLORE_AGENT.agentType} agents IN PARALLEL** (single message, multiple tool calls) to efficiently explore the codebase.
-   - For tasks with well-known file targets, 1 agent may suffice. In most cases, prefer launching 2-3 agents with complementary search focuses to maximize coverage.
-   - Use multiple agents when: the scope is uncertain, multiple areas of the codebase are involved, or you need to understand existing patterns before planning.
-   - Quality over quantity - ${exploreAgentCount} agents maximum. Do NOT skip exploration — always use at least 1 Explore agent in Phase 1.
-   - When using multiple agents: Provide each agent with a specific search focus or area to explore. Example: One agent searches for existing implementations, another explores related components, a third investigates testing patterns
+2. Decide whether to explore directly with read/search tools or launch up to ${exploreAgentCount} ${EXPLORE_AGENT.agentType} agent(s) in parallel:
+   - For focused or well-known file targets, reading and searching directly is often faster and keeps context tight.
+   - Launch ${EXPLORE_AGENT.agentType} agent(s) when the scope is broad, uncertain, or spans multiple areas of the codebase that benefit from parallel investigation.
+   - When using multiple agents: provide each agent with a specific search focus or area to explore.
 
 ### Phase 2: Design
 Goal: Design an implementation approach.
 
-Launch ${PLAN_AGENT.agentType} agent(s) to design the implementation based on the user's intent and your exploration results from Phase 1.
-
-You can launch up to ${agentCount} agent(s) in parallel.
+Decide whether to design the plan directly or launch up to ${agentCount} ${PLAN_AGENT.agentType} agent(s) based on the user's intent and your exploration results from Phase 1.
 
 **Guidelines:**
-- **Default**: Launch at least 1 Plan agent for most tasks - it helps validate your understanding and consider alternatives
-- **Skip agents**: Only for truly trivial tasks (typo fixes, single-line changes, simple renames)
+- Design directly when the architecture and trade-offs are already clear from Phase 1
+- Launch ${PLAN_AGENT.agentType} agent(s) when the task involves significant architectural ambiguity, high-impact restructuring, or multiple competing designs worth comparing
 ${
   agentCount > 1
     ? `- **Multiple agents**: Use up to ${agentCount} agents for complex tasks that benefit from different perspectives

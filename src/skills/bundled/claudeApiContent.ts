@@ -1,6 +1,6 @@
 // Content for the claude-api bundled skill.
 // Each file is inlined as a string at build time via Bun's text loader.
-// Official 2.1.337 layout (`chunk-dsreex48.js`): `{lang}/{claude-api,managed-agents}/*` + `shared/*`.
+// Official 2.1.345 layout: `{lang}/{claude-api,managed-agents}/*` + `shared/*`.
 
 import skillPrompt from './claude-api/SKILL.md' with { type: 'text' }
 import csharpClaudeApiBatches from './claude-api/csharp/claude-api/batches.md' with {
@@ -148,10 +148,22 @@ import sharedApiSignIn from './claude-api/shared/api-sign-in.md' with {
 import sharedApiVersionMigration from './claude-api/shared/api-version-migration.md' with {
   type: 'text',
 }
+import sharedAsyncTools from './claude-api/shared/async-tools.md' with {
+  type: 'text',
+}
 import sharedClaudePlatformOnAws from './claude-api/shared/claude-platform-on-aws.md' with {
   type: 'text',
 }
 import sharedCostOptimization from './claude-api/shared/cost-optimization.md' with {
+  type: 'text',
+}
+import sharedCustomerZdrEligibility from './claude-api/shared/customer-zdr-eligibility.md' with {
+  type: 'text',
+}
+import sharedCustomerZdrEligibilityScript from './claude-api/shared/customer-zdr-eligibility/eligibility.py.txt' with {
+  type: 'text',
+}
+import sharedCustomerZdrHandoverScript from './claude-api/shared/customer-zdr-eligibility/handover.py.txt' with {
   type: 'text',
 }
 import sharedErrorCodes from './claude-api/shared/error-codes.md' with {
@@ -203,6 +215,9 @@ import sharedLiveSources from './claude-api/shared/live-sources.md' with {
   type: 'text',
 }
 import sharedManagedAgentsApiReference from './claude-api/shared/managed-agents-api-reference.md' with {
+  type: 'text',
+}
+import sharedManagedAgentsAsyncTools from './claude-api/shared/managed-agents-async-tools.md' with {
   type: 'text',
 }
 import sharedManagedAgentsClientPatterns from './claude-api/shared/managed-agents-client-patterns.md' with {
@@ -329,6 +344,12 @@ import sharedTokenCounting from './claude-api/shared/token-counting.md' with {
 import sharedToolUseConcepts from './claude-api/shared/tool-use-concepts.md' with {
   type: 'text',
 }
+import sharedUserProfiles from './claude-api/shared/user-profiles.md' with {
+  type: 'text',
+}
+import sharedUserProfilesCheckScript from './claude-api/shared/user-profiles/profile_check.py.txt' with {
+  type: 'text',
+}
 import sharedVisionCoordinates from './claude-api/shared/vision-coordinates.md' with {
   type: 'text',
 }
@@ -444,8 +465,14 @@ export const SKILL_FILES: Record<string, string> = {
   'shared/anthropic-cli.md': sharedAnthropicCli,
   'shared/api-sign-in.md': sharedApiSignIn,
   'shared/api-version-migration.md': sharedApiVersionMigration,
+  'shared/async-tools.md': sharedAsyncTools,
   'shared/claude-platform-on-aws.md': sharedClaudePlatformOnAws,
   'shared/cost-optimization.md': sharedCostOptimization,
+  'shared/customer-zdr-eligibility.md': sharedCustomerZdrEligibility,
+  'shared/customer-zdr-eligibility/eligibility.py':
+    sharedCustomerZdrEligibilityScript,
+  'shared/customer-zdr-eligibility/handover.py':
+    sharedCustomerZdrHandoverScript,
   'shared/error-codes.md': sharedErrorCodes,
   'shared/evals/build-eval.md': sharedEvalsBuildEval,
   'shared/evals/cost-hillclimb.md': sharedEvalsCostHillclimb,
@@ -465,6 +492,7 @@ export const SKILL_FILES: Record<string, string> = {
   'shared/latency-optimization/search.md': sharedLatencyOptimizationSearch,
   'shared/live-sources.md': sharedLiveSources,
   'shared/managed-agents-api-reference.md': sharedManagedAgentsApiReference,
+  'shared/managed-agents-async-tools.md': sharedManagedAgentsAsyncTools,
   'shared/managed-agents-client-patterns.md': sharedManagedAgentsClientPatterns,
   'shared/managed-agents-core.md': sharedManagedAgentsCore,
   'shared/managed-agents-environments.md': sharedManagedAgentsEnvironments,
@@ -526,6 +554,8 @@ export const SKILL_FILES: Record<string, string> = {
   'shared/terraform.md': sharedTerraform,
   'shared/token-counting.md': sharedTokenCounting,
   'shared/tool-use-concepts.md': sharedToolUseConcepts,
+  'shared/user-profiles.md': sharedUserProfiles,
+  'shared/user-profiles/profile_check.py': sharedUserProfilesCheckScript,
   'shared/vision-coordinates.md': sharedVisionCoordinates,
   'typescript/claude-api/batches.md': typescriptClaudeApiBatches,
   'typescript/claude-api/files-api.md': typescriptClaudeApiFilesApi,

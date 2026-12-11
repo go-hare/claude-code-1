@@ -7,7 +7,7 @@
 import { createHash } from 'crypto'
 import { constants as fsConstants } from 'fs'
 import { lstat, open, realpath } from 'fs/promises'
-import { dirname } from 'path'
+import { dirname, join } from 'path'
 import type {
   Tool,
   ToolDef,
@@ -3362,7 +3362,32 @@ async function callUpload(
   context?: Partial<ToolUseContext>,
   baseDir?: string,
 ): Promise<{ data: ArtifactOutput }> {
-  const file_path = input.file_path
+  // Official 2.1.339 (#32): allow publish when Claude sends inline `edits`
+  // alongside auxiliary `files` / `root` (resolving `file_path` from `root`
+  // or `files` if omitted).
+  let file_path = input.file_path
+  if (typeof file_path !== 'string' || file_path === '') {
+    const rootDir = (input as { root?: string }).root
+    const filesInput = (
+      input as {
+        files?:
+          | Array<{ path: string; file_path?: string }>
+          | Record<string, unknown>
+      }
+    ).files
+    if (Array.isArray(filesInput)) {
+      const indexEntry = filesInput.find(
+        f => f.path === 'index.html' || f.path === './index.html',
+      )
+      if (indexEntry?.file_path) {
+        file_path = indexEntry.file_path
+      } else if (rootDir && indexEntry?.path) {
+        file_path = join(rootDir, indexEntry.path)
+      }
+    } else if (rootDir) {
+      file_path = join(rootDir, 'index.html')
+    }
+  }
   if (typeof file_path !== 'string' || file_path === '') {
     return emptyErr('file_path is required to upload')
   }

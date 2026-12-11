@@ -563,20 +563,6 @@ export const NotebookEditTool = buildTool({
         })
 
         try {
-          if (
-            fileHistoryEnabled() &&
-            updateFileHistoryState &&
-            parentMessage?.uuid
-          ) {
-            await fileHistoryTrackEdit(
-              updateFileHistoryState,
-              fullPath,
-              parentMessage.uuid,
-              // Official 2.1.333 (#216): NotebookEdit edits an existing notebook, never creates a missing file.
-              false,
-            )
-          }
-
           let rawBytes: Buffer
           let currentMtime: number
           try {
@@ -753,6 +739,24 @@ export const NotebookEditTool = buildTool({
             jsonStringify(notebook, null, IPYNB_INDENT) +
             (content.endsWith('\n') ? '\n' : '')
           await openedWrite.recheckBeforeWrite()
+
+          // Official 2.1.345 (#309): track file history strictly AFTER all
+          // read/JSON/cell/attachment validation checks pass, immediately before
+          // writing, so refused notebook edits never poison rewind backups.
+          if (
+            fileHistoryEnabled() &&
+            updateFileHistoryState &&
+            parentMessage?.uuid
+          ) {
+            await fileHistoryTrackEdit(
+              updateFileHistoryState,
+              fullPath,
+              parentMessage.uuid,
+              // Official 2.1.333 (#216): NotebookEdit edits an existing notebook, never creates a missing file.
+              false,
+            )
+          }
+
           writeTextContent(
             openedWrite.ioPath,
             updatedContent,

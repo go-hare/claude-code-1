@@ -55,6 +55,27 @@ export const inputSchema = lazySchema(() =>
       .describe(
         "upload_asset: several local image, video, PDF, font, stylesheet or script files in place of `file_path`; one approval covers the call, and the result lists each file's id and url, or why it was not uploaded.",
       ),
+    files: z
+      .union([
+        z.array(
+          z.object({
+            path: z.string(),
+            contentType: z.string().optional(),
+            file_path: z.string().optional(),
+          }),
+        ),
+        z.record(z.string(), z.unknown()),
+      ])
+      .optional()
+      .describe(
+        'publish: auxiliary files to publish alongside the main page (may be combined with inline `edits` to the page).',
+      ),
+    root: z
+      .string()
+      .optional()
+      .describe(
+        'publish: local root directory containing files to publish alongside the main page.',
+      ),
     hash: z
       .string()
       .regex(/^[A-Za-z0-9_-]{1,128}$/, 'must match ^[A-Za-z0-9_-]{1,128}$')

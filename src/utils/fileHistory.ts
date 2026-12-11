@@ -1363,6 +1363,47 @@ async function applySnapshot(
  *
  * Exported for testing.
  */
+const FILE_COMPARE_CHUNK_BYTES = 64 * 1024
+
+/**
+ * Official 2.1.345 (#327): compare two same-sized files in fixed-size 64 KiB
+ * Buffer chunks instead of reading both full files as UTF-8 strings into heap.
+ */
+export async function compareFilesChunked(
+  pathA: string,
+  pathB: string,
+): Promise<boolean> {
+  const [handleA, handleB] = await Promise.all([
+    open(pathA, fsConstants.O_RDONLY),
+    open(pathB, fsConstants.O_RDONLY),
+  ])
+  try {
+    const bufA = Buffer.allocUnsafe(FILE_COMPARE_CHUNK_BYTES)
+    const bufB = Buffer.allocUnsafe(FILE_COMPARE_CHUNK_BYTES)
+    for (;;) {
+      const [resA, resB] = await Promise.all([
+        handleA.read(bufA, 0, FILE_COMPARE_CHUNK_BYTES, null),
+        handleB.read(bufB, 0, FILE_COMPARE_CHUNK_BYTES, null),
+      ])
+      if (resA.bytesRead !== resB.bytesRead) {
+        return true
+      }
+      if (resA.bytesRead === 0) {
+        return false
+      }
+      if (
+        bufA
+          .subarray(0, resA.bytesRead)
+          .compare(bufB.subarray(0, resB.bytesRead)) !== 0
+      ) {
+        return true
+      }
+    }
+  } finally {
+    await Promise.allSettled([handleA.close(), handleB.close()])
+  }
+}
+
 export async function checkOriginFileChanged(
   originalFile: string,
   backupFileName: string,
@@ -1387,11 +1428,7 @@ export async function checkOriginFileChanged(
 
   return compareStatsAndContent(originalStats, backupStats, async () => {
     try {
-      const [originalContent, backupContent] = await Promise.all([
-        readFile(originalFile, 'utf-8'),
-        readFile(backupPath, 'utf-8'),
-      ])
-      return originalContent !== backupContent
+      return await compareFilesChunked(originalFile, backupPath)
     } catch {
       // File deleted between stat and read -> treat as changed.
       return true
@@ -2147,6 +2184,11 @@ async function notifyVscodeSnapshotFilesUpdated(
   oldState: FileHistoryState,
   newState: FileHistoryState,
 ): Promise<void> {
+  // Official 2.1.345 (#327): notifyVscodeFileUpdated is ant-only; never load
+  // full backup contents into heap on every prompt when notifications are disabled.
+  if (process.env.USER_TYPE !== 'ant') {
+    return
+  }
   const oldSnapshot = oldState.snapshots.at(-1)
   const newSnapshot = newState.snapshots.at(-1)
 
@@ -2167,18 +2209,24 @@ async function notifyVscodeSnapshotFilesUpdated(
       continue
     }
 
-    // Get old content from the previous backup
+    // Get old content from the previous backup (bounded to MAX_DIFF_STATS_BYTES)
     let oldContent: string | null = null
     if (oldBackup?.backupFileName) {
       const backupPath = resolveBackupPath(oldBackup.backupFileName)
-      oldContent = await readFileAsyncOrNull(backupPath)
+      oldContent = await readFileAsyncBoundedOrNull(
+        backupPath,
+        MAX_DIFF_STATS_BYTES,
+      )
     }
 
-    // Get new content from the new backup or current file
+    // Get new content from the new backup or current file (bounded)
     let newContent: string | null = null
     if (newBackup?.backupFileName) {
       const backupPath = resolveBackupPath(newBackup.backupFileName)
-      newContent = await readFileAsyncOrNull(backupPath)
+      newContent = await readFileAsyncBoundedOrNull(
+        backupPath,
+        MAX_DIFF_STATS_BYTES,
+      )
     }
     // If newBackup?.backupFileName === null, the file was deleted; newContent stays null.
 
@@ -2189,9 +2237,16 @@ async function notifyVscodeSnapshotFilesUpdated(
   }
 }
 
-/** Async read that swallows all errors and returns null (best-effort). */
-async function readFileAsyncOrNull(path: string): Promise<string | null> {
+/** Async read that swallows all errors and skips oversized files (best-effort). */
+async function readFileAsyncBoundedOrNull(
+  path: string,
+  maxBytes: number,
+): Promise<string | null> {
   try {
+    const st = await stat(path)
+    if (st.size > maxBytes) {
+      return null
+    }
     return await readFile(path, 'utf-8')
   } catch {
     return null

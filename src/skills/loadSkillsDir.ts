@@ -2067,6 +2067,76 @@ export function activateConditionalSkillsForPaths(
 /**
  * Clears dynamic skill state (for testing).
  */
+/**
+ * Official 2.1.345 (#323): returns true when `filePath` is inside any known
+ * skills folder (`.claude/skills`, `.agents/skills`, user config `skills/`,
+ * or an already-discovered dynamic/deferred skills directory) or is a
+ * `SKILL.md` file.
+ */
+export function isPathInSkillsFolder(filePath: string): boolean {
+  const normalized = filePath.replace(/\\/g, '/')
+  if (/(?:^|\/)(?:\.claude|\.agents)\/skills(?:\/|$)/i.test(normalized)) {
+    return true
+  }
+  const userSkillsDir = join(getClaudeConfigHomeDir(), 'skills').replace(
+    /\\/g,
+    '/',
+  )
+  if (
+    normalized === userSkillsDir ||
+    normalized.startsWith(`${userSkillsDir}/`)
+  ) {
+    return true
+  }
+  const state = hostSkillsState()
+  for (const dir of state.dynamicSkillDirs) {
+    const normDir = dir.replace(/\\/g, '/')
+    if (normalized === normDir || normalized.startsWith(`${normDir}/`)) {
+      return true
+    }
+  }
+  for (const dir of state.deferredSkillDirs.keys()) {
+    const normDir = dir.replace(/\\/g, '/')
+    if (normalized === normDir || normalized.startsWith(`${normDir}/`)) {
+      return true
+    }
+  }
+  if (/(?:^|\/)SKILL\.md$/i.test(normalized)) {
+    return true
+  }
+  return false
+}
+
+/**
+ * Official 2.1.345 (#323): after Write or Edit modifies a file inside a skills
+ * folder, clear skill caches and reload any already-registered dynamic skill
+ * dirs covering `filePath`, then re-run discovery so `SkillTool` can resolve
+ * the newly saved skill immediately without returning "Unknown skill".
+ */
+export async function refreshSkillsAfterFileWrite(
+  filePath: string,
+  outDirs?: string[] | Set<string>,
+): Promise<void> {
+  if (!isPathInSkillsFolder(filePath)) {
+    return
+  }
+  clearSkillCaches()
+  const state = hostSkillsState()
+  const normalized = filePath.replace(/\\/g, '/')
+  const matchingDynamicDirs: string[] = []
+  for (const dir of state.dynamicSkillDirs) {
+    const normDir = dir.replace(/\\/g, '/')
+    if (normalized === normDir || normalized.startsWith(`${normDir}/`)) {
+      matchingDynamicDirs.push(dir)
+    }
+  }
+  if (matchingDynamicDirs.length > 0) {
+    await addSkillDirectories(matchingDynamicDirs, { replace: true })
+  }
+  await discoverAndActivateSkillsForFilePath(filePath, outDirs)
+  skillsLoaded.emit()
+}
+
 export async function discoverAndActivateSkillsForFilePath(
   filePath: string,
   outDirs?: string[] | Set<string>,

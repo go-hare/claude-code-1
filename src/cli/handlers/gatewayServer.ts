@@ -17,6 +17,7 @@ import { parse as parseYaml } from 'yaml'
 import { z } from 'zod/v4'
 import {
   assertValidGatewayManagedPolicies,
+  emitClaudeAppsGatewayStartupWarnings,
   type GatewayManagedPolicyEntry,
   resolveGatewayBuiltinModelList,
 } from './claudeAppsGateway.js'
@@ -213,6 +214,7 @@ export type GatewayPricingConfig = z.infer<typeof PricingConfigSchema>
 const ManagedPolicyConfigSchema = z.object({
   settings: z.string().optional(),
   policies: z.array(z.unknown()).optional(),
+  require_loaded_settings: z.boolean().optional(),
 })
 
 export const GatewayConfigSchema = z.object({
@@ -589,8 +591,8 @@ export class GatewayLogThrottler {
 }
 
 /**
- * Official 2.1.334 #544: audit row for a refused gateway request, including
- * the requested `model` whenever present in the request body.
+ * Official 2.1.334 #544 + 2.1.345 #128: audit row for a refused gateway request,
+ * including the requested `model`, resolved `client_ip`, and `http.user_agent`.
  */
 export type GatewayRefusedAuditRow = {
   event: 'request.refused'
@@ -599,7 +601,27 @@ export type GatewayRefusedAuditRow = {
   reason: string
   path: string
   model?: string
+  client_ip?: string
+  'http.user_agent'?: string
 }
+
+/**
+ * Official 2.1.345 #128: audit row for gateway sign-in events (`device.token` /
+ * OIDC token exchanges), carrying resolved `client_ip` and `http.user_agent`.
+ */
+export type GatewaySignInAuditRow = {
+  event: 'device.token' | 'auth.sign_in'
+  request_id: string
+  outcome: 'allowed' | 'denied'
+  status: number
+  path: string
+  subject?: string
+  reason?: string
+  client_ip?: string
+  'http.user_agent'?: string
+}
+
+export type GatewayAuditRow = GatewayRefusedAuditRow | GatewaySignInAuditRow
 
 export function extractRequestedModelFromBody(
   body: Buffer | undefined,
@@ -622,12 +644,24 @@ export function extractRequestedModelFromBody(
   return undefined
 }
 
+export function extractGatewayUserAgent(
+  req: Pick<IncomingMessage, 'headers'>,
+): string | undefined {
+  const raw = req.headers['user-agent']
+  const value = Array.isArray(raw) ? raw[0] : raw
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
+
 export function buildGatewayRefusedAuditRow(params: {
   requestId: string
   status: number
   reason: string
   path: string
   model?: string
+  clientIp?: string
+  userAgent?: string
 }): GatewayRefusedAuditRow {
   return {
     event: 'request.refused',
@@ -636,6 +670,32 @@ export function buildGatewayRefusedAuditRow(params: {
     reason: params.reason,
     path: params.path,
     ...(params.model ? { model: params.model } : {}),
+    ...(params.clientIp ? { client_ip: params.clientIp } : {}),
+    ...(params.userAgent ? { 'http.user_agent': params.userAgent } : {}),
+  }
+}
+
+export function buildGatewaySignInAuditRow(params: {
+  event?: 'device.token' | 'auth.sign_in'
+  requestId: string
+  outcome: 'allowed' | 'denied'
+  status: number
+  path: string
+  subject?: string
+  reason?: string
+  clientIp?: string
+  userAgent?: string
+}): GatewaySignInAuditRow {
+  return {
+    event: params.event ?? 'device.token',
+    request_id: params.requestId,
+    outcome: params.outcome,
+    status: params.status,
+    path: params.path,
+    ...(params.subject ? { subject: params.subject } : {}),
+    ...(params.reason ? { reason: params.reason } : {}),
+    ...(params.clientIp ? { client_ip: params.clientIp } : {}),
+    ...(params.userAgent ? { 'http.user_agent': params.userAgent } : {}),
   }
 }
 
@@ -917,6 +977,103 @@ function isTrustedProxy(
     }
   }
   return false
+}
+
+/**
+ * Official 2.1.345 (#128): parse a single `X-Forwarded-For` token in `'ip'`,
+ * `'ipv4:port'`, or `'[ipv6]:port'` syntax into a canonical IP string.
+ */
+function parseForwardedForIpToken(rawToken: string): string | undefined {
+  const token = rawToken.trim()
+  if (token.length === 0) return undefined
+
+  // '[ipv6]:port' or '[ipv6]'
+  if (token.startsWith('[')) {
+    const closeIdx = token.indexOf(']')
+    if (closeIdx < 0) return undefined
+    const hostPart = token.slice(1, closeIdx)
+    const rest = token.slice(closeIdx + 1)
+    if (rest.length > 0) {
+      if (!rest.startsWith(':') || !isValidPortString(rest.slice(1))) {
+        return undefined
+      }
+    }
+    const parsed = parseCanonicalIp(hostPart)
+    if (!parsed) return undefined
+    return parsed.family === 4
+      ? formatCanonicalIpv4(parsed.value)
+      : hostPart.toLowerCase()
+  }
+
+  // Try raw IP (IPv4 or IPv6) first
+  const direct = parseCanonicalIp(token)
+  if (direct) {
+    return direct.family === 4
+      ? formatCanonicalIpv4(direct.value)
+      : normalizePeerIp(token)
+  }
+
+  // 'ipv4:port'
+  const lastColon = token.lastIndexOf(':')
+  if (lastColon > 0 && token.indexOf(':') === lastColon) {
+    const hostPart = token.slice(0, lastColon)
+    const portPart = token.slice(lastColon + 1)
+    if (isValidPortString(portPart)) {
+      const parsed = parseCanonicalIp(hostPart)
+      if (parsed?.family === 4) {
+        return formatCanonicalIpv4(parsed.value)
+      }
+    }
+  }
+
+  return undefined
+}
+
+/**
+ * Official 2.1.345 (#128): resolve the audit `client_ip` for a gateway request.
+ * Honors `X-Forwarded-For` ONLY when the immediate peer is listed in
+ * `listen.trusted_proxies`. If a trusted proxy sends an unparseable XFF entry,
+ * logs a `gateway_xff_unparseable` warning and falls back to the proxy address.
+ */
+export function resolveGatewayClientIp(opts: {
+  remoteAddress: string | undefined
+  xForwardedFor?: string | string[]
+  trustedProxies: readonly string[]
+  warn?: (msg: string) => void
+}): string | undefined {
+  const peerIp = normalizePeerIp(opts.remoteAddress) || undefined
+  if (!isTrustedProxy(opts.remoteAddress, opts.trustedProxies)) {
+    return peerIp
+  }
+  const rawXff = Array.isArray(opts.xForwardedFor)
+    ? opts.xForwardedFor.join(', ')
+    : opts.xForwardedFor
+  if (!rawXff || rawXff.trim().length === 0) {
+    return peerIp
+  }
+  const tokens = rawXff
+    .split(',')
+    .map(t => t.trim())
+    .filter(t => t.length > 0)
+  if (tokens.length === 0) {
+    return peerIp
+  }
+
+  // Walk right-to-left skipping trusted proxy hops to find the real client IP.
+  for (let i = tokens.length - 1; i >= 0; i--) {
+    const token = tokens[i]!
+    const parsedIp = parseForwardedForIpToken(token)
+    if (!parsedIp) {
+      opts.warn?.(
+        `gateway_xff_unparseable: X-Forwarded-For via trusted proxy ${peerIp ?? 'unknown'} contained '${token}', which is not an IP address, so the real client is unknown; per-IP rate limits and audit client_ip use the proxy address instead.`,
+      )
+      return peerIp
+    }
+    if (!isTrustedProxy(parsedIp, opts.trustedProxies) || i === 0) {
+      return parsedIp
+    }
+  }
+  return peerIp
 }
 
 function constantTimeTokenMatch(
@@ -1459,6 +1616,28 @@ export async function startGatewayServer(
     maxRequestBodyBytes?: number
     warn?: (msg: string) => void
     onAuditRow?: (row: GatewayRefusedAuditRow) => void
+    onSignInAuditRow?: (row: GatewaySignInAuditRow) => void
+    hasLoadedOrgSettings?: (req: IncomingMessage) => boolean
+    handleSignIn?: (ctx: {
+      path: string
+      body: Buffer
+      clientIp?: string
+      userAgent?: string
+    }) =>
+      | Promise<{
+          status: number
+          outcome: 'allowed' | 'denied'
+          subject?: string
+          reason?: string
+          body: Record<string, unknown>
+        }>
+      | {
+          status: number
+          outcome: 'allowed' | 'denied'
+          subject?: string
+          reason?: string
+          body: Record<string, unknown>
+        }
     checkSpendLimit?: (ctx: {
       path: string
       model?: string
@@ -1469,14 +1648,28 @@ export async function startGatewayServer(
       | null
   },
 ): Promise<GatewayServerHandle> {
-  // Official 2.1.334 #426: validate managed policies before opening sockets or
-  // connecting to Postgres so bad managed policies fail fast at boot.
-  if (config.managed?.policies !== undefined) {
-    assertValidGatewayManagedPolicies(config.managed.policies)
+  const warnLog = opts?.warn ?? (() => {})
+  // Official 2.1.334 #426 + 2.1.345 #127/#129/#257: validate managed policies
+  // and require_loaded_settings before opening sockets or connecting to
+  // Postgres, and emit Desktop deprecation / unknown-key warnings without
+  // blocking startup.
+  if (
+    config.managed?.policies !== undefined ||
+    config.managed?.require_loaded_settings === true
+  ) {
+    assertValidGatewayManagedPolicies(config.managed?.policies)
+    emitClaudeAppsGatewayStartupWarnings(
+      {
+        managedPolicies: config.managed?.policies as
+          | GatewayManagedPolicyEntry[]
+          | undefined,
+        requireLoadedSettings: config.managed?.require_loaded_settings,
+      },
+      warnLog,
+    )
   }
 
   const fetchImpl = opts?.fetchImpl ?? fetch
-  const warnLog = opts?.warn ?? (() => {})
   const logThrottler = new GatewayLogThrottler()
   const telemetryFanout = new GatewayTelemetryFanout({
     fetchImpl,
@@ -1613,6 +1806,18 @@ export async function startGatewayServer(
           return
         }
 
+        const requestId =
+          typeof req.headers['x-request-id'] === 'string'
+            ? req.headers['x-request-id']
+            : `gw-${requests}`
+        const clientIp = resolveGatewayClientIp({
+          remoteAddress: req.socket.remoteAddress,
+          xForwardedFor: req.headers['x-forwarded-for'],
+          trustedProxies,
+          warn: warnLog,
+        })
+        const userAgent = extractGatewayUserAgent(req)
+
         // Health & readiness probes are always exempted from authentication.
         if (
           method === 'GET' &&
@@ -1626,6 +1831,38 @@ export async function startGatewayServer(
           return
         }
 
+        // Official 2.1.345 (#128): sign-in / device token exchange route emits
+        // sign-in audit rows with resolved client_ip and http.user_agent.
+        if (
+          method === 'POST' &&
+          (pathname === '/device/token' || pathname === '/oauth/token') &&
+          opts?.handleSignIn
+        ) {
+          const signInBody = await readRequestBody(req, maxRequestBodyBytes)
+          const signInResult = await opts.handleSignIn({
+            path: pathname,
+            body: signInBody,
+            clientIp,
+            userAgent,
+          })
+          opts.onSignInAuditRow?.(
+            buildGatewaySignInAuditRow({
+              event:
+                pathname === '/device/token' ? 'device.token' : 'auth.sign_in',
+              requestId,
+              outcome: signInResult.outcome,
+              status: signInResult.status,
+              path: pathname,
+              subject: signInResult.subject,
+              reason: signInResult.reason,
+              clientIp,
+              userAgent,
+            }),
+          )
+          sendJson(res, signInResult.status, signInResult.body)
+          return
+        }
+
         // Auth middleware for all non-health routes.
         const clientToken = extractClientToken(req)
         if (authRequired) {
@@ -1634,6 +1871,16 @@ export async function startGatewayServer(
             allowedTokens.length === 0 ||
             !constantTimeTokenMatch(clientToken, allowedTokens)
           ) {
+            opts?.onAuditRow?.(
+              buildGatewayRefusedAuditRow({
+                requestId,
+                status: 401,
+                reason: 'authentication_error',
+                path: pathname,
+                clientIp,
+                userAgent,
+              }),
+            )
             sendJson(res, 401, {
               error: {
                 type: 'authentication_error',
@@ -1735,6 +1982,39 @@ export async function startGatewayServer(
             ? await readRequestBody(req, maxRequestBodyBytes)
             : undefined
           const requestedModel = extractRequestedModelFromBody(body)
+
+          // Official 2.1.345 (#127): enforce managed.require_loaded_settings
+          // (`mustLoadSettings`) before forwarding inference requests.
+          if (config.managed?.require_loaded_settings === true) {
+            const loadedByCallback = opts?.hasLoadedOrgSettings?.(req)
+            const loadedByHeader =
+              req.headers['x-claude-managed-settings-loaded'] === 'true' ||
+              req.headers['x-claude-settings-loaded'] === 'true'
+            const hasLoadedSettings =
+              loadedByCallback !== undefined ? loadedByCallback : loadedByHeader
+            if (!hasLoadedSettings) {
+              opts?.onAuditRow?.(
+                buildGatewayRefusedAuditRow({
+                  requestId,
+                  status: 403,
+                  reason: 'must_load_settings',
+                  path: pathname,
+                  model: requestedModel,
+                  clientIp,
+                  userAgent,
+                }),
+              )
+              sendJson(res, 403, {
+                error: {
+                  type: 'permission_error',
+                  message:
+                    'Organization managed settings must be loaded before making inference requests (managed.require_loaded_settings is enabled).',
+                },
+              })
+              return
+            }
+          }
+
           // Official 2.1.333 #153: enforce configured spend-limit hook before proxying.
           if (opts?.checkSpendLimit) {
             const spendBlock = await opts.checkSpendLimit({
@@ -1746,16 +2026,15 @@ export async function startGatewayServer(
               const resp429 = buildGatewaySpendLimit429Response(spendBlock)
               opts?.onAuditRow?.(
                 buildGatewayRefusedAuditRow({
-                  requestId:
-                    typeof req.headers['x-request-id'] === 'string'
-                      ? req.headers['x-request-id']
-                      : `gw-${requests}`,
+                  requestId,
                   status: resp429.status,
                   reason:
                     resp429.body.error.details?.error_code ??
                     'spend_limit_blocked',
                   path: pathname,
                   model: requestedModel,
+                  clientIp,
+                  userAgent,
                 }),
               )
               sendJson(res, resp429.status, resp429.body, resp429.headers)
@@ -1788,14 +2067,13 @@ export async function startGatewayServer(
             if (upstreamRes.status >= 400) {
               opts?.onAuditRow?.(
                 buildGatewayRefusedAuditRow({
-                  requestId:
-                    typeof req.headers['x-request-id'] === 'string'
-                      ? req.headers['x-request-id']
-                      : `gw-${requests}`,
+                  requestId,
                   status: upstreamRes.status,
                   reason: `upstream_${upstreamRes.status}`,
                   path: pathname,
                   model: requestedModel,
+                  clientIp,
+                  userAgent,
                 }),
               )
             }
@@ -1814,14 +2092,13 @@ export async function startGatewayServer(
               }
               opts?.onAuditRow?.(
                 buildGatewayRefusedAuditRow({
-                  requestId:
-                    typeof req.headers['x-request-id'] === 'string'
-                      ? req.headers['x-request-id']
-                      : `gw-${requests}`,
+                  requestId,
                   status: 502,
                   reason: 'upstream_failed',
                   path: pathname,
                   model: requestedModel,
+                  clientIp,
+                  userAgent,
                 }),
               )
             }

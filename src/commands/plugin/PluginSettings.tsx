@@ -245,6 +245,71 @@ function PluginTagView({
 }
 
 /**
+ * #58 (2.1.339): `/plugin install <name>@<marketplace>` installs at user scope
+ * immediately and auto-activates instead of opening the plugin details screen.
+ */
+function DirectPluginInstallView({
+  pluginId,
+  onComplete,
+  onInstallComplete,
+}: {
+  pluginId: string;
+  onComplete: (message?: string) => void;
+  onInstallComplete: () => void;
+}): React.ReactNode {
+  const [status, setStatus] = useState(`Installing ${pluginId}…`);
+  const store = useAppStateStore();
+  const setAppState = useSetAppState();
+
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const orgBlocked = getOrgBlockedPluginRefusal(pluginId);
+        if (orgBlocked) {
+          onComplete(orgBlocked);
+          return;
+        }
+        const installRes = await installPluginOp(pluginId, 'user');
+        if (cancelled) return;
+        if (!installRes.success) {
+          onComplete(`Failed to install ${re(pluginId)}: ${re(installRes.message)}`);
+          return;
+        }
+        setStatus(`Activating ${pluginId}…`);
+        const outcome = await activatePluginsAfterInstall(
+          () => {
+            const s = store.getState();
+            return { model: getMainLoopModel(), mcpClients: s.mcp.clients };
+          },
+          setAppState,
+          [pluginId],
+        );
+        if (cancelled) return;
+        if (outcome !== 'activated') {
+          onInstallComplete();
+        }
+        onComplete(`${figures.tick} Installed ${re(pluginId)}.${formatSingleInstallActivateSuffix(outcome)}`);
+      } catch (err) {
+        if (!cancelled) {
+          onComplete(`Failed to install ${re(pluginId)}: ${re(errorMessage(err))}`);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [pluginId, onComplete, onInstallComplete, setAppState, store]);
+
+  return (
+    <Box>
+      <Spinner />
+      <Text>{status}</Text>
+    </Box>
+  );
+}
+
+/**
  * #309 (2.1.336): Direct install from a git address (`git@…`, `https://…`, `owner/repo`)
  * via `/plugin install <git address>` with immediate activation (no restart required).
  */
@@ -1395,6 +1460,14 @@ function getInitialViewState(parsedCommand: ParsedCommand): ViewState {
             address: parsedCommand.marketplace,
           };
         }
+        // #58 (2.1.339): `/plugin install <name>@<marketplace>` installs at user scope
+        // right away instead of opening the details/browse screen.
+        if (parsedCommand.plugin) {
+          return {
+            type: 'direct-plugin-install',
+            pluginId: `${parsedCommand.plugin}@${parsedCommand.marketplace}`,
+          };
+        }
         return {
           type: 'browse-marketplace',
           targetMarketplace: parsedCommand.marketplace,
@@ -1749,6 +1822,16 @@ export function PluginSettings({
         dryRun={viewState.dryRun}
         force={viewState.force}
         unknownFlag={viewState.unknownFlag}
+      />
+    );
+  }
+
+  if (viewState.type === 'direct-plugin-install') {
+    return (
+      <DirectPluginInstallView
+        pluginId={viewState.pluginId}
+        onComplete={completePluginMenu}
+        onInstallComplete={markPluginsChanged}
       />
     );
   }

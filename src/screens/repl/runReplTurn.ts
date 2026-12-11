@@ -66,6 +66,7 @@ import {
   getGlobalConfigWriteCount,
   type PastedContent,
 } from '../../utils/config.js'
+import { notifyComputerUseNewUserPrompt } from '../../utils/computerUse/hostAdapter.js'
 import { levelSessionEffort, type EffortValue } from '../../utils/effort.js'
 import { isFullscreenEnvEnabled } from '../../utils/fullscreen.js'
 import { closeOpenDiffs, getConnectedIdeClient } from '../../utils/ide.js'
@@ -2000,6 +2001,9 @@ export async function runReplTurn(
   args: RunReplTurnArgs,
   deps: RunReplTurnDeps,
 ): Promise<boolean> {
+  // Official 2.1.345 (#355): mark the new user prompt timestamp for macOS
+  // computer-use grant retention (24h window instead of clearing on each turn).
+  notifyComputerUseNewUserPrompt()
   const hostBundleIdAtTurnStart =
     process.platform === 'darwin'
       ? (process.env.__CFBundleIdentifier ?? null)

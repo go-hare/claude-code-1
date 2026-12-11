@@ -2142,9 +2142,27 @@ async function syncCloudSyncedPluginsImpl(): Promise<void> {
   }
 }
 
+/**
+ * #201 (2.1.341): Account plugins sync from claude.ai must NOT be gated on
+ * telemetry (`DISABLE_TELEMETRY`, `DO_NOT_TRACK`, or VS Code telemetry off) or
+ * GrowthBook telemetry availability. Only explicit `syncClaudeAiPlugins: false`
+ * in settings opts out.
+ */
+export function isClaudeAiPluginSyncAllowed(
+  settings?: { syncClaudeAiPlugins?: boolean } | null,
+): boolean {
+  if (settings?.syncClaudeAiPlugins === false) {
+    return false
+  }
+  return true
+}
+
 /** leftover 239 qyo — L1h/N1h/$1h callers. */
 export function isSyncedPluginSyncKickEnabled(): boolean {
-  return isSyncPluginsEnabled() || isSessionRefsSyncEnabled()
+  return (
+    isClaudeAiPluginSyncAllowed() &&
+    (isSyncPluginsEnabled() || isSessionRefsSyncEnabled())
+  )
 }
 
 /** leftover 239 L1h */

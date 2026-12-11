@@ -26,7 +26,7 @@ import { hasActiveSessionAls } from '../../utils/sessionHost.js';
 import { findCanonicalGitRootUncached, findGitRootUncached, getIsGit } from '../../utils/git.js';
 import { clearResolveGitDirCache, reanchorGitFileWatcher } from '../../utils/git/gitFilesystem.js';
 import { uniq } from '../../utils/array.js';
-import { expandPath } from '../../utils/path.js';
+import { expandPath, unescapeDraggedPath } from '../../utils/path.js';
 import { getSettingsForSource } from '../../utils/settings/settings.js';
 import { logEvent } from '../../services/analytics/index.js';
 import type { AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS } from '../../services/analytics/index.js';
@@ -728,7 +728,7 @@ export function buildSetCwdMoveNoticeCommand(modelMessage: string): {
 }
 
 export const call: LocalJSXCommandCall = async (onDone, context, args) => {
-  const n = (args ?? '').trim();
+  const n = unescapeDraggedPath(args ?? '');
   if (!n) {
     onDone('Usage: /cd <path>', { display: 'system' });
     return null;

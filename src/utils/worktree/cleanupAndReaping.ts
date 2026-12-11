@@ -10,7 +10,11 @@ import { logForDebugging } from '../debug.js'
 import { errorMessage, getErrnoCode, isENOENT } from '../errors.js'
 import { execFileNoThrowWithCwd } from '../execFileNoThrow.js'
 import { resolveGitDir } from '../git/gitFilesystem.js'
-import { findCanonicalGitRoot, gitExe } from '../git.js'
+import {
+  DEFAULT_GIT_SUBPROCESS_TIMEOUT_MS,
+  findCanonicalGitRoot,
+  gitExe,
+} from '../git.js'
 import { executeWorktreeRemoveHook } from '../hooks.js'
 import { hasPathDotSegment } from '../path.js'
 import {
@@ -552,8 +556,12 @@ export async function removeAgentWorktree(
 
   const status = await execFileNoThrowWithCwd(
     gitExe(),
-    ['status', '--porcelain'],
-    { cwd: worktreePath, env: gitWorktreeEnv() },
+    ['--no-optional-locks', 'status', '--porcelain'],
+    {
+      cwd: worktreePath,
+      env: gitWorktreeEnv(),
+      timeout: DEFAULT_GIT_SUBPROCESS_TIMEOUT_MS,
+    },
   )
   let changedFiles =
     status.code === 0 && status.stdout.trim()
@@ -618,7 +626,11 @@ export async function removeAgentWorktree(
     const symbolic = await execFileNoThrowWithCwd(
       gitExe(),
       ['symbolic-ref', '--short', '-q', 'HEAD'],
-      { cwd: worktreePath, env: gitWorktreeEnv() },
+      {
+        cwd: worktreePath,
+        env: gitWorktreeEnv(),
+        timeout: DEFAULT_GIT_SUBPROCESS_TIMEOUT_MS,
+      },
     )
     checkedOutBranch = symbolic.code === 0 ? symbolic.stdout.trim() : null
   }

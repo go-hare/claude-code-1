@@ -24,6 +24,7 @@ Columns: **1P** = first-party Claude API, **P-AWS** = Claude Platform on AWS (An
 | Compaction | beta | beta | beta | beta | beta | |
 | Context editing | beta | beta | beta | beta | beta | |
 | Message threads | beta | beta | No | No | beta | Beta `message-threads-2026-08-12`; server-side `fallbacks` with a thread are documented for the Claude API only |
+| Async tools | Yes | Yes | Yes | Yes | Yes | Custom tools only; models in `shared/async-tools.md` |
 | Context windows (1M) | Yes | Yes | Yes | Yes | Yes | |
 | `inference_geo` (data residency) | Yes | Yes | No | No | No | |
 | **Server-side tools** | | | | | | |
@@ -168,6 +169,9 @@ azureAi->Foundry; *Beta suffix->beta; prop absent->No). Per-row citations:
   Computer use             ov:73
   Agent Skills             ov:83
   Fine-grained streaming   ov:84
+  Async tools              the Async tools docs page (agents-and-tools/tool-use/async-tools, API support), read
+                           2026-12-09; it also lists Claude Models on Google Cloud (Anthropic managed), so that
+                           platform's 1P reading holds. Its Bedrock row, added later that day, has no Fable/Mythos 5.2
   MCP connector            ov:85; agents-and-tools/mcp-connector.mdx:36
   Programmatic tool call   ov:86
   Tool search              ov:87; agents-and-tools/tool-use/tool-search-tool.mdx:24-30

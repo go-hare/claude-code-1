@@ -152,6 +152,7 @@ const WORKER_ALLOWED_ENV_KEYS = new Set([
   'FORCE_COLOR',
   'NODE_ENV',
   'TZ',
+  'CLAUDE_CODE_JIT_POLICY_AFTER_STARTUP',
 ])
 
 /**

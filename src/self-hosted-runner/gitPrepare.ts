@@ -77,15 +77,20 @@ export const GIT_SHORT_OP_TIMEOUT_MS = 30_000
 /** densable `Lbn` */
 export const SHR_GIT_PROXY_TOKEN_ENV = 'SHR_GIT_PROXY_TOKEN'
 
-/** densable `aye` */
+/** densable `aye` + Official 2.1.345 (#366) */
 export const GIT_SAFE_CONFIG_ARGS = [
   '-c',
   'core.hooksPath=/dev/null',
+  '-c',
+  'safe.bareRepository=explicit',
   '-c',
   'core.fsmonitor=',
   '-c',
   'core.askPass=',
 ] as const
+
+/** Official 2.1.345 (#266) — ref namespace used for isolated worktree fetches */
+export const WORKTREE_FETCH_REF_PREFIX = 'refs/worktree/'
 
 /** densable `iqe` scrub env keys for git children */
 export const GIT_SCRUB_ENV: NodeJS.ProcessEnv = {
@@ -1653,6 +1658,141 @@ export async function ensureCloneOriginUrl(
   }
 }
 
+/**
+ * Official 2.1.345 (#44) — detect whether remote repository uses SHA-256 object
+ * format by inspecting ls-remote OID lengths (64 hex = sha256, 40 hex = sha1).
+ */
+export async function detectRemoteObjectFormat(
+  ctx: GitRepoCtx,
+): Promise<'sha1' | 'sha256'> {
+  if (!ctx.authURL) return 'sha1'
+  try {
+    const out = await runGitPrepare(ctx, '', [
+      'ls-remote',
+      '--symref',
+      ctx.authURL,
+      'HEAD',
+    ])
+    for (const line of out.split('\n')) {
+      const m = line.match(/^([0-9a-f]+)\t/i)
+      if (m?.[1]?.length === 64) {
+        ctx.onDebug(
+          `[byoc:git] Detected SHA-256 object format for ${maskUrlCredentials(ctx.authURL)}`,
+        )
+        return 'sha256'
+      }
+    }
+  } catch {
+    /* fall back to sha1 when ls-remote fails or remote is empty */
+  }
+  return 'sha1'
+}
+
+/**
+ * Official 2.1.345 (#262, #266) — inspect session-start git version, symbolic
+ * HEAD, and refs via `git version`, `git symbolic-ref`, and
+ * `git for-each-ref --format='%(objectname) %(refname) %(symref)'`.
+ */
+export async function inspectSessionStartGitRefs(
+  ctx: GitRepoCtx,
+  repoPath: string,
+): Promise<{
+  gitVersion: string
+  symbolicHead: string | null
+  refs: Array<{ oid: string; refname: string; symref: string }>
+}> {
+  const gitVersion = (await runGitPrepare(ctx, repoPath, ['version'])).trim()
+  let symbolicHead: string | null = null
+  try {
+    symbolicHead = (
+      await runGitPrepare(ctx, repoPath, ['symbolic-ref', '--quiet', 'HEAD'])
+    ).trim()
+  } catch {
+    symbolicHead = null
+  }
+  const rawRefs = await runGitPrepare(ctx, repoPath, [
+    'for-each-ref',
+    '--format=%(objectname) %(refname) %(symref)',
+  ]).catch(() => '')
+  const refs: Array<{ oid: string; refname: string; symref: string }> = []
+  for (const line of rawRefs.split('\n')) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    const firstSpace = trimmed.indexOf(' ')
+    if (firstSpace < 0) continue
+    const oid = trimmed.slice(0, firstSpace)
+    const rest = trimmed.slice(firstSpace + 1)
+    const secondSpace = rest.indexOf(' ')
+    const refname = secondSpace < 0 ? rest : rest.slice(0, secondSpace)
+    const symref = secondSpace < 0 ? '' : rest.slice(secondSpace + 1).trim()
+    refs.push({ oid, refname, symref })
+  }
+  return { gitVersion, symbolicHead, refs }
+}
+
+/**
+ * Official 2.1.345 (#266) — build a fetch refspec targeting `refs/worktree/<slot>`.
+ */
+export function buildWorktreeFetchRefspec(
+  remoteRef: string,
+  slotName: string,
+): string {
+  const safeSlot = slotName.replace(/[^A-Za-z0-9._-]/g, '_')
+  return `+${remoteRef}:${WORKTREE_FETCH_REF_PREFIX}${safeSlot}`
+}
+
+const STALE_GIT_LOCK_FILES = [
+  'HEAD.lock',
+  'index.lock',
+  'packed-refs.lock',
+  'FETCH_HEAD.lock',
+  'shallow.lock',
+  'config.lock',
+] as const
+
+/**
+ * Official 2.1.345 (#262, #266) — clean stale `.git/*.lock` files and leftover
+ * `refs/worktree/*` refs from failed/interrupted git fetches before retrying.
+ */
+export async function cleanupStaleGitFetchState(
+  ctx: GitRepoCtx,
+  repoPath: string,
+): Promise<{ removedLocks: string[]; removedWorktreeRefs: string[] }> {
+  const removedLocks: string[] = []
+  const removedWorktreeRefs: string[] = []
+  const gitDir = join(repoPath, '.git')
+  for (const lockName of STALE_GIT_LOCK_FILES) {
+    const lockPath = join(gitDir, lockName)
+    try {
+      await unlink(lockPath)
+      removedLocks.push(lockName)
+    } catch {
+      /* ENOENT or not removable */
+    }
+  }
+  const wtRefsRaw = await runGitPrepare(ctx, repoPath, [
+    'for-each-ref',
+    '--format=%(refname)',
+    WORKTREE_FETCH_REF_PREFIX,
+  ]).catch(() => '')
+  for (const line of wtRefsRaw.split('\n')) {
+    const ref = line.trim()
+    if (!ref.startsWith(WORKTREE_FETCH_REF_PREFIX)) continue
+    try {
+      await runGitPrepare(ctx, repoPath, ['update-ref', '-d', ref])
+      removedWorktreeRefs.push(ref)
+    } catch {
+      /* best-effort */
+    }
+  }
+  if (removedLocks.length > 0 || removedWorktreeRefs.length > 0) {
+    ctx.onDebug(
+      `[byoc:git] Cleaned leftover git fetch state in ${repoPath}: locks=${removedLocks.join(',') || 'none'} worktreeRefs=${removedWorktreeRefs.length}`,
+    )
+  }
+  return { removedLocks, removedWorktreeRefs }
+}
+
 /** densable `Ujy` — ensure local repo (prefetched or fresh init) */
 export async function ensureRepository(
   ctx: GitRepoCtx,
@@ -1664,6 +1804,7 @@ export async function ensureRepository(
       originURL: ctx.originURL,
     })
     if (existed) {
+      await cleanupStaleGitFetchState(ctx, ctx.repoPath)
       await normalizeOriginFetch(ctx)
       ctx.onDebug(`[byoc:git] Prefetched repo found at ${ctx.repoPath}`)
       return true
@@ -1685,6 +1826,7 @@ export async function ensureRepository(
         '--unset-all',
         'remote.origin.pushurl',
       ]).catch(() => {})
+      await cleanupStaleGitFetchState(ctx, ctx.repoPath)
       await normalizeOriginFetch(ctx)
       ctx.onDebug(`[byoc:git] Prefetched repo found at ${ctx.repoPath}`)
       return true
@@ -1706,7 +1848,12 @@ export async function ensureRepository(
       `[runner:stuck] mkdir ${repoParentDir} (check NFS/CSI mount health)`,
     )
   }
-  await runGitPrepare(ctx, '', ['init', ctx.repoPath])
+  const objectFormat = await detectRemoteObjectFormat(ctx)
+  const initArgs =
+    objectFormat === 'sha256'
+      ? ['init', '--object-format=sha256', ctx.repoPath]
+      : ['init', ctx.repoPath]
+  await runGitPrepare(ctx, '', initArgs)
   await runGitPrepare(ctx, ctx.repoPath, ['config', 'gc.auto', '0']).catch(
     () => {},
   )
@@ -3854,6 +4001,84 @@ export async function cleanupOutcomeBranch(
       `[runner:session] deleted outcome branch '${branch}' from ${repoPath}`,
     )
   }
+}
+
+/**
+ * Official 2.1.345 (#365) — paths containing repo-committed settings, hooks, or
+ * auto-executed files that must not silently differ when reusing a server-named
+ * commit on resume.
+ */
+const AUTO_EXECUTED_REPO_PATH_PATTERNS = [
+  /^\.claude(?:\/|$)/i,
+  /^\.mcp\.json$/i,
+  /^\.claude\.json$/i,
+  /^\.gitmodules$/i,
+  /^\.gitattributes$/i,
+  /^\.githooks(?:\/|$)/i,
+]
+
+export function isAutoExecutedRepoPath(relPath: string): boolean {
+  const normalized = relPath.replace(/\\/g, '/').replace(/^\/+/, '')
+  return AUTO_EXECUTED_REPO_PATH_PATTERNS.some(re => re.test(normalized))
+}
+
+/**
+ * Official 2.1.345 (#365) — check whether two commits differ in `.claude/`,
+ * `.mcp.json`, or other auto-executed repo files. Returns `{ safe: false, changedPaths }`
+ * when reusing the target commit should be refused.
+ */
+export async function checkResumedCommitAutoExecutedDiff(
+  ctx: GitRepoCtx,
+  repoPath: string,
+  baseCommit: string,
+  targetCommit: string,
+): Promise<{ safe: boolean; changedPaths: string[] }> {
+  const out = await runGitPrepare(ctx, repoPath, [
+    'diff',
+    '--name-only',
+    baseCommit,
+    targetCommit,
+  ])
+  const changedPaths = out
+    .split('\n')
+    .map(l => l.trim())
+    .filter(l => l.length > 0 && isAutoExecutedRepoPath(l))
+  return {
+    safe: changedPaths.length === 0,
+    changedPaths,
+  }
+}
+
+/**
+ * Official 2.1.345 (#365) — on resume (`workerEpoch > 1`) with
+ * `--push-outcome-on-release`, decide whether to fetch the previously pushed
+ * outcome branch: skip fetching if the source branch already holds its last
+ * commit (`isAncestorCommit(repoPath, outcomeTip, sourceHead)`).
+ */
+export async function shouldFetchOutcomeBranchOnResume(
+  repoPath: string,
+  outcomeTipCommit: string | undefined,
+  sourceHeadCommit: string | undefined,
+): Promise<boolean> {
+  if (!outcomeTipCommit || !sourceHeadCommit) return true
+  if (outcomeTipCommit === sourceHeadCommit) return false
+  const alreadyMerged = await isAncestorCommit(
+    repoPath,
+    outcomeTipCommit,
+    sourceHeadCommit,
+  )
+  return !alreadyMerged
+}
+
+/**
+ * Official 2.1.345 (#365) — warning emitted when resuming a session on a kept
+ * disk with `--push-outcome-on-release`.
+ */
+export function formatPushOutcomeKeptDiskWarning(
+  repoPath: string,
+  outcomeBranch: string,
+): string {
+  return `[runner:warn] Resuming session on a kept disk (${repoPath}) with --push-outcome-on-release (outcome branch "${outcomeBranch}"): old copies of files on a reused disk can undo a teammate's work when you commit. Use a new disk for each session.`
 }
 
 // re-export basename for tests that mirror densable J7s test-file branch

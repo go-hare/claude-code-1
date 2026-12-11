@@ -3802,3 +3802,123 @@ export function wakeParkedSubagentOnMonitorEnd(
   resumeFn?.(agentId, notice);
   return true;
 }
+
+/**
+ * Official 2.1.345 (#218) — background handoff subagent routing preservation.
+ * Ensures finished subagents remain addressable and receive user messages after
+ * a session is moved to the background (`--bg` / left-arrow handoff).
+ */
+export type BackgroundHandoffSubagentEntry = {
+  agentId: string;
+  description?: string;
+  status: 'running' | 'completed' | 'failed' | 'killed';
+  worktreePath?: string;
+  staysForBackgroundAgentAfterReply: boolean;
+  pendingMessages?: string[];
+};
+
+export type BackgroundHandoffState = {
+  kind: 'background_handoff';
+  moveRunning: BackgroundHandoffSubagentEntry[];
+  endedAgents: BackgroundHandoffSubagentEntry[];
+};
+
+export function staysForBackgroundAgentAfterReply(task: TaskState): boolean {
+  if (!isLocalAgentTask(task)) return false;
+  return task.status === 'running' || task.status === 'completed' || task.isBackgrounded === true;
+}
+
+export function buildBackgroundHandoffState(tasks: Readonly<Record<string, TaskState>>): BackgroundHandoffState {
+  const moveRunning: BackgroundHandoffSubagentEntry[] = [];
+  const endedAgents: BackgroundHandoffSubagentEntry[] = [];
+  for (const task of Object.values(tasks)) {
+    if (!isLocalAgentTask(task)) continue;
+    const stays = staysForBackgroundAgentAfterReply(task);
+    if (!stays) continue;
+    const entry: BackgroundHandoffSubagentEntry = {
+      agentId: task.id,
+      description: task.description,
+      status:
+        task.status === 'running' || task.status === 'completed' || task.status === 'failed' || task.status === 'killed'
+          ? task.status
+          : 'completed',
+      worktreePath: (task as { worktreePath?: string }).worktreePath,
+      staysForBackgroundAgentAfterReply: stays,
+      pendingMessages: Array.isArray(task.pendingMessages)
+        ? task.pendingMessages.map(m =>
+            typeof m === 'string' ? m : typeof m.text === 'string' ? m.text : JSON.stringify(m.text),
+          )
+        : undefined,
+    };
+    if (task.status === 'running') {
+      moveRunning.push(entry);
+    } else {
+      endedAgents.push(entry);
+    }
+  }
+  return {
+    kind: 'background_handoff',
+    moveRunning,
+    endedAgents,
+  };
+}
+
+/**
+ * Official 2.1.345 (#218) — mark subagents as ended during background handoff
+ * while preserving their routing metadata so incoming messages still reach them.
+ */
+export function noteAgentsEnded(
+  handoff: BackgroundHandoffState,
+  endedAgentIds: readonly string[],
+): BackgroundHandoffState {
+  if (endedAgentIds.length === 0) return handoff;
+  const endedSet = new Set(endedAgentIds);
+  const stillRunning: BackgroundHandoffSubagentEntry[] = [];
+  const nextEnded = [...handoff.endedAgents];
+  const existingEndedIds = new Set(nextEnded.map(a => a.agentId));
+  for (const entry of handoff.moveRunning) {
+    if (endedSet.has(entry.agentId)) {
+      if (!existingEndedIds.has(entry.agentId)) {
+        nextEnded.push({
+          ...entry,
+          status: 'completed',
+          staysForBackgroundAgentAfterReply: true,
+        });
+        existingEndedIds.add(entry.agentId);
+      }
+    } else {
+      stillRunning.push(entry);
+    }
+  }
+  return {
+    kind: 'background_handoff',
+    moveRunning: stillRunning,
+    endedAgents: nextEnded,
+  };
+}
+
+/**
+ * Official 2.1.345 (#218) — deliver a message to a finished subagent preserved
+ * across `background_handoff`, queueing it into the task's pending inbox and
+ * invoking the resume handler if wired.
+ */
+export function deliverMessageToHandedOffSubagent(
+  handoff: BackgroundHandoffState,
+  agentId: string,
+  message: string,
+  registry?: TaskRegistry,
+  onSubagentResume?: (agentId: string, notice: string) => void,
+): boolean {
+  const target =
+    handoff.endedAgents.find(a => a.agentId === agentId) ?? handoff.moveRunning.find(a => a.agentId === agentId);
+  if (!target || !target.staysForBackgroundAgentAfterReply) return false;
+  target.pendingMessages = [...(target.pendingMessages ?? []), message];
+  if (registry?.mutateAppState && registry.get(agentId)) {
+    queuePendingMessage(agentId, message, registry.mutateAppState, {
+      origin: { kind: 'user' },
+    });
+  }
+  const resumeFn = onSubagentResume ?? subagentResumeCallback;
+  resumeFn?.(agentId, message);
+  return true;
+}

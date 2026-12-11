@@ -145,6 +145,17 @@ export async function createBashShellProvider(
             ? windowsPathToPosixPath(snapshotFilePath)
             : snapshotFilePath
         commandParts.push(`source ${quote([finalPath])} 2>/dev/null || true`)
+      } else if (
+        process.platform === 'linux' &&
+        !opts.useSandbox &&
+        /(?:^|[/\\])bash$/i.test(shellPath) &&
+        process.env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB
+      ) {
+        // Official 2.1.345 (#332): when CLAUDE_CODE_SUBPROCESS_ENV_SCRUB is set
+        // on Linux and no snapshot is active, ensure ~/.profile is still loaded.
+        commandParts.push(
+          '[ -f "$HOME/.profile" ] && source "$HOME/.profile" < /dev/null 2>/dev/null || true',
+        )
       }
 
       // Source session environment variables captured from session start hooks

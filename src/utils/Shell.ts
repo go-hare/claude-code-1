@@ -467,6 +467,43 @@ export const getPowerShellPluginBinPaths = createHostZeroArgMemo(
  * densable `J6n` (#981): return captured shell startup exports only for
  * unsandboxed bash commands.
  */
+const WORKTREE_GIT_TOUCHING_RE =
+  /(?:^|[\s;|&(`'"=])(?:git|scalar)\b|\b(?:GIT_DIR|GIT_WORK_TREE|GIT_COMMON_DIR|GIT_INDEX_FILE|GIT_OBJECT_DIRECTORY|GIT_CONFIG(?:_GLOBAL|_SYSTEM|_PARAMETERS|_COUNT)?|core\.worktree)\b/i
+const WORKTREE_LOOP_OR_SOURCE_RE =
+  /(?:^|[\s;|&(])(?:for|while|until|source|\.)(?=\s)/
+
+/**
+ * Official 2.1.345 (#314): ordinary Bash constructs like `for`/`while`/`until`
+ * loops and `source`/`.` that do not invoke `git`/`scalar` or set `GIT_*`
+ * redirect variables (and do not `cd` out via `..` or absolute paths outside
+ * the worktree) must not be refused by `checkZRuGitRedirectCommand`'s
+ * "too complex" fallback in worktree sessions and subagents.
+ */
+export function isSafeWorktreeLoopOrSourceCommand(
+  command: string,
+  isolationRoot: string,
+): boolean {
+  if (!WORKTREE_LOOP_OR_SOURCE_RE.test(command)) {
+    return false
+  }
+  if (WORKTREE_GIT_TOUCHING_RE.test(command)) {
+    return false
+  }
+  const cdMatches = command.matchAll(/(?:^|[\s;|&(])cd\s+([^\s;|&)`'"]+)/g)
+  for (const m of cdMatches) {
+    const target = m[1] ?? ''
+    if (
+      target === '..' ||
+      target.startsWith('../') ||
+      target.includes('/..') ||
+      (target.startsWith('/') && !target.startsWith(isolationRoot))
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
 export function resolveCapturedShellExportsForSpawn(
   shellType: ShellType,
   shouldUseSandbox: boolean,
@@ -982,7 +1019,10 @@ export async function exec(
     }
 
     // densable: r==="bash"?QEd/ZRu(...):null — PowerShell gets VRu only
-    if (shellType === 'bash') {
+    if (
+      shellType === 'bash' &&
+      !isSafeWorktreeLoopOrSourceCommand(command, isolationRoot)
+    ) {
       const gitRedirectBlock = await checkZRuGitRedirectCommand(
         command,
         cwd,
@@ -1183,15 +1223,26 @@ export async function exec(
             process.env.CLAUDE_CODE_ENTRYPOINT === 'sdk-py'),
       })
 
+      // Official 2.1.340 (#156): verify outputHandle.fd is still valid (>= 0)
+      // before passing to child_process.spawn to prevent EBADF in concurrent
+      // workflow steps.
+      const outputFd =
+        outputHandle !== undefined &&
+        typeof outputHandle.fd === 'number' &&
+        outputHandle.fd >= 0
+          ? outputHandle.fd
+          : undefined
+      const effectivePipeMode = usePipeMode || outputFd === undefined
+
       childProcess = spawn(spawnBinary, shellArgs, {
         env: spawnEnv,
         cwd,
         // densable 2.1.214 #21 + 2.1.333 #205: PowerShell and cloud/headless
         // commands use 'ignore' so children waiting on stdin receive immediate
         // EOF instead of hanging until the 10-minute tool timeout.
-        stdio: usePipeMode
+        stdio: effectivePipeMode
           ? [spawnStdin, 'pipe', 'pipe']
-          : [spawnStdin, outputHandle?.fd, outputHandle?.fd],
+          : [spawnStdin, outputFd, outputFd],
         // Don't pass the signal - we'll handle termination ourselves with tree-kill
         detached: provider.detached,
         // Prevent visible console window on Windows (no-op on other platforms)
@@ -1253,11 +1304,13 @@ export async function exec(
     // Close our copy of the fd — the child has its own dup.
     // Must happen after wrapSpawn attaches 'error' listener, since the await
     // yields and the child's ENOENT 'error' event can fire in that window.
-    // Fire-and-forget (official pHe) so concurrent spawns on macOS do not
-    // serialize or stall on FileHandle.close() before returning shellCommand.
+    // Official 2.1.340 (#156): guard against double-close / EBADF by clearing
+    // `outputHandle` immediately so error/cleanup paths cannot close it twice.
     if (outputHandle !== undefined) {
-      void outputHandle.close().catch(() => {
-        // fd may already be closed by the child; safe to ignore
+      const handleToClose = outputHandle
+      outputHandle = undefined
+      void handleToClose.close().catch(() => {
+        // fd may already be closed by the child; safe to ignore (including EBADF)
       })
     }
 

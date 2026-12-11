@@ -236,6 +236,9 @@ function leftoverBindMcpElicitationHost(
   }
   let bound = deps
   const urlFlows = new Map<string, Set<LeftoverMcpElicitationFlow>>()
+  // #202 (2.1.341): Buffer early `notifications/elicitation/complete` arrivals
+  // so a completion received before flow registration is never lost.
+  const earlyCompletedElicitations = new Set<string>()
   const forget = (
     id: string | undefined,
     flow: LeftoverMcpElicitationFlow | undefined,
@@ -252,7 +255,14 @@ function leftoverBindMcpElicitationHost(
     },
     complete(elicitationId) {
       const set = urlFlows.get(elicitationId)
-      if (!set || set.size === 0) return false
+      if (!set || set.size === 0) {
+        if (earlyCompletedElicitations.size >= 64) {
+          const oldest = earlyCompletedElicitations.values().next().value
+          if (oldest !== undefined) earlyCompletedElicitations.delete(oldest)
+        }
+        earlyCompletedElicitations.add(elicitationId)
+        return true
+      }
       for (const flow of set) {
         flow.completed = true
         flow.closeWaiting?.()
@@ -304,7 +314,9 @@ function leftoverBindMcpElicitationHost(
         if (signal.aborted) return { action: 'cancel' }
         let flow: LeftoverMcpElicitationFlow | undefined
         if (elicitationId !== undefined) {
-          flow = { completed: false }
+          const alreadyCompleted =
+            earlyCompletedElicitations.delete(elicitationId)
+          flow = { completed: alreadyCompleted }
           const set = urlFlows.get(elicitationId)
           if (set) set.add(flow)
           else urlFlows.set(elicitationId, new Set([flow]))
@@ -431,6 +443,14 @@ function leftoverBindMcpElicitationHost(
                   succeeds: true,
                 },
               )
+            } catch (waitErr) {
+              // #202 (2.1.341): When waitingAbort closes the waiting dialog
+              // after `notifications/elicitation/complete`, do NOT let the
+              // abort error fall into the outer catch and overwrite the user's
+              // `accept` response with `cancel`!
+              if (!waitingAbort.signal.aborted && !flow.completed) {
+                throw waitErr
+              }
             } finally {
               forget(elicitationId, flow)
             }

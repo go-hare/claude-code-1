@@ -35,9 +35,13 @@ import {
   ARTIFACT_DIAGRAMMING_MD,
   ARTIFACT_PR_REVIEW_COMPOSED_MD,
   ARTIFACT_PR_REVIEW_MD,
+  CLAUDE_APPROVALS_FILES,
+  CLAUDE_APPROVALS_MD,
+  COWORK_PLUGIN_FILES,
   COWORK_PLUGIN_MD,
   DESIGN_SYNC_FILES,
   DESIGN_SYNC_MD,
+  EVAL_BUILDER_MD,
   PLUGIN_AUTHORING_FILES,
   PLUGIN_AUTHORING_MD,
   PROTOTYPE_MD,
@@ -831,8 +835,58 @@ export function registerCoworkPluginSkill(): void {
     description:
       'Create a new Cowork plugin from scratch, or customize an installed plugin for a specific organization. Use when: customize plugin, set up plugin, configure plugin, tailor plugin, adjust plugin settings, customize plugin connectors, customize plugin skill, tweak plugin, modify plugin configuration, create a plugin, build a plugin, make a new plugin, develop a plugin, scaffold a plugin.',
     userInvocable: false,
+    files: COWORK_PLUGIN_FILES,
     async getPromptForCommand(args) {
       return promptBlocks(COWORK_PLUGIN_MD, args)
+    },
+  })
+}
+
+export function registerClaudeApprovalsSkill(): void {
+  registerBundledSkill({
+    name: 'claude-approvals',
+    description:
+      "Use BEFORE creating, changing, cleaning up or explaining a Claude Approvals policy file (.claude/approvals.yml) or custom classifier (.claude/classifiers/), or answering a question about its check, cost or speed. Edits that look harmless can let changes merge unreviewed. Also before or after anybody uninstalls or suspends the Claude GitHub App. Not for CODEOWNERS, branch protection, GitHub Actions or Claude Code's own permission settings.",
+    userInvocable: true,
+    files: CLAUDE_APPROVALS_FILES,
+    async getPromptForCommand(args) {
+      return promptBlocks(CLAUDE_APPROVALS_MD, args)
+    },
+  })
+}
+
+function isEvalBuilderEnabled(): boolean {
+  try {
+    const { getFeatureValue_CACHED_MAY_BE_STALE } =
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      require('../../services/analytics/growthbook.js') as typeof import('../../services/analytics/growthbook.js')
+    return (
+      getFeatureValue_CACHED_MAY_BE_STALE<boolean>(
+        'tengu_melodic_tide',
+        false,
+      ) === true ||
+      getFeatureValue_CACHED_MAY_BE_STALE<boolean>(
+        'tengu_smooth_pine',
+        false,
+      ) === true
+    )
+  } catch {
+    return false
+  }
+}
+
+export function registerEvalBuilderSkill(): void {
+  registerBundledSkill({
+    name: 'eval-builder',
+    menuDescription:
+      "Test code review or an Approvals classifier on this repo's past",
+    description:
+      "Test and tune code review, or a Claude Approvals classifier, on this repo's past. Use when the user asks how well either works on their code, or asks about its eval set, run, or result.",
+    argumentHint: '[question about the eval]',
+    userInvocable: true,
+    isEnabled: isEvalBuilderEnabled,
+    async getPromptForCommand(args) {
+      return promptBlocks(EVAL_BUILDER_MD, args)
     },
   })
 }
@@ -868,4 +922,6 @@ export function registerGoldOfficialMissingSkills(): void {
   registerRunSkill()
   registerRunSkillGeneratorSkill()
   registerCoworkPluginSkill()
+  registerClaudeApprovalsSkill()
+  registerEvalBuilderSkill()
 }

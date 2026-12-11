@@ -59,6 +59,16 @@ export type RunnerHealthState = {
   sessionStartHookErrors: number
   sessionIdle: Map<string, number | null>
   sessionClientPlatform: Map<string, string>
+  /** Official 2.1.345 (#260): refused/failed model API requests by error_kind. */
+  turnApiErrors?: Map<string, number>
+  /** Official 2.1.345 (#260): releaseSession call outcomes (released, refused, error, etc.). */
+  releaseCalls?: Map<string, number>
+  /** Official 2.1.345 (#260): timestamp when server first refused release for a session. */
+  sessionReleaseRefusedAt?: Map<string, number>
+  /** Official 2.1.345 (#361): per-step init duration histograms. */
+  sessionInitStepDurations?: Map<string, HistogramState>
+  /** Official 2.1.345 (#361): tool calls a failing PreToolUse hook did not check. */
+  preToolUseUncheckedCalls?: number
   childMetrics?: Map<string, ChildMetricSeries>
 }
 
@@ -109,7 +119,70 @@ export function createRunnerHealthState(opts: {
     sessionStartHookErrors: 0,
     sessionIdle: new Map(),
     sessionClientPlatform: new Map(),
+    turnApiErrors: new Map(),
+    releaseCalls: new Map(),
+    sessionReleaseRefusedAt: new Map(),
+    sessionInitStepDurations: new Map(),
+    preToolUseUncheckedCalls: 0,
   }
+}
+
+/** Official 2.1.345 (#260) — record a refused/failed model API request by error_kind. */
+export function recordTurnApiError(
+  state: RunnerHealthState,
+  errorKind: string,
+): void {
+  const map = (state.turnApiErrors ??= new Map())
+  map.set(errorKind, (map.get(errorKind) ?? 0) + 1)
+}
+
+/** Official 2.1.345 (#260) — record a releaseSession call outcome. */
+export function recordReleaseCall(
+  state: RunnerHealthState,
+  outcome: string,
+): void {
+  const map = (state.releaseCalls ??= new Map())
+  map.set(outcome, (map.get(outcome) ?? 0) + 1)
+}
+
+/** Official 2.1.345 (#260) — track when release was first refused for a session. */
+export function markSessionReleaseRefused(
+  state: RunnerHealthState,
+  sessionId: string,
+  nowMs: number = Date.now(),
+): void {
+  const map = (state.sessionReleaseRefusedAt ??= new Map())
+  if (!map.has(sessionId)) {
+    map.set(sessionId, nowMs)
+  }
+}
+
+export function clearSessionReleaseRefused(
+  state: RunnerHealthState,
+  sessionId: string,
+): void {
+  state.sessionReleaseRefusedAt?.delete(sessionId)
+}
+
+/** Official 2.1.345 (#361) — record per-step session init duration (seconds). */
+export function observeInitStepDuration(
+  state: RunnerHealthState,
+  step: string,
+  durationSec: number,
+): void {
+  if (!Number.isFinite(durationSec) || durationSec < 0) return
+  const map = (state.sessionInitStepDurations ??= new Map())
+  let hist = map.get(step)
+  if (!hist) {
+    hist = emptyInitDurationHistogram()
+    map.set(step, hist)
+  }
+  observeInitDuration(hist, durationSec)
+}
+
+/** Official 2.1.345 (#361) — record a tool call that a failing PreToolUse hook didn't check. */
+export function recordPreToolUseUncheckedCall(state: RunnerHealthState): void {
+  state.preToolUseUncheckedCalls = (state.preToolUseUncheckedCalls ?? 0) + 1
 }
 
 /**
@@ -388,9 +461,39 @@ export function renderPrometheusMetrics(
   out += `${p}_session_init_duration_seconds_bucket{le="+Inf"} ${hist.count}\n`
   out += `${p}_session_init_duration_seconds_sum ${hist.sum}\n`
   out += `${p}_session_init_duration_seconds_count ${hist.count}\n`
+  out += `# HELP ${p}_session_init_step_duration_seconds Wall-clock seconds from session assignment to child init by step (successful inits only).\n`
+  out += `# TYPE ${p}_session_init_step_duration_seconds histogram\n`
+  for (const [step, stepHist] of state.sessionInitStepDurations ?? []) {
+    const escapedStep = promEscapeLabel(step)
+    for (let i = 0; i < SESSION_INIT_DURATION_BOUNDS.length; i++) {
+      out += `${p}_session_init_step_duration_seconds_bucket{step="${escapedStep}",le="${SESSION_INIT_DURATION_BOUNDS[i]}"} ${stepHist.buckets[i]}\n`
+    }
+    out += `${p}_session_init_step_duration_seconds_bucket{step="${escapedStep}",le="+Inf"} ${stepHist.count}\n`
+    out += `${p}_session_init_step_duration_seconds_sum{step="${escapedStep}"} ${stepHist.sum}\n`
+    out += `${p}_session_init_step_duration_seconds_count{step="${escapedStep}"} ${stepHist.count}\n`
+  }
   out += `# HELP ${p}_session_start_hook_errors_total SessionStart hooks that reported an error outcome (nonzero exit, validation/spawn failure, or HTTP/MCP error; one per failing hook execution).\n`
   out += `# TYPE ${p}_session_start_hook_errors_total counter\n`
   out += `${p}_session_start_hook_errors_total ${state.sessionStartHookErrors}\n`
+  out += `# HELP ${p}_pre_tool_use_unchecked_calls_total Tool calls that a failing PreToolUse hook did not check.\n`
+  out += `# TYPE ${p}_pre_tool_use_unchecked_calls_total counter\n`
+  out += `${p}_pre_tool_use_unchecked_calls_total ${state.preToolUseUncheckedCalls ?? 0}\n`
+  out += `# HELP ${p}_turn_api_errors_total Refused or failed model API requests observed across turns by error kind.\n`
+  out += `# TYPE ${p}_turn_api_errors_total counter\n`
+  for (const [kind, count] of state.turnApiErrors ?? []) {
+    out += `${p}_turn_api_errors_total{error_kind="${promEscapeLabel(kind)}"} ${count}\n`
+  }
+  out += `# HELP ${p}_release_calls_total Session release calls made by this runner by outcome.\n`
+  out += `# TYPE ${p}_release_calls_total counter\n`
+  for (const [outcome, count] of state.releaseCalls ?? []) {
+    out += `${p}_release_calls_total{outcome="${promEscapeLabel(outcome)}"} ${count}\n`
+  }
+  out += `# HELP ${p}_session_release_refused_seconds Seconds since the server first refused a release for an active session.\n`
+  out += `# TYPE ${p}_session_release_refused_seconds gauge\n`
+  for (const [sid, refusedAt] of state.sessionReleaseRefusedAt ?? []) {
+    const sec = Math.max(0, (nowMs - refusedAt) / 1000).toFixed(3)
+    out += `${p}_session_release_refused_seconds{session_id="${promEscapeLabel(sid)}"} ${sec}\n`
+  }
   out += `# HELP ${p}_session_idle_seconds Seconds since the session went idle (turn-end or awaiting-action); 0 while a turn is running, background work is pending, or the session is initializing. One series per active session; disappears at session end.\n`
   out += `# TYPE ${p}_session_idle_seconds gauge\n`
   for (const [sid, idleAt] of state.sessionIdle) {
@@ -418,6 +521,7 @@ export function startHealthServer(
   port: number,
   state: RunnerHealthState,
   onStatus: (msg: string) => void,
+  healthHost?: string,
 ): Server {
   const server = createServer((req, res) => {
     if (req.method === 'POST' && req.url === '/v1/metrics') {
@@ -500,15 +604,15 @@ export function startHealthServer(
       )
     }
   })
-  // densable: n.listen(e, () => …) — no host bind override
-  server.listen(port, () => {
+  const listenOpts = healthHost ? { port, host: healthHost } : { port }
+  server.listen(listenOpts, () => {
     const addr = server.address()
     state.listeningOn =
       typeof addr === 'object' && addr !== null ? addr.port : port
     if (!reported) {
       reported = true
       onStatus(
-        `[runner:health] /healthz and /metrics listening on :${state.listeningOn}`,
+        `[runner:health] /healthz and /metrics listening on ${healthHost ?? ''}:${state.listeningOn}`,
       )
     }
   })

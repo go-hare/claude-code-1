@@ -17,6 +17,11 @@ export const REPL_MAIN_THREAD_KEY = 'main'
 export const REPL_SCRIPT_FILENAME = 'repl-tool-code.js'
 export const REPL_MAX_TIMEOUT_MS = 600_000
 export const REPL_SYNC_RUN_MS = 30_000
+/**
+ * Official 2.1.340 (#137): allow Code Mode file read/edit/write operations
+ * up to 5 minutes (300_000 ms) instead of timing out after 20s.
+ */
+export const REPL_FILE_OP_TIMEOUT_MS = 300_000
 export const REPL_CLOCK_HEARTBEAT_MS = 1_000
 export const REPL_TIMER_LATE_MS = 1_000
 export const REPL_TIMER_GRACE_MS = 5_000

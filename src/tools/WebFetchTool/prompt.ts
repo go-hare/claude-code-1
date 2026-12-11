@@ -91,6 +91,7 @@ Usage notes:
   - Includes a self-cleaning cache (entries expire after ${formatWebFetchCacheTtl()}) for faster responses when repeatedly accessing the same URL
   - When a URL redirects to a different host, the tool will inform you and provide the redirect URL in a special format. You should then make a new WebFetch request with the redirect URL to fetch the content.
   - For GitHub URLs, prefer using the gh CLI via Bash instead (e.g., gh pr view, gh issue view, gh api).
+  - In unattended or scheduled cloud runs, if a request to open a web page goes unanswered or is denied (denied_no_web_page), use WebSearch to search for the page instead.
 `
 }
 

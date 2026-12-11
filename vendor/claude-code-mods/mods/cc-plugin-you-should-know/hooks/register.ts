@@ -219,6 +219,7 @@ var Zo = [
   'page_not_helpful',
   'page_unread',
   'left_open',
+  'skipped_and_left_open',
   'turn_off',
   'off_failed',
   'off_confirmed',
@@ -625,7 +626,11 @@ var Ir = { star: { color: 'subtle' }, tag: { color: 'subtle' } }
 var Nr = { terminal: _e, desktop: Ir, mobile: _e, vscode: _e }
 var ue = e => e.leadInk ?? _e
 var he = { terminal: !1, desktop: !0, mobile: !0, vscode: !0 }
+var ASKED_CHANCE = 0.2
 var Mr = 20000
+function shouldAskAfterDismiss(random = Math.random) {
+  return random() < ASKED_CHANCE
+}
 function Z(e, { hotkey: t, label: o, onPress: r, isDim: n, role: i }) {
   let { Box: a, Button: l } = e
   return h(
@@ -1931,8 +1936,87 @@ var Co = e => e.toLowerCase().replace(/\.$/, '')
 var dt = 16
 var ut = 2
 var kn = e => (e <= ut ? 0 : Math.min(dt, 2 ** (e - ut - 1)))
-var YskOwnLinesFlag = 'tengu_ysk_own_lines'
+var YskOwnLinesFlag = 'tengu_crispy_llama'
 var YskOfferedMax = 20
+var QUIET_BASE_MS = 10 * 60 * 1000
+var QUIET_MAX_MS = 24 * 60 * 60 * 1000
+var MIN_OFFER_GAP_MS = 5 * 60 * 1000
+var POSITIVE_ANSWERS = new Set([
+  'yes_explain',
+  'got_it',
+  'respond',
+  'helpful',
+  'explained_helpful',
+  'page_helpful',
+])
+var DISMISS_ANSWERS = new Set([
+  'not_now',
+  'dismiss',
+  'know_it',
+  'not_relevant',
+  'not_understood',
+  'explained_not_understood',
+  'page_not_helpful',
+  'ignored_submit',
+  'skipped_and_left_open',
+])
+function quietDurationMs(unanswered) {
+  let n = Y(unanswered)
+  if (n <= 0) return 0
+  return Math.min(QUIET_MAX_MS, QUIET_BASE_MS * 2 ** (n - 1))
+}
+function isQuiet(state, now = Date.now()) {
+  if (!state || typeof state !== 'object') return !1
+  let unanswered = Y(state.unansweredReadsInARow)
+  let lastUnanswered =
+    typeof state.lastWentUnanswered === 'number' &&
+    Number.isFinite(state.lastWentUnanswered)
+      ? state.lastWentUnanswered
+      : void 0
+  let lastAnswered =
+    typeof state.lastAnswered === 'number' &&
+    Number.isFinite(state.lastAnswered)
+      ? state.lastAnswered
+      : void 0
+  if (
+    unanswered > 0 &&
+    lastUnanswered !== void 0 &&
+    (lastAnswered === void 0 || lastAnswered < lastUnanswered)
+  ) {
+    if (now - lastUnanswered < quietDurationMs(unanswered)) return !0
+  }
+  let lastShown =
+    typeof state.lastShownAttempt === 'number' &&
+    Number.isFinite(state.lastShownAttempt)
+      ? state.lastShownAttempt
+      : void 0
+  if (lastShown !== void 0 && now - lastShown < MIN_OFFER_GAP_MS) return !0
+  return !1
+}
+async function markAnswered(store, now = Date.now()) {
+  await store.set('unansweredReadsInARow', 0)
+  await store.set('lastAnswered', now)
+}
+async function markUnanswered(store, now = Date.now()) {
+  let next = Y(await store.get('unansweredReadsInARow')) + 1
+  await store.set('unansweredReadsInARow', next)
+  await store.set('lastWentUnanswered', now)
+  return next
+}
+async function readQuietState(store, session) {
+  let [unansweredReadsInARow, lastWentUnanswered, lastAnswered] =
+    await Promise.all([
+      store.get('unansweredReadsInARow').catch(() => 0),
+      store.get('lastWentUnanswered').catch(() => void 0),
+      store.get('lastAnswered').catch(() => void 0),
+    ])
+  return {
+    unansweredReadsInARow,
+    lastWentUnanswered,
+    lastAnswered,
+    lastShownAttempt: session?.lastShownAttempt,
+  }
+}
 function os(on) {
   let t = new Map(),
     o = new Set(),
@@ -2043,6 +2127,7 @@ function os(on) {
           let F = Y(await s.store.get('typedPastInARow')) + 1
           await s.store.set('typedPastInARow', F)
           await s.store.set('looksToSkip', kn(F))
+          await markUnanswered(s.store)
           await g(
             ae({
               answer: 'ignored_submit',
@@ -2066,6 +2151,8 @@ function os(on) {
         await s.store.set('looksToSkip', V - 1)
         return
       }
+      let quietState = await readQuietState(s.store, te)
+      if (isQuiet(quietState)) return
       async function oe(A, E, S) {
         let T = Cr(A)
         if (T.kind !== 'line')
@@ -2084,15 +2171,17 @@ function os(on) {
         }
         let j = C(await s.store.get('sessions'), p)?.askedTurn
         if (!Zr(j, f.turnId, a.has(p))) return { outcome: 'stale', tag: M }
+        let shownAt = Date.now()
         await s.store.set('seen', [...E, T.line].slice(-$t))
         await B({
           offeredTurn: f.turnId,
+          lastShownAttempt: shownAt,
           tag: M,
           view: {
             kind: 'offer',
             line: T.line,
             explanation: T.explanation,
-            shownAt: Date.now(),
+            shownAt,
           },
         })
         me.set(p, X)
@@ -2235,6 +2324,13 @@ function os(on) {
         }),
       )
     }
+    async function maybeAskAfterDismiss(m) {
+      if (shouldAskAfterDismiss()) {
+        await ht(m)
+      } else {
+        await V()
+      }
+    }
     async function A() {
       r.delete(d)
       let m = C(await s.store.get('sessions'), d)?.view
@@ -2253,9 +2349,14 @@ function os(on) {
     async function S(m, c, b = {}) {
       if (m !== 'ignored_timeout')
         try {
-          if (Y(await s.store.get('typedPastInARow')) > 0) {
-            await s.store.set('typedPastInARow', 0)
-            await s.store.set('looksToSkip', 0)
+          if (POSITIVE_ANSWERS.has(m)) {
+            await markAnswered(s.store)
+            if (Y(await s.store.get('typedPastInARow')) > 0) {
+              await s.store.set('typedPastInARow', 0)
+              await s.store.set('looksToSkip', 0)
+            }
+          } else if (DISMISS_ANSWERS.has(m)) {
+            await markUnanswered(s.store)
           }
         } catch {}
       let y = H(await s.store.get('seen'))
@@ -2497,7 +2598,9 @@ function os(on) {
                     X()
                   }
                 },
-                dismiss: L('dismiss', () => ht({ line: m, iteration: b })),
+                dismiss: L('dismiss', () =>
+                  maybeAskAfterDismiss({ line: m, iteration: b }),
+                ),
               },
           N,
         )
@@ -2522,7 +2625,7 @@ function os(on) {
                     T(p, { line: m, shownAt: c, iteration: b })
                   }
                 },
-          later: L('not_now', () => ht({ line: m })),
+          later: L('not_now', () => maybeAskAfterDismiss({ line: m })),
         },
         p.isOffArmed === !0,
         {
@@ -2555,6 +2658,9 @@ function os(on) {
         D = d?.view
       if (Q(D)) {
         await s.store.set('sessions', wo(g, f.sessionId))
+        await markUnanswered(s.store).catch(() => {
+          return
+        })
         await O(
           at(
             { view: D, tag: d?.tag },
@@ -2588,4 +2694,21 @@ function os(on) {
 }
 export function register(on) {
   os(on)
+}
+export {
+  ASKED_CHANCE,
+  Mr as ASKED_MS,
+  an as ASKED_WAYS,
+  kr as CHECK_EVERY,
+  Te as CHECKS_KEPT,
+  Tr as CLEAR_AFTER_PROMPTS,
+  MIN_OFFER_GAP_MS,
+  YskOwnLinesFlag as OWN_LINES_FLAG,
+  QUIET_BASE_MS,
+  QUIET_MAX_MS,
+  isQuiet,
+  markAnswered,
+  markUnanswered,
+  quietDurationMs,
+  shouldAskAfterDismiss,
 }

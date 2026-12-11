@@ -97,6 +97,19 @@ export type CronTask = {
 
 type CronFile = { tasks: CronTask[] }
 
+const SCHEDULED_TASK_FRAMING_RE =
+  /<scheduled-task\b[^>]*>[\s\S]*?<\/scheduled-task>\s*/gi
+
+/**
+ * Official 2.1.345 (#316, anthropics/claude-code#115578): strip outer
+ * scheduled-task directive framing when spawning subagents so a subagent
+ * launched inside a scheduled/cron task only gets its scoped delegation prompt
+ * instead of receiving and executing the entire scheduled task itself.
+ */
+export function stripScheduledTaskFramingForSubagent(prompt: string): string {
+  return prompt.replace(SCHEDULED_TASK_FRAMING_RE, '').trim()
+}
+
 const CRON_FILE_REL = join('.claude', 'scheduled_tasks.json')
 
 /**

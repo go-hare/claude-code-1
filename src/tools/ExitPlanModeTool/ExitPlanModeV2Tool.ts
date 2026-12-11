@@ -533,12 +533,39 @@ export const ExitPlanModeV2Tool = buildTool({
 
         // 2.1.325 #2295: Approving a subagent's plan must NOT mutate the main
         // session's shared permission mode or consume/revert its `prePlanMode`.
+        // Official 2.1.341 (#209 `keepsStandingApprovals`): preserve standing
+        // "Always allow" rules across ExitPlanMode acceptance in Desktop/IDE/SDK.
+        const restoreKeepingStandingApprovals = (
+          prevContext: ReturnType<typeof deps.permissions>,
+        ) => {
+          const restored = restorePlanModePermissionContext(prevContext)
+          if (restored === prevContext) return prevContext
+          const mergedAllow: typeof restored.alwaysAllowRules = {
+            ...restored.alwaysAllowRules,
+          }
+          for (const [source, rules] of Object.entries(
+            prevContext.alwaysAllowRules,
+          )) {
+            if (!rules || rules.length === 0) continue
+            const existing =
+              mergedAllow[source as keyof typeof mergedAllow] ?? []
+            const combined = [...existing]
+            for (const rule of rules) {
+              if (!combined.includes(rule)) combined.push(rule)
+            }
+            mergedAllow[source as keyof typeof mergedAllow] = combined
+          }
+          return {
+            ...restored,
+            alwaysAllowRules: mergedAllow,
+          }
+        }
         if (!isAgent) {
           if (deps.setToolPermissionContext) {
-            deps.setToolPermissionContext(restorePlanModePermissionContext)
+            deps.setToolPermissionContext(restoreKeepingStandingApprovals)
           } else {
             deps.setAppState(prev => {
-              const nextContext = restorePlanModePermissionContext(
+              const nextContext = restoreKeepingStandingApprovals(
                 prev.toolPermissionContext,
               )
               if (nextContext === prev.toolPermissionContext) return prev

@@ -748,12 +748,15 @@ FIND_GREP_FUNC_END
     `
   }
 
-  // densable K2g + #1865: refuse pkill patterns matching CLI & inject --ignore-ancestors in cloud
+  // densable K2g + #1865 + #143/#215: refuse/filter pkill & kill matching CLI,
+  // session ancestor chain, or Claude Desktop / sibling sessions.
   const pkillGuard = createPkillSelfGuardShellIntegration()
+  const killGuard = createKillSelfGuardShellIntegration()
   content += `
-      echo "# Shadow pkill to refuse patterns matching the CLI process" >> "$SNAPSHOT_FILE"
+      echo "# Shadow pkill/kill to protect the Claude CLI and Desktop app" >> "$SNAPSHOT_FILE"
       cat >> "$SNAPSHOT_FILE" << 'PKILL_FUNC_END'
 ${pkillGuard}
+${killGuard}
 PKILL_FUNC_END
     `
 
@@ -845,17 +848,19 @@ export function createPgrepPidwaitIgnoreAncestorsShellIntegration():
 }
 
 /**
- * densable `K2g` + #1865 — shadow `pkill` so patterns matching the Claude CLI
- * process (CLAUDE_PID) are refused, and in cloud sessions inject
- * `--ignore-ancestors` when supported.
+ * densable `K2g` + #1865 + 2.1.340/2.1.341 (#143, #215) — shadow `pkill` so
+ * patterns matching the Claude CLI process (`CLAUDE_PID`), its ancestor chain,
+ * or Claude Desktop & sibling Claude sessions (`_cc_app`) are skipped/refused
+ * without crashing Claude Desktop or ending our own session.
  */
 export function createPkillSelfGuardShellIntegration(): string {
   return [
     'unalias pkill 2>/dev/null || true',
     'function pkill {',
-    '  if [ -n "${CLAUDE_PID:-}" ] && [ -r "/proc/${CLAUDE_PID}/comm" ]; then',
-    '    local _cc_skip="" _cc_a',
-    '    local -a _cc_probe=()',
+    '  local _cc_os _cc_skip="" _cc_a _cc_app="" _cc_pids="" _cc_found="" _cc_status=0',
+    '  local -a _cc_probe=()',
+    '  _cc_os="$(command uname -s 2>/dev/null || true)"',
+    '  if [ -n "${CLAUDE_PID:-}" ]; then',
     '    for _cc_a in ${1+"$@"}; do',
     '      if [ -n "$_cc_skip" ]; then _cc_skip=""; continue; fi',
     '      case "$_cc_a" in',
@@ -867,15 +872,90 @@ export function createPkillSelfGuardShellIntegration(): string {
     '        *) _cc_probe+=("$_cc_a") ;;',
     '      esac',
     '    done',
-    '    if command pgrep ${_cc_probe[@]+"${_cc_probe[@]}"} 2>/dev/null | command grep -qx "${CLAUDE_PID}"; then',
-    '      printf \'pkill: refusing to run — this pattern matches the Claude CLI process (PID %s). Narrow the pattern, or target your own children with `pkill -P $$ ...`.\\n\' "${CLAUDE_PID}" >&2',
-    '      return 1',
+    '    if [ "$_cc_os" = "Darwin" ]; then',
+    '      _cc_app="$(LC_ALL=C command pgrep \'^Claude( Help.*)?$\' 2>/dev/null || true)"',
+    '      if [ -n "$_cc_app" ]; then',
+    '        _cc_app="$(printf \'%s\\n%s\\n\' "$_cc_app" "$(command pgrep -P "$(printf \'%s\\n\' "$_cc_app" | command paste -sd, -)" 2>/dev/null || true)")"',
+    '      fi',
+    '      _cc_app="$(printf \'%s\\n%s\\n\' "$_cc_app" "${CLAUDE_PID}" | command grep -vx \'\' | command sort -u)"',
+    '      _cc_found="$(command pgrep ${_cc_probe[@]+"${_cc_probe[@]}"} 2>/dev/null || true)"',
+    '      if [ -n "$_cc_found" ] && printf \'%s\\n\' "$_cc_found" | command grep -qxF "$_cc_app"; then',
+    '        local _cc_skipped',
+    '        _cc_skipped="$(printf \'%s\\n\' "$_cc_found" | command grep -xF "$_cc_app" | command paste -sd, -)"',
+    '        printf \'pkill: skipped PID %s to keep Claude for Mac and its sessions running.\\n\' "$_cc_skipped" >&2',
+    '        local _cc_rest',
+    '        _cc_rest="$(printf \'%s\\n\' "$_cc_found" | command grep -vxF "$_cc_app" || true)"',
+    '        if [ -z "$_cc_rest" ]; then return 1; fi',
+    '        local _cc_sig="-TERM"',
+    '        case "${1:-}" in -[A-Za-z0-9]*) _cc_sig="$1" ;; esac',
+    '        printf \'%s\\n\' "$_cc_rest" | while read -r _cc_p; do command kill "$_cc_sig" "$_cc_p" 2>/dev/null || true; done',
+    '        return 0',
+    '      fi',
+    '    elif [ -r "/proc/${CLAUDE_PID}/comm" ]; then',
+    '      _cc_app="${CLAUDE_PID}"',
+    '      _cc_pids="$(command pgrep -f \'claude-desktop|Claude\' 2>/dev/null || true)"',
+    '      if [ -n "$_cc_pids" ]; then',
+    '        _cc_app="$(printf \'%s\\n%s\\n\' "$_cc_app" "$_cc_pids" | command grep -vx \'\' | command sort -u)"',
+    '      fi',
+    '      _cc_found="$(command pgrep ${_cc_probe[@]+"${_cc_probe[@]}"} 2>/dev/null || true)"',
+    '      if [ -n "$_cc_found" ] && printf \'%s\\n\' "$_cc_found" | command grep -qxF "$_cc_app"; then',
+    '        local _cc_csv _cc_rest',
+    '        _cc_csv="$(printf \'%s\\n\' "$_cc_found" | command grep -xF "$_cc_app" | command paste -sd, -)"',
+    '        _cc_rest="$(printf \'%s\\n\' "$_cc_found" | command grep -vxF "$_cc_app" || true)"',
+    '        if [ -z "$_cc_rest" ]; then',
+    '          printf \'pkill: refusing to run — this pattern matches the Claude CLI process (PID %s). Narrow the pattern, or target your own children with `pkill -P $$ ...`.\\n\' "${CLAUDE_PID}" >&2',
+    '          return 1',
+    '        fi',
+    '        printf \'%s\\n\' "$_cc_rest" | command env LC_ALL=C /bin/sh -c \'set +e -C; umask 077; f=/proc/self/fd/3; { n="$(command mktemp -u -p /dev/shm 2>/dev/null || command mktemp -u)" && command exec 3> "$n" && command rm -f -- "$n" && [ -f "$f" ] && echo >| "$f"; } 2>/dev/null || exit 125; echo "pkill: skipped PID $0 to keep Claude for Linux running." >&2; s=1; while [ $s -lt 2 ] && read -r p; do case ",$0," in *",$p,"*) continue ;; esac; echo "$p" >| "$f"; command pkill -F "$f" "$@" </dev/null; r=$?; [ $r = 1 ] || s=$r; done; exit $s\' "$_cc_csv" ${1+"$@"} || _cc_status=$?',
+    '        return $_cc_status',
+    '      fi',
     '    fi',
     ...(isIgnoreAncestorsEnabled()
       ? buildIgnoreAncestorsLines('pkill', '    ')
       : []),
     '  fi',
     '  command pkill ${1+"$@"}',
+    '}',
+  ].join('\n')
+}
+
+/**
+ * Official 2.1.340 (#143): shadow `kill` so Claude cannot accidentally signal
+ * `CLAUDE_PID` or the Claude Desktop app process tree.
+ */
+export function createKillSelfGuardShellIntegration(): string {
+  return [
+    'unalias kill 2>/dev/null || true',
+    'function kill {',
+    '  if [ -n "${CLAUDE_PID:-}" ]; then',
+    '    local _cc_os _cc_app _cc_a _cc_skipped=0',
+    '    local -a _cc_args=()',
+    '    _cc_os="$(command uname -s 2>/dev/null || true)"',
+    '    _cc_app="${CLAUDE_PID}"',
+    '    if [ "$_cc_os" = "Darwin" ]; then',
+    '      local _cc_desk',
+    '      _cc_desk="$(LC_ALL=C command pgrep \'^Claude( Help.*)?$\' 2>/dev/null || true)"',
+    '      if [ -n "$_cc_desk" ]; then _cc_app="$(printf \'%s\\n%s\\n\' "$_cc_app" "$_cc_desk")"; fi',
+    '    fi',
+    '    for _cc_a in ${1+"$@"}; do',
+    '      case "$_cc_a" in',
+    '        [0-9]*)',
+    '          if printf \'%s\\n\' "$_cc_app" | command grep -qx "$_cc_a"; then',
+    '            printf \'kill: skipped PID %s to keep Claude running.\\n\' "$_cc_a" >&2',
+    '            _cc_skipped=1',
+    '            continue',
+    '          fi',
+    '          ;;',
+    '      esac',
+    '      _cc_args+=("$_cc_a")',
+    '    done',
+    '    if [ "$_cc_skipped" = 1 ]; then',
+    '      if [ "${#_cc_args[@]}" -eq 0 ]; then return 1; fi',
+    '      builtin kill ${_cc_args[@]+"${_cc_args[@]}"}',
+    '      return $?',
+    '    fi',
+    '  fi',
+    '  builtin kill ${1+"$@"}',
     '}',
   ].join('\n')
 }
@@ -905,7 +985,19 @@ export async function getSnapshotScript(
     pluginBinPaths,
   )
 
+  // Official 2.1.345 (#332): on Linux with CLAUDE_CODE_SUBPROCESS_ENV_SCRUB,
+  // Bash login initialization loads ~/.profile (in addition to ~/.bashrc).
+  // Ensure ~/.profile is sourced when capturing a Linux bash snapshot so
+  // PATH/env setup in ~/.profile is preserved even when credentials are scrubbed.
+  const isBashOnLinux =
+    shellPath.includes('bash') && !isZsh && process.platform === 'linux'
+  const profileFile = join(os.homedir(), '.profile')
+  const linuxProfileSource = isBashOnLinux
+    ? `[ -f ${quote([profileFile])} ] && source ${quote([profileFile])} < /dev/null || true`
+    : ''
+
   const script = `SNAPSHOT_FILE=${quote([snapshotFilePath])}
+      ${linuxProfileSource}
       ${configFileExists ? `source "${configFile}" < /dev/null` : '# No user config file to source'}
       ${captureShellExports ? SHELL_EXPORTS_PROBE_SCRIPT : ''}
 

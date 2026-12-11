@@ -76,6 +76,18 @@ export function installWindowsEarlyStartupGuards(
 }
 installWindowsEarlyStartupGuards();
 
+import {
+  classifyUnconnectedNamedPipeStdinAction,
+  detectWindowsUnconnectedNamedPipeStdin,
+  type UnconnectedStdinProbeResult,
+} from '../cli/bg/windowsNamedPipeStdin.js';
+
+export {
+  classifyUnconnectedNamedPipeStdinAction,
+  detectWindowsUnconnectedNamedPipeStdin,
+  type UnconnectedStdinProbeResult,
+};
+
 // #626: chalk's supports-color returns Math.min(parseInt(FORCE_COLOR, 10), 3)
 // without a lower bound; negative values (e.g. FORCE_COLOR=-1) throw
 // "The `level` option should be an integer from 0 to 3" at module load.
@@ -193,7 +205,51 @@ export function extractAgentsFastPathArgs(args: string[]): string[] | null {
  * Fast-path for --version has zero imports beyond this file.
  */
 async function main(): Promise<void> {
-  const args = process.argv.slice(2);
+  let args = process.argv.slice(2);
+
+  // Official 2.1.345 (#267): expand --session-args-file set by self-hosted runner
+  // before fast-paths or Commander run, validating --sdk-url & CLAUDE_CONFIG_DIR.
+  if (args.some(a => a === '--session-args-file' || a.startsWith('--session-args-file='))) {
+    const { expandSessionArgsFileInArgv } = await import('../self-hosted-runner/sessionChild.js');
+    const expanded = expandSessionArgsFileInArgv(args, process.env);
+    if (expanded.error) {
+      console.error(expanded.error);
+      process.exit(1);
+    }
+    args = expanded.argv;
+    process.argv = [process.argv[0]!, process.argv[1]!, ...args];
+  }
+
+  // Official 2.1.345 (#43): handle Windows unconnected named-pipe stdin cleanly
+  // across --bg, -p, and -p --input-format=stream-json.
+  if (process.platform === 'win32' && !process.stdin.isTTY) {
+    const stdinProbe = detectWindowsUnconnectedNamedPipeStdin();
+    const action = classifyUnconnectedNamedPipeStdinAction(args, stdinProbe);
+    if (action === 'bg-ignore') {
+      try {
+        process.stdin.on('error', () => {});
+        process.stdin.pause();
+        process.stdin.destroy();
+      } catch {
+        // ignore unconnected named pipe teardown errors on Windows
+      }
+      process.env.CLAUDE_CODE_UNCONNECTED_STDIN = '1';
+    } else if (action === 'stream-json-error') {
+      console.error('Error: stdin is an unconnected named pipe and cannot be read with --input-format=stream-json.');
+      process.exit(1);
+    } else if (action === 'print-warn') {
+      console.error(
+        'Warning: stdin is an unconnected named pipe on Windows and cannot be read; proceeding without stdin.',
+      );
+      try {
+        process.stdin.on('error', () => {});
+        process.stdin.pause();
+      } catch {
+        // ignore
+      }
+      process.env.CLAUDE_CODE_UNCONNECTED_STDIN = '1';
+    }
+  }
 
   // Official 2.1.326 #339: fast-path top-level `--gh-standin` argv validation.
   let ghStandinParsed: import('../self-hosted-runner/ghStandin.js').ParsedGhStandinArgs | undefined;
@@ -812,6 +868,12 @@ async function main(): Promise<void> {
   profileCheckpoint('cli_before_main_import');
   const { main: cliMain } = await import('../main.jsx');
   profileCheckpoint('cli_after_main_import');
+  // Official 2.1.345 (#65): apply CLAUDE_CODE_JIT_POLICY_AFTER_STARTUP once
+  // startup/fast-path dispatch finishes and main CLI modules are loaded.
+  if (process.env.CLAUDE_CODE_JIT_POLICY_AFTER_STARTUP) {
+    const { setJitPolicyAfterStartup } = await import('../utils/plugins/functionHooksModules.js');
+    setJitPolicyAfterStartup();
+  }
   await cliMain();
   profileCheckpoint('cli_after_main_complete');
 }

@@ -1188,6 +1188,31 @@ export function findMatchingBackgroundShellTask(
     });
 }
 
+/**
+ * Official 2.1.340 (#158): extract and trim the first non-empty line of a
+ * Bash command description on grapheme-cluster boundaries so scripts with
+ * combining marks / abugidas (Devanagari/Hindi, Thai, Bengali, Tamil, Arabic,
+ * etc.) are preserved intact instead of dropped or split mid-cluster.
+ */
+export function trimBashActivityDescription(raw: string, maxWidth: number = TOOL_SUMMARY_MAX_LENGTH): string {
+  const firstLine =
+    raw
+      .split(/\r?\n/)
+      .map(line => line.trim())
+      .find(line => line.length > 0) ?? '';
+  if (!firstLine) return '';
+  let cleaned = '';
+  for (const ch of firstLine) {
+    const code = ch.codePointAt(0)!;
+    if (code < 32 || (code >= 127 && code <= 159)) {
+      cleaned += ' ';
+    } else {
+      cleaned += ch;
+    }
+  }
+  return truncate(cleaned.trim(), maxWidth);
+}
+
 export const BashTool = Object.assign(
   buildTool({
     name: BASH_TOOL_NAME,
@@ -1286,7 +1311,8 @@ export const BashTool = Object.assign(
       }
       const { command, description } = input;
       if (description) {
-        return description;
+        const trimmed = trimBashActivityDescription(description, TOOL_SUMMARY_MAX_LENGTH);
+        if (trimmed) return trimmed;
       }
       return truncate(command, TOOL_SUMMARY_MAX_LENGTH);
     },
@@ -1294,7 +1320,9 @@ export const BashTool = Object.assign(
       if (!input?.command) {
         return 'Running command';
       }
-      const desc = input.description ?? truncate(input.command, TOOL_SUMMARY_MAX_LENGTH);
+      const desc =
+        (input.description ? trimBashActivityDescription(input.description, TOOL_SUMMARY_MAX_LENGTH) : '') ||
+        truncate(input.command, TOOL_SUMMARY_MAX_LENGTH);
       return `Running ${desc}`;
     },
     renderToolUseMessage,
@@ -1677,7 +1705,14 @@ export const BashTool = Object.assign(
                 stdoutAccumulator.append((result.stdout || '').trimEnd() + EOL);
 
                 // Interpret the command result using semantic rules
-                interpretationResult = interpretCommandResult(input.command, result.code, result.stdout || '', '');
+                // Official 2.1.340 (#146): pass killed/signal state so killed grep/diff
+                // never maps to "No matches found" / "Files differ".
+                // Official 2.1.341 (#220): detect hidden piped Xcode/Swift/Gradle test failures.
+                interpretationResult = interpretCommandResult(input.command, result.code, result.stdout || '', '', {
+                  killed: result.killed || result.interrupted,
+                  signal: result.signal,
+                  interrupted: result.interrupted,
+                });
 
                 // Check for git index.lock error (stderr is in stdout now)
                 if (result.stdout && result.stdout.includes(".git/index.lock': File exists")) {
@@ -1688,6 +1723,10 @@ export const BashTool = Object.assign(
                   // Only add exit code if it's actually an error
                   if (result.code !== 0) {
                     stdoutAccumulator.append(`Exit code ${result.code}`);
+                  } else if (interpretationResult.hiddenRunFailure === 'tests') {
+                    stdoutAccumulator.append(
+                      interpretationResult.message ?? 'Test run failed (exit code was masked by a downstream pipe)',
+                    );
                   }
                 }
 
@@ -1731,15 +1770,23 @@ export const BashTool = Object.assign(
                         noExitStatus: (result as { noExitStatus?: boolean }).noExitStatus,
                       })
                     : undefined;
-                  const finalErrorStderr = failureHint
-                    ? outputWithSbFailures
-                      ? `${failureHint}\n${outputWithSbFailures}`
+                  const finalErrorStderr =
+                    interpretationResult.hiddenRunFailure === 'tests'
+                      ? `${interpretationResult.message ?? 'Test run failed (exit code was masked by a downstream pipe)'}\n${outputWithSbFailures}`
                       : failureHint
-                    : outputWithSbFailures;
+                        ? outputWithSbFailures
+                          ? `${failureHint}\n${outputWithSbFailures}`
+                          : failureHint
+                        : outputWithSbFailures;
                   // stderr is merged into stdout (merged fd); outputWithSbFailures
                   // already has the full output. Pass '' for stdout to avoid
                   // duplication in getErrorParts() and processBashCommand.
-                  throw new ShellError('', finalErrorStderr, result.code, result.interrupted);
+                  throw new ShellError(
+                    '',
+                    finalErrorStderr,
+                    interpretationResult.hiddenRunFailure === 'tests' && result.code === 0 ? 1 : result.code,
+                    result.interrupted,
+                  );
                 }
                 wasInterrupted = result.interrupted;
               } finally {

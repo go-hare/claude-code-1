@@ -7,17 +7,64 @@ import { isInBundledMode } from '../bundledMode.js'
 import { distRoot } from '../distRoot.js'
 import { getBootstrapSessionHost, HostSlot } from '../sessionHost.js'
 import { CLI_CU_CAPABILITIES, COMPUTER_USE_MCP_SERVER_NAME } from './common.js'
-import { getChicagoCoordinateMode } from './gates.js'
+import {
+  getChicagoCoordinateMode,
+  getChicagoEnabled,
+  resetComputerUseGatesOnCredentialsChange,
+} from './gates.js'
 
 type ComputerUseSetupHostState = {
   registeredConfig: ScopedMcpServerConfig | undefined
   isGuideStanding: (() => boolean) | undefined
+  onEnabledAfterLogin:
+    | ((setup: {
+        mcpConfig: Record<string, ScopedMcpServerConfig>
+        allowedTools: string[]
+      }) => void)
+    | undefined
 }
 
 const setupHostSlot = new HostSlot<ComputerUseSetupHostState>(() => ({
   registeredConfig: undefined,
   isGuideStanding: undefined,
+  onEnabledAfterLogin: undefined,
 }))
+
+export function setComputerUsePostLoginCallback(
+  cb: ComputerUseSetupHostState['onEnabledAfterLogin'],
+): void {
+  setupHostSlot.of(getBootstrapSessionHost()).onEnabledAfterLogin = cb
+}
+
+/**
+ * Official 2.1.340 (#135 `recheckAfterCredentialsChange`): re-evaluate
+ * Computer Use availability immediately after sign-in so users do not need
+ * to restart Claude Code to gain access to Computer Use.
+ */
+export function recheckComputerUseAfterCredentialsChange(): {
+  enabled: boolean
+  newlyRegistered: boolean
+  mcpConfig?: Record<string, ScopedMcpServerConfig>
+  allowedTools?: string[]
+} {
+  resetComputerUseGatesOnCredentialsChange()
+  const enabled = getChicagoEnabled()
+  if (!enabled) {
+    return { enabled: false, newlyRegistered: false }
+  }
+  const state = setupHostSlot.of(getBootstrapSessionHost())
+  if (state.registeredConfig !== undefined) {
+    return { enabled: true, newlyRegistered: false }
+  }
+  const result = setupComputerUseMCP()
+  state.onEnabledAfterLogin?.(result)
+  return {
+    enabled: true,
+    newlyRegistered: true,
+    mcpConfig: result.mcpConfig,
+    allowedTools: result.allowedTools,
+  }
+}
 
 export function getComputerUseRegisteredConfig():
   | ScopedMcpServerConfig

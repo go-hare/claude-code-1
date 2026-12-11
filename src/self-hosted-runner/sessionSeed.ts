@@ -23,7 +23,13 @@ import {
   resolve,
   sep,
 } from 'node:path'
-import type { HostConfigSnapshot } from './hostConfig.js'
+import {
+  formatHostConfigSeedFailureWarning,
+  HOST_CONFIG_SEED_TIMEOUT_MS,
+  HostConfigSeedTargetError,
+  HostConfigSeedTimeoutError,
+  type HostConfigSnapshot,
+} from './hostConfig.js'
 import { sanitizeDisabledMcpServers } from '../services/mcp/mcpSwitchedOffRecord.js'
 import {
   assertHooksDirIsPlainDirectory,
@@ -471,9 +477,23 @@ export async function writeSessionIngressToken(
   }
 }
 
+export {
+  HOST_CONFIG_SEED_TIMEOUT_MS,
+  HostConfigSeedTargetError,
+  HostConfigSeedTimeoutError,
+  formatHostConfigSeedFailureWarning,
+}
+
+export type SeedHostConfigOpts = {
+  timeoutMs?: number
+  onSeedFailureWarning?: (warning: string) => void
+}
+
 /**
- * densable `njv` — seed host config snapshot files + optional mcpServers into
- * per-session CLAUDE_CONFIG_DIR. Best-effort (logs on failure, no throw).
+ * densable `njv` + Official 2.1.345 (#9, #67, #68) — seed host config snapshot
+ * files + optional mcpServers into per-session CLAUDE_CONFIG_DIR.
+ * Absent-only: never overwrites existing session-scoped files (e.g. launcher hooks
+ * or session settings). Best-effort (logs + propagates seed failure notice on error).
  */
 export async function seedHostConfigIntoSession(
   configDir: string,
@@ -481,49 +501,111 @@ export async function seedHostConfigIntoSession(
   onDebug: (msg: string) => void,
   onStatus: (msg: string) => void,
   configSuffix: string = claudeConfigFileSuffix(),
-): Promise<void> {
-  if (!snapshot) return
+  opts?: SeedHostConfigOpts,
+): Promise<string | undefined> {
+  if (!snapshot) return undefined
+  const timeoutMs = opts?.timeoutMs ?? HOST_CONFIG_SEED_TIMEOUT_MS
   try {
     const seeded: string[] = []
-    await withTimeoutMs(
-      (async () => {
-        // densable fjw/Pyg: skip host hooks/* when hooks is not a plain dir;
-        // always skip hooks/.ccr-launcher (CCR materialize owns that tree)
-        const hooksPlain = await assertHooksDirIsPlainDirectory(
+    const skippedExisting: string[] = []
+    const runSeed = (async () => {
+      const targetSt = await lstat(configDir).catch(err => {
+        const code = (err as NodeJS.ErrnoException)?.code
+        throw new HostConfigSeedTargetError(
           configDir,
-          onStatus,
+          err instanceof Error ? err.message : String(err),
+          code,
         )
-        for (const [rel, { buf, mode }] of snapshot.files) {
-          const lower = rel.toLowerCase()
-          if (
-            !hooksPlain &&
-            (lower === 'hooks' || lower.startsWith(`hooks${sep}`))
-          ) {
+      })
+      if (targetSt.isSymbolicLink() || !targetSt.isDirectory()) {
+        throw new HostConfigSeedTargetError(
+          configDir,
+          'session config dir is a symlink or not a regular directory',
+        )
+      }
+      // densable fjw/Pyg: skip host hooks/* when hooks is not a plain dir;
+      // always skip hooks/.ccr-launcher (CCR materialize owns that tree)
+      const hooksPlain = await assertHooksDirIsPlainDirectory(
+        configDir,
+        onStatus,
+      )
+      for (const [rel, { buf, mode }] of snapshot.files) {
+        const lower = rel.toLowerCase()
+        if (
+          !hooksPlain &&
+          (lower === 'hooks' || lower.startsWith(`hooks${sep}`))
+        ) {
+          continue
+        }
+        if (isCcrLauncherHostSeedPath(rel)) continue
+        const full = join(configDir, rel)
+        const sepIdx = rel.lastIndexOf(sep)
+        if (sepIdx > 0) {
+          await mkdir(join(configDir, rel.slice(0, sepIdx)), {
+            recursive: true,
+          })
+        }
+        try {
+          await writeFile(full, buf, { flag: 'wx', mode })
+          seeded.push(rel)
+        } catch (writeErr) {
+          const code = (writeErr as NodeJS.ErrnoException)?.code
+          if (code === 'EEXIST') {
+            skippedExisting.push(rel)
             continue
           }
-          if (isCcrLauncherHostSeedPath(rel)) continue
-          const full = join(configDir, rel)
-          const sepIdx = rel.lastIndexOf(sep)
-          if (sepIdx > 0) {
-            await mkdir(join(configDir, rel.slice(0, sepIdx)), {
-              recursive: true,
-            })
-          }
-          await writeFile(full, buf, { mode })
-          seeded.push(rel)
-        }
-        if (snapshot.mcpServers) {
-          const body = JSON.stringify({ mcpServers: snapshot.mcpServers })
-          await writeFile(
-            join(configDir, `.claude${configSuffix}.json`),
-            body,
-            { mode: 0o600 },
+          throw new HostConfigSeedTargetError(
+            full,
+            writeErr instanceof Error ? writeErr.message : String(writeErr),
+            code,
           )
         }
-      })(),
-      HOST_SEED_WRITE_TIMEOUT_MS,
-      `[runner:stuck] seed write → ${configDir}`,
-    )
+      }
+      if (snapshot.mcpServers) {
+        const body = JSON.stringify({ mcpServers: snapshot.mcpServers })
+        const claudeJsonPath = join(configDir, `.claude${configSuffix}.json`)
+        try {
+          await writeFile(claudeJsonPath, body, { flag: 'wx', mode: 0o600 })
+        } catch (writeErr) {
+          const code = (writeErr as NodeJS.ErrnoException)?.code
+          if (code === 'EEXIST') {
+            skippedExisting.push(`.claude${configSuffix}.json`)
+          } else {
+            throw new HostConfigSeedTargetError(
+              claudeJsonPath,
+              writeErr instanceof Error ? writeErr.message : String(writeErr),
+              code,
+            )
+          }
+        }
+      }
+    })()
+
+    try {
+      await withTimeoutMs(
+        runSeed,
+        timeoutMs,
+        `[runner:stuck] seed write → ${configDir}`,
+      )
+    } catch (timeoutOrErr) {
+      if (
+        timeoutOrErr instanceof Error &&
+        timeoutOrErr.message.includes('timed out')
+      ) {
+        throw new HostConfigSeedTimeoutError(
+          snapshot.sourceDir,
+          timeoutMs,
+          timeoutOrErr.message,
+        )
+      }
+      throw timeoutOrErr
+    }
+
+    if (skippedExisting.length > 0) {
+      onDebug(
+        `[runner:session] Skipped ${skippedExisting.length} already-present file(s) during host config seed: ${skippedExisting.join(', ')}`,
+      )
+    }
     if (seeded.length > 0 || snapshot.mcpServers) {
       const keys = [...seeded]
       if (snapshot.mcpServers) {
@@ -535,10 +617,19 @@ export async function seedHostConfigIntoSession(
         `[runner:session] Seeded ${keys.join(', ')} from host config snapshot (${snapshot.sourceDir})`,
       )
     }
+    return undefined
   } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err)
     onStatus(
       `[runner:session] Seed write to ${configDir} failed (best-effort): ${err}`,
     )
+    const warning = formatHostConfigSeedFailureWarning(
+      snapshot.sourceDir,
+      reason,
+    )
+    onStatus(`[runner:warn] ${warning}`)
+    opts?.onSeedFailureWarning?.(warning)
+    return warning
   }
 }
 

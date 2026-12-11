@@ -470,19 +470,77 @@ function formatWorkflowRecoveryBlock(task: LocalWorkflowTaskState): string {
   return `\n<recovery>${escapeXml(`Its finished agent calls are saved. Only if the user asks you to resume it, call: ${resumeCall}`)}</recovery>`
 }
 
+/** Official 2.1.345 (#289) — workflow statuses eligible for `p` resume in `/workflows`. */
+export const RESUMABLE_WORKFLOW_STATUSES = new Set([
+  'paused',
+  'failed',
+  'killed',
+  'stopped',
+])
+
 /**
- * Official 2.1.334 `vji` (`chunk-wfps1hsc.js`): build the resume instruction
- * text for a paused workflow so Claude calls `Workflow({scriptPath, resumeFromRunId})`.
+ * Official 2.1.345 (#289) — true when a workflow run can be resumed via `p` in
+ * `/workflows` (paused, failed, killed, or stopped).
+ */
+export function canResumeWorkflowStatus(status: string | undefined): boolean {
+  return typeof status === 'string' && RESUMABLE_WORKFLOW_STATUSES.has(status)
+}
+
+/**
+ * Official 2.1.345 (#289) — refuse resuming a workflow run while another copy
+ * of that run is still executing against the same journal.
+ */
+export function checkWorkflowNotRunningForResume(
+  workflowRunId: string,
+  tasks: Readonly<Record<string, TaskStateBase>>,
+): { ok: true } | { ok: false; runningTaskId: string; message: string } {
+  for (const task of Object.values(tasks)) {
+    if (
+      isLocalWorkflowTask(task) &&
+      task.workflowRunId === workflowRunId &&
+      task.status === 'running'
+    ) {
+      return {
+        ok: false,
+        runningTaskId: task.id,
+        message: `Workflow run ${workflowRunId} is still running (task ${task.id}). Resuming now would run two copies of its agents against the same journal.`,
+      }
+    }
+  }
+  return { ok: true }
+}
+
+/**
+ * Official 2.1.345 (#289) — filter workflow journal agents for replay so
+ * already-finished (`completed`) agents do not run again on resume.
+ */
+export function filterUnfinishedJournalAgents<T extends { status?: string }>(
+  agents: readonly T[],
+): T[] {
+  return agents.filter(a => a.status !== 'completed')
+}
+
+/**
+ * Official 2.1.334 `vji` + 2.1.345 (#289): build the resume instruction text
+ * for a paused, failed, or stopped workflow so Claude calls
+ * `Workflow({scriptPath, resumeFromRunId})` and skips already-finished agents.
  */
 export function formatWorkflowResumePrompt(task: {
   workflowFile?: string
   scriptPath?: string
   workflowRunId?: string
+  status?: string
 }): string {
   const scriptPath = task.scriptPath ?? task.workflowFile ?? ''
   const runId = task.workflowRunId ?? ''
   const call = `Workflow({scriptPath: ${JSON.stringify(scriptPath)}, resumeFromRunId: ${JSON.stringify(runId)}})`
-  return `Resume the paused workflow by calling: ${call} — agent() calls return cached results up to the first one that failed, no longer matches or never started.`
+  const stateWord =
+    task.status === 'failed'
+      ? 'failed'
+      : task.status === 'killed' || task.status === 'stopped'
+        ? 'stopped'
+        : 'paused'
+  return `Resume the ${stateWord} workflow by calling: ${call} — agent() calls return cached results up to the first one that failed, no longer matches or never started.`
 }
 
 /**

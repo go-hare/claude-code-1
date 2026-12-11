@@ -74,6 +74,14 @@ export const PROXY_AUTH_COMMAND_ENV =
   'SELF_HOSTED_RUNNER_PROXY_AUTHORIZATION_COMMAND'
 /** densable `dMo` */
 export const PROXY_AUTH_FILE_ENV = 'SELF_HOSTED_RUNNER_PROXY_AUTHORIZATION_FILE'
+/** Official 2.1.345 (#69, #70) — loopback forwarder origin exported to session children & wrappers */
+export const RUNNER_FORWARDER_ORIGIN_ENV = 'CLAUDE_CODE_RUNNER_FORWARDER_ORIGIN'
+/** Official 2.1.345 (#70) — required wrapper passthrough variables */
+export const RUNNER_WRAPPER_REQUIRED_ENV_VARS = [
+  'SESSION_INGRESS_URL',
+  'CLAUDE_RUNNER_API_BASE_URL',
+  RUNNER_FORWARDER_ORIGIN_ENV,
+] as const
 /** densable `spu` */
 export const PROXY_ENV_KEYS = [
   'https_proxy',
@@ -95,6 +103,7 @@ type ProxyEnvKey = (typeof PROXY_ENV_KEYS)[number]
 
 type RewriteState = {
   url: string
+  origin: string
   rewritten: string[]
   original: Partial<Record<ProxyEnvKey, string>>
 }
@@ -1239,8 +1248,15 @@ export function rewriteProcessProxyEnv(
       rewritten.push(key)
     }
   }
+  let origin: string
+  try {
+    origin = new URL(listenerUrl).origin
+  } catch {
+    origin = listenerUrl
+  }
+  env[RUNNER_FORWARDER_ORIGIN_ENV] = origin
   const hostState = getEgressProxyAuthHostState()
-  hostState.rewriteState = { url: listenerUrl, rewritten, original }
+  hostState.rewriteState = { url: listenerUrl, origin, rewritten, original }
   return hostState.rewriteState
 }
 
@@ -1265,6 +1281,52 @@ export function commandEnvWithOriginalProxy(
   return applyOriginalProxyEnv(env, getEffectiveRewriteState())
 }
 
+/**
+ * Official 2.1.345 (#69) — evaluate whether an HTTP hook target URL is permitted
+ * when the Bash sandbox is enabled alongside `--proxy-authorization-*`
+ * (`CLAUDE_CODE_RUNNER_FORWARDER_ORIGIN`). Each hook host must match an entry in
+ * `sandbox.network.allowedDomains` (exact or `*.domain` wildcard).
+ */
+export function evaluateRunnerSandboxHttpHook(
+  hookUrl: string,
+  allowedDomains: readonly string[] | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): { allowed: boolean; forwarderOrigin?: string; reason?: string } {
+  const forwarderOrigin = env[RUNNER_FORWARDER_ORIGIN_ENV]?.trim() || undefined
+  if (!forwarderOrigin) {
+    return { allowed: true }
+  }
+  let hostname: string
+  try {
+    hostname = new URL(hookUrl).hostname.toLowerCase()
+  } catch {
+    return {
+      allowed: false,
+      forwarderOrigin,
+      reason: `HTTP hook URL "${hookUrl}" is not a valid URL`,
+    }
+  }
+  const domains = (allowedDomains ?? [])
+    .map(d => d.trim().toLowerCase())
+    .filter(Boolean)
+  const matched = domains.some(pattern => {
+    if (pattern === '*') return true
+    if (pattern.startsWith('*.')) {
+      const suffix = pattern.slice(1) // '.example.com'
+      return hostname.endsWith(suffix) && hostname.length > suffix.length
+    }
+    return hostname === pattern
+  })
+  if (!matched) {
+    return {
+      allowed: false,
+      forwarderOrigin,
+      reason: `HTTP hook host "${hostname}" is not listed in sandbox.network.allowedDomains (required when --proxy-authorization-* and the Bash sandbox are enabled)`,
+    }
+  }
+  return { allowed: true, forwarderOrigin }
+}
+
 /** densable `H4y` */
 export function sessionChildProxyEnvOverlay(
   env: NodeJS.ProcessEnv = process.env,
@@ -1274,6 +1336,7 @@ export function sessionChildProxyEnvOverlay(
   const overlay: NodeJS.ProcessEnv = {
     [PROXY_AUTH_COMMAND_ENV]: undefined,
     [PROXY_AUTH_FILE_ENV]: undefined,
+    [RUNNER_FORWARDER_ORIGIN_ENV]: rewriteState.origin,
     NO_PROXY: env.NO_PROXY,
     no_proxy: env.no_proxy,
     CLAUDE_CODE_ENABLE_PROXY_AUTH_HELPER: undefined,

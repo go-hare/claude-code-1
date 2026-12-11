@@ -1,3 +1,5 @@
+import { execFileSync } from 'child_process'
+import { readFileSync } from 'fs'
 import { feature } from 'bun:bundle'
 import {
   createFetchWithInit,
@@ -216,18 +218,124 @@ export class BoundedReadBuffer {
 }
 
 /**
+ * #160 (2.1.340): On Windows (`win32`), local Python MCP servers spawning child
+ * processes (e.g. `git`) can hang when stdio buffering or inherited pipe handles
+ * block parent/child I/O. Ensure unbuffered UTF-8 Python stdio and non-blocking
+ * handle behavior on Windows.
+ */
+const PYTHON_CMD_RE = /(?:^|[\\/])python(?:\d+(?:\.\d+)*)?(?:\.exe)?$/i
+
+export function isPythonMcpCommand(
+  command: string,
+  args?: readonly string[],
+): boolean {
+  if (PYTHON_CMD_RE.test(command.trim())) return true
+  if (
+    /(?:^|[\\/])(?:uv|uvx|poetry|pipx|conda)(?:\.exe)?$/i.test(command.trim())
+  ) {
+    return true
+  }
+  return Boolean(args?.some(a => a.endsWith('.py')))
+}
+
+export function buildWindowsStdioSpawnEnv(
+  command: string,
+  args: readonly string[] | undefined,
+  env: Record<string, string>,
+  platform: NodeJS.Platform = process.platform,
+): Record<string, string> {
+  if (platform !== 'win32') return env
+  if (!isPythonMcpCommand(command, args)) return env
+  return {
+    PYTHONUNBUFFERED: '1',
+    PYTHONUTF8: '1',
+    ...env,
+  }
+}
+
+/**
+ * #302 (2.1.345): Read a stable OS-level process start time token for `pid` on
+ * macOS/Linux so we can verify process identity before sending SIGTERM/SIGKILL
+ * and never terminate an unrelated program after PID reuse.
+ */
+export function getProcessStartTimeForMcp(
+  pid: number,
+  platform: NodeJS.Platform = process.platform,
+): string | null {
+  if (!Number.isInteger(pid) || pid <= 0) return null
+  if (platform === 'linux') {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf-8')
+      const closeParen = stat.lastIndexOf(')')
+      if (closeParen === -1) return null
+      const fields = stat
+        .slice(closeParen + 2)
+        .trim()
+        .split(/\s+/)
+      // Field 22 in /proc/<pid>/stat is index 19 after comm + state
+      return fields[19] ?? null
+    } catch {
+      return null
+    }
+  }
+  if (platform === 'darwin') {
+    try {
+      const out = execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 1_000,
+      }).trim()
+      return out !== '' ? out : null
+    } catch {
+      return null
+    }
+  }
+  return null
+}
+
+/**
+ * #302 (2.1.345): Verify that `pid` still matches the `expectedStartTime`
+ * recorded when Claude Code spawned the MCP server process. Returns `false` if
+ * the PID has exited or was recycled by an unrelated program.
+ */
+export function verifyMcpChildProcessIdentity(
+  pid: number,
+  expectedStartTime: string | null | undefined,
+  readStartTime: (pid: number) => string | null = getProcessStartTimeForMcp,
+): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  if (!expectedStartTime) return true
+  const current = readStartTime(pid)
+  if (!current) return false
+  return current === expectedStartTime
+}
+
+/**
  * Official 2.1.332 (#16) `class _n extends StdioClientTransport`:
  * paces child stdout (`paceStdioStdout`) to prevent terminal freezes & Ctrl+C
- * starvation on stdout floods, and enforces a 16 MiB bounded read buffer.
+ * starvation on stdout floods, enforces a 16 MiB bounded read buffer, detects
+ * unexpected stdio close (`stdioClosedWithoutEnd`, #140), applies Windows
+ * Python stdio hardening (#160), and records child start time (#302).
  */
 export class BoundedStdioClientTransport extends StdioClientTransport {
   overflowError: StdoutOverflowError | undefined
+  /** #140 (2.1.340): true when stdio child closed unexpectedly without clean end. */
+  stdioClosedWithoutEnd = false
+  /** #302 (2.1.345): OS start time captured at spawn to prevent killing recycled PIDs. */
+  spawnedStartTime: string | null = null
+  private _closingCleanly = false
 
   constructor(
     params: ConstructorParameters<typeof StdioClientTransport>[0],
     capBytes: number = HTTP_MCP_MAX_RESPONSE_BYTES,
   ) {
-    super(params)
+    const adjustedEnv = params.env
+      ? buildWindowsStdioSpawnEnv(params.command, params.args, params.env)
+      : params.env
+    super({
+      ...params,
+      ...(adjustedEnv !== undefined ? { env: adjustedEnv } : {}),
+    })
     Reflect.set(
       this,
       '_readBuffer',
@@ -245,16 +353,51 @@ export class BoundedStdioClientTransport extends StdioClientTransport {
     await super.start()
     const proc = Reflect.get(this, '_process') as
       | {
+          pid?: number
+          on?: (
+            event: string,
+            listener: (...args: unknown[]) => void,
+          ) => unknown
           stdout?: {
             on(event: 'data', listener: () => void): unknown
             pause(): unknown
             resume(): unknown
           } | null
+          stderr?: {
+            on(event: 'data', listener: () => void): unknown
+            resume?: () => unknown
+          } | null
         }
       | undefined
+    if (typeof proc?.pid === 'number' && proc.pid > 0) {
+      this.spawnedStartTime = getProcessStartTimeForMcp(proc.pid)
+    }
     if (proc?.stdout) {
       paceStdioStdout(proc.stdout)
     }
+    // #140 (2.1.340): Surface unexpected child process close immediately so
+    // in-flight calls reject instead of hanging until timeout.
+    proc?.on?.('close', (code: unknown, signal: unknown) => {
+      if (!this._closingCleanly) {
+        this.stdioClosedWithoutEnd = true
+        this.onerror?.(
+          new Error(
+            `MCP stdio server closed unexpectedly without ending (code=${String(code)}, signal=${String(signal)})`,
+          ),
+        )
+      }
+    })
+    // #160 (2.1.340): On Windows, keep stderr pipe drained even when no listener
+    // is attached so spawned child processes (like git) never deadlock on a full
+    // inherited stderr buffer.
+    if (process.platform === 'win32' && proc?.stderr) {
+      proc.stderr.resume?.()
+    }
+  }
+
+  override async close(): Promise<void> {
+    this._closingCleanly = true
+    await super.close()
   }
 }
 

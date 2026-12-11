@@ -102,6 +102,8 @@ export async function getFileModificationTimeAsync(
 export type WriteTextContentOptions = {
   allowSymlinkTarget?: (resolvedTarget: string) => boolean
   onRefuseSymlink?: (filePath: string) => Error
+  /** Preserve per-line CRLF/LF endings already embedded in `content`. */
+  preserveLineEndings?: boolean
 }
 
 export function writeTextContent(
@@ -112,7 +114,7 @@ export function writeTextContent(
   options?: WriteTextContentOptions,
 ): void {
   let toWrite = content
-  if (endings === 'CRLF') {
+  if (!options?.preserveLineEndings && endings === 'CRLF') {
     // Normalize any existing CRLF to LF first so a new_string that already
     // contains \r\n (raw model output) doesn't become \r\r\n after the join.
     toWrite = content.replaceAll('\r\n', '\n').split('\n').join('\r\n')

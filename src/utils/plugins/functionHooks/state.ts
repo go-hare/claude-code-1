@@ -284,6 +284,11 @@ function createSessionFunctionHooksModulesState() {
       string,
       import('../../forkedAgent.js').CacheSafeParams
     >(),
+    /** Official 2.1.345 (#8): up to 16 recent agents' cache-safe params for `from.agentId`. */
+    agentCacheSafeParams: new Map<
+      string,
+      import('../../forkedAgent.js').CacheSafeParams
+    >(),
     functionHooksToolUseContext: slotVal<
       FunctionHooksToolUseContext | undefined
     >(undefined),
@@ -768,6 +773,42 @@ export function setTurnRequestCacheSafeParams(
 
 export function clearTurnRequestCacheSafeParams(turnId: string): void {
   fhState().turnCacheSafeParams.delete(turnId)
+}
+
+const AGENT_CACHE_SAFE_PARAMS_MAX = 16
+
+/**
+ * Official 2.1.345 (#8): record the latest cache-safe request params for a
+ * subagent (`agentId`), retaining at most the 16 most recently active agents.
+ */
+export function setAgentRequestCacheSafeParams(
+  agentId: string,
+  params: import('../../forkedAgent.js').CacheSafeParams,
+): void {
+  const map = fhState().agentCacheSafeParams
+  if (map.has(agentId)) {
+    map.delete(agentId)
+  }
+  map.set(agentId, params)
+  while (map.size > AGENT_CACHE_SAFE_PARAMS_MAX) {
+    const oldestKey = map.keys().next().value
+    if (oldestKey === undefined) break
+    map.delete(oldestKey)
+  }
+}
+
+export function getAgentRequestCacheSafeParams(
+  agentId: string,
+): import('../../forkedAgent.js').CacheSafeParams | undefined {
+  return fhState().agentCacheSafeParams.get(agentId)
+}
+
+export function clearAgentRequestCacheSafeParams(agentId?: string): void {
+  if (agentId === undefined) {
+    fhState().agentCacheSafeParams.clear()
+  } else {
+    fhState().agentCacheSafeParams.delete(agentId)
+  }
 }
 
 export function setBackgroundCeilingProvider(

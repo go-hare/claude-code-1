@@ -7,6 +7,7 @@
  * sets died on the host, which aborts inFlight.
  */
 import { type MessagePort, parentPort, workerData } from 'worker_threads'
+import { setJitPolicyAfterStartup } from './functionHooks/constants.js'
 import { setDialogClientsForSite } from './functionHooks/runtimeWave334.js'
 import type { HopFloor } from './functionHooksHop.js'
 import {
@@ -154,6 +155,9 @@ type HooksTakenMessage = {
   environmentId: string
   patterns: string[]
 }
+
+// Official 2.1.345 (#65): apply configured JIT policy inside the mod worker thread.
+setJitPolicyAfterStartup()
 
 const stamp =
   workerData?.stamp instanceof SharedArrayBuffer

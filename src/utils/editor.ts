@@ -70,6 +70,79 @@ const PLUS_N_EDITORS = /\b(vi|vim|nvim|nano|emacs|pico|micro|helix|hx)\b/
 const VSCODE_FAMILY = new Set(['code', 'cursor', 'windsurf', 'codium'])
 
 /**
+ * Official 2.1.339 (#30): parse `$EDITOR` / `$VISUAL` using POSIX shell-word
+ * splitting (honoring single quotes, double quotes, and backslash escapes) so
+ * quoted paths or flags on macOS/Linux open the external editor properly.
+ */
+export function splitEditorCommandArgs(editorCommand: string): string[] {
+  const args: string[] = []
+  let current = ''
+  let inSingle = false
+  let inDouble = false
+  let hasToken = false
+
+  for (let i = 0; i < editorCommand.length; i++) {
+    const ch = editorCommand[i]!
+    if (inSingle) {
+      if (ch === "'") {
+        inSingle = false
+      } else {
+        current += ch
+      }
+      hasToken = true
+      continue
+    }
+    if (inDouble) {
+      if (ch === '"') {
+        inDouble = false
+      } else if (
+        ch === '\\' &&
+        i + 1 < editorCommand.length &&
+        (editorCommand[i + 1] === '"' ||
+          editorCommand[i + 1] === '\\' ||
+          editorCommand[i + 1] === '$' ||
+          editorCommand[i + 1] === '`')
+      ) {
+        current += editorCommand[++i]!
+      } else {
+        current += ch
+      }
+      hasToken = true
+      continue
+    }
+    if (ch === "'") {
+      inSingle = true
+      hasToken = true
+      continue
+    }
+    if (ch === '"') {
+      inDouble = true
+      hasToken = true
+      continue
+    }
+    if (ch === '\\' && i + 1 < editorCommand.length) {
+      current += editorCommand[++i]!
+      hasToken = true
+      continue
+    }
+    if (/\s/.test(ch)) {
+      if (hasToken) {
+        args.push(current)
+        current = ''
+        hasToken = false
+      }
+      continue
+    }
+    current += ch
+    hasToken = true
+  }
+  if (hasToken) {
+    args.push(current)
+  }
+  return args
+}
+
+/**
  * Classify the editor as GUI or not. Returns the matched GUI family name
  * for goto-line argv selection, or undefined for terminal editors.
  * Note: this is classification only — spawn the user's actual binary, not
@@ -80,7 +153,7 @@ const VSCODE_FAMILY = new Set(['code', 'cursor', 'windsurf', 'codium'])
  * 'code' → matches.
  */
 export function classifyGuiEditor(editor: string): string | undefined {
-  const base = basename(editor.split(' ')[0] ?? '')
+  const base = basename(splitEditorCommandArgs(editor)[0] ?? '')
   return GUI_EDITORS.find(g => base.includes(g))
 }
 
@@ -119,9 +192,10 @@ export function openFileInExternalEditor(
   if (!editor) return false
 
   // Spawn the user's actual binary (preserves code-insiders, abs paths, etc.).
-  // Split into binary + extra args so multi-word values like 'start /wait
-  // notepad' or 'code --wait' propagate all tokens to spawn.
-  const parts = editor.split(' ')
+  // Split into binary + extra args honoring shell quotes so quoted paths/flags
+  // like `"/Applications/Sublime Text.app/Contents/SharedSupport/bin/subl" -w`
+  // or `'code --wait'` propagate cleanly to spawn.
+  const parts = splitEditorCommandArgs(editor)
   const base = parts[0] ?? editor
   const editorArgs = parts.slice(1)
   const guiFamily = classifyGuiEditor(editor)

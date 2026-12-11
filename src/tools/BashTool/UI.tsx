@@ -17,6 +17,7 @@ import { isBackgroundTasksDisabled } from 'src/utils/residualFinalEnvGates.js';
 import { getDisplayPath } from 'src/utils/file.js';
 import { isFullscreenEnvEnabled } from 'src/utils/fullscreen.js';
 import { replaceHiddenControlChars } from 'src/utils/controlChars.js';
+import { truncateToWidth } from 'src/utils/truncate.js';
 import type { ThemeName } from 'src/utils/theme.js';
 import type { BashProgress, BashToolInput, Out } from './types.js';
 import BashToolResultMessage from './BashToolResultMessage.js';
@@ -105,9 +106,7 @@ export function renderToolUseMessage(
       const label = extractBashCommentLabel(command);
       if (label) {
         const safeLabel = replaceHiddenControlChars(label);
-        return safeLabel.length > MAX_COMMAND_DISPLAY_CHARS
-          ? safeLabel.slice(0, MAX_COMMAND_DISPLAY_CHARS) + '…'
-          : safeLabel;
+        return truncateToWidth(safeLabel, MAX_COMMAND_DISPLAY_CHARS);
       }
     }
 

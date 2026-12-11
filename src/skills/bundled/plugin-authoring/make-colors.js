@@ -1,7 +1,7 @@
 // make-colors.js: copy this file into your mod's hooks folder, and leave it as it is.
 // Generated from the design system's theme code. Don't edit it.
-// sources-sha256: e3d77cf60fae5d81e900a2ee8f29a3d43c96d772d45de3e57a9c5b82c065b20b
-// body-sha256: 1dcb4414489a6b42d988bd109889b8a68c650d0d6bf58f3c25a49c7fa0c3c3d9
+// sources-sha256: 8d34468a76fb73c68017419687c83323168afa61e46261783da6d77bdd267404
+// body-sha256: bb1407e2bc669aa46afefcdbcdafc09a1d00e87ddbb8c4c39ec80b64ffe0d66f
 var THEME_GRAPH = {
   border: 'alpha-2',
   'alpha-2': '@neutral-900/10',
@@ -35,17 +35,15 @@ var THEME_GRAPH = {
   'shadow-drop-glow': 'inset 0 0 24px -2px {@fill-accent/20}',
   'shadow-drop-glow-danger': 'inset 0 0 24px -2px {@fill-danger/20}',
   'ring-color': 'border',
-  'focus-shadow': [
-    'inset 0 0 0 1px {page-bg}, 0 0 0 1px {fill-accent}, 0 0 6px 1px {bg-accent}',
-    'inset 0 0 0 1px {page-bg}, 0 0 0 1px {fill-accent}, 0 0 6px 1px {@role-accent-600/60}',
-  ],
+  'focus-shadow':
+    'inset 0 0 0 1px {page-bg}, 0 0 0 1px {fill-accent}, 0 0 6px 1px {bg-accent-halo}',
   'page-bg': 'surface-0',
   'surface-0': ['gray-20', 'gray-900'],
+  'bg-accent-halo': ['bg-accent', '@role-accent-600/60'],
   'bg-accent': '@role-accent-450/12',
-  'focus-shadow-danger': [
-    'inset 0 0 0 1px {page-bg}, 0 0 0 1px {fill-danger}, 0 0 6px 1px {bg-danger}',
-    'inset 0 0 0 1px {page-bg}, 0 0 0 1px {fill-danger}, 0 0 6px 1px {@role-danger-600/60}',
-  ],
+  'focus-shadow-danger':
+    'inset 0 0 0 1px {page-bg}, 0 0 0 1px {fill-danger}, 0 0 6px 1px {bg-danger-halo}',
+  'bg-danger-halo': ['bg-danger', '@role-danger-600/60'],
   'bg-danger': ['@role-danger-450/12', '@role-danger-450/20'],
   'pictogram-highlight-default': ['gray-80', 'gray-650'],
   'neutral-0': ['gray-0', 'gray-900'],
@@ -168,6 +166,7 @@ var THEME_GRAPH = {
   'text-primary': ['neutral-900', 'gray-50'],
   'text-secondary': ['neutral-600', 'gray-200'],
   'text-muted': ['neutral-400', 'gray-400'],
+  'text-placeholder': ['neutral-400', 'gray-400'],
   'text-disabled': 'alpha-4',
   'on-primary': 'neutral-0',
   'on-accent': 'role-accent-on',
@@ -396,16 +395,11 @@ var THEME_PAIRS = [
     ['text-secondary', 'segmented-control-track', 'AA'],
     ['text-secondary', 'radio-group-card-selected', 'AA'],
     ['text-secondary', 'tooltip-bg', 'AA', 0, 1],
-    ['text-muted', 'surface-0', 'AA'],
-    ['text-muted', 'surface-1', 'AA'],
-    ['text-muted', 'surface-2', 'AA'],
-    ['text-muted', 'surface-3', 'AA'],
-    ['text-muted', 'fill-field', 'AA'],
-    ['text-muted', 'fill-ghost-hover', 'AA'],
-    ['text-muted', 'fill-secondary', 'AA'],
-    ['text-muted', 'bg-neutral', 'AA'],
-    ['text-muted', 'segmented-control-track', 'AA'],
-    ['text-muted', 'tooltip-bg', 'AA', 0, 1],
+    ['text-placeholder', 'surface-0', 'AA'],
+    ['text-placeholder', 'surface-1', 'AA'],
+    ['text-placeholder', 'surface-2', 'AA'],
+    ['text-placeholder', 'surface-3', 'AA'],
+    ['text-placeholder', 'fill-field', 'AA'],
     ['on-primary', 'fill-primary', 'AA'],
     ['on-primary', 'fill-primary-hover', 'AA'],
     ['on-accent', 'fill-accent', 'AA'],
@@ -445,8 +439,8 @@ var THEME_PAIRS = [
   ],
   THEME_PAIR_FORMS = {
     'tooltip-bg': ['role-tooltip-bg', 'surface-popover'],
-    'segmented-control-track': 'alpha-1',
-    'segmented-control-thumb': ['surface-popover', 'alpha-2'],
+    'segmented-control-track': ['alpha-2', 'alpha-1'],
+    'segmented-control-thumb': ['surface-popover', 'alpha-3'],
     'radio-group-card-selected': ['role-accent-50', 'role-accent-850'],
     'shortcut-cap-ink': ['gray-500', 'gray-300'],
     'slider-track': 'alpha-2',
@@ -762,7 +756,8 @@ function evaluator(graph, inputs, dark) {
         throw Error(
           `The theme graph reads ${name}, which is neither a theme input nor in the graph. This is a bug in make-colors.js.`,
         )
-      return known.set(name, value), value
+      known.set(name, value)
+      return value
     }
   return name =>
     Object.hasOwn(graph, name) || Object.hasOwn(inputs, name)
@@ -1001,7 +996,8 @@ function colorsAt(from, keys, where, why) {
     keys.map(k => {
       let hex =
         from[k] ?? fail(`${where} has no ${k}. ${why}: ${keys.join(', ')}.`)
-      return assertHexColor(hex, `${where}[${k}]`), [k, hex]
+      assertHexColor(hex, `${where}[${k}]`)
+      return [k, hex]
     }),
   )
 }
@@ -1074,11 +1070,8 @@ function roleSpec(v, where, grid) {
       `${where} is ${shown(v)}. Give a color like "#1e66f5", or an object with seed, stops or fillShade.`,
     )
   let spec = typeof v === 'string' ? { seed: v } : fieldsOf(v)
-  if (
-    (onlyKeys(spec, ['seed', 'stops', 'fillShade'], where),
-    spec.seed !== void 0)
-  )
-    assertHexColor(spec.seed, `${where}.seed`)
+  onlyKeys(spec, ['seed', 'stops', 'fillShade'], where)
+  if (spec.seed !== void 0) assertHexColor(spec.seed, `${where}.seed`)
   let byHand = part(spec.stops, `${where}.stops`)
   onlyKeys(byHand, grid.map(String), `${where}.stops`)
   for (let [stop, hex] of Object.entries(byHand))
@@ -1140,10 +1133,8 @@ function deriveWith(data, def) {
     'The theme definition',
   )
   let { id, label } = def
-  if (
-    (assertThemeId(id),
-    typeof label !== 'string' || label === '' || label.length > 64)
-  )
+  assertThemeId(id)
+  if (typeof label !== 'string' || label === '' || label.length > 64)
     fail(
       `The theme "${id}" needs a label of 1 to 64 characters: the name people see in a picker.`,
     )
@@ -1166,21 +1157,16 @@ function deriveWith(data, def) {
       let stock = stockInputsOf(data, mode),
         half = def[mode] === void 0 ? void 0 : part(def[mode], mode),
         out = {}
-      if (half !== void 0)
-        onlyKeys(half, ['gray', 'roles', 'git'], mode),
-          onlyKeys(
-            part(half.roles, `${mode}.roles`),
-            roleNames,
-            `${mode}.roles`,
-          )
+      if (half !== void 0) {
+        onlyKeys(half, ['gray', 'roles', 'git'], mode)
+        onlyKeys(part(half.roles, `${mode}.roles`), roleNames, `${mode}.roles`)
+      }
       let stockGray = Object.fromEntries(
           stops.map(s => [s, stock[`gray-${s}`] ?? '']),
         ),
         g = part(half?.gray, `${mode}.gray`)
-      if (
-        (onlyKeys(g, ['anchors', 'stops'], `${mode}.gray`),
-        half?.gray !== void 0 && !g.stops && !g.anchors)
-      )
+      onlyKeys(g, ['anchors', 'stops'], `${mode}.gray`)
+      if (half?.gray !== void 0 && !g.stops && !g.anchors)
         fail(
           `${mode}.gray needs "anchors" (a few colors named after what they paint, with "stops" for single stops set by hand) or "stops" alone (all ${stops.length} stops).`,
         )
@@ -1338,12 +1324,12 @@ var THEME_DERIVE_DATA = {
     darkGrayInputs: DARK_GRAY_INPUTS,
     gitFills: GIT_FILLS,
   },
-  freeze = o => (
+  freeze = o => {
     Object.values(o).forEach(v => {
       if (typeof v === 'object' && v !== null) freeze(v)
-    }),
-    Object.freeze(o)
-  )
+    })
+    return Object.freeze(o)
+  }
 function defineTheme(def) {
   return freeze(deriveWith(THEME_DERIVE_DATA, def))
 }

@@ -10,6 +10,7 @@ import { Box, Dialog, Text } from '@anthropic/ink';
 import type { LocalJSXCommandOnDone } from '../../types/command.js';
 import { randomUUID } from 'crypto';
 import { clearMemoryFileCaches } from '../../utils/claudemd.js';
+import { unescapeDraggedPath } from '../../utils/path.js';
 import { logForDebugging } from '../../utils/debug.js';
 import { persistHookOutput } from '../../utils/hooks/persistHookOutput.js';
 import { executeDirectoryAddedHooks } from '../../utils/hooks.js';
@@ -220,7 +221,7 @@ export async function call(
   context: LocalJSXCommandContext,
   args?: string,
 ): Promise<React.ReactNode> {
-  const directoryPath = (args ?? '').trim();
+  const directoryPath = unescapeDraggedPath(args ?? '');
   const appState = context.getAppState();
 
   // Helper to handle adding a directory (shared by both with-path and no-path cases)

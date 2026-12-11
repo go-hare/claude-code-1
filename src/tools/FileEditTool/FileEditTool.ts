@@ -9,7 +9,11 @@ import { clearDeliveredDiagnosticsForFile } from 'src/services/lsp/LSPDiagnostic
 import { getLspServerManager } from 'src/services/lsp/manager.js'
 import { notifyVscodeFileUpdated } from 'src/services/mcp/vscodeSdkMcp.js'
 import { checkTeamMemSecrets } from 'src/services/teamMemorySync/teamMemSecretGuard.js'
-import { discoverAndActivateSkillsForFilePath } from 'src/skills/loadSkillsDir.js'
+import {
+  discoverAndActivateSkillsForFilePath,
+  refreshSkillsAfterFileWrite,
+} from 'src/skills/loadSkillsDir.js'
+import { getIsNonInteractiveSession } from 'src/bootstrap/state.js'
 import {
   buildTool,
   isNativeToolDisabledInThisProcess,
@@ -60,6 +64,11 @@ import { fetchSingleFileGitDiff, type ToolUseDiff } from 'src/utils/gitDiff.js'
 import { lazySchema } from 'src/utils/lazySchema.js'
 import { logError } from 'src/utils/log.js'
 import { stampNewMemoryContent } from 'src/memdir/stampNewMemoryContent.js'
+import {
+  isAutoMemoryOffThisSession,
+  isAutoMemPath,
+  MEMORY_PAUSED_THIS_SESSION_MESSAGE,
+} from 'src/memdir/paths.js'
 import { expandPath } from 'src/utils/path.js'
 import {
   noteApprovedFileToolPath,
@@ -111,11 +120,19 @@ import {
 } from './UI.js'
 import {
   applyEditToFile,
+  applyMixedLineEndingEdit,
   areFileEditsInputsEquivalent,
   findActualString,
   getFastPatchFromContents,
   getPatchForEdit,
+  hasMixedLineEndings,
 } from './utils.js'
+
+// Official 2.1.341 (#213): bound retained `originalFile` in Edit tool results
+// so repeated edits to large files in one turn (Desktop, VS Code, `claude -p`)
+// do not retain multi-gigabyte copies in memory.
+const EDIT_OMIT_ORIGINAL_FILE_CHARS_NON_INTERACTIVE = 100_000
+const EDIT_OMIT_ORIGINAL_FILE_CHARS_INTERACTIVE = 10_485_760
 
 // V8/Bun string length limit is ~2^30 characters (~1 billion). For typical
 // ASCII/Latin-1 files, 1 byte on disk = 1 character, so 1 GiB in stat bytes
@@ -220,6 +237,13 @@ export const FileEditTool = buildTool({
   renderToolResultMessage,
   renderToolUseRejectedMessage,
   renderToolUseErrorMessage,
+  stripForStorage(output) {
+    if (typeof output !== 'object' || output === null) return output
+    if (output.originalFile === null || output.originalFile === '') {
+      return output
+    }
+    return { ...output, originalFile: null }
+  },
   inputsEquivalent(input1, input2) {
     if (isNativeToolDisabledInThisProcess(FILE_EDIT_TOOL_NAME)) {
       return (
@@ -698,6 +722,12 @@ export const FileEditTool = buildTool({
             `Cannot edit device or process file ${absoluteFilePath}.`,
           )
         }
+        // Official 2.1.345 (#325): block memory edits immediately when the user
+        // turned auto-memory off in this open conversation.
+        if (isAutoMemoryOffThisSession() && isAutoMemPath(absoluteFilePath)) {
+          throw new Error(MEMORY_PAUSED_THIS_SESSION_MESSAGE)
+        }
+
         const isolationBlock = checkBgIsolationWriteBlock(absoluteFilePath, {
           agentId: deps.agentId,
           agentWorktree: deps.agentWorktree,
@@ -750,6 +780,7 @@ export const FileEditTool = buildTool({
         )
         let openedRead: ApprovedRead | null = null
         let originalFileContents = ''
+        let rawOriginalFileContents: string | null = null
         let fileExists = false
         let encoding: BufferEncoding = 'utf8'
         let endings: LineEndingType = 'LF'
@@ -758,20 +789,6 @@ export const FileEditTool = buildTool({
         let updatedFile = ''
         let reliesOnCompactedRead = false
         try {
-          if (
-            fileHistoryEnabled() &&
-            updateFileHistoryState &&
-            parentMessage?.uuid
-          ) {
-            await fileHistoryTrackEdit(
-              updateFileHistoryState,
-              absoluteFilePath,
-              parentMessage.uuid,
-              // Official 2.1.333 (#216): Edit only creates a file when old_string === ''.
-              input.old_string === '',
-            )
-          }
-
           try {
             openedRead = await openApprovedRead(absoluteFilePath, approved)
             // 2.1.323 #1985: guard call() against non-regular files and 0-byte /proc OOM
@@ -794,6 +811,7 @@ export const FileEditTool = buildTool({
                 throw new Error(formatNonTextFileRefusal(detected.notText))
               }
               const raw = rawBytes.toString(detected.encoding)
+              rawOriginalFileContents = raw
               originalFileContents = raw.replaceAll('\r\n', '\n')
               fileExists = true
               encoding = detected.encoding
@@ -805,6 +823,7 @@ export const FileEditTool = buildTool({
                 throw new Error(formatNonTextFileRefusal(detected.notText))
               }
               const raw = rawBytes.toString(detected.encoding)
+              rawOriginalFileContents = raw
               originalFileContents = raw.replaceAll('\r\n', '\n')
               fileExists = true
               encoding = detected.encoding
@@ -921,16 +940,67 @@ export const FileEditTool = buildTool({
               })
 
           await openedWrite.recheckBeforeWrite()
-          writeTextContent(openedWrite.ioPath, updatedFile, encoding, endings, {
-            allowSymlinkTarget: target => pathIsApproved(approved, target),
-            onRefuseSymlink: () =>
-              new SymlinkResolutionChangedError(
-                refusingSymlinkLeafWriteMessage(absoluteFilePath),
-              ),
-          })
+
+          // Official 2.1.345 (#309): track file history ONLY after all read,
+          // validation, and refusal checks pass, right before the actual write,
+          // so a refused edit never records a backup that `/rewind` could later
+          // use to overwrite the user's own changes.
+          if (
+            fileHistoryEnabled() &&
+            updateFileHistoryState &&
+            parentMessage?.uuid
+          ) {
+            await fileHistoryTrackEdit(
+              updateFileHistoryState,
+              absoluteFilePath,
+              parentMessage.uuid,
+              // Official 2.1.333 (#216): Edit only creates a file when old_string === ''.
+              input.old_string === '',
+            )
+          }
+
+          // Official 2.1.339 (#11): in files mixing CRLF and LF, preserve exact
+          // per-line endings outside the edited region instead of rewriting
+          // every line in the file to a single `endings` style.
+          const isMixedEndings =
+            rawOriginalFileContents !== null &&
+            !memdirStamped &&
+            hasMixedLineEndings(rawOriginalFileContents)
+          const contentForDisk = isMixedEndings
+            ? applyMixedLineEndingEdit(
+                rawOriginalFileContents!,
+                actualOldString,
+                new_string,
+                replace_all,
+                endings,
+              )
+            : updatedFile
+          writeTextContent(
+            openedWrite.ioPath,
+            contentForDisk,
+            encoding,
+            endings,
+            {
+              allowSymlinkTarget: target => pathIsApproved(approved, target),
+              onRefuseSymlink: () =>
+                new SymlinkResolutionChangedError(
+                  refusingSymlinkLeafWriteMessage(absoluteFilePath),
+                ),
+              preserveLineEndings: isMixedEndings,
+            },
+          )
         } finally {
           await openedRead?.close()
           await openedWrite.close()
+        }
+
+        // Official 2.1.345 (#323): after editing a file in a skills folder,
+        // clear skill caches and reload so SkillTool resolves it immediately.
+        if (!isBareMode()) {
+          await refreshSkillsAfterFileWrite(
+            absoluteFilePath,
+            dynamicSkillDirTriggers,
+          )
         }
 
         // Notify LSP servers about file modification (didChange) and save (didSave)
@@ -956,11 +1026,20 @@ export const FileEditTool = buildTool({
           })
         }
 
+        // Official 2.1.341 (#213): omit oversized `originalFile` from Edit
+        // output and VSCode side-channel so repeated edits to large files in
+        // one turn do not retain gigabytes of strings in memory.
+        const omitOriginalFileThreshold = getIsNonInteractiveSession()
+          ? EDIT_OMIT_ORIGINAL_FILE_CHARS_NON_INTERACTIVE
+          : EDIT_OMIT_ORIGINAL_FILE_CHARS_INTERACTIVE
+        const omitLargeOriginal =
+          originalFileContents.length > omitOriginalFileThreshold
+
         // Notify VSCode about the file change for diff view
         notifyVscodeFileUpdated(
           absoluteFilePath,
-          originalFileContents,
-          updatedFile,
+          omitLargeOriginal ? null : originalFileContents,
+          omitLargeOriginal ? null : updatedFile,
         )
 
         // 6. Update read timestamp, to invalidate stale writes
@@ -1029,7 +1108,7 @@ export const FileEditTool = buildTool({
           filePath: file_path,
           oldString: actualOldString,
           newString: new_string,
-          originalFile: originalFileContents,
+          originalFile: omitLargeOriginal ? null : originalFileContents,
           structuredPatch: patchForDisplay,
           userModified: userModified ?? false,
           replaceAll: replace_all,

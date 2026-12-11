@@ -41,6 +41,48 @@ function scrubShareStatusIdentityFields(): void {
   }
 }
 
+export type ArtifactSessionResetReason =
+  | 'clear'
+  | 'rewind'
+  | 'fork'
+  | 'account_switch'
+  | 'signed_out'
+
+/**
+ * Official 2.1.340 (#142): reset per-session publish pins, refused-body
+ * latches, and stale missing/gone share status entries on `/clear`, `/rewind`,
+ * session fork, or account switch so artifacts can be published and opened
+ * cleanly without false "missing artifact" or conflict refusals.
+ */
+export function resetArtifactSessionState(
+  reason: ArtifactSessionResetReason = 'clear',
+): void {
+  const store = un()
+  store.refusedPublishBodies.clear()
+  store.pathPins.clear()
+  store.dbUndeclaredAt.clear()
+  store.dbUndeclaredDroppedAt.clear()
+  if (reason === 'account_switch' || reason === 'signed_out') {
+    store.accountEpoch++
+    noteShareAccountBoundary()
+    scrubShareStatusIdentityFields()
+  } else {
+    // On clear/rewind/fork, clear stale probeGone/missing flags so artifacts
+    // are not wrongly reported as missing.
+    for (const [slug, row] of store.shareStatus.bySlug) {
+      if (
+        row.probeErrorCode !== undefined ||
+        Reflect.get(row, 'probeGone') !== undefined
+      ) {
+        const { probeErrorCode: _pe, ...rest } = row
+        const next = { ...rest } as typeof row
+        Reflect.deleteProperty(next, 'probeGone')
+        store.shareStatus.bySlug.set(slug, next)
+      }
+    }
+  }
+}
+
 /**
  * densable Rzo portable — call on logout / oauth accountUuid|orgUuid change.
  * `same_account` is a no-op for the tip wipe subset (gold still runs lighter
@@ -50,9 +92,5 @@ export function noteArtifactAccountChanged(
   reason: ArtifactAccountChangeReason = 'signed_out',
 ): void {
   if (reason === 'same_account') return
-  un().accountEpoch++
-  un().dbUndeclaredAt.clear()
-  un().dbUndeclaredDroppedAt.clear()
-  noteShareAccountBoundary()
-  scrubShareStatusIdentityFields()
+  resetArtifactSessionState(reason)
 }

@@ -17,6 +17,7 @@ export {
   isLazyWorktreeEnvSet,
   isLinkedGitWorktree,
   isLinkedWorktree,
+  resolveWorktreeBaseBranchForDiff,
   restoreWorktreeSession,
 } from './worktree/constantsAndState.js'
 export {
@@ -76,6 +77,7 @@ export {
   claudeWorktreeLockPid,
   mayReleaseWorktreeLock,
   parseClaudeWorktreeLockPid,
+  releaseOwnWorktreeLock,
 } from './worktree/locksAndConfig.js'
 export {
   execIntoTmuxWorktree,
@@ -91,6 +93,8 @@ export {
   cleanupWorktree,
   createAgentWorktree,
   createWorktreeForSession,
+  ensureWorktreeCwdPreservedAfterRewind,
   enterExistingWorktreeSession,
   keepWorktree,
+  shouldKeepWorktreeBeforeRemoval,
 } from './worktree/sessionLifecycle.js'

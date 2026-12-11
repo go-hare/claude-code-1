@@ -3,12 +3,14 @@ import { splitCommand_DEPRECATED } from 'src/utils/bash/commands.js'
 import type { PermissionResult } from 'src/utils/permissions/PermissionResult.js'
 import type { BashToolInput } from './types.js'
 
+// Official 2.1.340 (#165): `mv` removed from acceptEdits auto-allow list so
+// acceptEdits mode asks before every `mv` (and headless/background/scheduled
+// runs require an explicit allow rule such as `Bash(mv *)`).
 const ACCEPT_EDITS_ALLOWED_COMMANDS = [
   'mkdir',
   'touch',
   'rm',
   'rmdir',
-  'mv',
   'cp',
   'sed',
 ] as const

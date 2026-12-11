@@ -1213,3 +1213,122 @@ export class RefusedToolSchemaResolver {
     })
   }
 }
+
+/**
+ * #300 (2.1.345, anthropics/claude-code#102389): Host-scoped latch & shedding
+ * helper to break "Prompt is too long" loops when MCP tool definitions are too
+ * large for one request.
+ */
+const deferredToolStubGateLatchSlot = new HostSlot<{ latched: boolean }>(
+  () => ({ latched: false }),
+)
+
+export function isDeferredToolStubGateLatched(): boolean {
+  return (
+    deferredToolStubGateLatchSlot.peek(getBootstrapSessionHost())?.latched ===
+    true
+  )
+}
+
+export function latchDeferredToolStubGate(reason: string = 'ptl'): void {
+  const slot = deferredToolStubGateLatchSlot.of(getBootstrapSessionHost())
+  if (!slot.latched) {
+    slot.latched = true
+    logForDebugging(
+      `deferredToolStubGateLatch engaged (${reason}): shedding oversized MCP tool schemas into deferred pool`,
+    )
+  }
+}
+
+export function resetDeferredToolStubGateLatchForTests(): void {
+  const slot = deferredToolStubGateLatchSlot.peek(getBootstrapSessionHost())
+  if (slot) slot.latched = false
+}
+
+export type ShedOversizedMcpToolsResult<T> = {
+  tools: T[]
+  shedCount: number
+  shedChars: number
+  owners: Record<string, number>
+}
+
+/**
+ * #300 (2.1.345): Shed oversized MCP tool schemas into the deferred pool on PTL
+ * (Prompt Too Long), logging `tengu_deferred_tools_pool_change_by_owner` and
+ * latching `deferredToolStubGateLatch` so subsequent turns stay below budget.
+ */
+export function shedOversizedMcpToolsForPtl<
+  T extends {
+    name: string
+    isMcp?: boolean
+    shouldDefer?: boolean
+    mcpInfo?: { serverName: string; toolName?: string }
+    inputJSONSchema?: unknown
+  },
+>(
+  tools: readonly T[],
+  options?: { maxTotalSchemaChars?: number; forceDeferAllMcp?: boolean },
+): ShedOversizedMcpToolsResult<T> {
+  const maxChars = options?.maxTotalSchemaChars ?? 80_000
+  const forceAll = options?.forceDeferAllMcp ?? true
+  const owners: Record<string, number> = {}
+  let shedCount = 0
+  let shedChars = 0
+
+  const measured = tools.map(tool => {
+    const isMcp = tool.isMcp === true || tool.mcpInfo !== undefined
+    const schemaSize =
+      isMcp && tool.inputJSONSchema !== undefined
+        ? JSON.stringify(tool.inputJSONSchema).length
+        : 0
+    return { tool, isMcp, schemaSize }
+  })
+
+  let totalMcpChars = measured.reduce(
+    (sum, item) =>
+      sum +
+      (item.isMcp && item.tool.shouldDefer !== true ? item.schemaSize : 0),
+    0,
+  )
+
+  const shouldShedTool = (
+    item: (typeof measured)[number],
+    sortedOverflow: Set<string>,
+  ): boolean => {
+    if (!item.isMcp || item.tool.shouldDefer === true) return false
+    if (forceAll) return true
+    return sortedOverflow.has(item.tool.name)
+  }
+
+  const sortedOverflow = new Set<string>()
+  if (!forceAll && totalMcpChars > maxChars) {
+    const candidates = measured
+      .filter(m => m.isMcp && m.tool.shouldDefer !== true)
+      .sort((a, b) => b.schemaSize - a.schemaSize)
+    for (const c of candidates) {
+      if (totalMcpChars <= maxChars) break
+      sortedOverflow.add(c.tool.name)
+      totalMcpChars -= c.schemaSize
+    }
+  }
+
+  const nextTools = measured.map(item => {
+    if (!shouldShedTool(item, sortedOverflow)) return item.tool
+    shedCount += 1
+    shedChars += item.schemaSize
+    const owner = item.tool.mcpInfo?.serverName ?? 'mcp'
+    owners[owner] = (owners[owner] ?? 0) + 1
+    return { ...item.tool, shouldDefer: true }
+  })
+
+  if (shedCount > 0) {
+    latchDeferredToolStubGate('ptl_mcp_shed')
+    logEvent('tengu_deferred_tools_pool_change_by_owner', {
+      shed_count: shedCount,
+      shed_chars: shedChars,
+      owner_count: Object.keys(owners).length,
+    })
+  }
+
+  return { tools: nextTools, shedCount, shedChars, owners }
+}

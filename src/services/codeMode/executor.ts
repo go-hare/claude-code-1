@@ -18,6 +18,7 @@ import { getCwd } from '../../utils/cwd.js'
 import { getFsImplementation } from '../../utils/fsOperations.js'
 import { expandPath } from '../../utils/path.js'
 import {
+  REPL_FILE_OP_TIMEOUT_MS,
   REPL_MAIN_THREAD_KEY,
   REPL_MAX_TIMEOUT_MS,
   REPL_MEMORY_LIMIT_ERROR,
@@ -547,17 +548,38 @@ export async function executeCodeModeScript(
     const turn = binding.turnState
     const wasArmed = turn.bound !== 0
     turn.bound = 0
-    const shouldPause = shouldPauseCodeModeTimerForTool(
-      toolName,
-      permissionMode,
-    )
+    const isFileOpTool =
+      toolName === 'Read' ||
+      toolName === 'Edit' ||
+      toolName === 'Write' ||
+      toolName === 'NotebookEdit'
+    const shouldPause =
+      isFileOpTool || shouldPauseCodeModeTimerForTool(toolName, permissionMode)
     if (shouldPause) timerRef?.pause()
+    let fileOpTimeoutId: ReturnType<typeof setTimeout> | undefined
     try {
       const toolPromise = Promise.resolve(
         invokeTool(toolName, effectiveInput, execAbortController.signal),
       )
       void toolPromise.catch(() => {})
-      const result = await Promise.race([toolPromise, stopPromise])
+      // Official 2.1.340 (#137): file read/edit/write ops wait up to 5 minutes
+      // (REPL_FILE_OP_TIMEOUT_MS = 300_000 ms) instead of stopping at 20s/30s.
+      const racers: Promise<unknown>[] = [toolPromise, stopPromise]
+      if (isFileOpTool) {
+        racers.push(
+          new Promise<never>((_, reject) => {
+            fileOpTimeoutId = setTimeout(() => {
+              reject(
+                new Error(
+                  `Code Mode ${toolName} timed out after ${REPL_FILE_OP_TIMEOUT_MS}ms`,
+                ),
+              )
+            }, REPL_FILE_OP_TIMEOUT_MS)
+            fileOpTimeoutId.unref?.()
+          }),
+        )
+      }
+      const result = await Promise.race(racers)
       // Official `wl`/`Mr` + `Ae.#k`: on resume, re-arm a fresh turn clamped to
       // the remaining eval deadline and reset the per-turn call/data budget so
       // awaiting lets subsequent turns proceed without extending past deadline.
@@ -688,6 +710,7 @@ export async function executeCodeModeScript(
       }
       throw err
     } finally {
+      if (fileOpTimeoutId !== undefined) clearTimeout(fileOpTimeoutId)
       if (shouldPause) timerRef?.resume()
       if (!isStopped()) {
         binding.turnCallBudget.reset()

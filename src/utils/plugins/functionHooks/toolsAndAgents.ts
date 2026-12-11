@@ -71,6 +71,7 @@ import {
 import { runFunctionHookChain } from './hookChain.js'
 import { listSessionTools, sessionTools } from './promptAndSession.js'
 import {
+  getAgentRequestCacheSafeParams,
   buildOpHookOrigin,
   checkPluginInputRefusal,
   fhState,
@@ -81,10 +82,14 @@ import {
   resolvePluginStorageId,
 } from './state.js'
 import type {
+  ApiContentBlock,
+  ApiMessage,
   FunctionHookHopSite,
   HostToolCallXLResult,
   McpListedTool,
+  ModelFromRef,
   ModelPromptBlock,
+  ModelTool,
   PluginModCanUseToolDecision,
 } from './types.js'
 
@@ -211,6 +216,76 @@ export async function resolveModelCompleteThinkingBudget(
   }
 }
 
+const KNOWN_API_CONTENT_BLOCK_TYPES = new Set([
+  'text',
+  'image',
+  'document',
+  'tool_use',
+  'tool_result',
+  'thinking',
+  'redacted_thinking',
+])
+
+function sanitizeApiContentBlocks(
+  blocks: readonly ApiContentBlock[],
+  dropCacheMarks: boolean,
+): ApiContentBlock[] {
+  return blocks.map(block => {
+    if (!KNOWN_API_CONTENT_BLOCK_TYPES.has(block.type)) {
+      return { type: 'text', text: JSON.stringify(block) }
+    }
+    if (dropCacheMarks && 'cache_control' in block) {
+      const { cache_control: _dropped, ...rest } = block
+      return rest as ApiContentBlock
+    }
+    return { ...block }
+  })
+}
+
+function slicePrefixMessagesUpTo(
+  messages: readonly Record<string, unknown>[],
+  upToUuid: string,
+): Record<string, unknown>[] | undefined {
+  const idx = messages.findIndex(m => m.uuid === upToUuid)
+  if (idx === -1) return undefined
+  return stripTrailingAssistantToolUse(messages.slice(0, idx + 1))
+}
+
+function buildModelCompleteToolSpecs(tools: readonly ModelTool[]): Array<{
+  name: string
+  description: () => Promise<string>
+  inputJSONSchema: Record<string, unknown>
+  isEnabled: () => boolean
+  isConcurrencySafe: () => boolean
+  isReadOnly: () => boolean
+}> {
+  return tools.map(tool => ({
+    name: tool.name,
+    description: async () => tool.description,
+    inputJSONSchema: tool.inputSchema,
+    isEnabled: () => true,
+    isConcurrencySafe: () => true,
+    isReadOnly: () => true,
+  }))
+}
+
+function formatModelCompleteContentBlocks(
+  rawContent: unknown,
+  stopReason: unknown,
+): ApiContentBlock[] {
+  if (!Array.isArray(rawContent)) return []
+  const isTruncatedByMaxTokens = stopReason === 'max_tokens'
+  const out: ApiContentBlock[] = []
+  for (const item of rawContent) {
+    if (!isEventRecord(item) || typeof item.type !== 'string') continue
+    if (isTruncatedByMaxTokens && item.type === 'tool_use') {
+      continue
+    }
+    out.push({ ...(item as ApiContentBlock) })
+  }
+  return out
+}
+
 export async function runModelComplete(
   input: Record<string, unknown>,
   plugin?: string,
@@ -222,21 +297,30 @@ export async function runModelComplete(
     system: input.system,
     promptBlocks: input.promptBlocks,
     systemBlocks: input.systemBlocks,
+    promptMessages: input.promptMessages,
+    tools: input.tools,
+    from: input.from,
   })
   if (inputError !== undefined) {
     hostCheck('model.complete', inputError, plugin)
   }
-  const model = input.model as string
+  const fromParam = input.from as ModelFromRef | undefined
+  const toolsParam = input.tools as readonly ModelTool[] | undefined
+  const promptMessagesParam = input.promptMessages as
+    | readonly ApiMessage[]
+    | undefined
   const prompt = input.prompt as string
   const promptBlocks = input.promptBlocks as ModelPromptBlock[] | undefined
   const systemBlocks = input.systemBlocks as ModelPromptBlock[] | undefined
   const maxTokens = input.maxTokens
+  const prefix = plugin !== undefined && plugin !== '' ? `${plugin}: ` : ''
+
   if (
     maxTokens !== undefined &&
     (!Number.isInteger(maxTokens) || (maxTokens as number) < 1)
   ) {
     throw new Error(
-      `${plugin !== undefined && plugin !== '' ? `${plugin}: ` : ''}$.model.complete: maxTokens must be a positive integer (got ${String(maxTokens)})`,
+      `${prefix}$.model.complete: maxTokens must be a positive integer (got ${String(maxTokens)})`,
     )
   }
   const timeoutMs = input.timeoutMs
@@ -245,7 +329,7 @@ export async function runModelComplete(
     (!Number.isInteger(timeoutMs) || (timeoutMs as number) < 1)
   ) {
     throw new Error(
-      `${plugin !== undefined && plugin !== '' ? `${plugin}: ` : ''}$.model.complete: timeoutMs must be a positive integer of milliseconds (got ${String(timeoutMs)})`,
+      `${prefix}$.model.complete: timeoutMs must be a positive integer of milliseconds (got ${String(timeoutMs)})`,
     )
   }
   const effort = input.effort
@@ -255,22 +339,193 @@ export async function runModelComplete(
       !EFFORT_LEVELS.includes(effort as (typeof EFFORT_LEVELS)[number]))
   ) {
     throw new Error(
-      `${plugin !== undefined && plugin !== '' ? `${plugin}: ` : ''}$.model.complete: effort must be one of low, medium, high, xhigh, max (got ${String(effort)})`,
+      `${prefix}$.model.complete: effort must be one of low, medium, high, xhigh, max (got ${String(effort)})`,
     )
   }
   const thinkingParam = input.thinking
   if (thinkingParam !== undefined && typeof thinkingParam !== 'boolean') {
-    throw new Error(
-      `${plugin !== undefined && plugin !== '' ? `${plugin}: ` : ''}$.model.complete: thinking must be a boolean`,
-    )
+    throw new Error(`${prefix}$.model.complete: thinking must be a boolean`)
   }
   const schemaParam = input.schema
   if (schemaParam !== undefined && !isEventRecord(schemaParam)) {
     throw new Error(
-      `${plugin !== undefined && plugin !== '' ? `${plugin}: ` : ''}$.model.complete: schema must be a JSON schema object`,
+      `${prefix}$.model.complete: schema must be a JSON schema object`,
     )
   }
+
+  // Official 2.1.345 (#8): with `from`, `tools`, `schema`, and `thinking` are refused.
+  if (fromParam !== undefined) {
+    if (toolsParam !== undefined && toolsParam.length > 0) {
+      throw new Error(
+        `${prefix}$.model.complete: tools cannot be used with from`,
+      )
+    }
+    if (schemaParam !== undefined) {
+      throw new Error(
+        `${prefix}$.model.complete: schema cannot be used with from`,
+      )
+    }
+    if (thinkingParam !== undefined) {
+      throw new Error(
+        `${prefix}$.model.complete: thinking cannot be used with from`,
+      )
+    }
+  }
+
+  // Official 2.1.345 (#8): messages and `from` are refused in cloud sessions,
+  // with no active session, or while the session is ending or moving.
+  if (promptMessagesParam !== undefined || fromParam !== undefined) {
+    const { isAnthropicHostedCloudSession } = await import(
+      '../../managedEnvConstants.js'
+    )
+    if (isAnthropicHostedCloudSession()) {
+      throw new Error(
+        `${prefix}$.model.complete: ${fromParam !== undefined ? 'from' : 'messages'} is refused in a cloud session`,
+      )
+    }
+    const { isShuttingDown } = await import('../../gracefulShutdown.js')
+    if (
+      isShuttingDown() ||
+      fhState().stoppedSessionForPluginInput !== undefined
+    ) {
+      throw new Error(
+        `${prefix}$.model.complete: ${fromParam !== undefined ? 'from' : 'messages'} is refused while the session is ending`,
+      )
+    }
+  }
+
+  // Official 2.1.345 (#8): resolve conversation prefix when `from` is set, and
+  // dispatch `model.fork` hooks beneath `model.complete`.
+  let prefixCacheParams:
+    | import('../../forkedAgent.js').CacheSafeParams
+    | undefined
+  let prefixContextMessages: Record<string, unknown>[] | undefined
+  if (fromParam !== undefined) {
+    const { getLastCacheSafeParams } = await import('../../forkedAgent.js')
+    const heldTurn = getCurrentHeldTurnId()
+    if (typeof fromParam.agentId === 'string' && fromParam.agentId !== '') {
+      prefixCacheParams = getAgentRequestCacheSafeParams(fromParam.agentId)
+    } else {
+      prefixCacheParams =
+        (heldTurn !== undefined
+          ? fhState().turnCacheSafeParams.get(heldTurn)
+          : undefined) ??
+        getLastCacheSafeParams() ??
+        undefined
+    }
+    if (!prefixCacheParams) {
+      return {
+        isAnswered: false,
+        reason: 'nothing-to-fork',
+        usage: EMPTY_MODEL_USAGE,
+      }
+    }
+    const rawContext =
+      prefixCacheParams.forkContextMessages as unknown as Array<
+        Record<string, unknown>
+      >
+    if (typeof fromParam.upTo === 'string' && fromParam.upTo !== '') {
+      const sliced = slicePrefixMessagesUpTo(rawContext, fromParam.upTo)
+      if (!sliced) {
+        return {
+          isAnswered: false,
+          reason: 'nothing-to-fork',
+          usage: EMPTY_MODEL_USAGE,
+        }
+      }
+      prefixContextMessages = sliced
+    } else {
+      prefixContextMessages = stripTrailingAssistantToolUse(rawContext)
+    }
+
+    const executeWithForkHooks = async (
+      forkEvent: Record<string, unknown>,
+    ): Promise<unknown> =>
+      runModelCompleteCore(
+        {
+          ...input,
+          prompt:
+            typeof forkEvent.prompt === 'string' ? forkEvent.prompt : prompt,
+          ...(forkEvent.effort !== undefined
+            ? { effort: forkEvent.effort }
+            : {}),
+        },
+        plugin,
+        opts,
+        {
+          fromParam,
+          prefixCacheParams: prefixCacheParams!,
+          prefixContextMessages: prefixContextMessages!,
+        },
+      )
+
+    const forkPayload: Record<string, unknown> = {
+      prompt,
+      ...(effort !== undefined ? { effort } : {}),
+      from: fromParam,
+    }
+    if (hasMatchingFunctionHook('model.fork', forkPayload)) {
+      return runFunctionHookChain(
+        'model.fork',
+        forkPayload,
+        executeWithForkHooks,
+        undefined,
+        undefined,
+        {
+          origin: resolveHookCallOrigin(plugin),
+          signal: opts?.signal,
+        },
+      )
+    }
+    return executeWithForkHooks(forkPayload)
+  }
+
+  return runModelCompleteCore(input, plugin, opts)
+}
+
+async function runModelCompleteCore(
+  input: Record<string, unknown>,
+  plugin?: string,
+  opts?: { signal?: AbortSignal; onText?: (chunk: string) => void },
+  prefixState?: {
+    fromParam: ModelFromRef
+    prefixCacheParams: import('../../forkedAgent.js').CacheSafeParams
+    prefixContextMessages: Record<string, unknown>[]
+  },
+): Promise<unknown> {
+  const fromParam = prefixState?.fromParam
+  const toolsParam = input.tools as readonly ModelTool[] | undefined
+  const promptMessagesParam = input.promptMessages as
+    | readonly ApiMessage[]
+    | undefined
+  const prompt = input.prompt as string
+  const promptBlocks = input.promptBlocks as ModelPromptBlock[] | undefined
+  const systemBlocks = input.systemBlocks as ModelPromptBlock[] | undefined
+  const maxTokens = input.maxTokens as number | undefined
+  const timeoutMs = input.timeoutMs as number | undefined
+  const effort = input.effort as (typeof EFFORT_LEVELS)[number] | undefined
+  const thinkingParam = input.thinking as boolean | undefined
+  const schemaParam = input.schema as Record<string, unknown> | undefined
   const prefix = plugin !== undefined && plugin !== '' ? `${plugin}: ` : ''
+
+  let model =
+    typeof input.model === 'string' && input.model !== ''
+      ? input.model
+      : undefined
+  if (model === undefined && prefixState !== undefined) {
+    const paramModel = (prefixState.prefixCacheParams as { model?: unknown })
+      .model
+    if (typeof paramModel === 'string' && paramModel !== '') {
+      model = paramModel
+    } else {
+      const { getMainLoopModel } = await import('../../model/model.js')
+      model = getMainLoopModel()
+    }
+  }
+  if (typeof model !== 'string' || model === '') {
+    hostCheck('model.complete', 'model is required', plugin)
+  }
+
   const { isModelAllowed } = await import('../../model/modelAllowlist.js')
   if (!isModelAllowed(model)) {
     throw new Error(
@@ -333,14 +588,69 @@ export async function runModelComplete(
   const { asSystemPrompt } = await import('../../systemPromptType.js')
   const { createAbortController } = await import('../../abortController.js')
   const { getEmptyToolPermissionContext } = await import('../../../Tool.js')
-  const systemStr = typeof input.system === 'string' ? input.system : ''
-  const systemBlocksBuilt = buildCachedBlocks(systemStr, systemBlocks)
-  const system = Array.isArray(systemBlocksBuilt)
-    ? asSystemPrompt(systemBlocksBuilt.map(b => b.text))
-    : systemStr !== ''
-      ? asSystemPrompt([systemStr])
-      : asSystemPrompt([])
-  const userContent = buildCachedBlocks(prompt, promptBlocks)
+
+  const hasExplicitSystem =
+    typeof input.system === 'string' && input.system !== ''
+  const systemStr = hasExplicitSystem ? (input.system as string) : ''
+  const systemBlocksBuilt = buildCachedBlocks(
+    systemStr,
+    fromParam !== undefined
+      ? systemBlocks?.map(b => ({ text: b.text }))
+      : systemBlocks,
+  )
+  const system =
+    fromParam !== undefined && !hasExplicitSystem
+      ? prefixState!.prefixCacheParams.systemPrompt
+      : Array.isArray(systemBlocksBuilt)
+        ? asSystemPrompt(systemBlocksBuilt.map(b => b.text))
+        : systemStr !== ''
+          ? asSystemPrompt([systemStr])
+          : asSystemPrompt([])
+
+  const dropCacheMarks = fromParam !== undefined
+  let trailingMessages: Array<ReturnType<typeof createUserMessage>>
+  if (promptMessagesParam !== undefined) {
+    trailingMessages = promptMessagesParam.map(msg => {
+      const sanitizedContent =
+        typeof msg.content === 'string'
+          ? msg.content
+          : sanitizeApiContentBlocks(msg.content, dropCacheMarks)
+      if (msg.role === 'user') {
+        return createUserMessage({
+          content: sanitizedContent as Parameters<
+            typeof createUserMessage
+          >[0]['content'],
+        })
+      }
+      return {
+        type: 'assistant' as const,
+        uuid: crypto.randomUUID(),
+        message: {
+          role: 'assistant' as const,
+          content: sanitizedContent,
+        },
+      } as unknown as ReturnType<typeof createUserMessage>
+    })
+  } else {
+    const userContent = buildCachedBlocks(
+      prompt,
+      dropCacheMarks
+        ? promptBlocks?.map(b => ({ text: b.text }))
+        : promptBlocks,
+    )
+    trailingMessages = [createUserMessage({ content: userContent })]
+  }
+
+  const allMessages =
+    prefixState !== undefined
+      ? ([
+          ...(prefixState.prefixContextMessages as unknown as Array<
+            ReturnType<typeof createUserMessage>
+          >),
+          ...trailingMessages,
+        ] as Array<ReturnType<typeof createUserMessage>>)
+      : trailingMessages
+
   const controller = createAbortController()
   const onExternalAbort = () => controller.abort(opts?.signal?.reason)
   if (opts?.signal?.aborted) {
@@ -359,11 +669,15 @@ export async function runModelComplete(
         : ({ type: 'adaptive' } as const)
   const isSchemaApplied =
     schemaParam !== undefined && modelSupportsStructuredOutputs(model)
+  const offeredTools =
+    toolsParam !== undefined && toolsParam.length > 0
+      ? buildModelCompleteToolSpecs(toolsParam)
+      : []
   const queryParams = {
-    messages: [createUserMessage({ content: userContent })],
+    messages: allMessages,
     systemPrompt: system,
     thinkingConfig,
-    tools: [] as [],
+    tools: offeredTools as unknown as [],
     signal: controller.signal,
     options: {
       model,
@@ -489,9 +803,10 @@ export async function runModelComplete(
       model,
     }
   }
-  const text = extractTextContent(
-    Array.isArray(response.message.content) ? response.message.content : [],
-  ).trim()
+  const rawBlocks = Array.isArray(response.message.content)
+    ? response.message.content
+    : []
+  const text = extractTextContent(rawBlocks).trim()
   const rawUsage = response.message.usage as
     | {
         input_tokens?: number
@@ -520,7 +835,17 @@ export async function runModelComplete(
     (response.message as { model: string }).model !== ''
       ? (response.message as { model: string }).model
       : model
-  if (text === '') {
+  const wantsContent =
+    promptMessagesParam !== undefined ||
+    toolsParam !== undefined ||
+    fromParam !== undefined
+  const contentBlocks = wantsContent
+    ? formatModelCompleteContentBlocks(
+        rawBlocks,
+        (response.message as { stop_reason?: unknown }).stop_reason,
+      )
+    : undefined
+  if (text === '' && (!contentBlocks || contentBlocks.length === 0)) {
     return {
       isAnswered: false,
       reason: 'empty-reply',
@@ -531,6 +856,7 @@ export async function runModelComplete(
   return {
     isAnswered: true,
     text,
+    ...(contentBlocks !== undefined ? { content: contentBlocks } : {}),
     usage,
     model: answeredModel,
     ...(schemaParam !== undefined ? { isSchemaApplied } : {}),
@@ -567,19 +893,28 @@ export async function* runModelStream(
       wake.resolve()
     }
   }
-  // Official 2.1.334 (`kTi` / `iLo`, #187): `$.model.stream` dispatches the
-  // `model.complete` hook event. When a hook matches, omit `onText` so hook
-  // rewrites are not leaked as pre-rewrite deltas; the completed text is
-  // yielded as one piece below. When no hook intercepts, stream deltas live.
+  // Official 2.1.334 (`kTi` / `iLo`, #187) & 2.1.345 (#8): `$.model.stream`
+  // dispatches `model.complete` (and with `from`, `model.fork` beneath it).
+  // When any such hook matches, omit `onText` so the text arrives as one piece.
+  const hadFrom = input.from !== undefined
+  const hasHook =
+    hasMatchingFunctionHook('model.complete', input) ||
+    (hadFrom && hasMatchingFunctionHook('model.fork', input))
   const workPromise = (
-    hasMatchingFunctionHook('model.complete', input)
+    hasHook
       ? runFunctionHookChain(
           'model.complete',
           input,
-          async finalInput =>
-            runModelComplete(finalInput, plugin, {
+          async finalInput => {
+            if ((finalInput.from !== undefined) !== hadFrom) {
+              throw new Error(
+                'model.complete: a hook cannot add or drop `from` on a call',
+              )
+            }
+            return runModelComplete(finalInput, plugin, {
               signal: streamController.signal,
-            }),
+            })
+          },
           undefined,
           undefined,
           {

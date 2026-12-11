@@ -10,6 +10,7 @@ import {
   writeExportFile,
 } from '../../utils/exportFile.js';
 import { renderMessagesToPlainText } from '../../utils/exportRenderer.js';
+import { unescapeDraggedPath } from '../../utils/path.js';
 
 export { ExportFileExistsError, formatExportClipboardMessage, resolveExportFilePath, writeExportFile };
 
@@ -75,7 +76,7 @@ export async function call(
   const content = await exportWithReactRenderer(context);
 
   // If args are provided, write directly to file and skip dialog (refuse overwrite!)
-  const filename = args.trim();
+  const filename = unescapeDraggedPath(args);
   if (filename) {
     try {
       const filepath = writeExportFile(filename, content, 'refuse');

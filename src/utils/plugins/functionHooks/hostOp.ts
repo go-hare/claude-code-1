@@ -1978,10 +1978,57 @@ async function handleHostOpInner(
     }
   }
   if (op === 'model.complete') {
+    const payload = rec ?? {}
+    const hadFrom = payload.from !== undefined
+    const completeSignal = isAbortSignal(payload.signal)
+      ? payload.signal
+      : undefined
+    if (hasMatchingFunctionHook('model.complete', payload)) {
+      let baseText: string | undefined
+      const hookedResult = await runFunctionHookChain(
+        'model.complete',
+        payload,
+        async finalInput => {
+          if ((finalInput.from !== undefined) !== hadFrom) {
+            throw new Error(
+              'model.complete: a hook cannot add or drop `from` on a call',
+            )
+          }
+          const raw = await runModelComplete(
+            finalInput,
+            plugin,
+            completeSignal ? { signal: completeSignal } : undefined,
+          )
+          if (isEventRecord(raw) && typeof raw.text === 'string') {
+            baseText = raw.text
+          }
+          return raw
+        },
+        undefined,
+        undefined,
+        {
+          origin: resolveHookCallOrigin(plugin),
+          signal: completeSignal,
+        },
+      )
+      if (
+        isEventRecord(hookedResult) &&
+        Array.isArray(hookedResult.content) &&
+        typeof hookedResult.text === 'string' &&
+        baseText !== undefined &&
+        hookedResult.text.trim() !== baseText.trim()
+      ) {
+        return {
+          ...hookedResult,
+          content: [{ type: 'text', text: hookedResult.text }],
+        }
+      }
+      return hookedResult
+    }
     return runModelComplete(
-      rec ?? {},
+      payload,
       plugin,
-      isAbortSignal(rec?.signal) ? { signal: rec.signal } : undefined,
+      completeSignal ? { signal: completeSignal } : undefined,
     )
   }
   if (op === 'model.stream') {

@@ -407,6 +407,62 @@ export function inferCompactSchema(value: unknown, depth = 2): string {
   return typeof value
 }
 
+/**
+ * #140 (2.1.340): Multi-image inline byte budget so MCP tool results with many
+ * images resize each image proportionally instead of cutting off results short.
+ */
+export const MCP_MULTI_IMAGE_TOTAL_BYTE_BUDGET = 3_500_000
+export const MCP_MULTI_IMAGE_MIN_PER_IMAGE_BYTES = 100_000
+
+export function computePerImageLimitsForResult(
+  items: readonly unknown[],
+  baseLimits?: ImageLimits,
+): ImageLimits | undefined {
+  let imageCount = 0
+  for (const item of items) {
+    if (item && typeof item === 'object' && 'type' in item) {
+      const t = (item as { type?: unknown }).type
+      if (t === 'image') {
+        imageCount += 1
+      } else if (
+        t === 'resource' &&
+        'resource' in item &&
+        item.resource &&
+        typeof item.resource === 'object' &&
+        'blob' in item.resource &&
+        'mimeType' in item.resource &&
+        typeof (item.resource as { mimeType?: unknown }).mimeType ===
+          'string' &&
+        IMAGE_MIME_TYPES.has((item.resource as { mimeType: string }).mimeType)
+      ) {
+        imageCount += 1
+      }
+    }
+  }
+  if (imageCount <= 1) return baseLimits
+  const perImageBudget = Math.max(
+    MCP_MULTI_IMAGE_MIN_PER_IMAGE_BYTES,
+    Math.floor(MCP_MULTI_IMAGE_TOTAL_BYTE_BUDGET / imageCount),
+  )
+  const targetRawSize =
+    baseLimits?.targetRawSize !== undefined
+      ? Math.min(baseLimits.targetRawSize, perImageBudget)
+      : perImageBudget
+  const maxBase64Size =
+    baseLimits?.maxBase64Size !== undefined
+      ? Math.min(baseLimits.maxBase64Size, Math.ceil((perImageBudget * 4) / 3))
+      : Math.ceil((perImageBudget * 4) / 3)
+  return {
+    targetRawSize,
+    maxWidth: baseLimits?.maxWidth ?? 2000,
+    maxHeight: baseLimits?.maxHeight ?? 2000,
+    maxBase64Size,
+    ...(baseLimits?.maxImageTokens !== undefined
+      ? { maxImageTokens: baseLimits.maxImageTokens }
+      : {}),
+  }
+}
+
 export async function transformMCPResult(
   result: unknown,
   tool: string, // Tool name for validation (e.g., "search")
@@ -433,13 +489,24 @@ export async function transformMCPResult(
     }
 
     if ('content' in result && Array.isArray(result.content)) {
+      const effectiveLimits = computePerImageLimitsForResult(
+        result.content,
+        limits,
+      )
+      const budgetStart = Date.now()
       const transformedContent = (
         await Promise.all(
           result.content.map(item =>
-            transformResultContent(item, name, limits, true),
+            transformResultContent(item, name, effectiveLimits, true),
           ),
         )
       ).flat()
+      const imageBudgetMs = Date.now() - budgetStart
+      if (effectiveLimits !== limits && imageBudgetMs > 0) {
+        logForDebugging(
+          `MCP multi-image byte budget applied for ${name}:${tool} (slowest_inline_image_byte_budget_ms=${imageBudgetMs})`,
+        )
+      }
       return {
         content: transformedContent,
         type: 'contentArray',

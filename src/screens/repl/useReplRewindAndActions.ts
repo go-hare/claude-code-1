@@ -193,6 +193,37 @@ export function useReplRewindAndActions(params: {
         rewindToMessageIndex: messageIndex,
       })
 
+      // Official 2.1.340 (#142): reset artifact publish pins & refused-body
+      // state on rewind so artifacts can be published cleanly afterward.
+      void import('../../services/artifactAutoReact/accountBoundary.js')
+        .then(({ resetArtifactSessionState }) => {
+          resetArtifactSessionState('rewind')
+        })
+        .catch(() => {})
+
+      // Official 2.1.341 (#237): terminate running background shell commands
+      // when the user rewinds so backgrounded commands do not keep running.
+      try {
+        const tasks = store.getState().tasks
+        for (const [taskId, task] of Object.entries(tasks)) {
+          if (task && task.type === 'local_bash' && task.status === 'running') {
+            void Promise.all([
+              import('../../tasks/LocalShellTask/LocalShellTask.js'),
+              import('../../utils/taskRegistry.js'),
+            ])
+              .then(([{ LocalShellTask }, { createTaskRegistry }]) =>
+                LocalShellTask.kill(
+                  taskId,
+                  createTaskRegistry(() => store.getState(), setAppState),
+                ),
+              )
+              .catch(() => {})
+          }
+        }
+      } catch {
+        // best-effort background shell cleanup on rewind
+      }
+
       // Official 2.1.333 (#165): rewind transcript-persisted mod `$.state`
       // entries back to the surviving turn index.
       const keptTurnCount = keptMessages.filter(m => m.type === 'user').length

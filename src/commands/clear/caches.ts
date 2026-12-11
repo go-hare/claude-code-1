@@ -112,6 +112,12 @@ export function clearSessionCaches(
       },
     )
   }
+  // Official 2.1.340 (#142): reset artifact publish pins & refused-body state on /clear.
+  void import('../../services/artifactAutoReact/accountBoundary.js').then(
+    ({ resetArtifactSessionState }) => {
+      resetArtifactSessionState('clear')
+    },
+  )
   // Clear repository detection caches
   clearRepositoryCaches()
   // Clear bash command prefix caches (Haiku-extracted prefixes)

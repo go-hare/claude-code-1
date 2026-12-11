@@ -36,7 +36,9 @@ import {
 import {
   buildSessionChildArgs,
   buildSessionChildEnv,
+  maybeSpillArgsToSessionArgsFile,
   sessionIngressTokenPath,
+  type ManagedRunnerAuthSettings,
 } from './sessionChild.js'
 import {
   computePostSessionDiskProbeTimeoutMs,
@@ -141,7 +143,9 @@ import {
   createOutcomeBranch,
   fetchOutcomeBranches,
   fetchPriorOutcomeBranch,
+  formatPushOutcomeKeptDiskWarning,
   mapOutcomeBranchLists,
+  shouldFetchOutcomeBranchOnResume,
   FetchRefNotFoundError,
   FetchThrottledError,
   REPOSITORY_THROTTLE_LABELS,
@@ -280,6 +284,32 @@ export type HandleSessionOpts = {
   confineRepoSettings?: ConfineRepoSettings
   /** Official 2.1.326 #339: `--use-anthropic-gh` setting (default `'default'`). */
   useAnthropicGh?: import('./ghStandin.js').UseAnthropicGhSetting
+  /** Official 2.1.345 (#361): per-step init duration observer */
+  onInitStepDuration?: (step: string, durationSec: number) => void
+  /** Official 2.1.345 (#260): refused/failed turn API request observer */
+  onTurnApiError?: (errorKind: string) => void
+  /** Official 2.1.345 (#361): PreToolUse hook failed to check a tool call */
+  onPreToolUseUnchecked?: () => void
+  /** Official 2.1.345 (#176): managed settings cloud provider & sign-in preservation */
+  managedSettings?: ManagedRunnerAuthSettings
+  /** Official 2.1.345 (#263): track child pids for fatal internal-error teardown */
+  onChildSpawned?: (pid: number) => void
+  onChildExited?: (pid: number) => void
+}
+
+/** Official 2.1.345 (#363, #371) — max hold window for a slow --push-outcome-on-release push (15 min) */
+export const PUSH_OUTCOME_SLOW_MAX_MS = 900_000
+
+/**
+ * Official 2.1.345 (#264) — preserve session worktrees when the server or a
+ * proxy refused the session (e.g. 409 epoch_conflict, transient proxy refusal,
+ * or setup refusal before takeover) so commits/state are never deleted prematurely.
+ */
+export function shouldPreserveWorktreeOnSessionEnd(opts: {
+  epochStale?: boolean
+  serverOrProxyRefused?: boolean
+}): boolean {
+  return Boolean(opts.epochStale || opts.serverOrProxyRefused)
 }
 
 export { truncateSessionErrorText } from './sessionText.js'
@@ -403,6 +433,17 @@ export type SpawnSessionChildOpts = {
   trustWorkspace?: boolean
   /** Official 2.1.328 (#640/#661): appended system prompt notes for missing repos / resumed work verification. */
   appendSystemPrompt?: string
+  /** Official 2.1.345 (#367): runner baseDir for sandbox write protection */
+  baseDir?: string
+  /** Official 2.1.345 (#176): managed settings cloud provider & sign-in preservation */
+  managedSettings?: ManagedRunnerAuthSettings
+  /** Official 2.1.345 (#260): turn API error metric hook */
+  onTurnApiError?: (errorKind: string) => void
+  /** Official 2.1.345 (#361): PreToolUse unchecked tool call metric hook */
+  onPreToolUseUnchecked?: () => void
+  /** Official 2.1.345 (#263): track child pids for fatal teardown */
+  onChildSpawned?: (pid: number) => void
+  onChildExited?: (pid: number) => void
 }
 
 function errMsg(err: unknown): string {
@@ -675,7 +716,7 @@ export async function spawnSessionChild(
   }
   opts.onDebug(`[runner:session] inference_auth set`)
 
-  const childArgs = buildSessionChildArgs({
+  const rawChildArgs = buildSessionChildArgs({
     execArgs: opts.execArgs,
     apiBaseUrl: opts.apiBaseUrl,
     sessionId: opts.sessionId,
@@ -685,6 +726,11 @@ export async function spawnSessionChild(
     addDirs: opts.addDirs,
     claudeCodeArgs: opts.claudeCodeArgs,
     appendSystemPrompt: opts.appendSystemPrompt,
+    onDebug: opts.onDebug,
+  })
+  const childArgs = await maybeSpillArgsToSessionArgsFile({
+    configDir: opts.configDir,
+    argv: rawChildArgs,
     onDebug: opts.onDebug,
   })
   const env = buildSessionChildEnv({
@@ -704,6 +750,8 @@ export async function spawnSessionChild(
     governedGhPathShim: opts.governedGhPathShim,
     governedGitConfigPath: opts.governedGitConfigPath,
     trustWorkspace: opts.trustWorkspace,
+    baseDir: opts.baseDir,
+    managedSettings: opts.managedSettings,
   })
 
   opts.onDebug(
@@ -717,6 +765,12 @@ export async function spawnSessionChild(
     windowsHide: true,
     detached: true,
   })
+  if (typeof child.pid === 'number') {
+    opts.onChildSpawned?.(child.pid)
+    const spawnedPid = child.pid
+    child.once('close', () => opts.onChildExited?.(spawnedPid))
+    child.once('error', () => opts.onChildExited?.(spawnedPid))
+  }
 
   opts.onStatus(
     `[runner:session] ${opts.sessionId} child spawned pid=${child.pid} cwd=${opts.cwd}`,
@@ -796,6 +850,8 @@ export async function spawnSessionChild(
     onSessionStartHookError: opts.onSessionStartHookError,
     onInitObserved: opts.onInitObserved,
     onReadyIdle: opts.onReadyIdle,
+    onTurnApiError: opts.onTurnApiError,
+    onPreToolUseUnchecked: opts.onPreToolUseUnchecked,
     workerEpoch: opts.workerEpoch,
     onDebug: opts.onDebug,
     onStatus: opts.onStatus,
@@ -1416,14 +1472,21 @@ export async function handleSession(
       },
     })
 
+    const configSeedStart = performance.now()
     await seedHostConfigIntoSession(
       configDir,
       opts.hostConfigSnapshot,
       onDebug,
       onStatus,
     )
+    const configSeedMs = Math.round(performance.now() - configSeedStart)
+    onDebug(
+      `[runner:session] ${sessionId} runner_prep_config_seed_ms=${configSeedMs}`,
+    )
+    opts.onInitStepDuration?.('runner_prep_config_seed_ms', configSeedMs / 1000)
 
     if (governed?.toolConfig.gitConfig) {
+      const gitProxyConfigStart = performance.now()
       await writeGovernedGitconfigSeed(
         gitconfigPath,
         opts.governedGitConfigSeed ?? '',
@@ -1454,6 +1517,16 @@ export async function handleSession(
           ])
         }
       }
+      const gitProxyConfigMs = Math.round(
+        performance.now() - gitProxyConfigStart,
+      )
+      onDebug(
+        `[runner:session] ${sessionId} runner_prep_git_proxy_config_ms=${gitProxyConfigMs}`,
+      )
+      opts.onInitStepDuration?.(
+        'runner_prep_git_proxy_config_ms',
+        gitProxyConfigMs / 1000,
+      )
     }
 
     // densable Xt — step event helper (best-effort after register)
@@ -1844,11 +1917,20 @@ export async function handleSession(
             path
           if (seen.has(canon)) continue
           seen.add(canon)
+          const resetRemoteStart = performance.now()
           await resetGovernedOriginToUpstream(
             canon,
             src.upstreamUrl,
             onDebug,
             signal,
+          )
+          const resetRemoteMs = Math.round(performance.now() - resetRemoteStart)
+          onDebug(
+            `[runner:session] ${sessionId} runner_prep_reset_remote_ms=${resetRemoteMs}`,
+          )
+          opts.onInitStepDuration?.(
+            'runner_prep_reset_remote_ms',
+            resetRemoteMs / 1000,
           )
         }
       }
@@ -1887,8 +1969,24 @@ export async function handleSession(
           epoch > 1 &&
           !hookCheckoutPaths.includes(path)
         ) {
+          // Official 2.1.345 (#365): warn on kept-disk resume with --push-outcome-on-release
+          // and skip fetching the outcome branch if the source branch already holds its last commit.
+          const existingOutcomeTip = await revParseVerify(
+            canon,
+            `refs/heads/${primary}`,
+          )
+          const sourceHeadCommit = await revParseVerify(path, 'HEAD')
+          if (existingOutcomeTip) {
+            onStatus(formatPushOutcomeKeptDiskWarning(path, primary))
+          }
+          const shouldFetch = await shouldFetchOutcomeBranchOnResume(
+            canon,
+            existingOutcomeTip,
+            sourceHeadCommit,
+          )
           if (
-            await fetchPriorOutcomeBranch(
+            shouldFetch &&
+            (await fetchPriorOutcomeBranch(
               canon,
               primary,
               {
@@ -1903,7 +2001,7 @@ export async function handleSession(
               PUSH_ON_RELEASE_RESUME_FETCH_MS,
               onDebug,
               signal,
-            )
+            ))
           ) {
             startPoint = `refs/remotes/origin/${primary}`
           }
@@ -1959,6 +2057,7 @@ export async function handleSession(
     // densable rBh confine (EKn + kjv + outside-workspace) before spawn
     const confineMode: ConfineRepoSettings =
       opts.confineRepoSettings ?? 'enforce'
+    const repoSettingsStart = performance.now()
     const confineResult = await applyRepoSettingsConfine({
       mode: confineMode,
       childCwd,
@@ -1966,8 +2065,17 @@ export async function handleSession(
       preparedPaths: workspacePaths,
       configDir,
       stageFileRoot,
+      trustWorkspace: opts.trustWorkspace,
       onStatus,
     })
+    const repoSettingsMs = Math.round(performance.now() - repoSettingsStart)
+    onDebug(
+      `[runner:session] ${sessionId} runner_prep_repo_settings_ms=${repoSettingsMs}`,
+    )
+    opts.onInitStepDuration?.(
+      'runner_prep_repo_settings_ms',
+      repoSettingsMs / 1000,
+    )
 
     // densable post-confine EKn: session config dir vs global sG/Kw/f2t temps
     assertConfigDirOutsideGlobalTemp(configDir)
@@ -2074,7 +2182,13 @@ export async function handleSession(
         onStatus(
           `[runner:session] ${sessionId} ${exitReason}: --push-outcome-on-release pushing ${outcomeTracks.length} outcome branch(es) to the source remote`,
         )
-        const budgetEnd = Date.now() + PUSH_OUTCOME_BUDGET_MS
+        // Official 2.1.345 (#363, #371): allow slow pushes up to 15 minutes
+        // (PUSH_OUTCOME_SLOW_MAX_MS) unless the runner is shutting down
+        // (signal.aborted), where it is capped by PUSH_OUTCOME_BUDGET_MS.
+        const pushBudgetMs = signal.aborted
+          ? PUSH_OUTCOME_BUDGET_MS
+          : PUSH_OUTCOME_SLOW_MAX_MS
+        const budgetEnd = Date.now() + pushBudgetMs
         for (const track of outcomeTracks) {
           let remain = budgetEnd - Date.now()
           if (remain <= 0) {
@@ -2103,21 +2217,34 @@ export async function handleSession(
             )
             continue
           }
-          await pushOutcomeBranch(
-            track.canonicalPath,
-            track.branch,
-            {
-              type: track.source.type,
-              repo: track.source.repo,
-              ref: track.source.ref,
-              url: track.source.url,
-              getAuthToken: track.source.getAuthToken,
-              governedMount: track.source.governedMount,
-              upstreamUrl: track.source.upstreamUrl,
-            },
-            remain,
-            onDebug,
-          )
+          let slowPushTimer: ReturnType<typeof setTimeout> | undefined
+          if (remain > PUSH_OUTCOME_BUDGET_MS) {
+            slowPushTimer = setTimeout(() => {
+              onStatus(
+                `[runner:exit] waiting for the slow --push-outcome-on-release push of ${track.branch} (session ${sessionId}) — holding up to ${Math.round(PUSH_OUTCOME_SLOW_MAX_MS / 60_000)}m so commits are not lost`,
+              )
+            }, PUSH_OUTCOME_BUDGET_MS)
+            slowPushTimer.unref?.()
+          }
+          try {
+            await pushOutcomeBranch(
+              track.canonicalPath,
+              track.branch,
+              {
+                type: track.source.type,
+                repo: track.source.repo,
+                ref: track.source.ref,
+                url: track.source.url,
+                getAuthToken: track.source.getAuthToken,
+                governedMount: track.source.governedMount,
+                upstreamUrl: track.source.upstreamUrl,
+              },
+              remain,
+              onDebug,
+            )
+          } finally {
+            if (slowPushTimer) clearTimeout(slowPushTimer)
+          }
         }
       }
 
@@ -2559,6 +2686,12 @@ export async function handleSession(
           endInitOk()
         },
         onReadyIdle: opts.onReadyIdle,
+        onTurnApiError: opts.onTurnApiError,
+        onPreToolUseUnchecked: opts.onPreToolUseUnchecked,
+        onChildSpawned: opts.onChildSpawned,
+        onChildExited: opts.onChildExited,
+        baseDir,
+        managedSettings: opts.managedSettings,
         onMaxLifetimeDeadline: opts.onMaxLifetimeDeadline,
         onStdinReady: write => {
           // densable onChildStdinReady: Qt=Wr; if(ke) Wr(Ze)
@@ -2803,12 +2936,26 @@ export async function handleSession(
       onStatus,
     })
     if (worktreesLive.length > 0) {
-      await cleanupSessionWorktrees({
-        worktrees: worktreesLive,
-        onDebug,
-      }).catch(err => {
-        onDebug(`[runner:session] worktree cleanup failed: ${errMsg(err)}`)
-      })
+      // Official 2.1.345 (#264): preserve session worktrees when the server or
+      // a proxy refused the session (409 epoch_conflict or setup refusal before
+      // takeover) instead of deleting them.
+      if (
+        shouldPreserveWorktreeOnSessionEnd({
+          epochStale: epochStaleForCleanup,
+          serverOrProxyRefused: exitResultForCleanup === 'abandoned',
+        })
+      ) {
+        onStatus(
+          `[runner:session] ${sessionId}: preserving ${worktreesLive.length} worktree(s) (session refused/abandoned before takeover)`,
+        )
+      } else {
+        await cleanupSessionWorktrees({
+          worktrees: worktreesLive,
+          onDebug,
+        }).catch(err => {
+          onDebug(`[runner:session] worktree cleanup failed: ${errMsg(err)}`)
+        })
+      }
     }
     for (const track of outcomeTracksLive) {
       await cleanupOutcomeBranch(

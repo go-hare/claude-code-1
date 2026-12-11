@@ -693,6 +693,24 @@ export const GIT_READ_ONLY_COMMANDS: Record<string, ExternalCommandConfig> = {
       '--broken': 'none', // Append "-broken" if repository is in invalid state
     },
   },
+  // Official 2.1.345 (#322): git ls-tree is read-only tree inspection used by
+  // /code-review when reviewing a branch or commit that isn't checked out.
+  'git ls-tree': {
+    safeFlags: {
+      '-d': 'none',
+      '-r': 'none',
+      '-t': 'none',
+      '-l': 'none',
+      '--long': 'none',
+      '-z': 'none',
+      '--name-only': 'none',
+      '--name-status': 'none',
+      '--object-only': 'none',
+      '--full-name': 'none',
+      '--full-tree': 'none',
+      '--abbrev': 'none',
+    },
+  },
   // git cat-file is read-only object inspection — displays type, size, or content of objects
   // NOTE: --batch (without --check) is intentionally excluded — it reads arbitrary objects
   // from stdin which could be exploited in piped commands to dump sensitive objects.

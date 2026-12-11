@@ -61,6 +61,7 @@ export type HookTraceNode = {
 export type FunctionHookBudget = {
   readonly ms: number
   readonly remainingMs: number
+  readonly catchMs: 1_000 | 15_000
 }
 
 export type FunctionHookHandler = (
@@ -402,6 +403,31 @@ export type UiViewShowResult =
   | 'elsewhere'
 
 export type ModelPromptBlock = { text: string; cache?: boolean }
+
+/** Official 2.1.345 (#8): one tool offered to the model via `$.model.complete`. */
+export type ModelTool = {
+  name: string
+  description: string
+  inputSchema: Record<string, unknown>
+}
+
+/** Official 2.1.345 (#8): prefix conversation selector for `$.model.complete({ from })`. */
+export type ModelFromRef = {
+  agentId?: string
+  upTo?: string
+}
+
+/** Official 2.1.345 (#8): content block in `ApiMessage` / `ModelCompleteResult.content`. */
+export type ApiContentBlock = {
+  type: string
+  [key: string]: unknown
+}
+
+/** Official 2.1.345 (#8): API message passed in `prompt` / `promptMessages`. */
+export type ApiMessage = {
+  role: 'user' | 'assistant'
+  content: string | readonly ApiContentBlock[]
+}
 
 export type McpListedTool = {
   name: string

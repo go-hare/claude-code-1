@@ -794,7 +794,82 @@ export function fastDiffLines(
   return changes
 }
 
-/** Gold 334 `Dge` (`chunk-fcjxxw9t.js`): fast structured patch with budget/timeout support. */
+function trimCommonPrefixSuffixWindow(
+  oldStr: string,
+  newStr: string,
+  context: number,
+):
+  | {
+      oldSlice: string
+      newSlice: string
+      lineOffset: number
+    }
+  | undefined {
+  // Only trim when inputs are large enough to benefit and context is finite/small
+  if (context > 10_000 || (oldStr.length < 16_384 && newStr.length < 16_384)) {
+    return undefined
+  }
+  const minLen = Math.min(oldStr.length, newStr.length)
+  let prefixChars = commonEdgeLength(oldStr, newStr, minLen, 1)
+  while (
+    prefixChars < minLen &&
+    oldStr.charCodeAt(prefixChars) === newStr.charCodeAt(prefixChars)
+  ) {
+    prefixChars++
+  }
+  if (prefixChars === oldStr.length && prefixChars === newStr.length) {
+    return { oldSlice: '', newSlice: '', lineOffset: 0 }
+  }
+  const maxSuffix = minLen - prefixChars
+  let suffixChars = commonEdgeLength(oldStr, newStr, maxSuffix, -1)
+  while (
+    suffixChars < maxSuffix &&
+    oldStr.charCodeAt(oldStr.length - 1 - suffixChars) ===
+      newStr.charCodeAt(newStr.length - 1 - suffixChars)
+  ) {
+    suffixChars++
+  }
+  let sliceStart =
+    prefixChars > 0 ? oldStr.lastIndexOf('\n', prefixChars - 1) + 1 : 0
+  for (let i = 0; i < context && sliceStart > 0; i++) {
+    sliceStart =
+      sliceStart > 1 ? oldStr.lastIndexOf('\n', sliceStart - 2) + 1 : 0
+  }
+  let oldSliceEnd = oldStr.length - suffixChars
+  const nl = oldStr.indexOf('\n', oldSliceEnd)
+  if (nl === -1) {
+    oldSliceEnd = oldStr.length
+  } else {
+    oldSliceEnd = nl + 1
+    for (let i = 0; i < context && oldSliceEnd < oldStr.length; i++) {
+      const nextNl = oldStr.indexOf('\n', oldSliceEnd)
+      if (nextNl === -1) {
+        oldSliceEnd = oldStr.length
+        break
+      }
+      oldSliceEnd = nextNl + 1
+    }
+  }
+  const keptTail = oldStr.length - oldSliceEnd
+  if (sliceStart === 0 && keptTail === 0) {
+    return undefined
+  }
+  const newSliceEnd = Math.max(sliceStart, newStr.length - keptTail)
+  const oldSlice = oldStr.slice(sliceStart, Math.max(sliceStart, oldSliceEnd))
+  const newSlice = newStr.slice(sliceStart, Math.max(sliceStart, newSliceEnd))
+  if (oldSlice.length >= oldStr.length && newSlice.length >= newStr.length) {
+    return undefined
+  }
+  const lineOffset =
+    sliceStart > 0 ? countChar(oldStr.slice(0, sliceStart), '\n') : 0
+  return {
+    oldSlice,
+    newSlice,
+    lineOffset,
+  }
+}
+
+/** Gold 334 `Dge` (`chunk-fcjxxw9t.js`) + 2.1.340 (#162): fast structured patch with budget/timeout support. */
 export function fastStructuredPatch(
   oldFileName: string,
   newFileName: string,
@@ -813,6 +888,28 @@ export function fastStructuredPatch(
     }
   | undefined {
   const { context } = opts
+  // Official 2.1.340 (#162): trim identical prefix/suffix lines before invoking
+  // Bun diff or Myers search so small edits in very large files stay O(changed).
+  const trimmed = trimCommonPrefixSuffixWindow(oldStr, newStr, context)
+  if (trimmed) {
+    if (trimmed.oldSlice === '' && trimmed.newSlice === '') {
+      return { oldFileName, newFileName, oldHeader, newHeader, hunks: [] }
+    }
+    const sub = fastStructuredPatch(
+      oldFileName,
+      newFileName,
+      trimmed.oldSlice,
+      trimmed.newSlice,
+      oldHeader,
+      newHeader,
+      opts,
+    )
+    if (!sub) return undefined
+    return {
+      ...sub,
+      hunks: adjustHunkLineNumbers(sub.hunks, trimmed.lineOffset),
+    }
+  }
   const bun = getBunDiffForBudget('lines', oldStr, newStr, opts)
   const bunHunks = bun?.diff.hunks(oldStr, newStr, {
     maxEditLength: bun.maxEditLength,

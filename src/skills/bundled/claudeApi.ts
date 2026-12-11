@@ -125,6 +125,8 @@ export const CLAUDE_API_SUBCOMMANDS = [
   'hillclimb',
   'harness-audit',
   'preserved-thinking-migration',
+  'user-profiles',
+  'customer-zdr-eligibility',
 ] as const
 
 export type ClaudeApiSubcommand =
@@ -183,6 +185,11 @@ ${liveSources}
         '## Security Comparison Unavailable\n\nThe `managed-agents-secure` command follows a guide from the reference files, which are not on disk this session. If the request is for it, say that it is unavailable and stop: do not run `ant` commands or check the deployment by hand.',
       )
     }
+    if (subcommand === 'customer-zdr-eligibility') {
+      parts.push(
+        "## Customer ZDR Eligibility Unavailable\n\nThe `customer-zdr-eligibility` command is unavailable in this session, because Claude Code's check on tool calls doesn't run here or the skill's files couldn't be saved. Say so in one sentence and stop.",
+      )
+    }
     parts.push(
       "## Harness Audit Unavailable\n\nThe `harness-audit` command follows `shared/harness-audit.md`, which isn't available this session. If the request is for a harness audit, tell the user the skill's files couldn't be saved and that running `/claude-api` again will retry, then stop without reading the project's files or running git.",
     )
@@ -220,7 +227,9 @@ ${processSkillMarkdown(readme, content.SKILL_MODEL_VARS).trim()}
   } else if (
     subcommand !== 'prompt-audit' &&
     subcommand !== 'harness-audit' &&
-    subcommand !== 'managed-agents-secure'
+    subcommand !== 'managed-agents-secure' &&
+    subcommand !== 'user-profiles' &&
+    subcommand !== 'customer-zdr-eligibility'
   ) {
     parts.push(
       extracted

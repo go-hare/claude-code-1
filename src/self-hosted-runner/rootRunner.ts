@@ -25,10 +25,19 @@ import {
   fchmod,
   type WriteStream,
 } from 'node:fs'
-import { access, lstat, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import {
+  access,
+  lstat,
+  mkdir,
+  readFile,
+  rm,
+  stat,
+  unlink,
+  writeFile,
+} from 'node:fs/promises'
 import { getErrnoCode } from 'src/utils/errors.js'
 import { isPluginFsNetworkOrDevicePath } from 'src/utils/path.js'
-import { homedir, hostname } from 'node:os'
+import { homedir, hostname, tmpdir } from 'node:os'
 import {
   dirname,
   isAbsolute,
@@ -64,6 +73,7 @@ import {
   coauthorHookStubs,
   configureAnthropicGitProxy,
   configureGitSigning,
+  formatGitSslNoVerifyWarning,
   GIT_PROXY_CRED_HELPER_CONTENT,
   GitConfigureCheckError,
   GitVersionTimeoutError,
@@ -74,12 +84,19 @@ import {
 import {
   classifyPollError,
   clearChildMetricsForSession,
+  clearSessionReleaseRefused,
   createRunnerHealthState,
+  markSessionReleaseRefused,
   observeInitDuration,
+  observeInitStepDuration,
+  recordPreToolUseUncheckedCall,
+  recordReleaseCall,
+  recordTurnApiError,
   startHealthServer,
   UNKNOWN_CLIENT_PLATFORM,
   type RunnerHealthState,
 } from './healthMetrics.js'
+import { killSessionProcessTree } from './killSessionProcessTree.js'
 import { getPostSessionHookInFlightCount } from './postSessionInFlight.js'
 import {
   buildRunnerHostPosture,
@@ -93,6 +110,7 @@ import {
   createSelfHostedRunnerApi,
   formatRegisterRunnerRefusal,
   isRetryableRunnerError,
+  isTerminalWorkOrderRefusal,
   resolveRunnerVersion,
   type SelfHostedRunnerApi,
 } from './runnerApi.js'
@@ -101,7 +119,11 @@ import type {
   handleSession as HandleSessionFn,
 } from './sessionHandler.js'
 import type { BgTaskSnapshot, SessionActivityKind } from './sessionActivity.js'
-import { extractSessionActorEmail } from './sessionChild.js'
+import {
+  extractSessionActorEmail,
+  type ManagedRunnerAuthSettings,
+} from './sessionChild.js'
+import { HooksDirProbeError, validateHooksDirStartup } from './sessionHooks.js'
 import {
   createRunnerTokenRefreshScheduler,
   decodeRunnerTokenExpirySeconds,
@@ -1315,6 +1337,174 @@ export function resolveExec(execPath: string | undefined): {
   }
 }
 
+/**
+ * Official 2.1.345 (#362) — warn at startup when `--exec-path` names a file
+ * that is missing, not a regular file, or not executable (`X_OK`).
+ */
+export async function validateExecPathStartup(
+  execPath: string | undefined,
+  onStatus: (msg: string) => void,
+): Promise<boolean> {
+  if (!execPath) return true
+  try {
+    const st = await stat(execPath)
+    if (!st.isFile()) {
+      onStatus(
+        `[runner:warn] --exec-path "${execPath}" is not a regular file and cannot be executed. Fix --exec-path or drop it to use this runner's own binary.`,
+      )
+      return false
+    }
+    await access(execPath, fsConstants.X_OK)
+    return true
+  } catch (err) {
+    const code = getErrnoCode(err)
+    if (code === 'ENOENT') {
+      onStatus(
+        `[runner:warn] --exec-path "${execPath}" does not exist and cannot be executed. Fix --exec-path or drop it to use this runner's own binary.`,
+      )
+    } else if (code === 'EACCES' || code === 'EPERM') {
+      onStatus(
+        `[runner:warn] --exec-path "${execPath}" is not executable (chmod +x ${execPath}). Fix its permissions or drop --exec-path.`,
+      )
+    } else {
+      onStatus(
+        `[runner:warn] --exec-path "${execPath}" could not be verified as executable: ${errMsg(err)}`,
+      )
+    }
+    return false
+  }
+}
+
+/**
+ * Official 2.1.345 (#263) — detect OS file descriptor exhaustion (`EMFILE`/`ENFILE`)
+ * so the runner pauses accepting new work without terminating active sessions.
+ */
+export function isFdExhaustionError(err: unknown): boolean {
+  const code = getErrnoCode(err)
+  if (code === 'EMFILE' || code === 'ENFILE') return true
+  if (err instanceof Error && /\b(?:EMFILE|ENFILE)\b/.test(err.message)) {
+    return true
+  }
+  return false
+}
+
+/**
+ * Official 2.1.345 (#364) — probe whether the temporary folder (`TMPDIR` / `os.tmpdir()`)
+ * is writable before accepting sessions.
+ */
+export async function probeTmpdirWritable(
+  dir: string = tmpdir(),
+): Promise<{ writable: boolean; reason?: string }> {
+  const probePath = join(
+    dir,
+    `.claude-runner-tmp-probe-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+  )
+  try {
+    await writeFile(probePath, '', { flag: 'wx', mode: 0o600 })
+    await unlink(probePath).catch(() => {})
+    return { writable: true }
+  } catch (err) {
+    return { writable: false, reason: errMsg(err) }
+  }
+}
+
+/**
+ * Official 2.1.345 (#263) — install a fatal internal-error (`uncaughtException`)
+ * teardown handler that terminates all spawned session child process trees
+ * before exiting so no orphaned sessions remain running.
+ */
+export function registerFatalTeardownHandler(
+  getActiveChildPids: () => Iterable<number>,
+  onStatus: (msg: string) => void,
+  exitFn: (code: number) => void = code => process.exit(code),
+): () => void {
+  const onFatal = (err: Error): void => {
+    onStatus(
+      `[runner:fatal] internal error (${errMsg(err)}) — terminating active session process trees before exit`,
+    )
+    for (const pid of getActiveChildPids()) {
+      try {
+        void killSessionProcessTree(pid, onStatus)
+      } catch {
+        /* best-effort */
+      }
+    }
+    exitFn(1)
+  }
+  process.on('uncaughtException', onFatal)
+  return () => {
+    process.removeListener('uncaughtException', onFatal)
+  }
+}
+
+/**
+ * Official 2.1.345 (#364, #372) — register a runner, keeping on-demand
+ * work-order runners retrying indefinitely on transient failures and exiting
+ * only on terminal work-order refusals (`work_order_not_redeemable` / org disabled).
+ */
+export async function registerRunnerWithWorkOrderRetry<T>(opts: {
+  isWorkOrder: boolean
+  register: () => Promise<T>
+  onStatus: (msg: string) => void
+  signal?: AbortSignal
+  initialDelayMs?: number
+  maxDelayMs?: number
+  maxAttemptsNonWorkOrder?: number
+}): Promise<T | undefined> {
+  if (!opts.isWorkOrder) {
+    return retryAsync(opts.register, {
+      initialDelayMs: opts.initialDelayMs ?? 1000,
+      maxDelayMs: opts.maxDelayMs ?? 16_000,
+      maxAttempts: opts.maxAttemptsNonWorkOrder ?? 5,
+      shouldRetry: isRetryableRunnerError,
+      signal: opts.signal,
+      onRetry: (attempt, err) => {
+        opts.onStatus(
+          `RegisterRunner attempt ${attempt} transient failure (${errMsg(err)}) — retrying`,
+        )
+      },
+    })
+  }
+  let attempt = 0
+  let delayMs = opts.initialDelayMs ?? 1000
+  const maxDelay = opts.maxDelayMs ?? 16_000
+  while (!opts.signal?.aborted) {
+    attempt++
+    try {
+      return await opts.register()
+    } catch (err) {
+      if (isTerminalWorkOrderRefusal(err)) {
+        throw err
+      }
+      if (!isRetryableRunnerError(err) && isAuthFailure(err)) {
+        // Work-order runners keep retrying transient/proxy 407/5xx/429/network
+        // errors; only stop on terminal work_order_not_redeemable or org disabled
+        // unless this is a plain non-work-order auth rejection.
+        const status =
+          err && typeof err === 'object' && 'httpStatus' in err
+            ? (err as { httpStatus?: number }).httpStatus
+            : undefined
+        if (status === 401 || status === 403) {
+          throw err
+        }
+      }
+      opts.onStatus(
+        `RegisterRunner (work-order) attempt ${attempt} failed (${errMsg(err)}) — retrying in ${Math.round(delayMs / 1000)}s`,
+      )
+      await new Promise<void>(resolve => {
+        const timer = setTimeout(resolve, delayMs)
+        const onAbort = (): void => {
+          clearTimeout(timer)
+          resolve()
+        }
+        opts.signal?.addEventListener('abort', onAbort, { once: true })
+      })
+      delayMs = Math.min(delayMs * 2, maxDelay)
+    }
+  }
+  return undefined
+}
+
 // ── help ───────────────────────────────────────────────────────────────────
 
 export function formatRootHelp(): string {
@@ -1508,6 +1698,10 @@ export type PollSkeletonOpts = {
   confineRepoSettings?: ConfineRepoSettings
   useAnthropicGitProxy?: boolean
   useAnthropicGh?: UseAnthropicGhSetting
+  /** Official 2.1.345 (#176): managed settings cloud provider & sign-in preservation */
+  managedSettings?: ManagedRunnerAuthSettings
+  /** Official 2.1.345 (#364): override TMPDIR writability probe in tests */
+  probeTmpdir?: () => Promise<{ writable: boolean; reason?: string }>
   onStatus: (msg: string) => void
   onDebug: (msg: string) => void
   /**
@@ -1852,6 +2046,14 @@ export async function runPollSkeleton(
     }
   }
 
+  const activeChildPids = new Set<number>()
+  const uninstallFatalTeardown = registerFatalTeardownHandler(
+    () => activeChildPids,
+    opts.onStatus,
+  )
+  const probeTmpdirFn = opts.probeTmpdir ?? (() => probeTmpdirWritable())
+  let tmpdirBlocked = false
+
   try {
     while (!signal.aborted) {
       if (retiring && occupiedSlotCount() === 0) {
@@ -1869,9 +2071,26 @@ export async function runPollSkeleton(
         return 'drained'
       }
 
-      const available = retiring
+      let available = retiring
         ? 0
         : Math.max(0, opts.capacity - occupiedSlotCount())
+      if (available > 0) {
+        const tmpCheck = await probeTmpdirFn()
+        if (!tmpCheck.writable) {
+          available = 0
+          if (!tmpdirBlocked) {
+            tmpdirBlocked = true
+            opts.onStatus(
+              `[runner:warn] pausing new sessions until the temporary folder can be used: ${tmpCheck.reason ?? 'not writable'}`,
+            )
+          }
+        } else if (tmpdirBlocked) {
+          tmpdirBlocked = false
+          opts.onStatus(
+            '[runner:main] the temporary folder can be used again — resuming session intake',
+          )
+        }
+      }
       const wakeSrc = wakeQueue.consume()
       if (wakeSrc === 'SSE') {
         await sleepMs(Math.floor(Math.random() * SSE_WAKE_JITTER_MS), signal)
@@ -1939,6 +2158,13 @@ export async function runPollSkeleton(
         }
       } catch (err) {
         if (signal.aborted) break
+        if (isFdExhaustionError(err)) {
+          opts.onStatus(
+            `[runner:warn] file descriptor limit reached (${errMsg(err)}) — pausing new work intake while keeping ${active.size} active session(s) running`,
+          )
+          await sleepMs(opts.pollIntervalOverrideMs ?? 5_000, signal)
+          continue
+        }
         if (health) health.pollErrors[classifyPollError(err)]++
         const msg = errMsg(err)
         if (isAuthFailure(err)) {
@@ -2587,7 +2813,11 @@ export async function runPollSkeleton(
               .releaseSession(opts.tokenState.runnerToken, sessionId)
               .then(({ released }) => {
                 releaseFailStreak = 0
+                if (health) {
+                  recordReleaseCall(health, released ? 'released' : 'refused')
+                }
                 if (released) {
+                  if (health) clearSessionReleaseRefused(health, metricsSid)
                   if (finished || childAc.signal.aborted) return
                   releaseFalseCounts.delete(sessionId)
                   opts.onStatus(
@@ -2600,6 +2830,7 @@ export async function runPollSkeleton(
                   }
                   return
                 }
+                if (health) markSessionReleaseRefused(health, metricsSid)
                 if (finished || childAc.signal.aborted) return
                 releasedAwaitingDeassign.delete(sessionId)
                 if (initObserved) {
@@ -2632,6 +2863,7 @@ export async function runPollSkeleton(
                 if (!turnInFlight && !deferredHold) armIdleClock(kind)
               })
               .catch(err => {
+                if (health) recordReleaseCall(health, 'error')
                 releasedAwaitingDeassign.delete(sessionId)
                 releaseFailStreak++
                 const streakNote =
@@ -2752,6 +2984,23 @@ export async function runPollSkeleton(
                 startupTimeoutMs,
                 onSessionActivity,
                 onMaxLifetimeDeadline: () => requestStandingRelease('max-age'),
+                managedSettings: opts.managedSettings,
+                onInitStepDuration: health
+                  ? (step, durationSec) =>
+                      observeInitStepDuration(health, step, durationSec)
+                  : undefined,
+                onTurnApiError: health
+                  ? errorKind => recordTurnApiError(health, errorKind)
+                  : undefined,
+                onPreToolUseUnchecked: health
+                  ? () => recordPreToolUseUncheckedCall(health)
+                  : undefined,
+                onChildSpawned: pid => {
+                  activeChildPids.add(pid)
+                },
+                onChildExited: pid => {
+                  activeChildPids.delete(pid)
+                },
                 onBgTaskLedger: n => {
                   const slot = active.get(sessionId)
                   if (slot) slot.liveBgTasks = n
@@ -3100,6 +3349,7 @@ export async function runPollSkeleton(
       }
     } finally {
       clearInterval(heartbeat)
+      uninstallFatalTeardown()
     }
 
     let deregistered = false
@@ -3426,20 +3676,52 @@ export async function selfHostedRunnerMain(
     readDrainWaitMs(),
     args.pushOutcomeOnRelease ? PUSH_OUTCOME_BUDGET_MS : 0,
   )
-  const budgetMsg = `[runner] This runner needs up to ${budgetSec}s to stop the Claude process and run the post-session hook on shutdown, and force-exits after ${budgetSec}s (a session release already in flight when shutdown begins can add up to ${RELEASE_IN_FLIGHT_SHUTDOWN_PAD_MS / 1000}s, normally well under 1s, before the runner deregisters). Configure your process supervisor's stop timeout to at least ${budgetSec}s (e.g. terminationGracePeriodSeconds on Kubernetes, stop_grace_period on Docker Compose, TimeoutStopSec on systemd, or your platform's equivalent).`
+  const budgetMsg = `[runner] This runner needs up to ${budgetSec}s to stop the Claude process and run the post-session hook on shutdown, and force-exits after ${budgetSec}s (a session release already in flight when shutdown begins can add up to ${RELEASE_IN_FLIGHT_SHUTDOWN_PAD_MS / 1000}s, normally well under 1s, before the runner deregisters).${args.pushOutcomeOnRelease ? ' With --push-outcome-on-release enabled, a slow push can hold its session for up to 15 minutes; give this runner at least 110 seconds to stop.' : ''} Configure your process supervisor's stop timeout to at least ${budgetSec}s (e.g. terminationGracePeriodSeconds on Kubernetes, stop_grace_period on Docker Compose, TimeoutStopSec on systemd, or your platform's equivalent).`
   onStatus(budgetMsg)
+
+  // Official 2.1.345 (#370): warn when GIT_SSL_NO_VERIFY is set on the runner.
+  const sslNoVerifyWarn = formatGitSslNoVerifyWarning(process.env)
+  if (sslNoVerifyWarn) onStatus(sslNoVerifyWarn)
+
+  // Official 2.1.345 (#261, #368): validate --hooks-dir at startup with 60s bound.
+  const hooksDirEnv = process.env.SELF_HOSTED_RUNNER_HOOKS_DIR
+  if (hooksDirEnv) {
+    try {
+      await validateHooksDirStartup(hooksDirEnv, onStatus)
+    } catch (err) {
+      if (err instanceof HooksDirProbeError) {
+        onStatus(`[runner:fatal] ${err.message}`)
+        await flushLog()
+        process.exit(1)
+      }
+      throw err
+    }
+  }
+
+  // Official 2.1.345 (#362): warn if --exec-path is missing or not executable.
+  if (args.execPath) {
+    await validateExecPathStartup(args.execPath, onStatus)
+  }
 
   // densable azv: if no --exec-path, try hooks-dir/command before resolveExec
   let execPathArg = args.execPath
-  if (!execPathArg) {
-    const hooksDir = process.env.SELF_HOSTED_RUNNER_HOOKS_DIR
-    if (hooksDir) {
-      const { resolveHookPath } = await import('./sessionHooks.js')
-      const commandHook = await resolveHookPath(hooksDir, 'command')
+  if (!execPathArg && hooksDirEnv) {
+    const { resolveHookPath } = await import('./sessionHooks.js')
+    try {
+      const commandHook = await resolveHookPath(hooksDirEnv, 'command', {
+        onStatus,
+      })
       if (commandHook) {
         execPathArg = commandHook
         onStatus(`[runner:hook] using command hook ${commandHook}`)
       }
+    } catch (err) {
+      if (err instanceof HooksDirProbeError) {
+        onStatus(`[runner:fatal] ${err.message}`)
+        await flushLog()
+        process.exit(1)
+      }
+      throw err
     }
   }
   const { execPath, execArgs } = resolveExec(execPathArg)
@@ -3531,21 +3813,19 @@ export async function selfHostedRunnerMain(
 
   let runnerId: string
   let runnerToken: string
+  const isWorkOrderRunner = extractSpawnSessionId(secret) !== null
   try {
-    const reg = await retryAsync(
-      () => api.registerRunner(clientLabel, args.lockToAccountId),
-      {
-        initialDelayMs: 1000,
-        maxDelayMs: 16_000,
-        maxAttempts: 5,
-        shouldRetry: isRetryableRunnerError,
-        onRetry: (Y, re) => {
-          onStatus(
-            `RegisterRunner attempt ${Y} transient failure (${re instanceof Error ? re.message : re}) — retrying`,
-          )
-        },
-      },
-    )
+    // Official 2.1.345 (#364, #372): on-demand runners with a work order keep
+    // retrying registration on transient failures and do NOT start /healthz
+    // until registration succeeds (give liveness probes >= 2 minutes).
+    const reg = await registerRunnerWithWorkOrderRetry({
+      isWorkOrder: isWorkOrderRunner,
+      register: () => api.registerRunner(clientLabel, args.lockToAccountId),
+      onStatus,
+      initialDelayMs: 1000,
+      maxDelayMs: 16_000,
+      maxAttemptsNonWorkOrder: 5,
+    })
     if (!reg) {
       await flushLog()
       process.exit(1)
@@ -3708,6 +3988,11 @@ export async function selfHostedRunnerMain(
   // with an explicit reason.
   let hostConfigSnapshot: HostConfigSnapshot | undefined
   let governedGitConfigSeed: string | undefined
+  let managedSettingsForPosture: {
+    permissions?: { defaultMode?: unknown; disableAutoMode?: unknown } | null
+    env?: Record<string, unknown> | null
+    apiKeyHelper?: string | null
+  } | null = null
   try {
     if (args.useAnthropicGitProxy) {
       gitProxyGlobalConfigPath =
@@ -3836,10 +4121,6 @@ export async function selfHostedRunnerMain(
     }
     // Official 2.1.337 (#400): report host posture (third_party_provider,
     // host_default_mode, managed_disables_auto_mode) on /v1/code/sessions/:id/remote.
-    let managedSettingsForPosture: {
-      permissions?: { defaultMode?: unknown; disableAutoMode?: unknown } | null
-      env?: Record<string, unknown> | null
-    } | null = null
     try {
       const { getSettingsForSource } = await import(
         '../utils/settings/settings.js'
@@ -3920,6 +4201,7 @@ export async function selfHostedRunnerMain(
         confineRepoSettings: args.confineRepoSettings,
         useAnthropicGitProxy: args.useAnthropicGitProxy,
         useAnthropicGh: args.useAnthropicGh,
+        managedSettings: managedSettingsForPosture,
         anthropicGitProxyBaseUrl: args.useAnthropicGitProxy
           ? args.apiUrl
           : undefined,

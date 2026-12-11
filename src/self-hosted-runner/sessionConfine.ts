@@ -598,13 +598,180 @@ export type ApplyConfineResult = {
   repoDisablesAllHooks: boolean
 }
 
+export type UntrustedRepoDroppedSummary = {
+  sourceFile: string
+  allowRulesCount: number
+  additionalDirectories: string[]
+  sandboxAllowedDomains: string[]
+  disableAutoMode: boolean
+  model?: string
+}
+
+/**
+ * Official 2.1.345 (#66) — strip repo-committed settings keys that are ignored
+ * under `--trust-workspace false`: `permissions.allow`,
+ * `permissions.additionalDirectories`, `sandbox.network.allowedDomains` /
+ * `sandbox.allowedDomains`, `disableAutoMode`, and `model`.
+ */
+export function stripUntrustedRepoSettings(
+  rawSettings: Record<string, unknown>,
+  sourceFile = '.claude/settings.json',
+): {
+  sanitized: Record<string, unknown>
+  dropped: UntrustedRepoDroppedSummary
+} {
+  const sanitized: Record<string, unknown> = { ...rawSettings }
+  const dropped: UntrustedRepoDroppedSummary = {
+    sourceFile,
+    allowRulesCount: 0,
+    additionalDirectories: [],
+    sandboxAllowedDomains: [],
+    disableAutoMode: false,
+  }
+
+  if (
+    sanitized.permissions &&
+    typeof sanitized.permissions === 'object' &&
+    !Array.isArray(sanitized.permissions)
+  ) {
+    const perms = { ...(sanitized.permissions as Record<string, unknown>) }
+    if (Array.isArray(perms.allow) && perms.allow.length > 0) {
+      dropped.allowRulesCount = perms.allow.length
+      delete perms.allow
+    }
+    if (
+      Array.isArray(perms.additionalDirectories) &&
+      perms.additionalDirectories.length > 0
+    ) {
+      dropped.additionalDirectories = perms.additionalDirectories.filter(
+        (d): d is string => typeof d === 'string',
+      )
+      delete perms.additionalDirectories
+    }
+    if (perms.disableAutoMode !== undefined) {
+      dropped.disableAutoMode = true
+      delete perms.disableAutoMode
+    }
+    sanitized.permissions = perms
+  }
+
+  if (sanitized.disableAutoMode !== undefined) {
+    dropped.disableAutoMode = true
+    delete sanitized.disableAutoMode
+  }
+
+  if (typeof sanitized.model === 'string' && sanitized.model.trim() !== '') {
+    dropped.model = sanitized.model
+    delete sanitized.model
+  }
+
+  if (
+    sanitized.sandbox &&
+    typeof sanitized.sandbox === 'object' &&
+    !Array.isArray(sanitized.sandbox)
+  ) {
+    const sandbox = { ...(sanitized.sandbox as Record<string, unknown>) }
+    if (
+      Array.isArray(sandbox.allowedDomains) &&
+      sandbox.allowedDomains.length > 0
+    ) {
+      dropped.sandboxAllowedDomains.push(
+        ...sandbox.allowedDomains.filter(
+          (d): d is string => typeof d === 'string',
+        ),
+      )
+      delete sandbox.allowedDomains
+    }
+    if (
+      sandbox.network &&
+      typeof sandbox.network === 'object' &&
+      !Array.isArray(sandbox.network)
+    ) {
+      const net = { ...(sandbox.network as Record<string, unknown>) }
+      if (Array.isArray(net.allowedDomains) && net.allowedDomains.length > 0) {
+        dropped.sandboxAllowedDomains.push(
+          ...net.allowedDomains.filter(
+            (d): d is string => typeof d === 'string',
+          ),
+        )
+        delete net.allowedDomains
+      }
+      sandbox.network = net
+    }
+    sanitized.sandbox = sandbox
+  }
+
+  return { sanitized, dropped }
+}
+
+/**
+ * Official 2.1.345 (#66) — scan workspace repo settings under
+ * `--trust-workspace false` and log each ignored item to the runner log.
+ */
+export async function logIgnoredUntrustedRepoSettings(
+  roots: string[],
+  onStatus: (msg: string) => void,
+): Promise<UntrustedRepoDroppedSummary[]> {
+  const summaries: UntrustedRepoDroppedSummary[] = []
+  const seenFiles = new Set<string>()
+  for (const root of roots) {
+    for (const rel of [
+      join('.claude', 'settings.json'),
+      join('.claude', 'settings.local.json'),
+    ]) {
+      const filePath = join(root, rel)
+      if (seenFiles.has(filePath)) continue
+      seenFiles.add(filePath)
+      let raw: string
+      try {
+        raw = await withConfineFsTimeout(
+          readFile(filePath, 'utf8'),
+          `readFile ${filePath}`,
+        )
+      } catch {
+        continue
+      }
+      const parsed = parseSettingsJson(raw)
+      if (!parsed) continue
+      const { dropped } = stripUntrustedRepoSettings(parsed, filePath)
+      const items: string[] = []
+      if (dropped.allowRulesCount > 0) {
+        items.push(`Ignoring ${dropped.allowRulesCount} permissions.allow`)
+      }
+      if (dropped.additionalDirectories.length > 0) {
+        items.push(
+          `Ignoring ${dropped.additionalDirectories.length} additionalDirectories (${dropped.additionalDirectories.join(', ')})`,
+        )
+      }
+      if (dropped.sandboxAllowedDomains.length > 0) {
+        items.push(
+          `Ignoring ${dropped.sandboxAllowedDomains.length} sandbox allowedDomains (${dropped.sandboxAllowedDomains.join(', ')})`,
+        )
+      }
+      if (dropped.disableAutoMode) {
+        items.push('Ignoring repo disableAutoMode')
+      }
+      if (dropped.model !== undefined) {
+        items.push(`Ignoring repo model "${dropped.model}"`)
+      }
+      if (items.length > 0) {
+        onStatus(
+          `[runner:trust] --trust-workspace false in ${filePath}: ${items.join('; ')}. Put needed rules, folders (full paths), sandbox hosts, and model in the host's settings.json.`,
+        )
+        summaries.push(dropped)
+      }
+    }
+  }
+  return summaries
+}
+
 /**
  * densable rBh confine block after G2h:
  * EKn config/stage vs child scope → kjv scan → re-EKn with entry paths →
  * outside-workspace tre checks. warn logs + continues; enforce throws.
  */
 export async function applyRepoSettingsConfine(
-  opts: ApplyConfineOpts,
+  opts: ApplyConfineOpts & { trustWorkspace?: boolean },
 ): Promise<ApplyConfineResult> {
   const {
     mode,
@@ -619,6 +786,13 @@ export async function applyRepoSettingsConfine(
   // Always run base EKn for config/stage vs child write scope (densable pre-scan)
   assertNoSessionDirOverlap(configDir, 'config dir', childCwd, addDirs)
   assertNoSessionDirOverlap(stageFileRoot, 'stage-file root', childCwd, addDirs)
+
+  if (opts.trustWorkspace === false) {
+    await logIgnoredUntrustedRepoSettings(
+      [childCwd, ...preparedPaths],
+      onStatus,
+    )
+  }
 
   if (mode === 'off') {
     return {

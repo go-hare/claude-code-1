@@ -130,6 +130,12 @@ export const outputSchema = lazySchema(() =>
       .describe(
         'Diff of files a Bash command changed (PostToolUse hooks get changedFiles). Not always shown to the model.',
       ),
+    hiddenRunFailure: z
+      .enum(['tests', 'other'])
+      .optional()
+      .describe(
+        'Set when a piped test/build run failed even though the downstream pipe exited 0',
+      ),
   }),
 )
 

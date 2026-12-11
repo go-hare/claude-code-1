@@ -33,11 +33,14 @@ import {
   waitForFleetJobByShort,
 } from '../fleetView/helpers.js';
 import {
+  CLAUDE_AGENTS_RELAUNCH_CHOICES_ENV,
   FLEET_QUIT_TOKENS,
   FLEET_RESTART_OFFER_MSG,
   FLEET_RESTART_STOP_UNCONFIRMED_MSG,
   getAgentViewSessionState,
+  getAgentViewStopSlashHint,
   getAgentViewUnavailableSlashHint,
+  serializeAgentViewRelaunchChoices,
 } from './helpers.js';
 import type { AgentViewAction, ResumePickerEntry, UseAgentViewActionsParams } from './types.js';
 
@@ -346,6 +349,18 @@ export function useAgentViewDispatch(p: UseAgentViewActionsParams) {
                   exit: () => forceExit(),
                   // densable P("manual") → sf fleetview_update_manual with dispatchDefaults.
                   relaunch: async () => {
+                    // Official 2.1.345 (#219): carry /model, /effort, and /fast
+                    // new-session choices across an AgentView update relaunch.
+                    const serializedChoices = serializeAgentViewRelaunchChoices({
+                      model: sessionModel ?? effectiveDispatchDefaults?.model,
+                      effort: sessionEffort ?? effectiveDispatchDefaults?.effort,
+                      fastMode: sessionFastMode,
+                    });
+                    if (serializedChoices) {
+                      process.env[CLAUDE_AGENTS_RELAUNCH_CHOICES_ENV] = serializedChoices;
+                    } else {
+                      delete process.env[CLAUDE_AGENTS_RELAUNCH_CHOICES_ENV];
+                    }
                     await relaunchAgentsView({
                       mode: 'manual',
                       cwdFilter,
@@ -370,6 +385,20 @@ export function useAgentViewDispatch(p: UseAgentViewActionsParams) {
             ).catch(err => {
               setError(err instanceof Error ? err.message : String(err));
             });
+            return;
+          }
+          // Official 2.1.345 (#320): `/stop` has isEnabled() === false outside
+          // a background session; intercept it explicitly so typing `/stop` in
+          // `claude agents` does not fall through to parseDispatch and launch a
+          // new session.
+          if (nameToken.toLowerCase() === 'stop' || cmd?.name === 'stop') {
+            setError(null);
+            logEvent('tengu_slash_command_unavailable', {
+              command_name: 'stop',
+              surface: 'fleet-local',
+              reason: 'unavailable_in_agent_view',
+            });
+            setInfo(getAgentViewStopSlashHint());
             return;
           }
           if (cmd && cmd.type !== 'prompt' && isCommandEnabled(cmd)) {

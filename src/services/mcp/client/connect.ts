@@ -115,10 +115,12 @@ import {
   notifyMcpServerConnected,
 } from './hostState.js'
 import {
+  type BoundedStdioClientTransport,
   type McpTransportBuildState,
   StdoutOverflowError,
   buildInitialMcpTransport,
   recreateMcpTransportForPinnedLegacy,
+  verifyMcpChildProcessIdentity,
 } from './connectTransports.js'
 
 /**
@@ -1346,11 +1348,26 @@ export async function connectToServerImpl(
             stdioTransportWithProc.serverProcess ??
             stdioTransportWithProc._process
           const childPid = stdioTransport.pid
+          const recordedStartTime = (
+            stdioTransport as Partial<BoundedStdioClientTransport>
+          ).spawnedStartTime
+          const isStillSameChild = (): boolean =>
+            typeof childPid === 'number' &&
+            verifyMcpChildProcessIdentity(childPid, recordedStartTime)
 
           if (stdioProc && getPlatform() === 'windows') {
             logMCPDebug(name, 'Closing MCP server stdin')
             await gracefulShutdownWindowsStdio(stdioProc)
           } else if (childPid) {
+            // #302 (2.1.345): Verify process start time before sending signals
+            // so PID reuse never kills an unrelated program on macOS/Linux.
+            if (!isStillSameChild()) {
+              logMCPDebug(
+                name,
+                `Skipping SIGINT for PID ${childPid}: process identity changed or already exited`,
+              )
+              return
+            }
             logMCPDebug(name, 'Sending SIGINT to MCP server process')
 
             // First try SIGINT (like Ctrl+C)
@@ -1404,6 +1421,10 @@ export async function connectToServerImpl(
                   await sleep(100)
 
                   if (!resolved) {
+                    if (!isStillSameChild()) {
+                      finish()
+                      return
+                    }
                     // Check if process still exists
                     try {
                       process.kill(childPid, 0)
@@ -1429,6 +1450,10 @@ export async function connectToServerImpl(
                     await sleep(400)
 
                     if (!resolved) {
+                      if (!isStillSameChild()) {
+                        finish()
+                        return
+                      }
                       // Check if process still exists
                       try {
                         process.kill(childPid, 0)

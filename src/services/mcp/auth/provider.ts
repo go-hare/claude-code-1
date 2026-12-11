@@ -1123,9 +1123,12 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
   /**
    * densable readConcurrentRefreshWinner — another process may have rotated
    * tokens while this refresh failed. Prefer those if access is still fresh
-   * (null expiry or >5min remaining).
+   * (null expiry or >margin remaining) OR if the stored refresh_token rotated
+   * compared to `attemptedRefreshToken` (#202 multi-session race).
    */
-  private async readConcurrentRefreshWinner(): Promise<{
+  private async readConcurrentRefreshWinner(
+    attemptedRefreshToken?: string,
+  ): Promise<{
     tokenData: NonNullable<SecureStorageData['mcpOAuth']>[string] | undefined
     freshTokens: OAuthTokensWithIssuer | undefined
   }> {
@@ -1144,14 +1147,22 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
       tokenData?.expiresAt != null
         ? (tokenData.expiresAt - Date.now()) / 1000
         : undefined
+    const refreshTokenRotatedByPeer =
+      attemptedRefreshToken !== undefined &&
+      Boolean(tokenData?.refreshToken) &&
+      tokenData?.refreshToken !== attemptedRefreshToken &&
+      (expiresIn == null || expiresIn > 0)
     if (
       tokenData?.accessToken &&
       (expiresIn == null ||
-        expiresIn > this._unrefreshedTokens.marginSeconds(tokenData))
+        expiresIn > this._unrefreshedTokens.marginSeconds(tokenData) ||
+        refreshTokenRotatedByPeer)
     ) {
       logMCPDebug(
         this.serverName,
-        `Another process landed fresh tokens; using those`,
+        refreshTokenRotatedByPeer
+          ? `Another session rotated refresh token; adopting peer's fresh tokens`
+          : `Another process landed fresh tokens; using those`,
       )
       return {
         tokenData,
@@ -1336,7 +1347,8 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
             this.serverName,
             `Token refresh failed with invalid_grant: ${error.message}`,
           )
-          const { freshTokens } = await this.readConcurrentRefreshWinner()
+          const { freshTokens } =
+            await this.readConcurrentRefreshWinner(refreshToken)
           if (freshTokens) {
             return freshTokens
           }

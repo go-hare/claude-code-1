@@ -418,6 +418,13 @@ export function Login(props: {
   }, [onDone, mainLoopModel]);
 
   const handleOAuthDone = React.useCallback(() => {
+    // Official 2.1.340 (#135): immediately re-evaluate Computer Use availability
+    // after signing in so the user does not have to restart Claude Code.
+    void import('../../utils/computerUse/setup.js')
+      .then(({ recheckComputerUseAfterCredentialsChange }) => {
+        recheckComputerUseAfterCredentialsChange();
+      })
+      .catch(() => {});
     onDone(true, mainLoopModel);
   }, [onDone, mainLoopModel]);
 

@@ -5,7 +5,7 @@
  * 1:1 from SEA hook-*.js + rBh source prep.
  */
 import { constants as fsConstants } from 'node:fs'
-import { access, stat } from 'node:fs/promises'
+import { access, lstat, readdir, stat } from 'node:fs/promises'
 import { spawn } from 'node:child_process'
 import { basename, join } from 'node:path'
 import { getPostSessionHookInFlight } from './postSessionInFlight.js'
@@ -417,16 +417,64 @@ export function mapSourcesForCheckout(
   return out
 }
 
-/** densable `D2h` — strip pool secrets and non-active Anthropic-managed git env (#679) from hook child env */
+/** Official 2.1.345 (#368) — 60-second bound for --hooks-dir probing */
+export const HOOKS_DIR_PROBE_TIMEOUT_MS = 60_000
+/** Official 2.1.345 (#265) — max buffered line bytes & total logged output bytes per hook */
+export const MAX_HOOK_LINE_BUFFER_BYTES = 64 * 1024
+export const MAX_HOOK_OUTPUT_BYTES = 1024 * 1024
+export const POST_SESSION_EXIT_PIPE_GRACE_MS = 1_000
+
+const KNOWN_RUNNER_HOOK_NAMES = [
+  'checkout',
+  'command',
+  'post-session',
+  'spawn-runner',
+] as const
+
+export class HooksDirProbeError extends Error {
+  readonly targetPath: string
+  readonly op: string
+  constructor(op: string, targetPath: string, cause: unknown) {
+    const detail = cause instanceof Error ? cause.message : String(cause)
+    super(`[runner:hook] ${op} ${targetPath} failed: ${detail}`)
+    this.name = 'HooksDirProbeError'
+    this.targetPath = targetPath
+    this.op = op
+  }
+}
+
+function errnoCode(err: unknown): string | undefined {
+  if (
+    err !== null &&
+    typeof err === 'object' &&
+    'code' in err &&
+    typeof (err as { code?: unknown }).code === 'string'
+  ) {
+    return (err as { code: string }).code
+  }
+  return undefined
+}
+
+function isProbeTimeoutErr(err: unknown): boolean {
+  return err instanceof Error && err.message.includes('timed out')
+}
+
+/**
+ * densable `D2h` + Official 2.1.345 (#370) — strip pool secrets, non-active
+ * Anthropic-managed git env (#679), and GIT_SSL_NO_VERIFY (when governed git applies)
+ * from hook child env.
+ */
 export function buildHookBaseEnv(
   env: NodeJS.ProcessEnv = process.env,
   phase: WrapperScriptPhase = 'before_session_claude',
+  opts?: { stripGitSslNoVerify?: boolean },
 ): NodeJS.ProcessEnv {
-  const baseEnv = isAnthropicManagedGitActiveForPhase(phase)
-    ? env
-    : stripAnthropicManagedGitEnv(env)
+  const managedActive = isAnthropicManagedGitActiveForPhase(phase)
+  const baseEnv = managedActive ? env : stripAnthropicManagedGitEnv(env)
+  const shouldStripNoVerify = opts?.stripGitSslNoVerify ?? managedActive
   return {
     ...baseEnv,
+    ...(shouldStripNoVerify ? { GIT_SSL_NO_VERIFY: undefined } : {}),
     SELF_HOSTED_RUNNER_POOL_SECRET: undefined,
     SELF_HOSTED_RUNNER_ENVIRONMENT_SECRET: undefined,
     CCR_AUTO_MODE_APPLY: undefined,
@@ -436,28 +484,191 @@ export function buildHookBaseEnv(
   }
 }
 
-/** densable `vKn` — resolve executable hook path under hooksDir */
+export type ValidateHooksDirOpts = {
+  timeoutMs?: number
+  lstatFn?: typeof lstat
+  statFn?: typeof stat
+  readdirFn?: typeof readdir
+  accessFn?: typeof access
+}
+
+/**
+ * Official 2.1.345 (#261, #368) — validate --hooks-dir at startup with a 60s
+ * probe timeout. Emits actionable warnings for missing, non-directory, unreadable,
+ * or non-executable hooks, and throws HooksDirProbeError if probing hangs/errors
+ * for the timeout window.
+ */
+export async function validateHooksDirStartup(
+  hooksDir: string | undefined,
+  onStatus: (msg: string) => void,
+  opts?: ValidateHooksDirOpts,
+): Promise<void> {
+  if (!hooksDir) return
+  const timeoutMs = opts?.timeoutMs ?? HOOKS_DIR_PROBE_TIMEOUT_MS
+  const lstatFn = opts?.lstatFn ?? lstat
+  const statFn = opts?.statFn ?? stat
+  const readdirFn = opts?.readdirFn ?? readdir
+  const accessFn = opts?.accessFn ?? access
+
+  let lst
+  try {
+    lst = await withTimeoutMs(
+      lstatFn(hooksDir),
+      timeoutMs,
+      `[runner:hook] lstat ${hooksDir}`,
+    )
+  } catch (err) {
+    const code = errnoCode(err)
+    if (code === 'ENOENT') {
+      onStatus(
+        `[runner:warn] --hooks-dir "${hooksDir}" does not exist, so no hooks are run from it. Correct the directory and restart the runner, or drop --hooks-dir (SELF_HOSTED_RUNNER_HOOKS_DIR) if you use no hooks.`,
+      )
+      return
+    }
+    if (code === 'EACCES' || code === 'EPERM') {
+      onStatus(
+        `[runner:warn] --hooks-dir "${hooksDir}" — the runner may not read it: see the volume's defaultMode and fsGroup`,
+      )
+      return
+    }
+    if (code === 'ENOTDIR') {
+      onStatus(
+        `[runner:warn] --hooks-dir "${hooksDir}" is not a directory, so no hooks are run from it. Correct the directory and restart the runner, or drop --hooks-dir (SELF_HOSTED_RUNNER_HOOKS_DIR) if you use no hooks.`,
+      )
+      return
+    }
+    throw new HooksDirProbeError('lstat', hooksDir, err)
+  }
+
+  let dirStat = lst
+  if (lst.isSymbolicLink()) {
+    try {
+      dirStat = await withTimeoutMs(
+        statFn(hooksDir),
+        timeoutMs,
+        `[runner:hook] stat ${hooksDir}`,
+      )
+    } catch (err) {
+      const code = errnoCode(err)
+      if (code === 'ENOENT') {
+        onStatus(
+          `[runner:warn] --hooks-dir "${hooksDir}" does not exist, so no hooks are run from it. Correct the directory and restart the runner, or drop --hooks-dir (SELF_HOSTED_RUNNER_HOOKS_DIR) if you use no hooks.`,
+        )
+        return
+      }
+      if (code === 'EACCES' || code === 'EPERM') {
+        onStatus(
+          `[runner:warn] --hooks-dir "${hooksDir}" — the runner may not read it: see the volume's defaultMode and fsGroup`,
+        )
+        return
+      }
+      throw new HooksDirProbeError('stat', hooksDir, err)
+    }
+  }
+
+  if (!dirStat.isDirectory()) {
+    onStatus(
+      `[runner:warn] --hooks-dir "${hooksDir}" is not a directory, so no hooks are run from it. Correct the directory and restart the runner, or drop --hooks-dir (SELF_HOSTED_RUNNER_HOOKS_DIR) if you use no hooks.`,
+    )
+    return
+  }
+
+  let entries: string[]
+  try {
+    entries = await withTimeoutMs(
+      readdirFn(hooksDir),
+      timeoutMs,
+      `[runner:hook] readdir ${hooksDir}`,
+    )
+  } catch (err) {
+    const code = errnoCode(err)
+    if (code === 'EACCES' || code === 'EPERM') {
+      onStatus(
+        `[runner:warn] --hooks-dir "${hooksDir}" — the runner may not read it: see the volume's defaultMode and fsGroup`,
+      )
+      return
+    }
+    throw new HooksDirProbeError('readdir', hooksDir, err)
+  }
+
+  const entrySet = new Set(entries)
+  for (const name of KNOWN_RUNNER_HOOK_NAMES) {
+    if (!entrySet.has(name)) continue
+    const hookPath = join(hooksDir, name)
+    try {
+      const st = await withTimeoutMs(
+        statFn(hookPath),
+        timeoutMs,
+        `[runner:hook] stat ${hookPath}`,
+      )
+      if (!st.isFile()) continue
+      await withTimeoutMs(
+        accessFn(hookPath, fsConstants.X_OK),
+        timeoutMs,
+        `[runner:hook] access ${hookPath}`,
+      )
+    } catch (err) {
+      const code = errnoCode(err)
+      if (code === 'EACCES' || code === 'EPERM') {
+        onStatus(
+          `[runner:warn] hook "${hookPath}" is not executable (chmod +x ${hookPath}; for Kubernetes mounts set defaultMode: 0755)`,
+        )
+        continue
+      }
+      if (code === 'ENOENT') continue
+      throw new HooksDirProbeError('access', hookPath, err)
+    }
+  }
+}
+
+/**
+ * densable `vKn` + Official 2.1.345 (#261, #368) — resolve executable hook path
+ * under hooksDir with bounded 60s probe timeout. Propagates HooksDirProbeError on
+ * timeout or fatal I/O failure so session startup fails cleanly instead of hanging.
+ */
 export async function resolveHookPath(
   hooksDir: string | undefined,
   name: string,
+  opts?: {
+    timeoutMs?: number
+    onStatus?: (msg: string) => void
+    statFn?: typeof stat
+    accessFn?: typeof access
+  },
 ): Promise<string | null> {
   if (!hooksDir) return null
+  const timeoutMs = opts?.timeoutMs ?? HOOKS_DIR_PROBE_TIMEOUT_MS
+  const statFn = opts?.statFn ?? stat
+  const accessFn = opts?.accessFn ?? access
   const path = join(hooksDir, name)
   try {
     const st = await withTimeoutMs(
-      stat(path),
-      HOOK_STAT_TIMEOUT_MS,
-      `stat ${path}`,
+      statFn(path),
+      timeoutMs,
+      `[runner:hook] lstat ${path}`,
     )
     if (!st.isFile()) return null
     await withTimeoutMs(
-      access(path, fsConstants.X_OK),
-      HOOK_STAT_TIMEOUT_MS,
-      `access ${path}`,
+      accessFn(path, fsConstants.X_OK),
+      timeoutMs,
+      `[runner:hook] access ${path}`,
     )
     return path
-  } catch {
-    return null
+  } catch (err) {
+    if (isProbeTimeoutErr(err)) {
+      throw new HooksDirProbeError('lstat', path, err)
+    }
+    const code = errnoCode(err)
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      return null
+    }
+    if (code === 'EACCES' || code === 'EPERM') {
+      opts?.onStatus?.(
+        `[runner:warn] hook "${path}" is not executable (chmod +x ${path})`,
+      )
+      return null
+    }
+    throw new HooksDirProbeError('lstat', path, err)
   }
 }
 
@@ -595,9 +806,29 @@ export async function runCheckoutHook(opts: CheckoutHookOpts): Promise<void> {
 
     let stdoutBuf = ''
     let stderrBuf = ''
-    const onLines = (chunk: string, keepTail: boolean): string => {
-      const parts = chunk.split('\n')
-      const rest = parts.pop() ?? ''
+    let outputBytes = 0
+    let outputCapped = false
+    const onLines = (
+      prevBuf: string,
+      chunk: string,
+      keepTail: boolean,
+    ): string => {
+      if (outputCapped) return ''
+      outputBytes += chunk.length
+      if (outputBytes > MAX_HOOK_OUTPUT_BYTES) {
+        outputCapped = true
+        opts.onStatus(
+          `[runner:hook:checkout] output exceeded ${MAX_HOOK_OUTPUT_BYTES} bytes — draining remaining output without logging`,
+        )
+        return ''
+      }
+      const combined = prevBuf + chunk
+      const parts = combined.split('\n')
+      let rest = parts.pop() ?? ''
+      if (rest.length > MAX_HOOK_LINE_BUFFER_BYTES) {
+        parts.push(rest.slice(0, MAX_HOOK_LINE_BUFFER_BYTES))
+        rest = ''
+      }
       for (const line of parts) {
         const cleaned = redactLogText(line)
         opts.onDebug(`[runner:hook:checkout] ${cleaned}`)
@@ -615,10 +846,10 @@ export async function runCheckoutHook(opts: CheckoutHookOpts): Promise<void> {
       return rest
     }
     child.stdout?.on('data', (d: Buffer | string) => {
-      stdoutBuf = onLines(stdoutBuf + d.toString(), false)
+      stdoutBuf = onLines(stdoutBuf, d.toString(), false)
     })
     child.stderr?.on('data', (d: Buffer | string) => {
-      stderrBuf = onLines(stderrBuf + d.toString(), true)
+      stderrBuf = onLines(stderrBuf, d.toString(), true)
     })
 
     let onAbort = (): void => {}
@@ -841,6 +1072,10 @@ export type PostSessionHookOpts = {
    * Omitted / rejected values leave the env unset.
    */
   clientPlatform?: string
+  /** Optional shutdown signal to terminate hook promptly (#265) */
+  signal?: AbortSignal
+  /** Override exit pipe grace wait in ms for tests (#265) */
+  exitPipeGraceMs?: number
   /** inject for tests */
   spawnFn?: typeof spawn
 }
@@ -909,12 +1144,35 @@ export async function runPostSessionHook(
   inFlight.increment()
   let finished = false
   let timedOut = false
+  let aborted = false
   const timers: Array<ReturnType<typeof setTimeout>> = []
-  const finish = (): void => {
+  let onAbort = (): void => {}
+  const releaseChildPipes = (): void => {
+    try {
+      child.stdout?.removeAllListeners('data')
+      child.stdout?.destroy()
+    } catch {
+      /* ignore */
+    }
+    try {
+      child.stderr?.removeAllListeners('data')
+      child.stderr?.destroy()
+    } catch {
+      /* ignore */
+    }
+    if (typeof child.unref === 'function') {
+      child.unref()
+    }
+  }
+  const finish = (releasePipes = false): void => {
     if (finished) return
     finished = true
     inFlight.decrement()
     for (const t of timers) clearTimeout(t)
+    opts.signal?.removeEventListener('abort', onAbort)
+    if (releasePipes) {
+      releaseChildPipes()
+    }
     settle()
   }
   const killGroup = (sig: NodeJS.Signals): void => {
@@ -930,6 +1188,28 @@ export async function runPostSessionHook(
       child.kill(sig)
     }
   }
+  onAbort = (): void => {
+    if (finished || aborted) return
+    aborted = true
+    if (child.exitCode === null && child.signalCode === null) {
+      opts.onDebug(
+        `[runner:hook:post-session] shutdown signal received, sending SIGTERM to the hook's process group (pgid=${child.pid})`,
+      )
+      killGroup('SIGTERM')
+      timers.push(
+        setTimeout(() => {
+          if (finished) return
+          killGroup('SIGKILL')
+          finish(true)
+        }, POST_SESSION_SIGKILL_GRACE_MS),
+      )
+    } else {
+      finish(true)
+    }
+  }
+  if (opts.signal?.aborted) onAbort()
+  else opts.signal?.addEventListener('abort', onAbort, { once: true })
+
   const budget = opts.timeoutMs > 0 ? opts.timeoutMs : 1
   timers.push(
     setTimeout(() => {
@@ -957,9 +1237,9 @@ export async function runPostSessionHook(
     setTimeout(
       () => {
         opts.onStatus(
-          `[runner:hook:post-session] resolved without 'close' (${Date.now() - started}ms, grandchild likely holding stdio pipes; ignored)`,
+          `[runner:hook:post-session] resolved without 'close' (${Date.now() - started}ms, a process it started still holds its output pipe; ignored)`,
         )
-        finish()
+        finish(true)
       },
       Math.min(budget + POST_SESSION_SIGKILL_GRACE_MS + 1000, 2_147_483_647),
     ),
@@ -967,25 +1247,59 @@ export async function runPostSessionHook(
 
   let stdoutBuf = ''
   let stderrBuf = ''
-  const onLines = (chunk: string): string => {
-    const parts = chunk.split('\n')
-    const rest = parts.pop() ?? ''
+  let outputBytes = 0
+  let outputCapped = false
+  const onLines = (prevBuf: string, chunk: string): string => {
+    if (outputCapped) return ''
+    outputBytes += chunk.length
+    if (outputBytes > MAX_HOOK_OUTPUT_BYTES) {
+      outputCapped = true
+      opts.onStatus(
+        `[runner:hook:post-session] output exceeded ${MAX_HOOK_OUTPUT_BYTES} bytes — draining remaining output without logging`,
+      )
+      return ''
+    }
+    const combined = prevBuf + chunk
+    const parts = combined.split('\n')
+    let rest = parts.pop() ?? ''
+    if (rest.length > MAX_HOOK_LINE_BUFFER_BYTES) {
+      parts.push(rest.slice(0, MAX_HOOK_LINE_BUFFER_BYTES))
+      rest = ''
+    }
     for (const line of parts) {
       opts.onDebug(`[runner:hook:post-session] ${redactLogText(line)}`)
     }
     return rest
   }
   child.stdout?.on('data', (d: Buffer | string) => {
-    stdoutBuf = onLines(stdoutBuf + d.toString())
+    stdoutBuf = onLines(stdoutBuf, d.toString())
   })
   child.stderr?.on('data', (d: Buffer | string) => {
-    stderrBuf = onLines(stderrBuf + d.toString())
+    stderrBuf = onLines(stderrBuf, d.toString())
   })
   child.on('error', err => {
     opts.onStatus(
       `[runner:hook:post-session] spawn error (ignored): ${redactLogText(err instanceof Error ? err.message : String(err))}`,
     )
-    finish()
+    finish(true)
+  })
+  // Official 2.1.345 (#265): if the hook exits while a background child it
+  // started still holds its stdout/stderr pipe, release and unref pipes after
+  // a brief grace so the runner never hangs on exit.
+  const exitPipeGraceMs =
+    opts.exitPipeGraceMs ?? POST_SESSION_EXIT_PIPE_GRACE_MS
+  child.on('exit', code => {
+    if (finished) return
+    timers.push(
+      setTimeout(() => {
+        if (finished) return
+        const ms = Date.now() - started
+        opts.onStatus(
+          `[runner:hook:post-session] exited ${code ?? 'via signal'} (${ms}ms) but a process it started still holds its output pipe — releasing pipe and continuing`,
+        )
+        finish(true)
+      }, exitPipeGraceMs),
+    )
   })
   child.on('close', code => {
     if (stdoutBuf) {
@@ -1006,7 +1320,7 @@ export async function runPostSessionHook(
     } else {
       opts.onStatus(`[runner:hook:post-session] done (exit 0, ${ms}ms)`)
     }
-    finish()
+    finish(false)
   })
   await done
 }

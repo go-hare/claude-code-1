@@ -1067,8 +1067,8 @@ export function computeGovernedGitTls(opts: {
   if (!opts.routing) {
     return { envOverrides: {}, commandScopeEntries: [] }
   }
-  if (opts.role === 'hook') {
-    if (!opts.reachesGitMount) {
+  if (opts.role === 'hook' || opts.role === 'child') {
+    if (opts.role === 'hook' && !opts.reachesGitMount) {
       return { envOverrides: {}, commandScopeEntries: [] }
     }
     const origins = URL.canParse(opts.routing.mountBaseUrl)
@@ -1531,4 +1531,86 @@ export function formatCertificatesLeftOutWarning(
   )
   if (n === 0) return undefined
   return `[runner:warn] governed git: the certificate file the runner builds for Anthropic-managed git (the git mount) leaves out ${n} ${n === 1 ? 'certificate' : 'certificates'} because of Claude Code's deny list, from this machine's public certificate authorities or the file GIT_SSL_CAINFO names. A git given this file does not trust ${n === 1 ? 'it' : 'them'} for the mount.`
+}
+
+/**
+ * Official 2.1.345 (#370) — warn when GIT_SSL_NO_VERIFY is set on the runner.
+ * Anthropic-managed git always verifies TLS against GIT_SSL_CAINFO.
+ */
+export function formatGitSslNoVerifyWarning(
+  env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  const operator = resolveOperatorGitTls(env)
+  if (operator.skipVerification.length === 0) return undefined
+  return "[runner:warn] certificate checks are switched off for git (http.sslVerify, or GIT_SSL_NO_VERIFY in the environment), so anybody on the network could answer in a remote's place: unset it, and if your company signs its own certificates, name its certificate file with GIT_SSL_CAINFO (or git config --global http.sslCAInfo FILE). Anthropic-managed git ignores GIT_SSL_NO_VERIFY and always verifies TLS."
+}
+
+/**
+ * Official 2.1.345 (#44) — match either SHA-1 (40 hex) or SHA-256 (64 hex) git object IDs.
+ */
+export const GIT_OBJECT_ID_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i
+
+export function isValidGitObjectId(value: string): boolean {
+  return GIT_OBJECT_ID_RE.test(value.trim())
+}
+
+/**
+ * Official 2.1.345 (#366) — uniform hardened git argument builder shared across
+ * self-hosted runner sessions and plugin installs.
+ */
+export const HARDENED_GIT_BASE_ARGS = [
+  '-c',
+  'core.hooksPath=/dev/null',
+  '-c',
+  'safe.bareRepository=explicit',
+] as const
+
+export function buildHardenedGitArgs(
+  subcommandArgs: readonly string[],
+  opts?: {
+    literalPathspecs?: boolean
+    configEntries?: ReadonlyArray<readonly [string, string]>
+  },
+): string[] {
+  const args: string[] = [...HARDENED_GIT_BASE_ARGS]
+  if (opts?.literalPathspecs) {
+    args.push('--literal-pathspecs')
+  }
+  for (const [k, v] of opts?.configEntries ?? []) {
+    args.push('-c', `${k}=${v}`)
+  }
+  args.push(...subcommandArgs)
+  return args
+}
+
+/**
+ * Official 2.1.345 (#366) — uniform hardened git environment builder injecting
+ * GIT_CONFIG_COUNT / GIT_CONFIG_KEY_* / GIT_CONFIG_VALUE_* cleanly without
+ * clobbering existing GIT_CONFIG_COUNT entries.
+ */
+export function buildHardenedGitEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  configEntries: ReadonlyArray<readonly [string, string]> = [],
+): NodeJS.ProcessEnv {
+  const next: NodeJS.ProcessEnv = {
+    ...baseEnv,
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_OPTIONAL_LOCKS: '0',
+    GIT_CONFIG_PARAMETERS: undefined,
+  }
+  const existingCount = Number.parseInt(baseEnv.GIT_CONFIG_COUNT ?? '0', 10)
+  let idx =
+    Number.isFinite(existingCount) && existingCount > 0 ? existingCount : 0
+  const allEntries: Array<readonly [string, string]> = [
+    ['core.hooksPath', '/dev/null'],
+    ['safe.bareRepository', 'explicit'],
+    ...configEntries,
+  ]
+  for (const [key, value] of allEntries) {
+    next[`GIT_CONFIG_KEY_${idx}`] = key
+    next[`GIT_CONFIG_VALUE_${idx}`] = value
+    idx++
+  }
+  next.GIT_CONFIG_COUNT = String(idx)
+  return next
 }

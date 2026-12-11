@@ -6,6 +6,8 @@ import { HOOK_EVENTS } from '../../../entrypoints/sdk/coreSchemas.js'
 import { densableThinkingForceParams } from '../../thinking.js'
 import type {
   AbortLike,
+  ApiContentBlock,
+  ApiMessage,
   AskedPaneRef,
   ClientFaultFold,
   FunctionHookBudget,
@@ -14,7 +16,9 @@ import type {
   HookTraceNode,
   HookedMergeState,
   LoadedFunctionHooksModule,
+  ModelFromRef,
   ModelPromptBlock,
+  ModelTool,
   PanesState,
   PluginPaneEntry,
   PromptChangeOrigin,
@@ -29,8 +33,105 @@ export const ENGINE_HOOK_ORIGIN = Object.freeze({
   tier: 'core',
 } as const)
 
-/** densable `ut` — `.catch` grace budget on `next.error.budget`. */
+/** densable `ut` — `.catch` grace budget on `next.error.budget` (1s JIT, 15s jitless). */
 export const HOOK_CATCH_GRACE_MS = 1000
+export const HOOK_CATCH_GRACE_MS_JITLESS = 15_000
+export const JIT_POLICY_ENV_VAR = 'CLAUDE_CODE_JIT_POLICY_AFTER_STARTUP'
+
+let jitPolicyHandedToRuntime = false
+let jitPolicyAppliedValue: string | undefined
+
+/**
+ * Official 2.1.345 (#65): detect whether mod execution runs without a JIT
+ * (explicit `CLAUDE_CODE_JIT_POLICY_AFTER_STARTUP=jitless|0|false`, `--jitless`
+ * execArgv, or runtime policy handed to Bun as jitless).
+ */
+export function isModJitless(): boolean {
+  const raw =
+    jitPolicyAppliedValue ?? process.env[JIT_POLICY_ENV_VAR]?.trim() ?? ''
+  const lower = raw.toLowerCase()
+  if (
+    lower === 'jitless' ||
+    lower === '0' ||
+    lower === 'false' ||
+    lower === 'off'
+  ) {
+    return true
+  }
+  if (
+    typeof process !== 'undefined' &&
+    Array.isArray(process.execArgv) &&
+    process.execArgv.some(arg => arg === '--jitless')
+  ) {
+    return true
+  }
+  return false
+}
+
+/**
+ * Official 2.1.345 (#65): `HookBudget.catchMs` is `15_000` in a build/runtime
+ * with no JIT, and `1_000` otherwise.
+ */
+export function getHookCatchGraceMs(): 1_000 | 15_000 {
+  return isModJitless() ? HOOK_CATCH_GRACE_MS_JITLESS : HOOK_CATCH_GRACE_MS
+}
+
+/**
+ * Official 2.1.345 (#65): apply `CLAUDE_CODE_JIT_POLICY_AFTER_STARTUP` to the
+ * JS runtime (e.g. `Bun.unsafe.setJITPolicy`) once startup finishes so mod code
+ * executes under the configured JIT policy (defaulting to jitless when requested).
+ */
+export function setJitPolicyAfterStartup(override?: string): {
+  applied: boolean
+  policy: string | undefined
+  jitless: boolean
+} {
+  const raw = (override ?? process.env[JIT_POLICY_ENV_VAR])?.trim()
+  if (!raw) {
+    return { applied: false, policy: undefined, jitless: isModJitless() }
+  }
+  jitPolicyAppliedValue = raw
+  const lower = raw.toLowerCase()
+  const numeric = Number(raw)
+  const bunGlobal = (
+    globalThis as {
+      Bun?: {
+        unsafe?: {
+          setJITPolicy?: (policy: number | string) => void
+        }
+      }
+    }
+  ).Bun
+  const setJITPolicy = bunGlobal?.unsafe?.setJITPolicy
+  if (typeof setJITPolicy === 'function') {
+    try {
+      if (lower === 'jitless' || lower === 'false' || lower === 'off') {
+        setJITPolicy(0)
+      } else if (Number.isFinite(numeric)) {
+        setJITPolicy(numeric)
+      } else {
+        setJITPolicy(raw)
+      }
+      jitPolicyHandedToRuntime = true
+    } catch {
+      // Runtime build may reject unsupported policy values; retain software flag.
+    }
+  }
+  return {
+    applied: true,
+    policy: raw,
+    jitless: isModJitless(),
+  }
+}
+
+export function isJitPolicyHandedToRuntime(): boolean {
+  return jitPolicyHandedToRuntime
+}
+
+export function resetJitPolicyForTests(): void {
+  jitPolicyHandedToRuntime = false
+  jitPolicyAppliedValue = undefined
+}
 
 export const EMPTY_HOOK_TRACE: readonly HookTraceEntry[] = Object.freeze([])
 
@@ -300,6 +401,7 @@ export function createStepBudgetTracker(
     budget: () =>
       Object.freeze({
         ms: budgetMs,
+        catchMs: getHookCatchGraceMs(),
         get remainingMs(): number {
           return remaining()
         },
@@ -315,6 +417,7 @@ export function makeStepBudget(
   if (tracker) return tracker.budget()
   return Object.freeze({
     ms: budgetMs,
+    catchMs: getHookCatchGraceMs(),
     get remainingMs(): number {
       return Math.max(0, deadline - Date.now())
     },
@@ -1081,18 +1184,261 @@ function isPromptBlockList(value: unknown): value is ModelPromptBlock[] {
   return copyPromptBlockList(value) !== undefined
 }
 
+/** Official 2.1.345 (#8): 3.5 MiB payload cap for `promptMessages` and `tools`. */
+export const MODEL_COMPLETE_PAYLOAD_LIMIT_BYTES = 3_670_016
+
+/** Official 2.1.345 (#8): max recent agents tracked for `from.agentId`. */
+export const MODEL_FROM_RECENT_AGENT_CAP = 16
+
+/** Official 2.1.345 (#8): allowed tool name characters (letters, digits, _, -). */
+export const MODEL_TOOL_NAME_RE = /^[A-Za-z0-9_-]+$/
+
+function isApiMessageShape(value: unknown): value is ApiMessage {
+  if (!isEventRecord(value)) return false
+  if (value.role !== 'user' && value.role !== 'assistant') return false
+  return typeof value.content === 'string' || Array.isArray(value.content)
+}
+
+export function isModelMessageList(value: unknown): value is ApiMessage[] {
+  if (!Array.isArray(value) || value.length === 0) return false
+  for (let i = 0; i < value.length; i += 1) {
+    if (!isApiMessageShape(value[i])) return false
+  }
+  return true
+}
+
+function hasDisallowedMediaSource(value: unknown): boolean {
+  if (!isEventRecord(value)) return false
+  const blockType = value.type
+  if (blockType === 'image' || blockType === 'document') {
+    const src = value.source
+    if (isEventRecord(src)) {
+      if (src.type === 'url' || src.type === 'file') return true
+      if (typeof src.url === 'string' || typeof src.file_id === 'string') {
+        return true
+      }
+    }
+    if (typeof value.file_id === 'string' || typeof value.url === 'string') {
+      return true
+    }
+  }
+  if (blockType === 'tool_result' && Array.isArray(value.content)) {
+    for (const inner of value.content) {
+      if (hasDisallowedMediaSource(inner)) return true
+    }
+  }
+  return false
+}
+
+export function validateModelMessages(messages: unknown): string | undefined {
+  if (!Array.isArray(messages) || messages.length === 0) {
+    return 'prompt messages must be a non-empty list of ApiMessage objects'
+  }
+  for (let i = 0; i < messages.length; i += 1) {
+    const msg = messages[i]
+    if (!isApiMessageShape(msg)) {
+      return `prompt message at index ${i} must have role "user" or "assistant" and string or content blocks`
+    }
+    if (Array.isArray(msg.content)) {
+      for (const block of msg.content) {
+        if (!isEventRecord(block) || typeof block.type !== 'string') {
+          return `prompt message at index ${i} contains an invalid content block`
+        }
+        if (hasDisallowedMediaSource(block)) {
+          return 'media by URL or file id is refused in $.model.complete messages'
+        }
+      }
+    }
+  }
+  const first = messages[0] as ApiMessage
+  const last = messages[messages.length - 1] as ApiMessage
+  if (first.role !== 'user' || last.role !== 'user') {
+    return 'prompt messages must start and end with a "user" message'
+  }
+  const bytes = Buffer.byteLength(JSON.stringify(messages), 'utf8')
+  if (bytes > MODEL_COMPLETE_PAYLOAD_LIMIT_BYTES) {
+    return `prompt messages exceed the 3.5 MiB limit (${bytes} bytes)`
+  }
+  return undefined
+}
+
+export function validateModelTools(tools: unknown): string | undefined {
+  if (!Array.isArray(tools)) {
+    return 'tools must be a list of { name, description, inputSchema }'
+  }
+  const seen = new Set<string>()
+  for (let i = 0; i < tools.length; i += 1) {
+    const tool = tools[i]
+    if (!isEventRecord(tool)) {
+      return `tool at index ${i} must be an object`
+    }
+    if (typeof tool.name !== 'string' || !MODEL_TOOL_NAME_RE.test(tool.name)) {
+      return `tool name must contain only letters, digits, "_" and "-" (got ${String(tool.name)})`
+    }
+    if (seen.has(tool.name)) {
+      return `duplicate tool name "${tool.name}"`
+    }
+    seen.add(tool.name)
+    if (typeof tool.description !== 'string') {
+      return `tool "${tool.name}" description must be a string`
+    }
+    if (!isEventRecord(tool.inputSchema)) {
+      return `tool "${tool.name}" inputSchema must be a JSON schema object`
+    }
+  }
+  const bytes = Buffer.byteLength(JSON.stringify(tools), 'utf8')
+  if (bytes > MODEL_COMPLETE_PAYLOAD_LIMIT_BYTES) {
+    return `tools exceed the 3.5 MiB limit (${bytes} bytes)`
+  }
+  return undefined
+}
+
+export function validateModelFrom(from: unknown): string | undefined {
+  if (!isEventRecord(from)) {
+    return 'from must be an object ({ agentId?, upTo? })'
+  }
+  for (const key of Object.keys(from)) {
+    if (key !== 'agentId' && key !== 'upTo') {
+      return `from only accepts agentId and upTo (not ${key})`
+    }
+  }
+  if (from.agentId !== undefined && typeof from.agentId !== 'string') {
+    return 'from.agentId must be a string'
+  }
+  if (from.upTo !== undefined && typeof from.upTo !== 'string') {
+    return 'from.upTo must be a string'
+  }
+  return undefined
+}
+
+export function extractPromptTextFromTools(
+  tools: readonly ModelTool[],
+): string {
+  return tools
+    .map(
+      tool =>
+        `${tool.name}: ${tool.description}\n${JSON.stringify(tool.inputSchema)}`,
+    )
+    .join('\n')
+}
+
+export function extractPromptTextFromMessages(
+  messages: readonly ApiMessage[],
+): string {
+  const parts: string[] = []
+  for (const msg of messages) {
+    if (typeof msg.content === 'string') {
+      parts.push(msg.content)
+      continue
+    }
+    for (const block of msg.content) {
+      if (block.type === 'text' && typeof block.text === 'string') {
+        parts.push(block.text)
+      } else if (
+        block.type === 'tool_result' &&
+        typeof block.content === 'string'
+      ) {
+        parts.push(block.content)
+      } else if (block.type === 'tool_result' && Array.isArray(block.content)) {
+        for (const inner of block.content) {
+          if (
+            isEventRecord(inner) &&
+            inner.type === 'text' &&
+            typeof inner.text === 'string'
+          ) {
+            parts.push(inner.text)
+          }
+        }
+      } else if (block.type === 'tool_use') {
+        parts.push(JSON.stringify({ name: block.name, input: block.input }))
+      } else if (block.type !== 'image' && block.type !== 'document') {
+        parts.push(JSON.stringify(block))
+      }
+    }
+  }
+  return parts.join('\n')
+}
+
+function copyModelTools(value: unknown): ModelTool[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const out: ModelTool[] = []
+  for (let i = 0; i < value.length; i += 1) {
+    const item = value[i]
+    if (
+      !isEventRecord(item) ||
+      typeof item.name !== 'string' ||
+      typeof item.description !== 'string' ||
+      !isEventRecord(item.inputSchema)
+    ) {
+      return undefined
+    }
+    out.push({
+      name: item.name,
+      description: item.description,
+      inputSchema: { ...item.inputSchema },
+    })
+  }
+  return out
+}
+
+function copyModelMessages(value: unknown): ApiMessage[] | undefined {
+  if (!isModelMessageList(value)) return undefined
+  const out: ApiMessage[] = []
+  for (let i = 0; i < value.length; i += 1) {
+    const item = value[i]!
+    out.push({
+      role: item.role,
+      content:
+        typeof item.content === 'string'
+          ? item.content
+          : item.content.map(b => ({ ...(b as ApiContentBlock) })),
+    })
+  }
+  return out
+}
+
+function copyModelFrom(value: unknown): ModelFromRef | undefined {
+  if (!isEventRecord(value)) return undefined
+  const out: ModelFromRef = {}
+  if (value.agentId !== undefined) out.agentId = value.agentId as string
+  if (value.upTo !== undefined) out.upTo = value.upTo as string
+  return out
+}
+
 export function normalizeModelCompleteInput(
   input: Record<string, unknown>,
 ): Record<string, unknown> {
-  const { prompt, system, ...rest } = input
+  const { prompt, system, tools, from, promptMessages, ...rest } = input
   const promptBlocks = copyPromptBlockList(prompt)
-  const normalizedPrompt =
+  const copiedMessages =
+    copyModelMessages(prompt) ?? copyModelMessages(promptMessages)
+  const copiedTools = copyModelTools(tools)
+  const copiedFrom = copyModelFrom(from)
+
+  let promptText: unknown = prompt
+  if (promptBlocks !== undefined) {
+    promptText = promptBlocks.map(b => b.text).join('')
+  } else if (copiedMessages !== undefined) {
+    promptText = extractPromptTextFromMessages(copiedMessages)
+  }
+
+  // Official 2.1.345 (#8): with `tools`, `prompt` spells all their text, tools first.
+  if (
+    copiedTools !== undefined &&
+    copiedTools.length > 0 &&
+    typeof promptText === 'string'
+  ) {
+    const toolText = extractPromptTextFromTools(copiedTools)
+    promptText = promptText === '' ? toolText : `${toolText}\n${promptText}`
+  }
+
+  const normalizedPrompt: Record<string, unknown> =
     promptBlocks !== undefined
-      ? {
-          prompt: promptBlocks.map(b => b.text).join(''),
-          promptBlocks,
-        }
-      : { prompt }
+      ? { prompt: promptText, promptBlocks }
+      : copiedMessages !== undefined
+        ? { prompt: promptText, promptMessages: copiedMessages }
+        : { prompt: promptText }
+
   const systemBlocks = copyPromptBlockList(system)
   const normalizedSystem =
     systemBlocks !== undefined
@@ -1106,6 +1452,16 @@ export function normalizeModelCompleteInput(
     ...rest,
     ...normalizedPrompt,
     ...(hasSystem && normalizedSystem),
+    ...(copiedTools !== undefined
+      ? { tools: copiedTools }
+      : tools !== undefined
+        ? { tools }
+        : {}),
+    ...(copiedFrom !== undefined
+      ? { from: copiedFrom }
+      : from !== undefined
+        ? { from }
+        : {}),
   }
 }
 
@@ -1115,18 +1471,40 @@ export function validateModelCompleteInput(input: {
   system?: unknown
   promptBlocks?: unknown
   systemBlocks?: unknown
+  promptMessages?: unknown
+  tools?: unknown
+  from?: unknown
 }): string | undefined {
-  if (!(typeof input?.model === 'string' && typeof input.prompt === 'string')) {
-    return 'takes { model, prompt }, the prompt a string or a list of blocks, each { text } and at most `cache: true`'
+  const hasFrom = input?.from !== undefined
+  if (hasFrom) {
+    const fromErr = validateModelFrom(input.from)
+    if (fromErr !== undefined) return fromErr
+  }
+  const modelOk =
+    typeof input?.model === 'string' ||
+    (hasFrom && (input?.model === undefined || input?.model === ''))
+  if (!modelOk || typeof input?.prompt !== 'string') {
+    return 'takes { model, prompt }, the prompt a string, a list of blocks, or messages (model optional with from)'
   }
   if (!(typeof input.system === 'string' || !input.system)) {
     return 'takes a system that is a string or a list of blocks, each { text } and at most `cache: true`'
   }
-  return [input.promptBlocks, input.systemBlocks].every(
-    blocks => blocks === undefined || isPromptBlockList(blocks),
-  )
-    ? undefined
-    : 'takes promptBlocks and systemBlocks that are lists of blocks, each { text } and at most `cache: true`'
+  if (
+    ![input.promptBlocks, input.systemBlocks].every(
+      blocks => blocks === undefined || isPromptBlockList(blocks),
+    )
+  ) {
+    return 'takes promptBlocks and systemBlocks that are lists of blocks, each { text } and at most `cache: true`'
+  }
+  if (input.promptMessages !== undefined) {
+    const msgErr = validateModelMessages(input.promptMessages)
+    if (msgErr !== undefined) return msgErr
+  }
+  if (input.tools !== undefined) {
+    const toolsErr = validateModelTools(input.tools)
+    if (toolsErr !== undefined) return toolsErr
+  }
+  return undefined
 }
 
 export function toolResultTextFromContent(content: unknown): string {

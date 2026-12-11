@@ -1,4 +1,4 @@
-import { type ChildProcess, spawn } from 'child_process'
+import { type ChildProcess, spawn, spawnSync } from 'child_process'
 import { join } from 'path'
 import { stat } from 'fs/promises'
 import type { Readable } from 'stream'
@@ -86,10 +86,35 @@ function treeKillNoFlash(
 }
 
 const activeShellChildPids = new Set<number>()
+let win32ExitHookRegistered = false
+
+function killActiveWindowsShellPidsSync(): void {
+  if (process.platform !== 'win32' || activeShellChildPids.size === 0) return
+  const taskkill = win32TaskkillPath()
+  for (const pid of [...activeShellChildPids]) {
+    activeShellChildPids.delete(pid)
+    try {
+      spawnSync(taskkill, ['/PID', String(pid), '/T', '/F'], {
+        windowsHide: true,
+        stdio: 'ignore',
+        shell: false,
+        timeout: 1500,
+      })
+    } catch {
+      // Best-effort process-tree cleanup on process exit
+    }
+  }
+}
 
 export function registerActiveShellPid(pid: number | undefined): void {
   if (pid !== undefined && Number.isInteger(pid) && pid > 0) {
     activeShellChildPids.add(pid)
+    // Official 2.1.341 (#237): ensure Windows child commands never survive
+    // Claude Code exit even if async cleanup is bypassed.
+    if (process.platform === 'win32' && !win32ExitHookRegistered) {
+      win32ExitHookRegistered = true
+      process.once('exit', killActiveWindowsShellPidsSync)
+    }
   }
 }
 
@@ -213,6 +238,10 @@ export type ExecResult = {
   backgroundedToDeliverMessage?: boolean
   /** densable plugin turn abort. */
   backgroundedByTurnAbort?: boolean
+  /** Official 2.1.340 (#146): true when terminated by signal/kill. */
+  killed?: boolean
+  /** Official 2.1.340 (#146): terminating signal if killed by signal. */
+  signal?: NodeJS.Signals | null
 }
 
 /** densable ShellCommand.background options — capMs wall-clock kill + skipSpill */
@@ -447,8 +476,11 @@ class ShellCommandImpl implements ShellCommand {
     this.kill()
   }
 
+  #exitSignal: NodeJS.Signals | null = null
+
   #exitHandler(code: number | null, signal: NodeJS.Signals | null): void {
     unregisterActiveShellPid(this.#childProcess?.pid)
+    this.#exitSignal = signal
     // densable / POSIX shell: SIGTERM → 128+15 = 143 (same as #doKill(SIGTERM)).
     // Do not use 144 (that would be 128+16 / SIGTOP) — external SIGTERM and
     // timeout kill must share the densable 143 code so #handleExit can gate
@@ -539,7 +571,12 @@ class ShellCommandImpl implements ShellCommand {
       once: true,
     })
     this.#unregisterCleanup = registerCleanup(() => {
-      if (this.#status === 'running') {
+      // Official 2.1.341 (#237): on Windows, kill BOTH running and backgrounded
+      // shell commands when Claude Code exits so commands never outlive the app.
+      if (
+        this.#status === 'running' ||
+        (process.platform === 'win32' && this.#status === 'backgrounded')
+      ) {
         return this.kill()
       }
     })
@@ -602,6 +639,8 @@ class ShellCommandImpl implements ShellCommand {
       stderr: this.taskOutput.getStderr(),
       // densable: interrupted only when we killed AND exit is SIGKILL (137)
       interrupted: wasKilled && code === SIGKILL,
+      ...(wasKilled || this.#exitSignal !== null ? { killed: true } : {}),
+      ...(this.#exitSignal !== null ? { signal: this.#exitSignal } : {}),
       backgroundTaskId: this.#backgroundTaskId,
       ...(this.#killedByBackgroundCap ? { killedByBackgroundCap: true } : {}),
     }
@@ -654,8 +693,17 @@ class ShellCommandImpl implements ShellCommand {
       return Promise.resolve()
     }
     if (process.platform === 'win32') {
-      treeKillNoFlash(pid, 'SIGKILL')
-      return Promise.resolve()
+      // Official 2.1.340 (#161) & 2.1.341 (#237): destroy stdio pipes immediately
+      // so stalled UNC/network-drive/SSH/ConPTY handles cannot block teardown,
+      // and run bounded process-tree termination (Toolhelp32 + taskkill /T /F).
+      try {
+        child.stdin?.destroy()
+        child.stdout?.destroy()
+        child.stderr?.destroy()
+      } catch {
+        // ignore stream close errors on already-closed pipes
+      }
+      return killProcessTreeAsync(pid, 'SIGKILL', KILL_GRACE_MS)
     }
     // #1581 (official Qw / #R): send SIGTERM to process group first, then
     // escalate to SIGKILL after KILL_GRACE_MS if the tree is still alive.

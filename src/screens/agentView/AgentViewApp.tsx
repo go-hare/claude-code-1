@@ -74,6 +74,7 @@ import {
   buildFleetSessionExtraArgs,
   computeAgentViewHeaderBudget,
   computeSimpleWorkingCount,
+  consumeAgentViewRelaunchMarker,
   EMPTY_REMOTE_JOBS,
   filterAgentViewSessions,
   findNonHeaderRowIndex,
@@ -113,9 +114,10 @@ export function AgentViewApp({
   initialError,
   onAction,
 }: AgentViewAppProps): React.ReactElement {
-  const [sessionModel, setSessionModel] = useState<string | undefined>(undefined);
-  const [sessionEffort, setSessionEffort] = useState<string | undefined>(undefined);
-  const [sessionFastMode, setSessionFastMode] = useState<boolean | undefined>(undefined);
+  const initialRelaunchChoices = useMemo(() => consumeAgentViewRelaunchMarker().choices, []);
+  const [sessionModel, setSessionModel] = useState<string | undefined>(initialRelaunchChoices.model);
+  const [sessionEffort, setSessionEffort] = useState<string | undefined>(initialRelaunchChoices.effort);
+  const [sessionFastMode, setSessionFastMode] = useState<boolean | undefined>(initialRelaunchChoices.fastMode);
   // densable cVe(defaults) + restricted passthrough + interactive /model /effort /fast overrides for every up/spawn path.
   const {
     effectiveDefaults: effectiveDispatchDefaults,

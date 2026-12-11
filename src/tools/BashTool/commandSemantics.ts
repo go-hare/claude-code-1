@@ -231,6 +231,90 @@ function getCommandSemantic(command: string): CommandSemantic {
   return semantic !== undefined ? semantic : DEFAULT_SEMANTIC
 }
 
+export type InterpretCommandOptions = {
+  /** True when the process was terminated via signal/abort/kill. */
+  killed?: boolean
+  /** Signal that terminated the process (e.g. 'SIGKILL', 'SIGTERM'). */
+  signal?: NodeJS.Signals | string | null
+  /** True when the command was interrupted. */
+  interrupted?: boolean
+  /** True when running inside a cloud remote session (`CLAUDE_CODE_REMOTE`). */
+  isRemote?: boolean
+}
+
+const CLOUD_EGRESS_PROXY_DENIED_RE =
+  /(?:received http code 40[37] from proxy after connect|proxy tunnel failed|40[37]\s+forbidden[^\n]*proxy|x-proxy-error|proxy_denied|tunnel connection failed:\s*40[37])/i
+
+/**
+ * Official 2.1.341 (#244): surface a clear cloud egress-proxy guidance message
+ * when a shell command fails because the cloud sandbox proxy blocked an
+ * outbound host (HTTP 403/407 CONNECT tunnel or proxy_denied).
+ */
+export function detectCloudEgressProxyDenial(
+  exitCode: number,
+  stdout: string,
+  stderr: string,
+  isRemote: boolean = Boolean(process.env.CLAUDE_CODE_REMOTE),
+): string | undefined {
+  if (exitCode === 0 || !isRemote) return undefined
+  const combined = stderr ? `${stderr}\n${stdout}` : stdout
+  if (!combined || !CLOUD_EGRESS_PROXY_DENIED_RE.test(combined)) {
+    return undefined
+  }
+  return 'Outbound network request blocked by the cloud environment egress proxy (HTTP 403/proxy_denied). Add the destination domain to network_allowed_domains if access is intended.'
+}
+
+const PIPED_XCODE_TEST_RE =
+  /\bxcodebuild\b[^|\n]*(?:\btest\b|\btest-without-building\b)[^|\n]*\|/i
+const PIPED_SWIFT_TEST_RE = /\bswift\s+test\b[^|\n]*\|/i
+const PIPED_GRADLE_TEST_RE =
+  /(?:^|[\s;&(])(?:\.\/)?gradlew?(?:\.bat)?\b[^|\n]*(?:\btest\w*\b|\bcheck\b|\bconnected\w*Test\b|\bconnectedCheck\b|\bverify\b)[^|\n]*\|/i
+
+const XCODE_TEST_FAILURE_RE =
+  /\*\*\s*TEST(?:\s+EXECUTE)?\s+FAILED\s*\*\*|Test Suite\s+['"][^'"]+['"]\s+failed at|Failing tests:|Executed\s+\d+\s+tests?,\s+with\s+[1-9]\d*\s+failures?/i
+const SWIFT_TEST_FAILURE_RE =
+  /Test Suite\s+['"][^'"]+['"]\s+failed at|Test run with\s+\d+\s+tests?[^\n]*failed|✘\s+Test\b[^\n]*failed|Executed\s+\d+\s+tests?,\s+with\s+[1-9]\d*\s+failures?/i
+const GRADLE_TEST_FAILURE_RE =
+  /\bBUILD FAILED\b|FAILURE:\s+Build failed with an exception|There were failing tests\.|Task\s+:[^\s]*test[^\s]*\s+FAILED/i
+
+/**
+ * Official 2.1.341 (#220): detect failed Xcode (`xcodebuild test`), Swift
+ * (`swift test`), and Android Gradle (`gradle`/`./gradlew` test) runs whose
+ * non-zero exit code was masked by a downstream pipe (e.g. `| tee`, `| tail`,
+ * `| xcpretty`).
+ */
+export function detectHiddenPipedTestFailure(
+  command: string,
+  exitCode: number,
+  stdout: string,
+  stderr: string,
+): 'tests' | undefined {
+  if (exitCode !== 0 || !command.includes('|')) {
+    return undefined
+  }
+  const combined = stderr ? `${stdout}\n${stderr}` : stdout
+  if (!combined) return undefined
+  if (
+    PIPED_XCODE_TEST_RE.test(command) &&
+    XCODE_TEST_FAILURE_RE.test(combined)
+  ) {
+    return 'tests'
+  }
+  if (
+    PIPED_SWIFT_TEST_RE.test(command) &&
+    SWIFT_TEST_FAILURE_RE.test(combined)
+  ) {
+    return 'tests'
+  }
+  if (
+    PIPED_GRADLE_TEST_RE.test(command) &&
+    GRADLE_TEST_FAILURE_RE.test(combined)
+  ) {
+    return 'tests'
+  }
+  return undefined
+}
+
 /**
  * Interpret command result based on semantic rules
  */
@@ -239,10 +323,58 @@ export function interpretCommandResult(
   exitCode: number,
   stdout: string,
   stderr: string,
+  options?: InterpretCommandOptions,
 ): {
   isError: boolean
   message?: string
+  hiddenRunFailure?: 'tests' | 'other'
 } {
+  // Official 2.1.340 (#146): a command terminated by a signal or killed/aborted
+  // (including POSIX 128+signal exit codes) must NEVER be mapped to a benign
+  // exitCode1Semantic like "No matches found" (grep) or "Files differ" (diff).
+  const wasKilled =
+    options?.killed === true ||
+    options?.interrupted === true ||
+    (options?.signal !== undefined && options?.signal !== null) ||
+    exitCode >= 128
+  if (wasKilled && exitCode !== 0) {
+    return {
+      isError: true,
+      message: options?.signal
+        ? `Command terminated by signal ${options.signal}`
+        : `Command failed with exit code ${exitCode}`,
+    }
+  }
+
+  // Official 2.1.341 (#220): detect failed piped Xcode/Swift/Gradle test runs.
+  const hiddenFailure = detectHiddenPipedTestFailure(
+    command,
+    exitCode,
+    stdout,
+    stderr,
+  )
+  if (hiddenFailure) {
+    return {
+      isError: true,
+      message: 'Test run failed (exit code was masked by a downstream pipe)',
+      hiddenRunFailure: hiddenFailure,
+    }
+  }
+
+  // Official 2.1.341 (#244): surface cloud egress proxy 403/CONNECT denial hint.
+  const egressDenial = detectCloudEgressProxyDenial(
+    exitCode,
+    stdout,
+    stderr,
+    options?.isRemote,
+  )
+  if (egressDenial) {
+    return {
+      isError: true,
+      message: egressDenial,
+    }
+  }
+
   const semantic = getCommandSemantic(command)
   const result = semantic(exitCode, stdout, stderr)
 

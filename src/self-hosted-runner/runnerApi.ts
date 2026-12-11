@@ -211,6 +211,50 @@ export function assertRunnerApiOk(
   throw err
 }
 
+/**
+ * Official 2.1.345 (#364) — guard null/non-object response bodies (e.g. from an
+ * intercepting proxy) so callers get a clear retryable error instead of a TypeError.
+ */
+export function assertJsonObjectResponseBody(
+  data: unknown,
+  op: string,
+): Record<string, unknown> {
+  if (
+    data === null ||
+    data === undefined ||
+    typeof data !== 'object' ||
+    Array.isArray(data)
+  ) {
+    throw new Error(
+      `${op}: response body is null (an intercepting proxy may have answered)`,
+    )
+  }
+  return data as Record<string, unknown>
+}
+
+/**
+ * Official 2.1.345 (#364, #372) — true ONLY when a work-order registration
+ * failure is terminal (`work_order_not_redeemable` or org disabled). All other
+ * errors (transient 5xx/429/transport/proxy/timeout) should keep retrying.
+ */
+export function isTerminalWorkOrderRefusal(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  const e = err as {
+    errorType?: unknown
+    errorReason?: unknown
+    isSelfHostedDisabledByOrg?: unknown
+  }
+  if (e.isSelfHostedDisabledByOrg === true) return true
+  if (e.errorType === 'work_order_not_redeemable') return true
+  if (
+    typeof e.errorReason === 'string' &&
+    WORK_ORDER_REFUSALS.has(e.errorReason)
+  ) {
+    return true
+  }
+  return false
+}
+
 export type ServerConflictKind = 'over' | 'taken'
 
 /**
@@ -672,6 +716,7 @@ export function createSelfHostedRunnerApi(
         },
       )
       assertRunnerApiOk(res.status, res.data, 'RegisterRunner')
+      assertJsonObjectResponseBody(res.data, 'RegisterRunner')
       assertSafeId(res.data?.runner_id, 'runner_id')
       debug(
         `[runner:api] RegisterRunner -> ${res.status} runner_id=${res.data.runner_id}`,
@@ -858,11 +903,34 @@ export function createSelfHostedRunnerApi(
           validateStatus: s => s < 500,
         },
       )
-      assertRunnerApiOk(res.status, res.data, 'IssueSessionToken')
-      if (!res.data?.session_token) {
-        throw new Error('IssueSessionToken: response missing session_token')
+      assertRunnerApiOk(res.status, res.data, 'IssueSessionToken call')
+      const body = assertJsonObjectResponseBody(
+        res.data,
+        'IssueSessionToken call',
+      )
+      if (!body.session_token) {
+        throw new Error(
+          'IssueSessionToken call: response missing session_token',
+        )
       }
-      debug(`[runner:api] IssueSessionToken -> ${res.status}`)
+      if (body.tools_host !== undefined && body.tools_host !== null) {
+        let validHost = false
+        if (typeof body.tools_host === 'string' && body.tools_host.length > 0) {
+          try {
+            const parsed = new URL(body.tools_host)
+            validHost =
+              parsed.protocol === 'https:' || parsed.protocol === 'http:'
+          } catch {
+            validHost = false
+          }
+        }
+        if (!validHost) {
+          throw new Error(
+            `IssueSessionToken call: response holds a tools_host that this runner cannot read: ${String(body.tools_host)}`,
+          )
+        }
+      }
+      debug(`[runner:api] IssueSessionToken call: -> ${res.status}`)
       return res.data
     },
 
@@ -945,11 +1013,12 @@ export function createSelfHostedRunnerApi(
           validateStatus: s => s < 500,
         },
       )
-      assertRunnerApiOk(res.status, res.data, 'RefreshToken')
-      if (!res.data?.token) {
-        throw new Error('RefreshToken: response missing token')
+      assertRunnerApiOk(res.status, res.data, 'RefreshToken call')
+      const body = assertJsonObjectResponseBody(res.data, 'RefreshToken call')
+      if (!body.token) {
+        throw new Error('RefreshToken call: response missing token')
       }
-      debug(`[runner:api] RefreshToken -> ${res.status}`)
+      debug(`[runner:api] RefreshToken call: -> ${res.status}`)
       return res.data
     },
 

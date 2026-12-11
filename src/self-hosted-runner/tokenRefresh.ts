@@ -11,6 +11,11 @@ export const DEFAULT_REFRESH_BUFFER_MS = 300_000
 export const DEFAULT_MAX_REFRESH_FAILURES = 3
 /** densable `ti_` — retry after missing oauth */
 export const NO_OAUTH_RETRY_MS = 60_000
+/** Official 2.1.345 (#44) — exponential backoff bounds for transient token refresh failures */
+export const TOKEN_REFRESH_RETRY_INITIAL_MS = 10_000
+export const TOKEN_REFRESH_RETRY_MAX_MS = 60_000
+/** Official 2.1.345 (#44) — multi-minute grace window for transient renewal outages (10 min) */
+export const TOKEN_REFRESH_TRANSIENT_GRACE_MS = 600_000
 /** densable `jas` — non-JWT / follow-up refresh interval (30 min) */
 export const FALLBACK_REFRESH_MS = 1_800_000
 /** densable `j2h` default ack grace */
@@ -29,6 +34,11 @@ export type CreateTokenRefreshOpts = {
   label: string
   refreshBufferMs?: number
   maxFailures?: number
+  /** Official 2.1.345 (#44): retry with exponential backoff during transient multi-minute outages */
+  retryBackoff?: boolean
+  retryInitialMs?: number
+  retryMaxMs?: number
+  transientGraceMs?: number
   adaptiveBuffer?: boolean
   rescheduleFromNewToken?: boolean
   decodeExpiry?: (token: string) => number | null
@@ -104,6 +114,11 @@ export function createTokenRefreshScheduler(
 ): TokenRefreshScheduler {
   const refreshBufferMs = opts.refreshBufferMs ?? DEFAULT_REFRESH_BUFFER_MS
   const maxFailures = opts.maxFailures ?? DEFAULT_MAX_REFRESH_FAILURES
+  const retryBackoff = opts.retryBackoff ?? false
+  const retryInitialMs = opts.retryInitialMs ?? TOKEN_REFRESH_RETRY_INITIAL_MS
+  const retryMaxMs = opts.retryMaxMs ?? TOKEN_REFRESH_RETRY_MAX_MS
+  const transientGraceMs =
+    opts.transientGraceMs ?? TOKEN_REFRESH_TRANSIENT_GRACE_MS
   const adaptiveBuffer = opts.adaptiveBuffer ?? false
   const rescheduleFromNewToken = opts.rescheduleFromNewToken ?? false
   const decodeExpiry = opts.decodeExpiry ?? decodeJwtExpirySeconds
@@ -117,6 +132,7 @@ export function createTokenRefreshScheduler(
 
   const timers = new Map<string, ReturnType<typeof setTimeout>>()
   const failCounts = new Map<string, number>()
+  const firstFailAt = new Map<string, number>()
   const generations = new Map<string, number>()
 
   const bumpGen = (sessionId: string): number => {
@@ -142,19 +158,28 @@ export function createTokenRefreshScheduler(
       return
     }
     if (!token) {
+      const now = Date.now()
       const fails = (failCounts.get(sessionId) ?? 0) + 1
       failCounts.set(sessionId, fails)
+      const startedFailAt = firstFailAt.get(sessionId) ?? now
+      if (!firstFailAt.has(sessionId)) firstFailAt.set(sessionId, startedFailAt)
+      const withinGrace = retryBackoff && now - startedFailAt < transientGraceMs
+      const shouldRetry = fails < maxFailures || withinGrace
+      const retryDelayMs = retryBackoff
+        ? Math.min(retryMaxMs, retryInitialMs * 2 ** Math.min(fails - 1, 6))
+        : NO_OAUTH_RETRY_MS
       log(
-        `[${opts.label}:token] No OAuth token available for refresh, sessionId=${sessionId} (failure ${fails}${Number.isFinite(maxFailures) ? `/${maxFailures}` : ''})`,
+        `[${opts.label}:token] No OAuth token available for refresh, sessionId=${sessionId} (failure ${fails}${Number.isFinite(maxFailures) ? `/${maxFailures}` : ''}${shouldRetry ? `, retrying in ${formatDelay(retryDelayMs)}` : ''})`,
         { level: 'error' },
       )
-      if (fails < maxFailures) {
-        const t = setTimeout(doRefresh, NO_OAUTH_RETRY_MS, sessionId, gen)
+      if (shouldRetry) {
+        const t = setTimeout(doRefresh, retryDelayMs, sessionId, gen)
         timers.set(sessionId, t)
       }
       return
     }
     failCounts.delete(sessionId)
+    firstFailAt.delete(sessionId)
     log(
       `[${opts.label}:token] Refreshing token for sessionId=${sessionId}: new token=[REDACTED]`,
     )
@@ -281,6 +306,7 @@ export function createTokenRefreshScheduler(
       timers.delete(sessionId)
     }
     failCounts.delete(sessionId)
+    firstFailAt.delete(sessionId)
   }
 
   function cancelAll(): void {
@@ -288,13 +314,15 @@ export function createTokenRefreshScheduler(
     for (const t of timers.values()) clearTimeout(t)
     timers.clear()
     failCounts.clear()
+    firstFailAt.clear()
   }
 
   return { schedule, scheduleFromExpiresIn, cancel, cancelAll }
 }
 
 /**
- * densable `qUi` — runner-token scheduler preset (infinite failures, adaptive buffer).
+ * densable `qUi` + Official 2.1.345 (#44) — runner-token scheduler preset
+ * (infinite failures, exponential backoff + transient grace, adaptive buffer).
  */
 export function createRunnerTokenRefreshScheduler(
   opts: Omit<
@@ -307,6 +335,7 @@ export function createRunnerTokenRefreshScheduler(
   >,
 ): TokenRefreshScheduler {
   return createTokenRefreshScheduler({
+    retryBackoff: true,
     ...opts,
     maxFailures: Number.POSITIVE_INFINITY,
     adaptiveBuffer: true,

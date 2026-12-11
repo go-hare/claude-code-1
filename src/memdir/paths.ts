@@ -37,7 +37,42 @@ import {
  *   4. autoMemoryEnabled in settings.json (supports project-level opt-out)
  *   5. Default: enabled
  */
+/**
+ * Official 2.1.345 (#325): per-session auto-memory toggle state. When the user
+ * turns auto-memory off in an open conversation, immediately halt background
+ * extraction, block memory writes, and strip memory-save prompting.
+ */
+export const MEMORY_PAUSED_THIS_SESSION_MESSAGE =
+  'Memory is paused for this session; only the user can turn it back on.'
+
+const autoMemoryOffSlot = new HostSlot<{ off: boolean }>(() => ({ off: false }))
+
+function getAutoMemoryOffHostState(): { off: boolean } {
+  try {
+    return autoMemoryOffSlot.of(getBootstrapSessionHost())
+  } catch {
+    return fallbackAutoMemoryOffState
+  }
+}
+
+const fallbackAutoMemoryOffState = { off: false }
+
+export function setAutoMemoryOffThisSession(off: boolean): void {
+  getAutoMemoryOffHostState().off = off
+}
+
+export function isAutoMemoryOffThisSession(): boolean {
+  if (isEnvTruthy(process.env.CLAUDE_BG_MEMORY_TOGGLED_OFF)) {
+    return true
+  }
+  return getAutoMemoryOffHostState().off
+}
+
 export function isAutoMemoryEnabled(): boolean {
+  // Official 2.1.345 (#325): respect mid-session auto-memory disable immediately.
+  if (isAutoMemoryOffThisSession()) {
+    return false
+  }
   // Official DISABLE_AUTO_MEMORY densable pure env half.
   try {
     const { resolveAutoMemoryEnvOverride } =

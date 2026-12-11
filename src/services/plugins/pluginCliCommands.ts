@@ -243,6 +243,17 @@ export async function installPlugin(
       console.log(re(`Installing plugin "${plugin}"...`))
     }
 
+    // Official 2.1.345 (#304): ensure the official marketplace is installed on
+    // fresh machines before resolving official plugin installs via CLI.
+    try {
+      const { ensureOfficialMarketplaceForInstall } = await import(
+        '../../utils/plugins/officialMarketplaceStartupCheck.js'
+      )
+      await ensureOfficialMarketplaceForInstall(plugin)
+    } catch {
+      // Non-fatal: let installPluginOp surface the canonical resolution error
+    }
+
     const result = await installPluginOp(plugin, scope, {
       shownSourceCommand,
       shownEntryHelper,

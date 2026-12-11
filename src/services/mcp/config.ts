@@ -11,6 +11,7 @@ import {
 import { createRemoteMetaHttpConfig } from '../../bridge/hearthbotMcp.js'
 import type { PluginError } from '../../types/plugin.js'
 import { isCliOwnedConfig, markCliOwnedConfig } from './cliOwnedConfigs.js'
+import { invalidateMcpAuthCacheForServer } from './authCache.js'
 import {
   notifyMcpSwitchedOffSaved,
   sanitizeDisabledMcpServers,
@@ -1837,6 +1838,53 @@ export async function addMcpConfig(
     default:
       throw new Error(`Cannot add MCP server to scope: ${scope}`)
   }
+  // #301 (2.1.345): Invalidate the 15-minute failure/auth skip cache immediately
+  // when a server's settings are added or updated so corrected settings take effect now.
+  invalidateMcpAuthCacheForServer(name)
+}
+
+/**
+ * #217 (2.1.341): Batch-import many MCP server configs (e.g. thousands from
+ * another agent's settings) while yielding to the event loop every batch so
+ * the UI/terminal never freezes.
+ */
+export const MCP_IMPORT_YIELD_BATCH_SIZE = 50
+
+export async function importMcpServersBatched(
+  servers: ReadonlyArray<{ name: string; config: McpServerConfig }>,
+  scope: ConfigScope,
+  options?: {
+    batchSize?: number
+    onProgress?: (imported: number, total: number) => void
+  },
+): Promise<{
+  imported: number
+  failed: Array<{ name: string; error: string }>
+}> {
+  const batchSize = Math.max(
+    1,
+    options?.batchSize ?? MCP_IMPORT_YIELD_BATCH_SIZE,
+  )
+  const failed: Array<{ name: string; error: string }> = []
+  let imported = 0
+  for (let i = 0; i < servers.length; i++) {
+    const entry = servers[i]!
+    try {
+      await addMcpConfig(entry.name, entry.config, scope)
+      imported += 1
+    } catch (err) {
+      failed.push({
+        name: entry.name,
+        error: err instanceof Error ? err.message : String(err),
+      })
+    }
+    if ((i + 1) % batchSize === 0 && i + 1 < servers.length) {
+      options?.onProgress?.(imported, servers.length)
+      await new Promise<void>(resolve => setImmediate(resolve))
+    }
+  }
+  options?.onProgress?.(imported, servers.length)
+  return { imported, failed }
 }
 
 /**
@@ -1920,6 +1968,8 @@ export async function removeMcpConfig(
     default:
       throw new Error(`Cannot remove MCP server from scope: ${scope}`)
   }
+  // #301 (2.1.345): Clear 15-minute auth/failure skip cache when server is removed.
+  invalidateMcpAuthCacheForServer(name)
 }
 
 /**

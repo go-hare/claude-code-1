@@ -376,9 +376,18 @@ export const WebFetchTool = buildTool({
           }
         }
 
+        const isScheduledCloudRun =
+          isEnvTruthy(process.env.CLAUDE_CODE_REMOTE) &&
+          (isEnvTruthy(process.env.CLAUDE_CODE_SCHEDULED_RUN) ||
+            Boolean(process.env.CCR_TRIGGER_SOURCE) ||
+            Boolean(process.env.CLAUDE_CODE_HOST_SCHEDULED_RUN))
+        const scheduledFallbackHint = isScheduledCloudRun
+          ? ' If nobody answers this request, use WebSearch to search for the page instead (denied_no_web_page).'
+          : ''
+
         return {
           behavior: 'ask',
-          message: `Claude requested permissions to use ${WebFetchTool.name}, but you haven't granted it yet.`,
+          message: `Claude requested permissions to use ${WebFetchTool.name}, but you haven't granted it yet.${scheduledFallbackHint}`,
           suggestions: buildSuggestions(ruleContent),
         }
       },

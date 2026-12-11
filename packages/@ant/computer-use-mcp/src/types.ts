@@ -267,6 +267,12 @@ export interface ComputerUseHostAdapter {
   getAppNamesList?(): Promise<string[]> | string[]
 
   /**
+   * Official 2.1.345: optional host-level user-denied bundle ID list (e.g. from
+   * Claude Desktop preferences).
+   */
+  getUserDeniedBundleIds?(): readonly string[]
+
+  /**
    * JPEG decode + crop + raw pixel bytes, for the PixelCompare staleness guard.
    * Injected so this package stays Electron-free. The host implements it via
    * `nativeImage.createFromBuffer(jpeg).crop(rect).toBitmap()` — Chromium's

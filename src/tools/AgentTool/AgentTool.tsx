@@ -26,6 +26,8 @@ import {
 } from 'src/bootstrap/state.js';
 import { enhanceSystemPromptWithEnvDetails, getSystemPrompt } from 'src/constants/prompts.js';
 import { getWorkerAntiInjectionAddendum, isCoordinatorMode } from 'src/coordinator/coordinatorMode.js';
+import { stripScheduledTaskFramingForSubagent } from 'src/utils/cronTasks.js';
+import { isEnvTruthy } from 'src/utils/envUtils.js';
 import { releaseAgentLocks, transferAgentLocks } from 'src/coordinator/fileLockManager.js';
 import { startAgentSummarization } from 'src/services/AgentSummary/agentSummary.js';
 import { getFeatureValue_CACHED_MAY_BE_STALE } from 'src/services/analytics/growthbook.js';
@@ -127,7 +129,12 @@ import { isInProcessTeammate } from 'src/utils/teammateContext.js';
 import { teleportToRemote } from 'src/utils/teleport.js';
 import { getAssistantMessageContentLength } from 'src/utils/tokens.js';
 import { createAgentId } from 'src/utils/uuid.js';
-import { createAgentWorktree, hasWorktreeChanges, removeAgentWorktree } from 'src/utils/worktree.js';
+import {
+  createAgentWorktree,
+  hasWorktreeChanges,
+  releaseOwnWorktreeLock,
+  removeAgentWorktree,
+} from 'src/utils/worktree.js';
 import { BASH_TOOL_NAME } from '../BashTool/toolName.js';
 import { BackgroundHint } from '../BashTool/UI.js';
 import { FILE_READ_TOOL_NAME } from '../FileReadTool/prompt.js';
@@ -217,6 +224,9 @@ function agentModelParameterDescription(): string {
   const base =
     'Optional model override for this agent. Takes precedence over the agent definition\'s model frontmatter and the configured default subagent model. If omitted, uses the agent definition\'s model, else the default (inherits from the parent unless a default subagent model is configured). Ignored for subagent_type: "fork" — forks always inherit the parent model.';
   if (isCoordinatorMode()) {
+    if (isEnvTruthy(process.env.CLAUDE_CODE_COORDINATOR_FORCE_WORKER_INHERIT_MODEL)) {
+      return `${base} Unavailable on this session: this parameter is ignored — do not set it.`;
+    }
     return `${base} Set this only when EXPLICITLY asked by the user for a specific model, never because the task seems small, simple, or cheap; otherwise omit it so the worker uses the default (the session model, unless a default subagent model is configured).`;
   }
   return base;
@@ -1114,12 +1124,25 @@ async function executeAgentCall(
   // Me = local async only: high-priority "interrupt" must not cancel bg startup.
   consumeSessionSpawnSlot(shouldRunAsync && !isRemoteIsolation);
 
+  // Official 2.1.345 (#316): strip outer <scheduled-task> directive framing
+  // when spawning a subagent from a scheduled task so it only receives its
+  // scoped delegation prompt.
+  if (/<scheduled-task\b/i.test(prompt)) {
+    prompt = stripScheduledTaskFramingForSubagent(prompt);
+  }
+
   // Resolve agent params for logging (these are already resolved in runAgent).
   // Official $6e: built-in Explore may rewrite model to opus cap before getAgentModel.
-  const [forcedFrontmatter, forcedToolModel] = applySubagentModelForce(
-    resolveAgentDefinitionModel(selectedAgent, toolUseContext.options.mainLoopModel),
-    isForkPath ? undefined : model,
-  );
+  // Official 2.1.345 (#46): CLAUDE_CODE_COORDINATOR_FORCE_WORKER_INHERIT_MODEL
+  // forces coordinator workers to inherit the session model.
+  const forceCoordinatorWorkerInherit =
+    isCoordinator && isEnvTruthy(process.env.CLAUDE_CODE_COORDINATOR_FORCE_WORKER_INHERIT_MODEL);
+  const [forcedFrontmatter, forcedToolModel] = forceCoordinatorWorkerInherit
+    ? (['inherit', undefined] as const)
+    : applySubagentModelForce(
+        resolveAgentDefinitionModel(selectedAgent, toolUseContext.options.mainLoopModel),
+        isForkPath ? undefined : model,
+      );
   const resolvedAgentModel = getAgentModel(
     forcedFrontmatter,
     toolUseContext.options.mainLoopModel,
@@ -1378,6 +1401,7 @@ async function executeAgentCall(
     headCommit?: string;
     gitRoot?: string;
     hookBased?: boolean;
+    ownerToken?: string;
   } | null = null;
 
   if (effectiveIsolation === 'worktree') {
@@ -1400,9 +1424,17 @@ async function executeAgentCall(
   const injectedCwdOverride =
     injectedDepsCwd !== undefined && injectedDepsCwd !== getCwd() ? injectedDepsCwd : undefined;
 
+  const effectiveSelectedAgent =
+    !isForkPath && (effort !== undefined || forceCoordinatorWorkerInherit)
+      ? {
+          ...selectedAgent,
+          ...(effort !== undefined ? { effort: effort as EffortValue } : {}),
+          ...(forceCoordinatorWorkerInherit ? { model: 'inherit' } : {}),
+        }
+      : selectedAgent;
+
   const runAgentParams: Parameters<typeof runAgent>[0] = {
-    agentDefinition:
-      !isForkPath && effort !== undefined ? { ...selectedAgent, effort: effort as EffortValue } : selectedAgent,
+    agentDefinition: effectiveSelectedAgent,
     promptMessages,
     toolUseContext,
     canUseTool,
@@ -1456,16 +1488,40 @@ async function executeAgentCall(
   const cwdOverridePath = cwd ?? worktreeInfo?.worktreePath ?? injectedCwdOverride;
   const wrapWithCwd = <T,>(fn: () => T): T => (cwdOverridePath ? runWithCwdOverride(cwdOverridePath, fn) : fn());
 
+  // Official 2.1.345 (#317): check whether a new message arrived for this
+  // subagent right as it finished, so we do not delete its worktree out from
+  // under the incoming message.
+  const hasPendingInboundMessage = (tasks: Record<string, TaskStateBase | undefined>): boolean => {
+    const task = tasks[earlyAgentId];
+    if (!task) return false;
+    const maybe = task as {
+      pendingMessages?: unknown[];
+      inbox?: unknown[];
+      queuedMessages?: unknown[];
+    };
+    return (
+      (Array.isArray(maybe.pendingMessages) && maybe.pendingMessages.length > 0) ||
+      (Array.isArray(maybe.inbox) && maybe.inbox.length > 0) ||
+      (Array.isArray(maybe.queuedMessages) && maybe.queuedMessages.length > 0)
+    );
+  };
+
   // Helper to clean up worktree after agent completes
   const cleanupWorktreeIfNeeded = async (): Promise<{
     worktreePath?: string;
     worktreeBranch?: string;
   }> => {
     if (!worktreeInfo) return {};
-    const { worktreePath, worktreeBranch, headCommit, gitRoot, hookBased } = worktreeInfo;
+    const { worktreePath, worktreeBranch, headCommit, gitRoot, hookBased, ownerToken } = worktreeInfo;
     // Null out to make idempotent — guards against double-call if code
     // between cleanup and end of try throws into catch
     worktreeInfo = null;
+    const releaseAgentLock = async (): Promise<void> => {
+      if (hookBased || !gitRoot) return;
+      await releaseOwnWorktreeLock(worktreePath, gitRoot, ownerToken).catch(err => {
+        logForDebugging(`Failed to release agent worktree lock for ${worktreePath}: ${err}`);
+      });
+    };
     if (hookBased) {
       // Hook-based worktrees are always kept since we can't detect VCS changes
       logForDebugging(`Hook-based agent worktree kept at: ${worktreePath}`);
@@ -1475,7 +1531,8 @@ async function executeAgentCall(
       const getTasks = () => toolUseContext.taskRegistry?.all() ?? toolUseContext.getAppState().tasks ?? {};
       const occupantBefore = findWorktreeOccupant(getTasks(), [worktreePath], earlyAgentId);
       const changed = await hasWorktreeChanges(worktreePath, headCommit);
-      const occupant = occupantBefore ?? findWorktreeOccupant(getTasks(), [worktreePath], earlyAgentId);
+      const tasksAfter = getTasks();
+      const occupant = occupantBefore ?? findWorktreeOccupant(tasksAfter, [worktreePath], earlyAgentId);
       if (occupant) {
         logForDebugging(
           `Agent worktree ${worktreePath} is still the working directory of ${occupant.type} task ${occupant.id}; kept`,
@@ -1486,10 +1543,32 @@ async function executeAgentCall(
             : 'live_task') as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
           changed,
         });
+        await releaseAgentLock();
+        return { worktreePath, worktreeBranch };
+      }
+      if (hasPendingInboundMessage(tasksAfter)) {
+        logForDebugging(
+          `Agent worktree ${worktreePath} kept — inbound message arrived for ${earlyAgentId} as subagent finished`,
+        );
+        logEvent('tengu_agent_worktree_kept', {
+          reason: 'pending_message' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+          changed,
+        });
+        await releaseAgentLock();
         return { worktreePath, worktreeBranch };
       }
       if (!changed) {
-        await removeAgentWorktree(worktreePath, worktreeBranch, gitRoot, false, 'agent_tool');
+        await removeAgentWorktree(
+          worktreePath,
+          worktreeBranch,
+          gitRoot,
+          false,
+          'agent_tool',
+          undefined,
+          undefined,
+          undefined,
+          ownerToken,
+        );
         // Clear worktreePath from metadata so resume doesn't try to use
         // a deleted directory. Fire-and-forget to match runAgent's
         // writeAgentMetadata handling.
@@ -1501,6 +1580,7 @@ async function executeAgentCall(
         return {};
       }
     }
+    await releaseAgentLock();
     logForDebugging(`Agent worktree has changes, keeping: ${worktreePath}`);
     return { worktreePath, worktreeBranch };
   };
