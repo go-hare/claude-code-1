@@ -1,5 +1,4 @@
 import { feature } from 'bun:bundle';
-import { release as osRelease } from 'os';
 import { Text } from '@anthropic/ink';
 import { OUTPUT_STYLE_CONFIG } from 'src/constants/outputStyles.js';
 import {
@@ -20,6 +19,11 @@ import { refreshPolicyLimits } from '../../../services/policyLimits/index.js';
 import { isAgentSwarmsEnabled } from '../../../utils/agentSwarmsEnabled.js';
 import { normalizeApiKeyForConfig } from '../../../utils/authPortable.js';
 import { formatAutoUpdatesChannelDisplay } from '../../../utils/autoUpdater.js';
+import {
+  type ComputerUseAppMode,
+  getDefaultComputerUseAppMode,
+  isMacOs15OrLater,
+} from '../../../utils/computerUse/gates.js';
 import {
   getCurrentProjectConfig,
   getEffectiveGlobalConfig,
@@ -84,27 +88,7 @@ import {
  * row (locked `managedEnum` when org policy / managed settings forbid it,
  * otherwise `enum` backed by `userSettings.remoteControlAtStartup`).
  */
-export type ComputerUseAppMode = 'background' | 'foreground';
-
-/**
- * Official 2.1.340 (#167): macOS 15 (Sequoia, Darwin kernel 24.x) or later
- * defaults computer use to background mode so users can keep using their Mac.
- */
-export function isMacOs15OrLater(
-  platform: NodeJS.Platform = process.platform,
-  kernelRelease: string = osRelease(),
-): boolean {
-  if (platform !== 'darwin') return false;
-  const major = Number.parseInt(kernelRelease.split('.')[0] ?? '', 10);
-  return Number.isFinite(major) && major >= 24;
-}
-
-export function getDefaultComputerUseAppMode(
-  platform: NodeJS.Platform = process.platform,
-  kernelRelease: string = osRelease(),
-): ComputerUseAppMode {
-  return isMacOs15OrLater(platform, kernelRelease) ? 'background' : 'foreground';
-}
+export { type ComputerUseAppMode, getDefaultComputerUseAppMode, isMacOs15OrLater };
 
 export function buildRemoteControlSettingRow(
   currentValue: boolean | undefined,

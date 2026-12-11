@@ -4,6 +4,7 @@ import React from 'react';
 import { useTerminalSize } from 'src/hooks/useTerminalSize.js';
 import { getOriginalCwd, getSessionId, switchSession } from '../bootstrap/state.js';
 import type { Command } from '../commands.js';
+import { type AccountSwitchChoice, AccountSwitchDialog } from '../components/AccountSwitchDialog.js';
 import { LogSelector } from '../components/LogSelector.js';
 import { restoreCostStateForSession } from '../cost-tracker.js';
 import { useCopyOnSelect, useSelectionBgColor } from '../hooks/useCopyOnSelect.js';
@@ -22,6 +23,7 @@ import type { AgentDefinition } from 'src/tools/AgentTool/loadAgentsDir.js';
 import { asSessionId } from '../types/ids.js';
 import type { LogOption } from '../types/logs.js';
 import type { Message } from '../types/message.js';
+import { evaluateSessionOwnerMismatch, type SessionOwnerInfo } from '../utils/accountSwitch.js';
 import { renameRecordingForSession } from '../utils/asciicast.js';
 import { updateSessionName } from '../utils/concurrentSessions.js';
 import { loadConversationForResume } from '../utils/conversationRecovery.js';
@@ -32,6 +34,8 @@ import { toError } from '../utils/errors.js';
 import { gracefulShutdown } from '../utils/gracefulShutdown.js';
 import { logError } from '../utils/log.js';
 import { createSystemMessage } from '../utils/messages.js';
+import { resolveResumedSessionModelForGateway } from '../utils/model/model.js';
+import { isCustomAnthropicBaseUrlProxy } from '../utils/model/providers.js';
 import {
   computeStandaloneAgentContext,
   isCrossHostSessionHomeShape,
@@ -57,6 +61,8 @@ import {
   restoreSessionMetadata,
   type SessionLogResult,
 } from '../utils/sessionStorage.js';
+import { getLoadedSessionOwner } from '../utils/sessionStorage/transcriptLoader.js';
+import { resolveCurrentSessionOwner } from '../utils/sessionStorage/transcriptWriter.js';
 import type { ThinkingConfig } from '../utils/thinking.js';
 import type { ContentReplacementRecord } from '../utils/toolResultStorage.js';
 import { validateUuid } from '../utils/uuid.js';
@@ -89,6 +95,7 @@ type Props = {
   initialSearchQuery?: string;
   disableSlashCommands?: boolean;
   forkSession?: boolean;
+  allowAccountSwitch?: boolean;
   taskListId?: string;
   filterByPr?: boolean | number | string;
   thinkingConfig: ThinkingConfig;
@@ -111,6 +118,7 @@ export function ResumeConversation({
   initialSearchQuery,
   disableSlashCommands = false,
   forkSession,
+  allowAccountSwitch = false,
   taskListId,
   filterByPr,
   thinkingConfig,
@@ -145,6 +153,12 @@ export function ResumeConversation({
     taskListId?: string;
   } | null>(null);
   const [crossProjectCommand, setCrossProjectCommand] = React.useState<string | null>(null);
+  const [pendingAccountSwitch, setPendingAccountSwitch] = React.useState<{
+    sessionId: string;
+    sessionOwner: SessionOwnerInfo;
+    currentOwner: SessionOwnerInfo;
+    resolve: (choice: AccountSwitchChoice) => void;
+  } | null>(null);
   const sessionLogResultRef = React.useRef<SessionLogResult | null>(null);
   // Mirror of logs.length so loadMoreLogs can compute value indices outside
   // the setLogs updater (keeping it pure per React's contract).
@@ -385,6 +399,49 @@ export function ResumeConversation({
         }
       }
 
+      // Official 2.1.339 (#2, #3) + 2.1.341 (#251): Check session owner before
+      // switching into another account's / organization's / API key's session.
+      if (!forkSession) {
+        const ownerSessionId = result.sessionId ?? log.sessionId ?? getSessionId();
+        const recordedOwner =
+          (result as { sessionOwner?: SessionOwnerInfo }).sessionOwner ??
+          (log as { sessionOwner?: SessionOwnerInfo }).sessionOwner ??
+          getLoadedSessionOwner(log.fullPath) ??
+          getLoadedSessionOwner(ownerSessionId);
+        if (recordedOwner) {
+          const currentOwner = resolveCurrentSessionOwner();
+          const ownerEval = evaluateSessionOwnerMismatch({
+            sessionId: ownerSessionId,
+            sessionOwner: recordedOwner,
+            currentOwner,
+            allowAccountSwitch,
+          });
+          if (ownerEval.mismatch && !ownerEval.bypassed && currentOwner) {
+            const choice = await new Promise<AccountSwitchChoice>(resolve => {
+              setPendingAccountSwitch({
+                sessionId: ownerSessionId,
+                sessionOwner: recordedOwner,
+                currentOwner,
+                resolve,
+              });
+            });
+            setPendingAccountSwitch(null);
+            if (choice === 'exit') {
+              selectingRef.current = false;
+              setResuming(false);
+              return;
+            }
+            if (choice === 'change-login') {
+              process.stderr.write(`Run \`claude /login\` to switch accounts, or ${ownerEval.forkGuidance}\n`);
+              selectingRef.current = false;
+              setResuming(false);
+              void gracefulShutdown(1);
+              return;
+            }
+          }
+        }
+      }
+
       if (result.sessionId && !forkSession) {
         switchSession(asSessionId(result.sessionId), log.fullPath ? dirname(log.fullPath) : null, 'resume');
         await renameRecordingForSession();
@@ -414,6 +471,32 @@ export function ResumeConversation({
         forkSession: Boolean(forkSession),
         planModeResumeLane: 'interactive',
       });
+
+      // Official 2.1.345 (#308): Preserve the resumed session's custom/gateway
+      // model ID when running behind ANTHROPIC_BASE_URL.
+      if (isCustomAnthropicBaseUrlProxy()) {
+        let recordedModel =
+          (result as { sessionModel?: string | null }).sessionModel ?? (result as { model?: string | null }).model;
+        if (!recordedModel && Array.isArray(result.messages)) {
+          for (let i = result.messages.length - 1; i >= 0; i--) {
+            const msg = result.messages[i];
+            if (
+              msg &&
+              msg.type === 'assistant' &&
+              'message' in msg &&
+              msg.message &&
+              typeof (msg.message as { model?: unknown }).model === 'string'
+            ) {
+              recordedModel = (msg.message as { model: string }).model;
+              break;
+            }
+          }
+        }
+        const preserved = resolveResumedSessionModelForGateway(recordedModel);
+        if (preserved) {
+          setAppState(prev => ({ ...prev, mainLoopModel: preserved }));
+        }
+      }
 
       const applyInteractivePlanModeRestore = await preparePlanModeRestoreOnInteractiveResume({
         storedPermissionMode: result.permissionMode,
@@ -516,6 +599,19 @@ export function ResumeConversation({
       selectingRef.current = false;
       setResuming(false);
     }
+  }
+
+  if (pendingAccountSwitch) {
+    return (
+      <PickerScreenWrapper>
+        <AccountSwitchDialog
+          sessionId={pendingAccountSwitch.sessionId}
+          sessionOwner={pendingAccountSwitch.sessionOwner}
+          currentOwner={pendingAccountSwitch.currentOwner}
+          onChoice={choice => pendingAccountSwitch.resolve(choice)}
+        />
+      </PickerScreenWrapper>
+    );
   }
 
   if (crossProjectCommand) {

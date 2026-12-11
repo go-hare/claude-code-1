@@ -28,6 +28,7 @@ import type { LocalBridgeSessionHolder } from '../bridge/initReplBridge.js';
 import { REPL_WORKSPACE_DIFF_COMPUTE_BUDGET } from '../bridge/initReplBridge.js';
 import {
   buildBridgeFastModeSnapshot,
+  extractRequeueableBridgeContent,
   RemoteControlStartupPromptGuard,
   type TrackedInboundBridgeMessage,
 } from '../bridge/wave345BridgeRuntime.js';
@@ -802,6 +803,22 @@ export function useReplBridge(
           // densable 2.1.251 #22: policy_disabled latches a quiet notice for the
           // post-init null branch (not surfaceBridgeFailure / not failed toast).
           let policyDisabledNotice: string | undefined;
+          let autostartDeclinedReason: string | undefined;
+          let pendingInitialGoalPush = false;
+          const pushActiveGoalIfSet = (targetHandle: ReplBridgeHandle | null): void => {
+            const activeGoal = store.getState().activeGoal;
+            if (!activeGoal) return;
+            if (!targetHandle) {
+              pendingInitialGoalPush = true;
+              return;
+            }
+            pendingInitialGoalPush = false;
+            targetHandle.sendActiveGoal?.({
+              goal: activeGoal.condition,
+              status: activeGoal.lastReason ? 'in_progress' : 'active',
+              updatedAt: new Date(activeGoal.setAt).toISOString(),
+            });
+          };
           // State change callback — maps bridge lifecycle events to AppState.
           function handleStateChange(state: BridgeState, detail?: string, kind?: string): void {
             if (cancelled) return;
@@ -831,6 +848,9 @@ export function useReplBridge(
                   if (prev.replBridgeConnected) return prev;
                   return { ...prev, replBridgeConnected: true };
                 });
+                if (state === 'connected') {
+                  pushActiveGoalIfSet(handleRef.current);
+                }
               }
               return;
             }
@@ -907,6 +927,8 @@ export function useReplBridge(
                 // inactive (reconnecting path), the task-state effect remounts
                 // and publishes on its own; this covers the still-active path.
                 forceTaskStatePublishRef.current?.();
+                // Official 2.1.339 (#40): push initial `/goal` if activeGoal is already set.
+                pushActiveGoalIfSet(handle);
                 // densable #31 ready-push:
                 // if (zt&&!w.current&&!A.current){cfg=nZp(); if(cfg&&oZp(cfg,we,He)){
                 //   w.current=!0; if(prob) zt.writeSdkMessages([bzu(YQp,Et())]); iZp(cfg)}}
@@ -1146,15 +1168,34 @@ export function useReplBridge(
             startupPromptGuardRef.current = new RemoteControlStartupPromptGuard();
           }
           const startupPromptGuard = startupPromptGuardRef.current;
-          const isAutostart = !replBridgeExplicit && !outboundOnly && !reviveInitiated && !bridgeReattachRef.current;
+          const isKairosSession = Boolean(store.getState().kairosEnabled);
+          const hasRestoredBridgeSession =
+            Boolean(getPersistedBridgeSession()) ||
+            Boolean(lastBridgeSessionIdRef.current) ||
+            bridgeReattachRef.current;
+          const isAutostart =
+            !replBridgeExplicit && !outboundOnly && !reviveInitiated && !isKairosSession && !hasRestoredBridgeSession;
           let userRemoteControlAtStartup: boolean | undefined;
           try {
-            const rcPref = getGlobalConfig().remoteControlAtStartup;
+            const { getSettingsForSource } =
+              require('../utils/settings/settings.js') as typeof import('../utils/settings/settings.js');
+            const userSetting = (
+              getSettingsForSource('userSettings') as { remoteControlAtStartup?: unknown } | null | undefined
+            )?.remoteControlAtStartup;
+            const rcPref = typeof userSetting === 'boolean' ? userSetting : getGlobalConfig().remoteControlAtStartup;
             if (typeof rcPref === 'boolean') {
               userRemoteControlAtStartup = rcPref;
             }
           } catch {
-            // config unavailable in minimal test mocks
+            // settings/config unavailable in minimal test mocks
+            try {
+              const rcPref = getGlobalConfig().remoteControlAtStartup;
+              if (typeof rcPref === 'boolean') {
+                userRemoteControlAtStartup = rcPref;
+              }
+            } catch {
+              // ignore
+            }
           }
           const initOptions: Parameters<typeof initReplBridge>[0] = {
             host: getReplDiffHost(),
@@ -1168,58 +1209,60 @@ export function useReplBridge(
             hasUserConsentDecision: startupConsentDecisionRef.current.decided,
             userConsented: startupConsentDecisionRef.current.consented,
             startupPromptGuard,
+            onAutostartDeclined: reason => {
+              autostartDeclinedReason = reason;
+            },
             onStartupConsentRequired: async guard => {
-              if (process.stdin.isTTY !== true || process.env.NODE_ENV === 'test') {
-                return false;
-              }
-              const accepted = await new Promise<boolean>(resolve => {
-                let settled = false;
-                const finish = (choice: boolean) => {
-                  if (settled) return;
-                  settled = true;
-                  process.stdin.off('data', onData);
-                  clearTimeout(timeout);
-                  startupConsentDecisionRef.current = { decided: true, consented: choice };
-                  resolve(choice);
-                };
-                const onData = (chunk: Buffer | string) => {
-                  const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
-                  if (!guard.shouldAcceptAsPromptAnswer({ text, receivedAtMs: Date.now() })) {
-                    return;
-                  }
-                  const normalized = text.trim().toLowerCase();
-                  finish(normalized === 'y' || normalized === 'yes');
-                };
-                const timeout = setTimeout(() => finish(false), 30_000);
-                timeout.unref?.();
-                process.stdout.write('\nEnable Remote Control for this session? [y/N] ');
-                process.stdin.on('data', onData);
-              });
+              // Never write raw stdout or attach raw stdin listeners inside an active Ink TUI.
+              // Record the decision cleanly, surface an Ink notification, and flush any
+              // preserved startup typeahead back into the composer queue.
+              startupConsentDecisionRef.current = { decided: true, consented: false };
               const preserved = guard.closePrompt();
-              if (preserved.length > 0) {
-                const preservedText = preserved.join('');
-                if (preservedText.trim().length > 0) {
-                  messageQueue.enqueue({
-                    value: preservedText,
-                    mode: 'prompt' as const,
+              if (!cancelled) {
+                if (preserved.length > 0) {
+                  const preservedText = preserved.join('');
+                  if (preservedText.trim().length > 0) {
+                    messageQueue.enqueue({
+                      value: preservedText,
+                      mode: 'prompt' as const,
+                    });
+                  }
+                }
+                if (process.env.NODE_ENV !== 'test') {
+                  addNotification({
+                    key: 'remote-control-auto-on',
+                    text: 'Remote Control requires confirmation. Run /remote-control to enable or /config to enable at startup.',
+                    priority: 'low',
                   });
                 }
               }
-              return accepted;
+              return false;
             },
             // Official 2.1.340 (#159): requeue unread inbound bridge messages on teardown/restart
             onRequeueUnreadMessages: (unreadMessages: TrackedInboundBridgeMessage[]) => {
               const seenInTranscript = new Set<string>(messagesRef.current.map(m => m.uuid));
+              const queuedUuids = new Set<string>();
+              for (const cmd of messageQueue.getSnapshot()) {
+                if (typeof cmd.uuid === 'string') {
+                  queuedUuids.add(cmd.uuid);
+                }
+              }
               for (const entry of unreadMessages) {
-                if (flushedUUIDsRef.current.has(entry.uuid) || seenInTranscript.has(entry.uuid)) {
+                if (
+                  flushedUUIDsRef.current.has(entry.uuid) ||
+                  seenInTranscript.has(entry.uuid) ||
+                  queuedUuids.has(entry.uuid)
+                ) {
                   continue;
                 }
-                if (typeof entry.content !== 'string' && !Array.isArray(entry.content)) {
+                const extractedContent = extractRequeueableBridgeContent(entry.content);
+                if (extractedContent === undefined) {
                   continue;
                 }
+                queuedUuids.add(entry.uuid);
                 inboundBridgeUuidsRef.current.add(entry.uuid);
                 messageQueue.enqueue({
-                  value: entry.content as string | ContentBlockParam[],
+                  value: extractedContent as string | ContentBlockParam[],
                   mode: 'prompt' as const,
                   uuid: entry.uuid as import('crypto').UUID,
                   skipSlashCommands: true,
@@ -1645,6 +1688,21 @@ export function useReplBridge(
             );
             return;
           }
+          if (!handle && autostartDeclinedReason !== undefined) {
+            logForDebugging(
+              `[bridge:repl] Autostart skipped (${autostartDeclinedReason}); leaving Remote Control off without counting as failure`,
+            );
+            setAppState(prev =>
+              prev.replBridgeEnabled
+                ? {
+                    ...prev,
+                    replBridgeEnabled: false,
+                    replBridgeSessionGroupingId: undefined,
+                  }
+                : prev,
+            );
+            return;
+          }
           if (!handle) {
             // densable !ks generic: not_enabled / other silent skips do NOT invent
             // a failure UI. Only bump consecutive when not a quiet skip latch;
@@ -1676,6 +1734,9 @@ export function useReplBridge(
           handleRef.current = handle;
           lastBridgeSessionIdRef.current = handle.bridgeSessionId;
           setReplBridgeHandle(handle);
+          if (pendingInitialGoalPush) {
+            pushActiveGoalIfSet(handle);
+          }
           // densable eDe(!0) after successful init — enable JT/task_progress queue
           // so Remote Control clients joining mid-run receive workflow agent grid.
           setReplBridgeActive(true);

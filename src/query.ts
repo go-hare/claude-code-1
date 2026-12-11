@@ -117,7 +117,10 @@ import {
   trySaveOversizedPromptAsFile,
 } from './services/compact/promptAsFile.js'
 import { shedOversizedMcpToolsForPtl } from './services/mcp/mcpToolSchema.js'
-import { consumeOverdueSessionStartHooks } from './utils/hooks/hookSessionAndPromptEvents.js'
+import {
+  consumeOverdueSessionStartHooks,
+  releaseDeferredSessionStartHooks,
+} from './utils/hooks/hookSessionAndPromptEvents.js'
 import { isTransientApiErrorMessage } from './services/goal/goalUnrecoverableClear.js'
 import {
   createTrace,
@@ -299,14 +302,32 @@ async function* queryBody(
       paramsWithTrace.toolUseContext,
       paramsWithTrace.messages,
     )
-    // Official 2.1.340 (#141): re-inject any deferred/overdue SessionStart
-    // hook outputs retained across an earlier-message edit so they reach Claude.
-    const overdueSessionStart = consumeOverdueSessionStartHooks()
+    // Official 2.1.340 (#141): release deferred SessionStart hooks at turn
+    // start (so print/headless/SDK sessions never leave deferredSessions
+    // permanently armed) and re-inject overdue SessionStart outputs retained
+    // across an earlier-message rewind/edit with fresh UUIDs, yielding them so
+    // they persist in conversation history.
+    const sessionId = getSessionId()
+    releaseDeferredSessionStartHooks(sessionId)
+    const overdueSessionStart = consumeOverdueSessionStartHooks(sessionId)
     if (overdueSessionStart.length > 0) {
+      const existingUuids = new Set<string>()
+      for (const m of paramsWithTrace.messages) {
+        if ('uuid' in m && typeof m.uuid === 'string') {
+          existingUuids.add(m.uuid)
+        }
+      }
       const injected: Message[] = []
       for (const hookRes of overdueSessionStart) {
         if (hookRes.message) {
-          injected.push(hookRes.message as Message)
+          const origMsg = hookRes.message as Message
+          const origUuid = 'uuid' in origMsg ? origMsg.uuid : undefined
+          if (typeof origUuid !== 'string' || !existingUuids.has(origUuid)) {
+            const freshUuid = randomUUID()
+            const clonedMsg = { ...origMsg, uuid: freshUuid } as Message
+            existingUuids.add(freshUuid)
+            injected.push(clonedMsg)
+          }
         }
         if (
           hookRes.additionalContexts &&
@@ -324,6 +345,9 @@ async function* queryBody(
         }
       }
       if (injected.length > 0) {
+        for (const msg of injected) {
+          yield msg
+        }
         paramsWithTrace = {
           ...paramsWithTrace,
           messages: [...paramsWithTrace.messages, ...injected],

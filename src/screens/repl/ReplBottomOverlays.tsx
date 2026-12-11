@@ -611,8 +611,6 @@ export function ReplBottomPrePromptOverlays({
                 color: 'warning',
                 text: codeModeRemoteControlNotice(),
               });
-              setAppState(prev => (prev.showRemoteCallout ? { ...prev, showRemoteCallout: false } : prev));
-              return;
             }
             setAppState(prev => {
               if (!prev.showRemoteCallout) return prev;

@@ -43,6 +43,9 @@ import {
   buildModelFallbackBridgeFrame,
   buildSessionTitleChangedBridgeFrame,
   classifyBridgeMessageOrigin,
+  extractBridgeMessageText,
+  extractRequeueableBridgeContent,
+  replaceBridgeMessageText,
   resolveBridgeCodeModePropagation,
   sharedBridgeClockSkew,
   sharedTranscriptUploadBarrier,
@@ -1871,10 +1874,9 @@ export async function initBridgeCore(
                   const rawMessage = rawRec.message as
                     | { content?: unknown }
                     | undefined
-                  const textContent =
-                    typeof rawMessage?.content === 'string'
-                      ? rawMessage.content
-                      : undefined
+                  const textContent = extractBridgeMessageText(
+                    rawMessage?.content,
+                  )
                   const originInfo = classifyBridgeMessageOrigin({
                     text: textContent,
                     isSynthetic: rawRec.isSynthetic === true,
@@ -1905,28 +1907,36 @@ export async function initBridgeCore(
                       questionCardMerger.mergeTypedAnswerIfOpen(textContent)
                     if (merged.merged) {
                       deliveredMsg = {
-                        ...rawRec,
+                        ...(deliveredMsg as unknown as Record<string, unknown>),
                         message: {
                           ...(rawMessage ?? {}),
-                          content: merged.formattedText,
+                          content: replaceBridgeMessageText(
+                            rawMessage?.content,
+                            merged.formattedText,
+                          ),
                         },
                         remoteBrowserCardAnswers: merged.answers,
                         typeInstead: true,
                       } as unknown as SDKMessage
                     }
                   }
-                  // Official 2.1.340 (#159): track unread inbound message for requeue on shutdown/restart.
+                  // Official 2.1.340 (#159): track unread inbound message content (`string | ContentBlock[]`)
+                  // for requeue on shutdown/restart.
                   const msgUuid =
                     typeof rawRec.uuid === 'string' ? rawRec.uuid : randomUUID()
                   const requeueWindow =
                     typeof rawRec.requeue_if_interrupted_within_ms === 'number'
                       ? rawRec.requeue_if_interrupted_within_ms
                       : undefined
-                  inboundRequeueTracker.trackInbound({
-                    uuid: msgUuid,
-                    content: deliveredMsg,
-                    requeue_if_interrupted_within_ms: requeueWindow,
-                  })
+                  const requeueContent =
+                    extractRequeueableBridgeContent(deliveredMsg)
+                  if (requeueContent !== undefined) {
+                    inboundRequeueTracker.trackInbound({
+                      uuid: msgUuid,
+                      content: requeueContent,
+                      requeue_if_interrupted_within_ms: requeueWindow,
+                    })
+                  }
                   onInboundMessage(deliveredMsg)
                 }
               : undefined,

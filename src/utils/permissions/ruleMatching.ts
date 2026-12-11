@@ -46,7 +46,10 @@ import { SandboxManager } from '../sandbox/sandbox-adapter.js'
 import { isSandboxAutoAllowSuspendedInLayers } from '../../engine/hostPermissionLayers.js'
 import type { PermissionUpdate } from './PermissionUpdateSchema.js'
 import { logError } from '../log.js'
-import { contextBlocksOutsideReads } from './outsideReads.js'
+import {
+  contextBlocksOutsideReads,
+  isAutoModeOrPlanActingAsAuto,
+} from './outsideReads.js'
 
 const autoModeStateModule = feature('TRANSCRIPT_CLASSIFIER')
   ? (require('./autoModeState.js') as typeof import('./autoModeState.js'))
@@ -984,6 +987,10 @@ export function getAutoModeDenialAllowRuleToolName(
   return toolName
 }
 
+function isBlanketBashAskRule(rule: unknown): boolean {
+  return rule === 'Bash' || rule === 'Bash(*)' || rule === 'Bash(:*)'
+}
+
 /**
  * Official 2.1.328 (`Z` / `e$t`): returns true when sandbox auto-allow is
  * suspended either directly on `toolPermissionContext` or via an active
@@ -994,23 +1001,61 @@ export function isSandboxAutoAllowSuspended(
   context?: Pick<ToolUseContext, 'permissionLayers'>,
   opts?: { ignoreAllowOnly?: boolean },
 ): boolean {
-  // Official 2.1.345 (#352): In auto mode, `sandbox.autoAllowBashIfSandboxed`
-  // never auto-approves sandboxed Bash commands; route them through the auto
-  // mode safety classifier like any other command.
-  if (toolPermissionContext.mode === 'auto') {
+  // Official 2.1.345 (#352): In auto mode (or plan mode acting as auto),
+  // `sandbox.autoAllowBashIfSandboxed` never auto-approves sandboxed Bash
+  // commands; route them through the auto mode safety classifier like any
+  // other command.
+  let effectiveMode: string = toolPermissionContext.mode
+  let effectivePrePlanMode = toolPermissionContext.prePlanMode
+  if (context?.permissionLayers) {
+    for (const layer of context.permissionLayers) {
+      if (
+        layer &&
+        typeof layer === 'object' &&
+        layer.kind === 'permission_mode' &&
+        typeof (layer as { mode?: unknown }).mode === 'string'
+      ) {
+        const nextMode = (layer as { mode: string }).mode
+        if (nextMode === 'plan' && effectiveMode !== 'plan') {
+          effectivePrePlanMode =
+            effectiveMode as ToolPermissionContext['prePlanMode']
+        }
+        effectiveMode = nextMode
+      }
+    }
+  }
+  if (
+    isAutoModeOrPlanActingAsAuto(
+      effectiveMode,
+      toolPermissionContext.servedCall,
+    ) ||
+    (effectiveMode === 'plan' &&
+      effectivePrePlanMode === 'auto' &&
+      toolPermissionContext.servedCall !== true)
+  ) {
     return true
   }
-  // Official 2.1.345 (#352): A blanket `Bash` ask rule also asks for sandboxed
-  // Bash commands instead of being bypassed by `autoAllowBashIfSandboxed`.
+  // Official 2.1.345 (#352): A blanket `Bash` ask rule (in toolPermissionContext
+  // or in `context.permissionLayers`) also asks for sandboxed Bash commands
+  // instead of being bypassed by `autoAllowBashIfSandboxed`.
   const allAskRules = Object.values(
     toolPermissionContext.alwaysAskRules ?? {},
   ).flat()
-  if (
-    allAskRules.some(
-      rule => rule === 'Bash' || rule === 'Bash(*)' || rule === 'Bash(:*)',
-    )
-  ) {
+  if (allAskRules.some(isBlanketBashAskRule)) {
     return true
+  }
+  if (context?.permissionLayers) {
+    for (const layer of context.permissionLayers) {
+      if (!layer || typeof layer !== 'object') continue
+      if (layer.kind === 'flag_settings') {
+        const layerAsk = (
+          layer as { settings?: { permissions?: { ask?: unknown } } }
+        ).settings?.permissions?.ask
+        if (Array.isArray(layerAsk) && layerAsk.some(isBlanketBashAskRule)) {
+          return true
+        }
+      }
+    }
   }
   if (
     (toolPermissionContext as { sandboxAutoAllowSuspended?: boolean })

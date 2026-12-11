@@ -117,13 +117,14 @@ export class InputGate {
   }
 
   /**
-   * Official 2.1.339 (#19): check whether an input arriving at `at` is strictly
-   * ahead of a finite frame draw window for `target` (never infinitely blocking
-   * when `writtenAt` is uninitialized/Infinity after handback or on Windows bg PTY).
+   * Official 2.1.339 (#19): check whether an input arriving at `at` is ahead
+   * of `target`'s first frame draw window. Returns `false` only when no
+   * ancestor has a `firstFrame` (`-Infinity`), keeping `+Infinity` (newly
+   * mounted dialog awaiting its first flush) gated until drawn.
    */
   aheadOfFrame(target: DOMElement, at: number): boolean {
     const writtenAt = latestFirstFrameWrittenAt(target)
-    if (!Number.isFinite(writtenAt)) {
+    if (writtenAt === Number.NEGATIVE_INFINITY) {
       return false
     }
     return at < writtenAt + EARLY_KEY_WINDOW_MS
@@ -224,9 +225,7 @@ export class InputGate {
 
     const confirmsOrNavigates =
       input === 'down' || input === 'click' || input === dropped
-    const writtenAt = latestFirstFrameWrittenAt(question)
-    const isAheadOfFrame =
-      Number.isFinite(writtenAt) && runFrom < writtenAt + EARLY_KEY_WINDOW_MS
+    const isAheadOfFrame = this.aheadOfFrame(question, runFrom)
     if (
       isAheadOfFrame ||
       consecutiveReturn ||

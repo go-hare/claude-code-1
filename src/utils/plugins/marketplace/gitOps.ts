@@ -27,9 +27,7 @@ import {
   withMarketplaceCacheLock,
 } from '../marketplaceMoveRetry.js'
 import { isValidGitHubRepoSlug, type MarketplaceSource } from '../schemas.js'
-import { execFileSync } from 'child_process'
-import { existsSync, readFileSync } from 'fs'
-import { homedir } from 'os'
+import { homedir, tmpdir } from 'os'
 import { join } from 'path'
 import {
   marketplaceJsonExistsViaV5,
@@ -424,33 +422,31 @@ export function rewriteBitbucketSshUrl(gitUrl: string): string | null {
  * defines an `insteadOf` rewrite for `gitUrl` that git cannot apply, fail closed
  * instead of silently downloading from the unrewritten URL.
  */
-export function checkGitTemplateInsteadOfFailure(
+export async function checkGitTemplateInsteadOfFailure(
   gitUrl: string,
   env: NodeJS.ProcessEnv = process.env,
-): string | null {
+): Promise<string | null> {
   let templateDir = env.GIT_TEMPLATE_DIR?.trim()
   if (!templateDir) {
-    try {
-      const configured = execFileSync(
-        gitExe(),
-        ['config', '--get', 'init.templateDir'],
-        {
-          env,
-          encoding: 'utf-8',
-          timeout: 2000,
-          stdio: ['ignore', 'pipe', 'ignore'],
-        },
-      ).trim()
-      if (configured) {
-        if (configured.startsWith('~/') || configured.startsWith('~\\')) {
-          const home = env.HOME || env.USERPROFILE || homedir()
-          templateDir = join(home, configured.slice(2))
-        } else {
-          templateDir = configured
-        }
+    const res = await execFileNoThrowWithCwd(
+      gitExe(),
+      ['config', '--global', '--get', 'init.templateDir'],
+      {
+        cwd: tmpdir(),
+        env,
+        extendEnv: false,
+        timeout: 2000,
+        stdin: 'ignore',
+      },
+    )
+    const configured = res.code === 0 ? res.stdout.trim() : ''
+    if (configured) {
+      if (configured.startsWith('~/') || configured.startsWith('~\\')) {
+        const home = env.HOME || env.USERPROFILE || homedir()
+        templateDir = join(home, configured.slice(2))
+      } else {
+        templateDir = configured
       }
-    } catch {
-      // init.templateDir not configured or git unavailable — nothing to check
     }
   }
   const configCandidates: string[] = []
@@ -472,12 +468,13 @@ export function checkGitTemplateInsteadOfFailure(
       }
     }
   }
+  const fs = getFsImplementation()
   for (const cfgPath of configCandidates) {
-    if (!existsSync(cfgPath)) continue
     let text: string
     try {
-      text = readFileSync(cfgPath, 'utf-8')
+      text = await fs.readFile(cfgPath, { encoding: 'utf-8' })
     } catch (err) {
+      if (isENOENT(err)) continue
       return `Plugin download failed: could not read git template config at ${cfgPath} to apply insteadOf rewrite (${errorMessage(err)}).`
     }
     let currentUrlBase: string | null = null
@@ -597,7 +594,7 @@ async function gitClone(
   // #171 (2.1.340): Fail closed if git cannot apply an `insteadOf` rewrite
   // configured in the user's git template instead of silently downloading from
   // the unrewritten URL. Inspect before buildHardenedGitEnv clears GIT_CONFIG_PARAMETERS.
-  const templateInsteadOfErr = checkGitTemplateInsteadOfFailure(
+  const templateInsteadOfErr = await checkGitTemplateInsteadOfFailure(
     gitUrl,
     rawCloneEnv,
   )

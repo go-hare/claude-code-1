@@ -4,6 +4,7 @@ import { formatTabSelectionAnnouncement } from '../../theme/Tabs.js'
 import { createNode, createTextNode, appendChildNode } from '../dom.js'
 import {
   isNamedSpecialKey,
+  KeyboardEvent,
   SPECIAL_KEY_NAMES,
 } from '../events/keyboard-event.js'
 import { findScrollBoxAncestor, nodeContainsPoint } from '../hit-test.js'
@@ -16,6 +17,7 @@ import {
   KEY_READER_PASTE_MS,
   readKeys,
 } from '../keyReader.js'
+import { OverlayController } from '../overlay-controller.js'
 import {
   INITIAL_STATE,
   parseMultipleKeypresses,
@@ -32,8 +34,10 @@ import {
   finishSelection,
   getSelectedText,
   keepRangeStart,
+  selectLineAt,
   selectRangeTo,
   selectsOnShiftClick,
+  selectWordAt,
   shiftAnchor,
   shiftSelection,
   startSelection,
@@ -47,7 +51,7 @@ import {
   setCellAt,
   StylePool,
 } from '../screen.js'
-import { stringWidth } from '../stringWidth.js'
+import { stringWidth, stringWidthJavaScript } from '../stringWidth.js'
 import { TerminalModes } from '../terminalModes.js'
 
 function makeTestScreen(width: number, height: number, lines: string[] = []) {
@@ -70,17 +74,22 @@ function makeTestScreen(width: number, height: number, lines: string[] = []) {
 }
 
 describe('Wave 2D — official 2.1.339–2.1.345 Ink alignment', () => {
-  test('#19 InputGate noteHandedBack/noteDrawn prevents infinite block after terminal handback', () => {
+  test('#19 InputGate blocks pre-first-frame (+Infinity) until noteDrawn while never blocking uninitialized (-Infinity)', () => {
     const gate = new InputGate()
     const frame = createNode('ink-box')
     frame.wait = {
       isMenu: false,
       onChange: () => {},
     }
-    frame.firstFrame = { writtenAt: Number.POSITIVE_INFINITY }
-    // Infinity writtenAt must NEVER block indefinitely
+    // No firstFrame on ancestor chain -> latestFirstFrameWrittenAt is -Infinity -> does not block
     expect(gate.aheadOfFrame(frame, 100)).toBe(false)
     expect(gate.isDroppedClick(frame, 100)).toBe(false)
+
+    // Newly mounted dialog waiting for first frame flush (+Infinity) MUST block pre-first-frame input
+    frame.firstFrame = { writtenAt: Number.POSITIVE_INFINITY }
+    expect(gate.aheadOfFrame(frame, 100)).toBe(true)
+    expect(gate.isDroppedClick(frame, 100)).toBe(true)
+    expect(gate.drops(frame, 'return', 100)).toBe(true)
 
     // Stamp finite draw time
     gate.noteDrawn(frame, 200)
@@ -207,7 +216,7 @@ describe('Wave 2D — official 2.1.339–2.1.345 Ink alignment', () => {
     modes.resetAll()
   })
 
-  test('#231 literal special key words emit a single nameless text key so typing/dictation never navigates or cancels', () => {
+  test('#231 literal special key words split into per-character keys so KeyboardEvent never produces special key names', () => {
     expect(SPECIAL_KEY_NAMES.has('down')).toBe(true)
     expect(isNamedSpecialKey({ key: 'escape', name: 'escape' }, 'escape')).toBe(
       true,
@@ -215,18 +224,18 @@ describe('Wave 2D — official 2.1.339–2.1.345 Ink alignment', () => {
     expect(isNamedSpecialKey({ key: 'escape', name: '' }, 'escape')).toBe(false)
 
     const state = { ...INITIAL_STATE }
-    for (const word of ['up', 'down', 'escape', 'return', 'tab']) {
+    for (const word of ['up', 'down', 'escape', 'return', 'tab', 'DOWN']) {
       const [parsed] = parseMultipleKeypresses(state, word)
       const keys = parsed.filter((k): k is ParsedKey => k.kind === 'key')
-      expect(keys.length).toBe(1)
-      expect(keys[0]!.name).toBe('')
-      expect(keys[0]!.sequence).toBe(word)
-      expect(
-        isNamedSpecialKey(
-          { key: keys[0]!.sequence ?? '', name: keys[0]!.name ?? '' },
-          word,
-        ),
-      ).toBe(false)
+      expect(keys.length).toBe(word.length)
+      expect(keys.map(k => k.sequence).join('')).toBe(word)
+      for (const k of keys) {
+        const event = new KeyboardEvent(k)
+        expect(SPECIAL_KEY_NAMES.has(event.key)).toBe(false)
+        expect(SPECIAL_KEY_NAMES.has(event.name)).toBe(false)
+        expect(event.key.length).toBe(1)
+        expect(isNamedSpecialKey(event, word.toLowerCase())).toBe(false)
+      }
     }
   })
 
@@ -239,33 +248,123 @@ describe('Wave 2D — official 2.1.339–2.1.345 Ink alignment', () => {
     expect(copied).toContain('hello')
   })
 
-  test('#233 stringWidth counts Indic spacing combining marks (Mc) as width >= 1', () => {
+  test('#233 stringWidth counts Indic spacing marks (Mc) as >= 1 and keeps Sinhala consonants width 1', () => {
     // Devanagari aa sign (\u093E), Bengali aa sign (\u09BE), Tamil aa sign (\u0BBE)
     expect(stringWidth('\u093E')).toBeGreaterThanOrEqual(1)
     expect(stringWidth('\u09BE')).toBeGreaterThanOrEqual(1)
     expect(stringWidth('\u0BBE')).toBeGreaterThanOrEqual(1)
     // "का" (ka + aa spacing mark) must be wider than bare "क"
     expect(stringWidth('का')).toBeGreaterThan(stringWidth('क'))
+
+    // Sinhala consonants U+0DBA..U+0DC6 must return width 1 (never 0) in both Bun and JS fallback
+    for (const cp of [0x0dba, 0x0dbb, 0x0dc0, 0x0dc6]) {
+      const ch = String.fromCodePoint(cp)
+      expect(stringWidth(ch)).toBe(1)
+      expect(stringWidthJavaScript(ch)).toBe(1)
+    }
+    // Sinhala Mn combining marks stay width 0 in JS fallback
+    for (const cp of [0x0d81, 0x0dca, 0x0dd2, 0x0dd3, 0x0dd4, 0x0dd6]) {
+      expect(stringWidthJavaScript(String.fromCodePoint(cp))).toBe(0)
+    }
+    // Sinhala spacing Mc marks remain width >= 1
+    expect(stringWidthJavaScript('\u0dcf')).toBe(1)
+    expect(stringWidth('\u0dcf')).toBeGreaterThanOrEqual(1)
   })
 
-  test('#290 Shift-click range selection extends from prior anchor', () => {
-    const screen = makeTestScreen(12, 2, ['abcdef ghijk'])
+  test('#290 Shift-click range selection clamps scrolled-off rangeStart, clears scrolledOff accumulators, and preserves anchorSpan.hi on backward Shift-click', () => {
+    const screen = makeTestScreen(12, 5, [
+      'header row  ',
+      'chrome row  ',
+      'abcdef ghijk',
+      'hello world ',
+      'second line ',
+    ])
     const sel = createSelectionState()
     expect(selectsOnShiftClick(true)).toBe(true)
     expect(selectsOnShiftClick(false)).toBe(false)
 
-    startSelection(sel, 0, 0)
-    keepRangeStart(sel, 0, 0)
+    startSelection(sel, 0, 2)
+    keepRangeStart(sel, 0, 2)
     finishSelection(sel)
 
-    expect(selectRangeTo(sel, 5, 0)).toBe(true)
+    expect(selectRangeTo(sel, 5, 2)).toBe(true)
     expect(getSelectedText(sel, screen)).toBe('abcdef')
-    dragFromRangeEnd(sel, 11, 0)
+    dragFromRangeEnd(sel, 11, 2)
     expect(getSelectedText(sel, screen)).toBe('abcdef ghijk')
     finishRange(sel)
 
-    // Bare click sets rangeStart without an active anchor; scrolling must shift
-    // rangeStart so a subsequent Shift-click anchors at the scrolled row.
+    // Bare click -> scroll off-screen via OverlayController.followScroll:
+    // rangeStart clamps to viewportTop (row 2), tracks virtualRangeStartRow continuously,
+    // and selectRangeTo NEVER produces negative or header-chrome anchor.row (< viewportTop).
+    const root = createNode('ink-root')
+    const styles = new StylePool()
+    const controller = new OverlayController(root, styles, {
+      screen: () => screen,
+      isAltScreenActive: () => true,
+      scheduleRender: () => {},
+    })
+    keepRangeStart(controller.selection, 4, 3)
+    expect(controller.selection.anchor).toBeNull()
+    controller.followScroll({
+      delta: 5,
+      viewportTop: 2,
+      viewportBottom: 4,
+      viewportLeft: 0,
+      viewportRight: 11,
+    })
+    expect(controller.selection.rangeStart).toEqual({ col: 4, row: 2 })
+    expect(controller.selection.virtualRangeStartRow).toBe(-2)
+    // Subsequent scroll continues tracking virtualRangeStartRow
+    controller.followScroll({
+      delta: 3,
+      viewportTop: 2,
+      viewportBottom: 4,
+      viewportLeft: 0,
+      viewportRight: 11,
+    })
+    expect(controller.selection.rangeStart).toEqual({ col: 4, row: 2 })
+    expect(controller.selection.virtualRangeStartRow).toBe(-5)
+
+    // Shift-click at (5, 3) clamps anchor to viewportTop (row 2) with virtualAnchorRow = -5
+    expect(selectRangeTo(controller.selection, 5, 3)).toBe(true)
+    expect(controller.selection.anchor).toEqual({ col: 0, row: 2 })
+    expect(controller.selection.virtualAnchorRow).toBe(-5)
+    expect(getSelectedText(controller.selection, screen)).not.toContain(
+      'header',
+    )
+    expect(getSelectedText(controller.selection, screen)).not.toContain(
+      'chrome',
+    )
+
+    // Backward Shift-click after double-click preserves anchorSpan.hi so whole word stays selected
+    const wordSel = createSelectionState()
+    selectWordAt(wordSel, screen, 7, 3) // selects "world" (cols 6..10)
+    finishSelection(wordSel)
+    expect(selectRangeTo(wordSel, 0, 3)).toBe(true)
+    expect(getSelectedText(wordSel, screen)).toBe('hello world')
+
+    // Backward Shift-click after triple-click preserves anchorSpan.hi so full line stays selected
+    const lineSel = createSelectionState()
+    selectLineAt(lineSel, screen, 4) // selects "second line"
+    finishSelection(lineSel)
+    expect(selectRangeTo(lineSel, 6, 3)).toBe(true)
+    expect(getSelectedText(lineSel, screen)).toBe('world\nsecond line')
+
+    // selectRangeTo resets stale scrolledOffAbove / scrolledOffBelow when resetting virtual anchor
+    const staleSel = createSelectionState()
+    startSelection(staleSel, 0, 2)
+    updateSelection(staleSel, 5, 3)
+    staleSel.scrolledOffAbove.push('stale-above')
+    staleSel.scrolledOffAboveSW.push(false)
+    staleSel.scrolledOffBelow.push('stale-below')
+    staleSel.scrolledOffBelowSW.push(false)
+    staleSel.virtualAnchorRow = -4
+    expect(selectRangeTo(staleSel, 4, 3)).toBe(true)
+    expect(staleSel.scrolledOffAbove).toEqual([])
+    expect(staleSel.scrolledOffBelow).toEqual([])
+    expect(staleSel.virtualAnchorRow).toBeUndefined()
+
+    // In-bounds scrolling shifts rangeStart cleanly
     const scrolled = createSelectionState()
     keepRangeStart(scrolled, 2, 10)
     expect(scrolled.anchor).toBeNull()

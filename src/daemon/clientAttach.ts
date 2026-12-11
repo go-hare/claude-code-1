@@ -394,22 +394,29 @@ export async function attachToSession(
   // Official 2.1.341 (#230): synchronously restore terminal modes/raw-mode/cursor
   // on SIGINT/SIGTERM/SIGHUP/SIGQUIT so externally killed `claude attach` never
   // leaves the host terminal stuck in raw mode, alt screen, or mouse tracking.
-  const ATTACH_CLEANUP_SIGNALS: readonly NodeJS.Signals[] = [
-    'SIGINT',
-    'SIGTERM',
-    'SIGHUP',
-    'SIGQUIT',
-  ]
+  const ATTACH_CLEANUP_SIGNALS: readonly NodeJS.Signals[] = isWindows
+    ? ['SIGINT', 'SIGTERM']
+    : ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGQUIT']
+  const SIGNAL_EXIT_CODES: Partial<Record<NodeJS.Signals, number>> = {
+    SIGHUP: 1,
+    SIGINT: 2,
+    SIGQUIT: 3,
+    SIGTERM: 15,
+  }
   let signalHandlersRegistered = false
   let terminalRestored = false
 
-  function restoreTerminalSync(outcome: AttachOutcome): void {
+  function restoreTerminalSync(
+    outcome: AttachOutcome,
+    forceExitAlt = false,
+  ): void {
     if (terminalRestored) return
     terminalRestored = true
     if (ackReceived) {
       const keepAlt =
-        Boolean(opts.alreadyInAlt) ||
-        (outcome === 'disconnected' && Boolean(opts.holdScreenOnDisconnect))
+        !forceExitAlt &&
+        (Boolean(opts.alreadyInAlt) ||
+          (outcome === 'disconnected' && Boolean(opts.holdScreenOnDisconnect)))
       const restoreModes = decModes.restoreSequence(
         keepAlt ? [1049] : undefined,
       )
@@ -438,11 +445,30 @@ export async function attachToSession(
     signalHandlersRegistered = true
     for (const sig of ATTACH_CLEANUP_SIGNALS) {
       const handler = () => {
-        restoreTerminalSync('detached')
+        const isFatal =
+          sig === 'SIGTERM' || sig === 'SIGHUP' || sig === 'SIGQUIT'
+        removeSignalCleanup()
+        restoreTerminalSync('detached', isFatal)
         finish('detached', `signal:${sig}`)
+        if (isFatal) {
+          const code = 128 + (SIGNAL_EXIT_CODES[sig] ?? 15)
+          if (!isWindows) {
+            try {
+              process.kill(process.pid, sig)
+              return
+            } catch {
+              // fall through to process.exit
+            }
+          }
+          process.exit(code)
+        }
       }
-      signalHandlers.set(sig, handler)
-      process.on(sig, handler)
+      try {
+        process.on(sig, handler)
+        signalHandlers.set(sig, handler)
+      } catch {
+        // Ignore unsupported platform signals (e.g. win32 SIGHUP/SIGQUIT).
+      }
     }
   }
 

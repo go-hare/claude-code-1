@@ -167,7 +167,23 @@ export function sliceTaskOutputPage(params: {
       ? Math.floor(params.maxBytes)
       : 64 * 1024
 
-  const endByte = Math.min(totalBytes, startByte + maxBytes)
+  let endByte = Math.min(totalBytes, startByte + maxBytes)
+  if (endByte < totalBytes) {
+    // Official 2.1.339 (#5): back up to a UTF-8 codepoint boundary so
+    // multi-byte characters are never split into U+FFFD across pages.
+    let backed = endByte
+    while (backed > startByte && (buf[backed]! & 0xc0) === 0x80) {
+      backed--
+    }
+    if (backed > startByte) {
+      endByte = backed
+    } else {
+      // Single codepoint exceeds maxBytes: advance to its end to ensure forward progress.
+      while (endByte < totalBytes && (buf[endByte]! & 0xc0) === 0x80) {
+        endByte++
+      }
+    }
+  }
   const chunk = buf.subarray(startByte, endByte).toString('utf8')
   const hasMoreBytes = endByte < totalBytes
   const done = !params.isTaskRunning && !hasMoreBytes
@@ -310,6 +326,80 @@ export type OpenAskQuestionRecord = {
   question_asked_at: number
   keepsOpenAsk: boolean
   remoteBrowserCardAnswers: Record<string, string>
+}
+
+/**
+ * Official 2.1.339 (#36/#39): extract text from either string content or
+ * ContentBlock[] (`{ type: 'text', text: string }`) on inbound bridge messages.
+ */
+export function extractBridgeMessageText(content: unknown): string | undefined {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return undefined
+  const texts: string[] = []
+  for (const block of content) {
+    if (
+      typeof block === 'object' &&
+      block !== null &&
+      (block as { type?: unknown }).type === 'text' &&
+      typeof (block as { text?: unknown }).text === 'string'
+    ) {
+      texts.push((block as { text: string }).text)
+    }
+  }
+  return texts.length > 0 ? texts.join('\n') : undefined
+}
+
+/**
+ * Official 2.1.339 (#39): replace the text payload of either string content or
+ * ContentBlock[] while preserving any non-text blocks (e.g. images).
+ */
+export function replaceBridgeMessageText(
+  content: unknown,
+  formattedText: string,
+): unknown {
+  if (typeof content === 'string' || !Array.isArray(content)) {
+    return formattedText
+  }
+  const out: unknown[] = []
+  let inserted = false
+  for (const block of content) {
+    if (
+      typeof block === 'object' &&
+      block !== null &&
+      (block as { type?: unknown }).type === 'text'
+    ) {
+      if (!inserted) {
+        out.push({ type: 'text', text: formattedText })
+        inserted = true
+      }
+      continue
+    }
+    out.push(block)
+  }
+  if (!inserted) {
+    out.push({ type: 'text', text: formattedText })
+  }
+  return out
+}
+
+/**
+ * Official 2.1.340 (#159): extract queueable message content (`string | ContentBlock[]`)
+ * from an inbound `SDKMessage` or raw content value so unread requeue never drops objects.
+ */
+export function extractRequeueableBridgeContent(
+  input: unknown,
+): string | unknown[] | undefined {
+  if (typeof input === 'string' || Array.isArray(input)) {
+    return input
+  }
+  if (typeof input === 'object' && input !== null) {
+    const rec = input as { message?: { content?: unknown } }
+    const inner = rec.message?.content
+    if (typeof inner === 'string' || Array.isArray(inner)) {
+      return inner
+    }
+  }
+  return undefined
 }
 
 export class RemoteQuestionCardAnswerMerger {
@@ -503,6 +593,16 @@ export function resolveRemoteControlAutostartDecision(input: {
       mode: 'enabled',
       shouldPromptInTerminal: false,
       reason: 'user_setting_remoteControlAtStartup',
+    }
+  }
+  if (input.userRemoteControlAtStartup === false) {
+    logEvent('tengu_rc_autostart_resolved', {
+      outcome: meta('user_setting_disabled'),
+    })
+    return {
+      mode: 'disabled',
+      shouldPromptInTerminal: false,
+      reason: 'user_setting_disabled',
     }
   }
   if (input.hasUserConsentDecision) {

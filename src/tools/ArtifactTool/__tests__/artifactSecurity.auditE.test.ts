@@ -581,4 +581,52 @@ describe('Auditor E — E-C3 ArtifactTool permissions, config, and symlink write
     expect(permsSrc).toContain('st.dev !== expectedIdentity.dev')
     expect(permsSrc).toContain('fsConstants.O_NOFOLLOW')
   })
+
+  test('#32: auxiliary file symlink pointing to a Read-denied target is rejected before opening or uploading', async () => {
+    process.env.CLAUDE_ARTIFACTS_URL = 'https://artifacts.myorg.test'
+    process.env.CLAUDE_ARTIFACTS_TOKEN = 'tok-test'
+    const indexPath = join(workDir, 'index.html')
+    const secretDir = mkdtempSync(join(tmpdir(), 'artifact-secret-'))
+    const secretFile = join(secretDir, 'secret.txt')
+    const auxLink = join(workDir, 'leaked.txt')
+    try {
+      writeFileSync(indexPath, '<html><body>hi</body></html>')
+      writeFileSync(secretFile, 'TOP_SECRET_DATA')
+      symlinkSync(secretFile, auxLink)
+      const realSecret = realpathSync(secretFile)
+
+      const perms = makePermCtx({
+        mode: 'default',
+        additionalWorkingDirectories: new Map([
+          [workDir, { path: workDir, source: 'session' }],
+        ]),
+        alwaysDenyRules: {
+          userSettings: [`Read(${realSecret})`],
+        },
+      })
+      let fetchCalled = false
+      globalThis.fetch = mock(() => {
+        fetchCalled = true
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ id: 'a1', url: 'https://x', expiresAt: '1' }),
+          ),
+        )
+      }) as unknown as typeof fetch
+
+      const res = await ArtifactTool.call(
+        {
+          file_path: indexPath,
+          files: [{ path: 'leaked.txt', file_path: auxLink }],
+        } as never,
+        makeToolCtx(perms),
+        (async () => ({ behavior: 'allow', updatedInput: {} })) as never,
+        {} as never,
+      )
+      expect(fetchCalled).toBe(false)
+      expect((res.data as ArtifactOutput).error).toBeDefined()
+    } finally {
+      rmSync(secretDir, { recursive: true, force: true })
+    }
+  })
 })

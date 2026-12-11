@@ -172,32 +172,23 @@ export function wrapSandboxAskCallbackWithPermissionMode(params: {
         return false
       case 'classify': {
         const messages = params.getMessages()
-        const result = await classifySandboxNetworkAccess(
+        return cache.getOrClassify(
           hostPattern.host,
           hostPattern.port,
-          messages,
-          params.getTools(),
-          ctx,
-          new AbortController().signal,
+          sandboxNetworkTranscriptWatermark(messages),
+          () =>
+            classifySandboxNetworkAccess(
+              hostPattern.host,
+              hostPattern.port,
+              messages,
+              params.getTools(),
+              ctx,
+              new AbortController().signal,
+            ),
+          !ctx.shouldAvoidPermissionPrompts && !ctx.denyInsteadOfPrompting
+            ? () => params.ask(hostPattern)
+            : undefined,
         )
-        // Official 2.1.339 (#56): When auto mode's safety check cannot run
-        // (`unavailable` or `transcriptTooLong`) and an interactive user can
-        // answer, fall back to asking the user about the new host instead of
-        // silently denying.
-        if (
-          (result.unavailable || result.transcriptTooLong) &&
-          !ctx.shouldAvoidPermissionPrompts
-        ) {
-          logEvent('tengu_auto_mode_fallback_to_ask', {
-            reason: (result.transcriptTooLong
-              ? 'transcript_too_long'
-              : 'asked_in_pane') as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-            toolName:
-              SANDBOX_NETWORK_ACCESS_TOOL_NAME as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-          })
-          return params.ask(hostPattern)
-        }
-        return result.allow
       }
       case 'ask':
         return params.ask(hostPattern)

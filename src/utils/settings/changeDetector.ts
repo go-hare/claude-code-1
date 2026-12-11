@@ -86,6 +86,54 @@ export {
   shouldSkipRecursiveHomeWatch,
 }
 
+/**
+ * Official 2.1.339 (#47) + 2.1.345 (#330): Gate macOS TCC subdir skipping on
+ * `shouldSkipRecursiveHomeWatch(cwd)` (only when watching `$HOME`), so a target
+ * project living explicitly inside `~/Documents`, `~/Desktop`, or `~/Downloads`
+ * still receives settings file change notifications.
+ */
+export function shouldSkipTccProtectedPathForWatchedCwds(
+  targetPath: string,
+  watchedCwds: readonly string[],
+  home: string = homedir(),
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (!isMacosTccProtectedHomeSubdir(targetPath, home, platform)) {
+    return false
+  }
+  const hasHomeWatch = watchedCwds.some(cwd =>
+    shouldSkipRecursiveHomeWatch(cwd, home),
+  )
+  if (!hasHomeWatch) {
+    return false
+  }
+  const resolvedTarget = platformPath.resolve(targetPath)
+  const explicitlyWatchedInTcc = watchedCwds.some(cwd => {
+    if (shouldSkipRecursiveHomeWatch(cwd, home)) return false
+    const resolvedCwd = platformPath.resolve(cwd)
+    const relTargetToCwd = platformPath.relative(resolvedCwd, resolvedTarget)
+    const relCwdToTarget = platformPath.relative(resolvedTarget, resolvedCwd)
+    const targetInCwd =
+      relTargetToCwd === '' ||
+      (!relTargetToCwd.startsWith('..') &&
+        !platformPath.isAbsolute(relTargetToCwd))
+    const cwdInTarget =
+      relCwdToTarget === '' ||
+      (!relCwdToTarget.startsWith('..') &&
+        !platformPath.isAbsolute(relCwdToTarget))
+    return targetInCwd || cwdInTarget
+  })
+  return !explicitlyWatchedInTcc
+}
+
+function shouldSkipTccSubdirForCurrentWatch(targetPath: string): boolean {
+  const cwds =
+    watchedProjectCwdCounts.size > 0
+      ? [...watchedProjectCwdCounts.keys()]
+      : [platformPath.resolve(initialWatchedCwd ?? getOriginalCwd())]
+  return shouldSkipTccProtectedPathForWatchedCwds(targetPath, cwds)
+}
+
 const FILE_STABILITY_THRESHOLD_MS = 1000
 const FILE_STABILITY_POLL_INTERVAL_MS = 500
 const INTERNAL_WRITE_WINDOW_MS = 5000
@@ -767,7 +815,7 @@ function attachWatchTargets(targets: WatchTargets, generation: number): void {
     const chokidarTargets: string[] = []
     for (const dir of dirs) {
       const normalizedDir = platformPath.normalize(dir)
-      if (isMacosTccProtectedHomeSubdir(normalizedDir)) {
+      if (shouldSkipTccSubdirForCurrentWatch(normalizedDir)) {
         continue
       }
       if (shouldSkipRecursiveHomeWatch(normalizedDir)) {
@@ -802,7 +850,7 @@ function attachWatchTargets(targets: WatchTargets, generation: number): void {
           testOverrides?.pollInterval ?? FILE_STABILITY_POLL_INTERVAL_MS,
       },
       ignored: (path, stats) => {
-        if (isMacosTccProtectedHomeSubdir(path)) return true
+        if (shouldSkipTccSubdirForCurrentWatch(path)) return true
         if (stats && !stats.isFile() && !stats.isDirectory()) return true
         if (path.split(/[/\\]/).some(dir => dir === '.git')) return true
         if (!stats || stats.isDirectory()) return false
@@ -1121,7 +1169,7 @@ function watchForDirectory(dir: string): void {
     if (!polling) {
       const parent = platformPath.dirname(dir)
       if (
-        isMacosTccProtectedHomeSubdir(dir) ||
+        shouldSkipTccSubdirForCurrentWatch(dir) ||
         shouldSkipRecursiveHomeWatch(parent)
       ) {
         return

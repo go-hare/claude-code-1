@@ -6,7 +6,7 @@
  * extension (packages/claude-vscode/src/common-host/sessionStorage.ts).
  */
 
-import type { UUID } from 'crypto'
+import { createHash, type UUID } from 'crypto'
 import { type Dirent, lstatSync, mkdirSync } from 'fs'
 import { open as fsOpen, lstat, mkdir, readdir, realpath } from 'fs/promises'
 import {
@@ -814,18 +814,40 @@ export function projectDirNameOverrideCacheKey(
 /**
  * Official 2.1.339 (#16): Real filesystem `ENAMETOOLONG` 143-byte project
  * directory fallback for encrypted Linux home directories (eCryptfs/fscrypt).
- * Uses lazy require of `./config/project.js` to avoid a static cycle through
- * `path.ts` → `sessionStoragePortable.ts`.
+ * Pure Node.js (`crypto` only) — safe for portable ESM/Node consumers.
  */
-const encryptedHomeDirFallbacks = new Map<string, string>()
+export const ECRYPTFS_MAX_FILENAME_BYTES = 143
 
-function loadEncryptedHomeShortener(): {
-  shortenProjectDirForEncryptedHome: (name: string) => string
-  getProjectDirCandidateNamesForLookup: (name: string) => string[]
-} {
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
-  return require('./config/project.js') as typeof import('./config/project.js')
+export function shortenProjectDirForEncryptedHome(
+  sanitizedName: string,
+  maxBytes: number = ECRYPTFS_MAX_FILENAME_BYTES,
+): string {
+  if (Buffer.byteLength(sanitizedName, 'utf8') <= maxBytes) {
+    return sanitizedName
+  }
+  const hash = createHash('sha256')
+    .update(sanitizedName)
+    .digest('hex')
+    .slice(0, 12)
+  const suffix = `-${hash}`
+  const budget = Math.max(1, maxBytes - Buffer.byteLength(suffix, 'utf8'))
+  let prefix = sanitizedName
+  while (Buffer.byteLength(prefix, 'utf8') > budget && prefix.length > 0) {
+    prefix = prefix.slice(0, -1)
+  }
+  return `${prefix}${suffix}`
 }
+
+export function getProjectDirCandidateNamesForLookup(
+  sanitizedName: string,
+): string[] {
+  const shortened = shortenProjectDirForEncryptedHome(sanitizedName)
+  return shortened === sanitizedName
+    ? [sanitizedName]
+    : [sanitizedName, shortened]
+}
+
+const encryptedHomeDirFallbacks = new Map<string, string>()
 
 export function isNameTooLongError(err: unknown): boolean {
   return (
@@ -839,25 +861,58 @@ export function isNameTooLongError(err: unknown): boolean {
 export function getShortenedProjectDirNameForEncryptedHome(
   sanitizedName: string,
 ): string {
-  return loadEncryptedHomeShortener().shortenProjectDirForEncryptedHome(
-    sanitizedName,
-  )
+  return shortenProjectDirForEncryptedHome(sanitizedName)
 }
 
 export function getProjectDirCandidateNames(sanitizedName: string): string[] {
-  return loadEncryptedHomeShortener().getProjectDirCandidateNamesForLookup(
-    sanitizedName,
-  )
+  return getProjectDirCandidateNamesForLookup(sanitizedName)
 }
 
 export function shortenProjectDirPathOnENAMETOOLONG(
   dirPath: string,
 ): string | null {
-  const dirName = basename(dirPath)
-  const shortened = getShortenedProjectDirNameForEncryptedHome(dirName)
-  if (shortened === dirName) return null
-  encryptedHomeDirFallbacks.set(dirName, shortened)
-  return join(dirname(dirPath), shortened)
+  const projectsRoot = getProjectsDir()
+  const rel = relative(projectsRoot, dirPath)
+  const isUnderProjects =
+    rel.length > 0 && !rel.startsWith('..') && !isAbsolute(rel)
+  if (isUnderProjects) {
+    const segments = rel.split(/[\\/]+/).filter(Boolean)
+    let changed = false
+    const nextSegments = segments.map((seg, idx) => {
+      const shortened = shortenProjectDirForEncryptedHome(seg)
+      if (shortened !== seg) {
+        changed = true
+        if (idx === 0) {
+          encryptedHomeDirFallbacks.set(seg, shortened)
+        }
+      }
+      return shortened
+    })
+    if (!changed) return null
+    return join(projectsRoot, ...nextSegments)
+  }
+
+  // Fallback for paths outside getProjectsDir() (e.g. custom/test temp dirs):
+  // shorten any path segment exceeding ECRYPTFS_MAX_FILENAME_BYTES.
+  const normalized = resolve(dirPath)
+  const rootPrefix = normalized.startsWith(sep)
+    ? sep
+    : /^[A-Za-z]:[\\/]/.test(normalized)
+      ? normalized.slice(0, 3)
+      : ''
+  const tail = rootPrefix ? normalized.slice(rootPrefix.length) : normalized
+  const segments = tail.split(/[\\/]+/).filter(Boolean)
+  let changed = false
+  const nextSegments = segments.map(seg => {
+    const shortened = shortenProjectDirForEncryptedHome(seg)
+    if (shortened !== seg) {
+      changed = true
+      encryptedHomeDirFallbacks.set(seg, shortened)
+    }
+    return shortened
+  })
+  if (!changed) return null
+  return rootPrefix ? join(rootPrefix, ...nextSegments) : join(...nextSegments)
 }
 
 export function ensureProjectDirSync(

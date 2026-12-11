@@ -485,6 +485,55 @@ describe('2.1.345 Self-Hosted Runner — Trust, Proxy Auth, Wrapper Env, Managed
     })
     expect(replaced.replacedServerSlot).toBe(true)
     expect(replaced.systemPrompt).toBe('FROM_FILE')
+
+    // Append-only runner prompt must NEVER be promoted into systemPrompt
+    // and must deduplicate when wrapper echoes the same append prompt.
+    const appendOnly = resolveRunnerSystemPromptSemantics({
+      serverSystemPrompt: undefined,
+      serverAppendSystemPrompt: 'RUNNER_APPEND_NOTE',
+      wrapperAppendSystemPrompt: 'RUNNER_APPEND_NOTE',
+    })
+    expect(appendOnly.replacedServerSlot).toBe(false)
+    expect(appendOnly.systemPrompt).toBeUndefined()
+    expect(appendOnly.appendSystemPrompt).toBe('RUNNER_APPEND_NOTE')
+
+    // Wrapper --append-system-prompt-file alongside runner --append-system-prompt
+    // replaces the append slot without overwriting built-in systemPrompt.
+    const appendFileReplaced = resolveRunnerSystemPromptSemantics({
+      serverSystemPrompt: undefined,
+      serverAppendSystemPrompt: 'RUNNER_APPEND_NOTE',
+      wrapperAppendSystemPrompt: 'RUNNER_APPEND_NOTE',
+      wrapperAppendSystemPromptFileContent: 'WRAPPER_APPEND_FILE',
+    })
+    expect(appendFileReplaced.replacedServerSlot).toBe(true)
+    expect(appendFileReplaced.systemPrompt).toBeUndefined()
+    expect(appendFileReplaced.appendSystemPrompt).toBe('WRAPPER_APPEND_FILE')
+
+    // Server --system-prompt echoed in argv must not be duplicated into appendSystemPrompt.
+    const serverEcho = resolveRunnerSystemPromptSemantics({
+      serverSystemPrompt: 'SERVER_SLOT',
+      wrapperSystemPrompt: 'SERVER_SLOT',
+    })
+    expect(serverEcho.systemPrompt).toBe('SERVER_SLOT')
+    expect(serverEcho.appendSystemPrompt).toBeUndefined()
+  })
+
+  test('#369 buildSessionChildEnv keeps CLAUDE_CODE_RUNNER_SERVER_SYSTEM_PROMPT unset when only serverAppendSystemPrompt is provided', () => {
+    const childEnv = buildSessionChildEnv({
+      sessionId: 'cse_01abc',
+      sessionToken: 'tok',
+      workerEpoch: 1,
+      configDir: '/tmp/cfg',
+      stageFileRoot: '/tmp/stage',
+      apiBaseUrl: 'https://api.anthropic.com',
+      inferenceAccessToken: 'inf',
+      serverAppendSystemPrompt: 'Missing repositories note',
+    })
+    expect(childEnv.CLAUDE_CODE_SELF_HOSTED_RUNNER).toBe('1')
+    expect(childEnv.CLAUDE_CODE_RUNNER_SERVER_SYSTEM_PROMPT).toBeUndefined()
+    expect(childEnv.CLAUDE_CODE_RUNNER_SERVER_APPEND_SYSTEM_PROMPT).toBe(
+      'Missing repositories note',
+    )
   })
 })
 

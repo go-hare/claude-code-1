@@ -131,6 +131,10 @@ import { EMPTY_USAGE } from '@ant/model-provider'
 import { sleep } from 'src/utils/sleep.js'
 import { finalizePendingAsyncHooks } from 'src/utils/hooks/AsyncHookRegistry.js'
 import { statusListeners } from 'src/services/claudeAiLimits.js'
+import {
+  extractBridgeMessageText,
+  replaceBridgeMessageText,
+} from 'src/bridge/wave345BridgeRuntime.js'
 import { stopAllHookHeartbeatsForSession } from '../../utils/hooks/hookHeartbeat.js'
 
 export function startControlInputLoop(
@@ -375,7 +379,12 @@ export function startControlInputLoop(
             const isCloudOrRemote = Boolean(
               process.env.CLAUDE_CODE_REMOTE || streamCtx.options.sdkUrl,
             )
-            const sendNowBackgroundedIds = new Set<string>()
+            // Official 2.1.345 (#319) & 2.1.340 (#147): always consume
+            // send-now-backgrounded task IDs before checking abortController so
+            // Esc/interrupt stops them even when abortController is already null.
+            const sendNowBackgroundedIds = new Set<string>(
+              sendNowDrainLatch.consumeSendNowBackgroundedTasks(),
+            )
             let interruptReceipt: HeadlessInterruptReceipt
             if (streamCtx.abortController) {
               const alreadyAbortedAfterSendNow =
@@ -409,9 +418,6 @@ export function startControlInputLoop(
               // Propagate kill to active foreground shell process trees AND any
               // commands moved to background by "Send now", while sparing
               // independent background agents on Esc in cloud sessions (#147).
-              for (const taskId of sendNowDrainLatch.consumeSendNowBackgroundedTasks()) {
-                sendNowBackgroundedIds.add(taskId)
-              }
               if (
                 alreadyAbortedAfterSendNow ||
                 sendNowBackgroundedIds.size > 0
@@ -583,6 +589,21 @@ export function startControlInputLoop(
                   'remote-cancel',
                   interruptSource,
                 )
+              }
+            }
+            // Official 2.1.345 (#319): if "Send now" backgrounded tasks before
+            // abortController cleared, stop those tasks on Esc/interrupt too.
+            if (!streamCtx.abortController && sendNowBackgroundedIds.size > 0) {
+              sendNowDrainLatch.clearSendNowCut()
+              for (const taskId of sendNowBackgroundedIds) {
+                const task = streamCtx.getAppState().tasks?.[taskId]
+                if (task && task.status === 'running') {
+                  void stopTask(task.id, {
+                    getAppState: streamCtx.getAppState,
+                    setAppState: streamCtx.setAppState,
+                    source: 'user',
+                  }).catch(() => undefined)
+                }
               }
             }
             // Official 2.1.328 (`chunk@323105654.js:827500`) & 2.1.340 (#147):
@@ -1180,6 +1201,10 @@ export function startControlInputLoop(
         }
         continue
       } else if (message.type === 'control_response') {
+        // Official 2.1.339 (#39): track partial multi-question card answers or clear resolved prompt.
+        streamCtx.controlPlane.observeControlResponse(
+          message as import('src/entrypoints/sdk/controlTypes.js').SDKControlResponse,
+        )
         // Replay control_response messages when replay mode is enabled
         if (streamCtx.options.replayUserMessages) {
           streamCtx.output.enqueue(message as StdoutMessage)
@@ -1189,6 +1214,7 @@ export function startControlInputLoop(
         // Official 2.1.328 (`chunk@323105654.js:917860`): abort matching
         // in-flight control request by `request_id`.
         const reqId = (message as { request_id?: string }).request_id
+        streamCtx.controlPlane.clearRemoteQuestionPrompt(reqId)
         handleIncomingControlCancelRequest(inFlightControlRequests, reqId)
         continue
       } else if (message.type === 'keep_alive') {
@@ -1341,26 +1367,45 @@ export function startControlInputLoop(
           .content
         // Official 2.1.339 (#39): preserve partial Remote Control multi-question
         // card answers when the user types their final answer as a plain message.
-        let mergedInputContent: ContentBlockParam[] | string = rawContent
-        if (typeof rawContent === 'string') {
-          const merged =
-            streamCtx.controlPlane.mergeTypedAnswerIfOpen(rawContent)
-          if (merged.merged) {
-            mergedInputContent = merged.formattedText
-          }
-        } else if (
-          Array.isArray(rawContent) &&
-          rawContent.length === 1 &&
-          rawContent[0]?.type === 'text' &&
-          typeof rawContent[0].text === 'string'
+        const inboundCardAnswers = rawUserMsg.remoteBrowserCardAnswers
+        if (
+          inboundCardAnswers &&
+          typeof inboundCardAnswers === 'object' &&
+          !Array.isArray(inboundCardAnswers)
         ) {
-          const merged = streamCtx.controlPlane.mergeTypedAnswerIfOpen(
-            rawContent[0].text,
-          )
+          const openAsk = streamCtx.controlPlane.getOpenRemoteQuestionPrompt()
+          const targetReqId = openAsk?.requestId ?? 'remote-card'
+          if (!openAsk) {
+            streamCtx.controlPlane.openRemoteQuestionPrompt({
+              requestId: targetReqId,
+              questionIds: Object.keys(
+                inboundCardAnswers as Record<string, unknown>,
+              ),
+            })
+          }
+          const strAnswers: Record<string, string> = {}
+          for (const [k, v] of Object.entries(
+            inboundCardAnswers as Record<string, unknown>,
+          )) {
+            if (typeof v === 'string') strAnswers[k] = v
+          }
+          if (Object.keys(strAnswers).length > 0) {
+            streamCtx.controlPlane.recordRemoteQuestionCardAnswers(
+              targetReqId,
+              strAnswers,
+            )
+          }
+        }
+        let mergedInputContent: ContentBlockParam[] | string = rawContent
+        const extractedText = extractBridgeMessageText(rawContent)
+        if (extractedText !== undefined) {
+          const merged =
+            streamCtx.controlPlane.mergeTypedAnswerIfOpen(extractedText)
           if (merged.merged) {
-            mergedInputContent = [
-              { ...rawContent[0], text: merged.formattedText },
-            ]
+            mergedInputContent = replaceBridgeMessageText(
+              rawContent,
+              merged.formattedText,
+            ) as ContentBlockParam[] | string
           }
         }
         const resolvedContent = await resizeInboundImageBlocks(

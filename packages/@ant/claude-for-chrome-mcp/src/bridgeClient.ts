@@ -606,7 +606,18 @@ export class BridgeClient implements SocketClient {
       }
     }
 
-    let extensions = await this.queryBridgeExtensions()
+    // Official 2.1.341 (#229): when this session is pinned to a specific
+    // browser device, restrict auto-discovery exclusively to that device so
+    // another session's browser can never be hijacked while still allowing
+    // `listConnectedExtensions()` and `switchBrowser()` to see all browsers.
+    const filterForSessionPin = (
+      list: ChromeExtensionInfo[],
+    ): ChromeExtensionInfo[] =>
+      this.pinnedSessionDeviceId
+        ? list.filter(e => e.deviceId === this.pinnedSessionDeviceId)
+        : list
+
+    let extensions = filterForSessionPin(await this.queryBridgeExtensions())
 
     if (extensions.length === 0) {
       logger.info(
@@ -614,7 +625,7 @@ export class BridgeClient implements SocketClient {
       )
       const peerArrived = await this.waitForPeerConnected(PEER_WAIT_TIMEOUT_MS)
       if (peerArrived) {
-        extensions = await this.queryBridgeExtensions()
+        extensions = filterForSessionPin(await this.queryBridgeExtensions())
       }
     }
 
@@ -916,6 +927,9 @@ export class BridgeClient implements SocketClient {
       this.pendingSwitchResolve = result => {
         clearTimeout(timer)
         this.pendingSwitchResolve = null
+        if (result) {
+          this.pinnedSessionDeviceId = result.deviceId
+        }
         resolve(result)
       }
     })
@@ -1162,14 +1176,12 @@ export class BridgeClient implements SocketClient {
         logger.info(`[${serverName}] Chrome extension connected to bridge`)
         trackEvent?.('chrome_bridge_peer_connected', null)
         // Official 2.1.341 (#229): if this session is already pinned to a
-        // specific browser device, never silently switch to a newly connected
-        // browser from another session.
+        // specific browser device, never silently switch to or wake discovery
+        // waiters for a different browser from another session.
         if (
           this.pinnedSessionDeviceId &&
-          message.deviceId &&
           message.deviceId !== this.pinnedSessionDeviceId
         ) {
-          this.flushPeerConnectedWaiters(true)
           break
         }
         // If no extension selected, mark discovery as needed (next tool call will discover)
@@ -1212,20 +1224,15 @@ export class BridgeClient implements SocketClient {
       case 'extensions_list':
         this.browserRosterVersion++
         this.lastAnswerTimedOut = false
-        // Response to list_extensions — resolve pending discovery
+        // Response to list_extensions — resolve pending discovery with the
+        // full bridge roster so listConnectedExtensions() and switchBrowser()
+        // can see all connected browsers; session-pin filtering is applied
+        // exclusively in discoverAndSelectExtension().
         if (this.pendingDiscovery) {
           clearTimeout(this.pendingDiscovery.timeout)
           const rawExtensions =
             (message.extensions as ChromeExtensionInfo[]) ?? []
-          // Official 2.1.341 (#229): when this session is pinned to a specific
-          // browser device, strictly filter to [pinnedSessionDeviceId] (empty
-          // if absent) so another session's browser can never be hijacked.
-          const filtered = this.pinnedSessionDeviceId
-            ? rawExtensions.filter(
-                e => e.deviceId === this.pinnedSessionDeviceId,
-              )
-            : rawExtensions
-          this.pendingDiscovery.resolve(filtered)
+          this.pendingDiscovery.resolve(rawExtensions)
           this.pendingDiscovery = null
         }
         break
@@ -1376,6 +1383,7 @@ export class BridgeClient implements SocketClient {
 
   private handleToolResult(message: Record<string, unknown>): void {
     const { logger, serverName, trackEvent } = this.context
+    this.lastAnswerTimedOut = false
     const toolUseId = message.tool_use_id as string
     if (!toolUseId) {
       logger.warn(`[${serverName}] Received tool_result without tool_use_id`)
@@ -1558,6 +1566,10 @@ export class BridgeClient implements SocketClient {
 
   private closeSocket(): void {
     this.socketUserId = undefined
+    if (this.pendingPingAckTimer !== null) {
+      clearTimeout(this.pendingPingAckTimer)
+      this.pendingPingAckTimer = null
+    }
     if (this.ws) {
       this.ws.removeAllListeners()
       this.ws.close()
@@ -1611,6 +1623,10 @@ export class BridgeClient implements SocketClient {
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer)
       this.reconnectTimer = null
+    }
+    if (this.pendingPingAckTimer !== null) {
+      clearTimeout(this.pendingPingAckTimer)
+      this.pendingPingAckTimer = null
     }
 
     this.losePendingCalls('Bridge client disconnected')

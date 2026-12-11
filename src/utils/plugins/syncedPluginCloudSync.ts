@@ -1750,6 +1750,9 @@ export async function syncClaudeAiMarketplacesCatalog(options?: {
   forceRefresh?: boolean
   ctx?: OrgCtx
 }): Promise<boolean> {
+  if (!isClaudeAiPluginSyncAllowed()) {
+    return false
+  }
   let ctx: OrgCtx
   try {
     ctx = options?.ctx ?? (await orgCtx())
@@ -1809,6 +1812,9 @@ export async function syncClaudeAiMarketplacesCatalog(options?: {
 }
 
 export async function syncCloudSyncedPlugins(): Promise<void> {
+  if (!isClaudeAiPluginSyncAllowed()) {
+    return
+  }
   return withSyncedStagingLock(
     getSyncedStagingDir(),
     syncCloudSyncedPluginsImpl,
@@ -1816,6 +1822,9 @@ export async function syncCloudSyncedPlugins(): Promise<void> {
 }
 
 async function syncCloudSyncedPluginsImpl(): Promise<void> {
+  if (!isClaudeAiPluginSyncAllowed()) {
+    return
+  }
   const pluginsSync = getMutablePluginsSyncState()
   const started = Date.now()
   pluginsSync.syncErrors = []
@@ -2170,6 +2179,9 @@ export function isSyncedPluginSyncKickEnabled(): boolean {
 
 /** leftover 239 L1h */
 export function kickFirstSyncedPluginSync(): void {
+  if (!isClaudeAiPluginSyncAllowed()) {
+    return
+  }
   const hostState = getSyncedPluginCloudSyncHostState()
   hostState.firstSyncPromise ??= syncCloudSyncedPlugins().catch(err => {
     logForDebugging(

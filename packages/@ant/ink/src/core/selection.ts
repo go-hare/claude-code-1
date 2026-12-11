@@ -131,6 +131,10 @@ export type SelectionState = {
    */
   rangeStart?: Point | null
   rangeStartScope?: SelectionScope
+  /** Pre-clamp virtual row for `rangeStart` when scrolled outside viewport bounds. */
+  virtualRangeStartRow?: number
+  /** Viewport row bounds captured while scrolling `rangeStart` so `selectRangeTo` never selects chrome. */
+  rangeStartViewport?: { minRow: number; maxRow: number }
 }
 
 export function createSelectionState(): SelectionState {
@@ -146,6 +150,8 @@ export function createSelectionState(): SelectionState {
     lastPressHadAlt: false,
     rangeStart: null,
     rangeStartScope: undefined,
+    virtualRangeStartRow: undefined,
+    rangeStartViewport: undefined,
   }
 }
 
@@ -170,6 +176,31 @@ export function keepRangeStart(
   const clampedCol = scope ? clamp(col, scope.x1, scope.x2 - 1) : col
   s.rangeStart = { col: clampedCol, row }
   s.rangeStartScope = scope
+  s.virtualRangeStartRow = undefined
+  s.rangeStartViewport = undefined
+}
+
+/**
+ * Official 2.1.345 (#290): shift remembered `rangeStart` on scroll while
+ * clamping its visible row to `[minRow, maxRow]` and tracking the unclamped
+ * row in `virtualRangeStartRow` so repeated scrolls stay tracked and never
+ * leave a negative or out-of-viewport anchor.
+ */
+export function shiftRangeStart(
+  s: SelectionState,
+  dRow: number,
+  minRow: number,
+  maxRow: number,
+): void {
+  if (!s.rangeStart) return
+  const raw = (s.virtualRangeStartRow ?? s.rangeStart.row) + dRow
+  const out = raw < minRow || raw > maxRow
+  s.rangeStart = {
+    col: s.rangeStart.col,
+    row: clamp(raw, minRow, maxRow),
+  }
+  s.virtualRangeStartRow = out ? raw : undefined
+  s.rangeStartViewport = { minRow, maxRow }
 }
 
 /**
@@ -183,18 +214,67 @@ export function selectRangeTo(
   row: number,
   scope?: SelectionScope,
 ): boolean {
+  const fromExistingAnchor = s.anchor !== null
   const start = s.anchor ?? s.rangeStart
   if (!start) return false
-  const effectiveScope = s.anchor ? s.scope : (s.rangeStartScope ?? scope)
+  const effectiveScope = fromExistingAnchor
+    ? s.scope
+    : (s.rangeStartScope ?? scope)
   s.scope = effectiveScope
-  s.anchor = { col: clampSelectionCol(s, start.col), row: start.row }
-  s.focus = { col: clampSelectionCol(s, col), row }
+  const target: Point = { col: clampSelectionCol(s, col), row }
+
+  let anchorPoint: Point
+  if (fromExistingAnchor && s.anchorSpan) {
+    anchorPoint =
+      comparePoints(target, s.anchorSpan.lo) < 0
+        ? s.anchorSpan.hi
+        : s.anchorSpan.lo
+  } else {
+    anchorPoint = start
+  }
+
+  let anchorRow = anchorPoint.row
+  let anchorCol = clampSelectionCol(s, anchorPoint.col)
+  let nextVirtualAnchorRow: number | undefined
+  let nextVirtualAnchorCol: number | undefined
+
+  if (!fromExistingAnchor) {
+    if (s.rangeStartViewport) {
+      const rawRow = s.virtualRangeStartRow ?? anchorRow
+      const { minRow, maxRow } = s.rangeStartViewport
+      anchorRow = clamp(rawRow, minRow, maxRow)
+      if (rawRow < minRow) {
+        nextVirtualAnchorRow = rawRow
+        nextVirtualAnchorCol = anchorCol
+        anchorCol = s.scope ? s.scope.x1 : 0
+      } else if (rawRow > maxRow) {
+        nextVirtualAnchorRow = rawRow
+        nextVirtualAnchorCol = anchorCol
+        if (s.scope) {
+          anchorCol = s.scope.x2 - 1
+        }
+      }
+    } else if (anchorRow < 0) {
+      nextVirtualAnchorRow = anchorRow
+      nextVirtualAnchorCol = anchorCol
+      anchorRow = 0
+      anchorCol = s.scope ? s.scope.x1 : 0
+    }
+  }
+
+  s.anchor = { col: anchorCol, row: anchorRow }
+  s.focus = target
   s.isDragging = true
   s.anchorSpan = null
-  s.virtualAnchorRow = undefined
+  s.scrolledOffAbove = []
+  s.scrolledOffBelow = []
+  s.scrolledOffAboveSW = []
+  s.scrolledOffBelowSW = []
+  s.virtualAnchorRow = nextVirtualAnchorRow
   s.virtualFocusRow = undefined
-  s.virtualAnchorCol = undefined
+  s.virtualAnchorCol = nextVirtualAnchorCol
   s.virtualFocusCol = undefined
+  s.lastPressHadAlt = false
   return true
 }
 
@@ -270,6 +350,8 @@ export function startSelection(
   s.lastPressHadAlt = false
   s.rangeStart = null
   s.rangeStartScope = undefined
+  s.virtualRangeStartRow = undefined
+  s.rangeStartViewport = undefined
 }
 
 export function updateSelection(
@@ -312,6 +394,8 @@ export function clearSelection(s: SelectionState): void {
   s.lastPressHadAlt = false
   s.rangeStart = null
   s.rangeStartScope = undefined
+  s.virtualRangeStartRow = undefined
+  s.rangeStartViewport = undefined
 }
 
 // Unicode-aware word character matcher: letters (any script), digits,
@@ -778,9 +862,7 @@ export function shiftSelection(
   // Official 2.1.345 (#290): keep rangeStart aligned with scrollback even when
   // no active drag/selection exists (e.g. after a bare click) so Shift-click
   // after scrolling anchors at the scrolled content row.
-  if (s.rangeStart) {
-    s.rangeStart = { col: s.rangeStart.col, row: s.rangeStart.row + dRow }
-  }
+  shiftRangeStart(s, dRow, minRow, maxRow)
   if (!s.anchor || !s.focus) return
   const vAnchor = (s.virtualAnchorRow ?? s.anchor.row) + dRow
   const vFocus = (s.virtualFocusRow ?? s.focus.row) + dRow
@@ -879,9 +961,7 @@ export function shiftAnchor(
   // Official 2.1.345 (#290): shift rangeStart BEFORE early return on !s.anchor
   // so Shift-click after a bare click + scroll anchors at the scrolled content
   // row instead of the stale viewport row.
-  if (s.rangeStart) {
-    s.rangeStart = { col: s.rangeStart.col, row: s.rangeStart.row + dRow }
-  }
+  shiftRangeStart(s, dRow, minRow, maxRow)
   if (!s.anchor) return
   // Official 2.1.345 (#329): reconcile scrolledOffAbove/Below against the
   // anchor's logical virtual row when scrolling during an active drag so rows

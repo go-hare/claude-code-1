@@ -2594,28 +2594,50 @@ export function expireIdleWindowKeepalive(
  * densable DSu arm: if (o&&a) clearTimeout + setTimeout(okg, CSu).
  * Gold a=!1 → complete never calls this; exported for okg fidelity/tests.
  */
-export function armIdleWindowTimer(taskId: string, setAppState: SetAppState, getAppState?: () => AppState): void {
+export function armIdleWindowTimer(
+  taskId: string,
+  setAppState: SetAppState,
+  getAppState?: () => AppState,
+  opts?: {
+    idleWindowMs?: number;
+    heartbeatMs?: number;
+    nowMonotonic?: () => number;
+    nowWall?: () => number;
+  },
+): void {
   clearIdleWindowTimer(taskId);
   const timers = getIdleWindowTimers();
   const rootSessionRef = new WeakRef(getBootstrapSession().root);
-  // Official 2.1.345 (#340): exclude laptop/Windows sleep jumps from idle-window expiration.
-  const tracker = createSleepAwareElapsedTracker({ maxTickJumpMs: IDLE_WINDOW_MS });
+  const idleWindowMs = opts?.idleWindowMs ?? IDLE_WINDOW_MS;
+  const heartbeatMs = opts?.heartbeatMs ?? Math.min(15_000, idleWindowMs);
+  // Official 2.1.345 (#340): poll on a short heartbeat with maxTickJumpMs = heartbeatMs * 2
+  // so Windows QPC sleep jumps do not expire the idle window immediately on wake.
+  const tracker = createSleepAwareElapsedTracker({
+    maxTickJumpMs: heartbeatMs * 2,
+    nowMonotonic: opts?.nowMonotonic,
+    nowWall: opts?.nowWall,
+  });
   const schedule = (delayMs: number) => {
     const timer = setTimeout(() => {
+      if (timers.get(taskId) !== timer) return;
       const session = rootSessionRef.deref();
-      if (!session) return;
-      const activeElapsed = tracker.elapsedMs();
-      if (tracker.sleptMs() > 0 && activeElapsed < IDLE_WINDOW_MS) {
-        schedule(Math.max(100, IDLE_WINDOW_MS - activeElapsed));
+      if (!session) {
+        timers.delete(taskId);
         return;
       }
+      const activeElapsed = tracker.elapsedMs();
+      if (activeElapsed < idleWindowMs) {
+        schedule(Math.min(heartbeatMs, Math.max(100, idleWindowMs - activeElapsed)));
+        return;
+      }
+      timers.delete(taskId);
       runWithSession(session, () => expireIdleWindowKeepalive(taskId, setAppState, getAppState));
     }, delayMs);
     // densable: u.unref?.()
     timer.unref?.();
     timers.set(taskId, timer);
   };
-  schedule(IDLE_WINDOW_MS);
+  schedule(heartbeatMs);
 }
 
 /**
@@ -2687,7 +2709,7 @@ export function completeAgentTask(result: AgentToolResult, registry: TaskRegistr
       sharedBackgroundWaitFirstIdle = advanceSharedPrintBgWaitFirstIdle({
         firstIdleAt: inheritedFirstIdle,
         hasRunningBgTasks: true,
-        now: monotonicNowMs(),
+        now: Date.now(),
       });
     }
 

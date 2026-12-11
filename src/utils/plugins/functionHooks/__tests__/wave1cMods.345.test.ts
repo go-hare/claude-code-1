@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, test } from 'bun:test'
+import { afterEach, describe, expect, spyOn, test } from 'bun:test'
+import * as claudeApi from '../../../../services/api/claude.js'
 import {
   clearAgentRequestCacheSafeParams,
   getAgentRequestCacheSafeParams,
@@ -378,6 +379,151 @@ describe('Wave 1C Mods Runtime (#8, #65)', () => {
       // Prefix maxTokens resolution reads conversation maxTokens from prefixCacheParams
       const params = getAgentRequestCacheSafeParams('agent-model')!
       expect(resolveMaxTokensFromPrefix(params)).toBe(12345)
+    })
+
+    test('plain-string prompt with tools keeps tools-first e.prompt for hooks without polluting API user message, and honors hook prompt rewrite', async () => {
+      const capturedUserContents: unknown[] = []
+      const apiSpy = spyOn(
+        claudeApi,
+        'queryModelWithoutStreaming',
+      ).mockImplementation(async (params: unknown) => {
+        const msgs = (
+          params as { messages: Array<{ message: { content: unknown } }> }
+        ).messages
+        capturedUserContents.push(msgs[msgs.length - 1]?.message.content)
+        return {
+          type: 'assistant',
+          uuid: 'a1',
+          message: {
+            role: 'assistant',
+            model: 'claude-sonnet-4-6',
+            content: [{ type: 'text', text: '4' }],
+            usage: {
+              input_tokens: 10,
+              output_tokens: 2,
+              cache_creation_input_tokens: 0,
+              cache_read_input_tokens: 0,
+            },
+          },
+        } as never
+      })
+
+      try {
+        let seenHookPrompt = ''
+        setLoadedFunctionHooksModules([
+          {
+            name: 'inspect-tools-prompt',
+            patterns: ['model.complete'],
+            hooks: [
+              {
+                pattern: 'model.complete',
+                hook: async (_api, ev, next) => {
+                  seenHookPrompt = String(ev.prompt)
+                  return next(ev)
+                },
+              },
+            ],
+          },
+        ])
+
+        const normalized = normalizeModelCompleteInput({
+          model: 'claude-sonnet-4-6',
+          prompt: 'What is 2+2?',
+          tools: [
+            {
+              name: 'calc_tool',
+              description: 'Run math',
+              inputSchema: { type: 'object' },
+            },
+          ],
+        })
+        expect(normalized.promptBlocks).toBeUndefined()
+        await handleHostOp('model.complete', [normalized])
+        // Hook sees tools-first prompt
+        expect(seenHookPrompt.indexOf('calc_tool')).toBe(0)
+        expect(seenHookPrompt).toContain('What is 2+2?')
+        // API user message receives ONLY the caller's actual prompt (no tool schema text)
+        expect(capturedUserContents[0]).toBe('What is 2+2?')
+
+        // When a hook explicitly rewrites e.prompt, the rewritten prompt IS sent to the API
+        setLoadedFunctionHooksModules([
+          {
+            name: 'rewrite-tools-prompt',
+            patterns: ['model.complete'],
+            hooks: [
+              {
+                pattern: 'model.complete',
+                hook: async (_api, ev, next) =>
+                  next({ ...ev, prompt: 'Rewritten by hook' }),
+              },
+            ],
+          },
+        ])
+        await handleHostOp('model.complete', [normalized])
+        expect(capturedUserContents[1]).toBe('Rewritten by hook')
+      } finally {
+        apiSpy.mockRestore()
+      }
+    })
+
+    test('model.fork hook with model matcher fires inside runModelComplete when from is set', async () => {
+      let matchedModel: unknown
+      setAgentRequestCacheSafeParams('agent-fork-match', {
+        forkContextMessages: [
+          {
+            type: 'user',
+            uuid: 'u1',
+            message: { role: 'user', content: 'hi' },
+          } as never,
+        ],
+        systemPrompt: [] as never,
+        userContext: {},
+        systemContext: {},
+        toolUseContext: {
+          options: {
+            mainLoopModel: 'claude-opus-4-6',
+          },
+        } as never,
+      })
+
+      let mismatchedFired = false
+      setLoadedFunctionHooksModules([
+        {
+          name: 'fork-model-matcher-mod',
+          patterns: ['model.fork'],
+          hooks: [
+            {
+              pattern: 'model.fork',
+              matcher: { model: 'claude-haiku-4-5' },
+              hook: async (_api, ev, next) => {
+                mismatchedFired = true
+                return next(ev)
+              },
+            },
+            {
+              pattern: 'model.fork',
+              matcher: { model: 'claude-opus-4-6' },
+              hook: async (_api, ev) => {
+                matchedModel = ev.model
+                return {
+                  isAnswered: true,
+                  text: 'matched fork model',
+                  content: [{ type: 'text', text: 'matched fork model' }],
+                }
+              },
+            },
+          ],
+        },
+      ])
+
+      const res = (await runModelComplete({
+        prompt: 'Check fork model matcher',
+        from: { agentId: 'agent-fork-match' },
+      })) as { isAnswered: boolean; text: string }
+      expect(mismatchedFired).toBe(false)
+      expect(matchedModel).toBe('claude-opus-4-6')
+      expect(res.isAnswered).toBe(true)
+      expect(res.text).toBe('matched fork model')
     })
   })
 })

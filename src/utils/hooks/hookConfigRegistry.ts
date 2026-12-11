@@ -35,6 +35,7 @@ import {
 } from './hookCore.js'
 import { shouldFailClosedHookInput } from './hookInputHelpers.js'
 import {
+  copyHookMatcherProjectRoot,
   getHookMatcherProjectRoot,
   getHooksConfigFromSnapshot,
   shouldAllowManagedHooksOnly,
@@ -755,12 +756,16 @@ function getHooksConfig(
     | SessionDerivedHookMatcher
   > = disableAllIncludingManaged
     ? []
-    : (getHooksConfigFromSnapshot()?.[hookEvent] ?? []).map(matcher => ({
-        ...matcher,
-        hooks: tiers?.managedHooksExcluded
-          ? matcher.hooks.filter(hook => !isPolicyHook(matcher.matcher, hook))
-          : matcher.hooks,
-      }))
+    : (getHooksConfigFromSnapshot()?.[hookEvent] ?? []).map(matcher => {
+        const cloned = {
+          ...matcher,
+          hooks: tiers?.managedHooksExcluded
+            ? matcher.hooks.filter(hook => !isPolicyHook(matcher.matcher, hook))
+            : matcher.hooks,
+        }
+        copyHookMatcherProjectRoot(matcher, cloned)
+        return cloned
+      })
 
   // Policy filters configured sources; SDK callbacks remain host-controlled.
   const managedOnly =

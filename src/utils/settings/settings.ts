@@ -356,7 +356,8 @@ function resolvePolicySettingsWithEnvMerge(): {
   const remoteHasValidSettings = Boolean(
     remoteParsedValid?.success &&
       Object.entries(remoteParsedValid.data).some(
-        ([key, val]) => knownSettingKeys.has(key) && val !== undefined,
+        ([key, val]) =>
+          key !== '$schema' && knownSettingKeys.has(key) && val !== undefined,
       ),
   )
   if (remote && remoteHasValidSettings) {

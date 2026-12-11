@@ -19,6 +19,7 @@ import {
   leftoverGsSelectionBothEndsOff,
   type SelectionState,
   shiftAnchor,
+  shiftRangeStart,
   shiftSelection,
   underlineHoveredLink,
 } from './selection.js'
@@ -94,10 +95,12 @@ export class OverlayController {
         this.selection.rangeStart.col >= follow.viewportLeft &&
         this.selection.rangeStart.col <= follow.viewportRight
       ) {
-        this.selection.rangeStart = {
-          col: this.selection.rangeStart.col,
-          row: this.selection.rangeStart.row - follow.delta,
-        }
+        shiftRangeStart(
+          this.selection,
+          -follow.delta,
+          follow.viewportTop,
+          follow.viewportBottom,
+        )
       }
       return
     }

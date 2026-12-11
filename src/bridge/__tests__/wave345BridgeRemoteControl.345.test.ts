@@ -53,7 +53,10 @@ import {
   buildModelFallbackBridgeFrame,
   buildSessionTitleChangedBridgeFrame,
   classifyBridgeMessageOrigin,
+  extractBridgeMessageText,
+  extractRequeueableBridgeContent,
   normalizeBridgeFastModeState,
+  replaceBridgeMessageText,
   resolveBridgeCodeModePropagation,
   resolveRemoteControlAutostartDecision,
   shouldRetryTransientBridgeRefusal,
@@ -822,5 +825,145 @@ describe('Wave 2C (2.1.339–2.1.345) Bridge & Remote Control v1+v2 parity', () 
     expect(initSrc).toContain('sendLiveTaskOutput')
     expect(rsmSrc).toContain('normalizeBridgeFastModeState')
     expect(rsmSrc).toContain('spare_background_tasks')
+    // #54/#134: never write raw stdout or attach raw stdin.on('data') inside Ink TUI
+    expect(hookSrc).not.toContain('process.stdout.write')
+    expect(hookSrc).not.toContain("process.stdin.on('data'")
+  })
+
+  test('#5 sliceTaskOutputPage backs up endByte to UTF-8 codepoint boundaries and preserves follow=undefined', async () => {
+    // 2 ASCII bytes + 4-byte emoji + 3-byte CJK char
+    const text = 'ab🎉中'
+    const page1 = sliceTaskOutputPage({
+      taskId: 't-utf8',
+      fullOutput: text,
+      after: 0,
+      maxBytes: 4, // lands mid-emoji (bytes 2..5)
+      isTaskRunning: false,
+    })
+    expect(page1.output).toBe('ab')
+    expect(page1.output).not.toContain('\uFFFD')
+    expect(page1.next_after).toBe(2)
+
+    const page2 = sliceTaskOutputPage({
+      taskId: 't-utf8',
+      fullOutput: text,
+      after: page1.next_after,
+      maxBytes: 5, // lands mid-'中' (bytes 6..8)
+      isTaskRunning: false,
+    })
+    expect(page2.output).toBe('🎉')
+    expect(page2.output).not.toContain('\uFFFD')
+    expect(page2.next_after).toBe(6)
+
+    const page3 = sliceTaskOutputPage({
+      taskId: 't-utf8',
+      fullOutput: text,
+      after: page2.next_after,
+      maxBytes: 5,
+      isTaskRunning: false,
+    })
+    expect(page3.output).toBe('中')
+    expect(page3.done).toBe(true)
+    expect(page1.output + page2.output + page3.output).toBe(text)
+
+    // Single codepoint larger than maxBytes still makes forward progress without U+FFFD
+    const tinyPage = sliceTaskOutputPage({
+      taskId: 't-tiny',
+      fullOutput: '🎉x',
+      after: 0,
+      maxBytes: 2,
+      isTaskRunning: false,
+    })
+    expect(tinyPage.output).toBe('🎉')
+    expect(tinyPage.next_after).toBe(4)
+
+    // bridgeMessaging preserves follow === undefined (does not coerce to false)
+    const { transport } = makeFakeTransport()
+    let seenFollow: boolean | undefined = false
+    let called = false
+    handleServerControlRequest(
+      {
+        type: 'control_request',
+        request_id: 'req-follow-undef',
+        request: {
+          subtype: 'get_task_output',
+          task_id: 't1',
+          after: 0,
+        },
+      } as never,
+      {
+        transport,
+        sessionId: 'sess-1',
+        outboundOnly: false,
+        onGetTaskOutput: async req => {
+          called = true
+          seenFollow = req.follow
+          return sliceTaskOutputPage({
+            taskId: req.task_id,
+            fullOutput: 'ok',
+            after: req.after,
+            isTaskRunning: true,
+          })
+        },
+      },
+    )
+    await new Promise(r => setTimeout(r, 10))
+    expect(called).toBe(true)
+    expect(seenFollow).toBeUndefined()
+  })
+
+  test('#39 & #159 extract/replace array content blocks and extract requeueable content from SDKMessage', () => {
+    const blocks = [
+      { type: 'image', source: { type: 'base64', data: 'abc' } },
+      { type: 'text', text: 'Use Vite too' },
+    ]
+    expect(extractBridgeMessageText(blocks)).toBe('Use Vite too')
+    const replaced = replaceBridgeMessageText(
+      blocks,
+      'framework: React\nUse Vite too',
+    ) as Array<{ type: string; text?: string }>
+    expect(replaced).toHaveLength(2)
+    expect(replaced[0]!.type).toBe('image')
+    expect(replaced[1]).toEqual({
+      type: 'text',
+      text: 'framework: React\nUse Vite too',
+    })
+
+    // #159: extractRequeueableBridgeContent extracts string or ContentBlock[] from SDKMessage
+    expect(
+      extractRequeueableBridgeContent({
+        type: 'user',
+        uuid: 'u-1',
+        message: { role: 'user', content: 'hello from remote' },
+      }),
+    ).toBe('hello from remote')
+    expect(
+      extractRequeueableBridgeContent({
+        type: 'user',
+        uuid: 'u-2',
+        message: { role: 'user', content: blocks },
+      }),
+    ).toEqual(blocks)
+    expect(extractRequeueableBridgeContent('plain')).toBe('plain')
+    expect(extractRequeueableBridgeContent({ type: 'system' })).toBeUndefined()
+  })
+
+  test('#54 resolveRemoteControlAutostartDecision respects explicit userRemoteControlAtStartup=false', () => {
+    const userOff = resolveRemoteControlAutostartDecision({
+      userRemoteControlAtStartup: false,
+      defaultAutoOnEnabled: true,
+      isInteractiveTty: true,
+    })
+    expect(userOff.mode).toBe('disabled')
+    expect(userOff.shouldPromptInTerminal).toBe(false)
+    expect(userOff.reason).toBe('user_setting_disabled')
+
+    const userOn = resolveRemoteControlAutostartDecision({
+      userRemoteControlAtStartup: true,
+      defaultAutoOnEnabled: false,
+      isInteractiveTty: true,
+    })
+    expect(userOn.mode).toBe('enabled')
+    expect(userOn.shouldPromptInTerminal).toBe(false)
   })
 })

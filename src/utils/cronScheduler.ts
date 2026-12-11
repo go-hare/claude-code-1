@@ -304,11 +304,20 @@ export function createCronScheduler(
   const inFlight = new Set<string>()
   // Official 2.1.345 (#205): active scheduled-task fire leases acquired by this
   // scheduler so concurrent sessions never double-fire the same task bucket.
+  const SCHEDULED_TASK_LEASE_TTL_MS = 60_000
   const heldLeases: Array<{
     taskId: string
     fireBucket: number
     sessionId: string
+    expiresAtMs: number
   }> = []
+  const pruneExpiredHeldLeases = (nowMs: number): void => {
+    for (let i = heldLeases.length - 1; i >= 0; i--) {
+      if (heldLeases[i]!.expiresAtMs <= nowMs) {
+        heldLeases.splice(i, 1)
+      }
+    }
+  }
 
   let enablePoll: ReturnType<typeof setInterval> | null = null
   let checkTimer: ReturnType<typeof setInterval> | null = null
@@ -551,6 +560,7 @@ export function createCronScheduler(
 
       // Official 2.1.345 (#205): acquire per-task/fire-bucket lease before
       // firing durable tasks so concurrent sessions never double-fire.
+      pruneExpiredHeldLeases(now)
       const leaseSessionId = lockSessionId ?? getSessionId()
       const fireBucket = Math.floor(next / 60_000)
       if (!isSession && scheduledTaskLeaseApi !== null) {
@@ -558,6 +568,7 @@ export function createCronScheduler(
           taskId: t.id,
           fireBucket,
           sessionId: leaseSessionId,
+          ttlMs: SCHEDULED_TASK_LEASE_TTL_MS,
           nowMs: now,
         })
         if (!acquired) {
@@ -570,6 +581,7 @@ export function createCronScheduler(
           taskId: t.id,
           fireBucket,
           sessionId: leaseSessionId,
+          expiresAtMs: now + SCHEDULED_TASK_LEASE_TTL_MS,
         })
       }
 
@@ -597,6 +609,13 @@ export function createCronScheduler(
             fireBucket,
             leaseSessionId,
           )
+          const idx = heldLeases.findIndex(
+            l =>
+              l.taskId === t.id &&
+              l.fireBucket === fireBucket &&
+              l.sessionId === leaseSessionId,
+          )
+          if (idx >= 0) heldLeases.splice(idx, 1)
         }
         throw err
       }

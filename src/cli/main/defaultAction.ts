@@ -856,10 +856,15 @@ export async function runDefaultAction(params: {
     process.exit(1)
   }
 
+  const isSelfHostedRunnerChild =
+    isEnvTruthy(process.env.CLAUDE_CODE_SELF_HOSTED_RUNNER) ||
+    process.env.CLAUDE_CODE_RUNNER_SERVER_SYSTEM_PROMPT !== undefined
+
   // Handle system prompt options
   let systemPrompt = options.systemPrompt
+  let systemPromptFileContent: string | undefined
   if (options.systemPromptFile) {
-    if (options.systemPrompt) {
+    if (options.systemPrompt && !isSelfHostedRunnerChild) {
       process.stderr.write(
         chalk.red(
           'Error: Cannot use both --system-prompt and --system-prompt-file. Please use only one.\n',
@@ -870,7 +875,10 @@ export async function runDefaultAction(params: {
 
     try {
       const filePath = resolve(options.systemPromptFile)
-      systemPrompt = readFileSync(filePath, 'utf8')
+      systemPromptFileContent = readFileSync(filePath, 'utf8')
+      if (!isSelfHostedRunnerChild) {
+        systemPrompt = systemPromptFileContent
+      }
     } catch (error) {
       const code = getErrnoCode(error)
       if (code === 'ENOENT') {
@@ -890,6 +898,7 @@ export async function runDefaultAction(params: {
 
   // Handle append system prompt options
   let appendSystemPrompt = options.appendSystemPrompt
+  let appendSystemPromptFileContent: string | undefined
   const appendSubagentSystemPrompt =
     typeof options.appendSubagentSystemPrompt === 'string'
       ? options.appendSubagentSystemPrompt
@@ -901,7 +910,7 @@ export async function runDefaultAction(params: {
     implyAppendSubagentPromptEnv(appendSubagentSystemPrompt)
   }
   if (options.appendSystemPromptFile) {
-    if (options.appendSystemPrompt) {
+    if (options.appendSystemPrompt && !isSelfHostedRunnerChild) {
       process.stderr.write(
         chalk.red(
           'Error: Cannot use both --append-system-prompt and --append-system-prompt-file. Please use only one.\n',
@@ -912,7 +921,10 @@ export async function runDefaultAction(params: {
 
     try {
       const filePath = resolve(options.appendSystemPromptFile)
-      appendSystemPrompt = readFileSync(filePath, 'utf8')
+      appendSystemPromptFileContent = readFileSync(filePath, 'utf8')
+      if (!isSelfHostedRunnerChild) {
+        appendSystemPrompt = appendSystemPromptFileContent
+      }
     } catch (error) {
       const code = getErrnoCode(error)
       if (code === 'ENOENT') {
@@ -935,20 +947,15 @@ export async function runDefaultAction(params: {
   // Official 2.1.345 (#369): Under self-hosted runner, wrapper --system-prompt
   // / --append-system-prompt add to the server's prompt, while *-file flags
   // replace the server's prompt slot.
-  const isSelfHostedRunnerChild =
-    isEnvTruthy(process.env.CLAUDE_CODE_SELF_HOSTED_RUNNER) ||
-    process.env.CLAUDE_CODE_RUNNER_SERVER_SYSTEM_PROMPT !== undefined
   if (isSelfHostedRunnerChild) {
     const resolvedPrompt = resolveRunnerSystemPromptSemantics({
       serverSystemPrompt: process.env.CLAUDE_CODE_RUNNER_SERVER_SYSTEM_PROMPT,
+      serverAppendSystemPrompt:
+        process.env.CLAUDE_CODE_RUNNER_SERVER_APPEND_SYSTEM_PROMPT,
       wrapperSystemPrompt: options.systemPrompt,
       wrapperAppendSystemPrompt: options.appendSystemPrompt,
-      wrapperSystemPromptFileContent: options.systemPromptFile
-        ? systemPrompt
-        : undefined,
-      wrapperAppendSystemPromptFileContent: options.appendSystemPromptFile
-        ? appendSystemPrompt
-        : undefined,
+      wrapperSystemPromptFileContent: systemPromptFileContent,
+      wrapperAppendSystemPromptFileContent: appendSystemPromptFileContent,
     })
     systemPrompt = resolvedPrompt.systemPrompt
     appendSystemPrompt = resolvedPrompt.appendSystemPrompt

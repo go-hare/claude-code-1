@@ -5,6 +5,7 @@ import { getOriginalCwd } from '../bootstrap/state.js'
 import { getFsImplementation } from './fsOperations.js'
 import { djb2Hash } from './hash.js'
 import {
+  ECRYPTFS_MAX_FILENAME_BYTES,
   getShortenedProjectDirNameForEncryptedHome,
   isNameTooLongError,
 } from './sessionStoragePortable.js'
@@ -88,15 +89,29 @@ export function tryProcessCwd(): string {
   }
 }
 
+function resolveCacheProjectDir(cwd: string): string {
+  const sanitized = sanitizePath(cwd)
+  const cached = cacheDirShortenedFallbacks.get(sanitized)
+  if (cached) {
+    return join(paths.cache, cached)
+  }
+  if (Buffer.byteLength(sanitized, 'utf8') > ECRYPTFS_MAX_FILENAME_BYTES) {
+    try {
+      return ensureCacheProjectDirSync(cwd)
+    } catch {
+      // Read-only or inaccessible cache dir: fall back to unsynced path.
+    }
+  }
+  return join(paths.cache, getProjectDir(cwd))
+}
+
 export const CACHE_PATHS = {
-  baseLogs: () => join(paths.cache, getProjectDir(getCachePathCwd())),
-  errors: () => join(paths.cache, getProjectDir(getCachePathCwd()), 'errors'),
-  messages: () =>
-    join(paths.cache, getProjectDir(getCachePathCwd()), 'messages'),
+  baseLogs: () => resolveCacheProjectDir(getCachePathCwd()),
+  errors: () => join(resolveCacheProjectDir(getCachePathCwd()), 'errors'),
+  messages: () => join(resolveCacheProjectDir(getCachePathCwd()), 'messages'),
   mcpLogs: (serverName: string) =>
     join(
-      paths.cache,
-      getProjectDir(getCachePathCwd()),
+      resolveCacheProjectDir(getCachePathCwd()),
       // Sanitize server name for Windows compatibility (colons are reserved for drive letters)
       `mcp-logs-${sanitizePath(serverName)}`,
     ),

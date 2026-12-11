@@ -13,6 +13,7 @@
 import { execSync } from 'child_process'
 import { logForDebugging } from '../debug.js'
 import { parsePositiveEnvInt } from '../envUtils.js'
+import { getBootstrapSessionHost, HostSlot } from '../sessionHost.js'
 import {
   getInitialSettings,
   getSettingsForSource,
@@ -92,10 +93,22 @@ type CachedCustomHeaders = {
   expiresAtMs: number
 }
 
-let cachedHeaders: CachedCustomHeaders | null = null
+type CustomHeadersCacheSlotState = {
+  cachedHeaders: CachedCustomHeaders | null
+}
+
+const customHeadersCacheSlot = new HostSlot<CustomHeadersCacheSlotState>(
+  () => ({
+    cachedHeaders: null,
+  }),
+)
+
+function getCustomHeadersCacheState(): CustomHeadersCacheSlotState {
+  return customHeadersCacheSlot.of(getBootstrapSessionHost())
+}
 
 export function clearCustomHeadersHelperCache(): void {
-  cachedHeaders = null
+  getCustomHeadersCacheState().cachedHeaders = null
 }
 
 /**
@@ -112,12 +125,13 @@ export function resolveCustomHeadersFromHelper(opts?: {
   if (!command) return null
 
   const now = opts?.nowMs ?? Date.now()
+  const cacheState = getCustomHeadersCacheState()
   if (
-    cachedHeaders &&
-    cachedHeaders.command === command &&
-    now < cachedHeaders.expiresAtMs
+    cacheState.cachedHeaders &&
+    cacheState.cachedHeaders.command === command &&
+    now < cacheState.cachedHeaders.expiresAtMs
   ) {
-    return { ...cachedHeaders.headers }
+    return { ...cacheState.cachedHeaders.headers }
   }
 
   let stdout: string
@@ -146,7 +160,7 @@ export function resolveCustomHeadersFromHelper(opts?: {
 
   const validated = validateCustomHeadersRecord(parsed)
   const ttlMs = getCustomHeadersHelperTtlMs(opts?.env)
-  cachedHeaders = {
+  cacheState.cachedHeaders = {
     command,
     headers: validated,
     expiresAtMs: now + ttlMs,

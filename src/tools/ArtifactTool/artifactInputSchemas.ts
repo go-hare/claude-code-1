@@ -61,7 +61,7 @@ export const inputSchema = lazySchema(() =>
           z.object({
             path: z.string(),
             contentType: z.string().optional(),
-            file_path: z.string().optional(),
+            file_path: z.string().nullable().optional(),
           }),
         ),
         z.record(z.string(), z.unknown()),

@@ -278,6 +278,7 @@ export async function getLastSessionLog(
     bridgeOwnerAccountUuids,
     bridgeOwnerOrganizationUuids,
     historySuppressed,
+    sessionOwners,
   } = await loadSessionFile(sessionId)
   if (messages.size === 0) return null
   // Prime getSessionMessages cache so recordTranscript (called after REPL
@@ -349,6 +350,9 @@ export async function getLastSessionLog(
       : {}),
     ...(historySuppressed.has(sessionId)
       ? { sessionHistorySuppressed: true }
+      : {}),
+    ...(sessionOwners.get(sessionId) !== undefined
+      ? { sessionOwner: sessionOwners.get(sessionId) }
       : {}),
   }
 }

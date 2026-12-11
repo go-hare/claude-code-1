@@ -2078,7 +2078,7 @@ export async function compactConversation(
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       const { clearAgentRequestCacheSafeParams } =
         require('../../utils/plugins/functionHooks/state.js') as typeof import('../../utils/plugins/functionHooks/state.js')
-      clearAgentRequestCacheSafeParams()
+      clearAgentRequestCacheSafeParams(context.agentId)
     } catch {
       // optional in isolated tests
     }
@@ -2830,7 +2830,7 @@ export async function partialCompactConversation(
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       const { clearAgentRequestCacheSafeParams } =
         require('../../utils/plugins/functionHooks/state.js') as typeof import('../../utils/plugins/functionHooks/state.js')
-      clearAgentRequestCacheSafeParams()
+      clearAgentRequestCacheSafeParams(context.agentId)
     } catch {
       // optional in isolated tests
     }
@@ -3280,7 +3280,7 @@ async function streamCompactSummary({
  * issued when a cache-shared compact response hits the output token limit.
  */
 export const COMPACT_SUMMARY_OUTPUT_LIMIT_RETRY_PROMPT =
-  "Output token limit hit again, so this summary is too long to finish. Give the whole summary again from the start in one <summary> block of at most about 2,000 words. Think only briefly and leave out the <analysis> block. Keep every section, above all the user's requests and who each came from, pending tasks, current work and next step. Keep security-relevant instructions and limits verbatim, and what any additional instructions ask to keep. Cut other code, quotes and detail."
+  "Output token limit hit again, so this summary is too long to finish. Give the whole summary again from the start in one <summary> block of at most about 2,000 words. Think only briefly. Keep every section, above all the user's requests and who each came from, pending tasks, current work and next step. Keep security-relevant instructions and limits verbatim, and what any additional instructions ask to keep. Cut other code, quotes and detail."
 
 /**
  * Official 2.1.334 `pG` (`chunk-gqvfk89r.js @491791`): returns true when the

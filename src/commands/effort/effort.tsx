@@ -58,6 +58,19 @@ function validEffortArgsForModel(model: string): string {
   return `${base}, auto${ultra}`;
 }
 
+function getLockedEffortRejection(model: string): EffortCommandResult | null {
+  // Official 2.1.340 (#124): Managed `lockedEffortLevel` prevents changing effort
+  // (including `/effort ultracode`).
+  const lockedLevel = getLockedEffortLevel(model || undefined);
+  if (lockedLevel === null) {
+    return null;
+  }
+  const effectiveLocked = model.length > 0 ? (resolveAppliedEffort(model, lockedLevel) ?? lockedLevel) : lockedLevel;
+  return {
+    message: `Effort level is locked to ${effectiveLocked} by your organization's managed settings (lockedEffortLevel).`,
+  };
+}
+
 function setEffortValue(
   effortValue: EffortValue,
   opts?: {
@@ -93,13 +106,9 @@ function setEffortValue(
   const model = opts?.model ?? '';
   const ultracode = opts?.ultracode === true;
 
-  // Official 2.1.340 (#124): Managed `lockedEffortLevel` prevents changing effort.
-  const lockedLevel = getLockedEffortLevel(model || undefined);
-  if (lockedLevel !== null && !ultracode) {
-    const effectiveLocked = model.length > 0 ? (resolveAppliedEffort(model, lockedLevel) ?? lockedLevel) : lockedLevel;
-    return {
-      message: `Effort level is locked to ${effectiveLocked} by your organization's managed settings (lockedEffortLevel).`,
-    };
+  const lockedRejection = getLockedEffortRejection(model);
+  if (lockedRejection) {
+    return lockedRejection;
   }
   // densable QLr: if (t) N9(); sLy non-interactive pin rejects earlier.
   // Session-only `s` still unpins when writing session effort (N9 on write).
@@ -191,6 +200,10 @@ export function setUltracodeEffort(
   _interactive: boolean = getIsInteractive(),
   currentEffort?: EffortValue,
 ): EffortCommandResult {
+  const lockedRejection = getLockedEffortRejection(model);
+  if (lockedRejection) {
+    return lockedRejection;
+  }
   if (!isUltracodeOfferable(model)) {
     const wire = getUltracodeEffortForModel(model);
     if (wire === undefined) {
@@ -257,6 +270,10 @@ export function showCurrentEffort(
 }
 
 function unsetEffortLevel(interactive: boolean = getIsInteractive(), model = ''): EffortCommandResult {
+  const lockedRejection = getLockedEffortRejection(model);
+  if (lockedRejection) {
+    return lockedRejection;
+  }
   // densable QLr(undefined, t): persist + N9 only when interactive.
   // densable 2.1.289: clearing effort does NOT clear ultracode.
   if (interactive) {

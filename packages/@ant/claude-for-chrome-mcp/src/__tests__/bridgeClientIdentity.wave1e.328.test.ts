@@ -231,56 +231,105 @@ describe('BridgeClient identity boundary (P1-#38, official 2.1.328 $Hs)', () => 
     expect(context.isAccountMismatchEnforced?.()).toBe(true)
   })
 
-  test('#229: BridgeClient sets lastAnswerTimedOut on ping timeout and strictly isolates pinnedSessionDeviceId in extensions_list', async () => {
+  test('#229: BridgeClient keeps listConnectedExtensions/switchBrowser unfiltered while pinning discoverAndSelectExtension and peer_connected', async () => {
     const { context } = makeContext({
       getCurrentUserId: () => 'user-a',
     })
     const client = new BridgeClient(context)
     const fake = makeFakeWs()
     attachConnectedSocket(client, fake.ws, 'user-a', 'dev-pinned')
-
-    // 1. Pin session to dev-pinned, then send extensions_list containing only another session's browser
-    client.selectExtensionById('dev-pinned', 'My Chrome')
-    let resolvedExtensions: unknown[] | undefined
-    ;(
-      client as unknown as {
-        pendingDiscovery: {
-          resolve: (exts: unknown[]) => void
-          timeout: NodeJS.Timeout
-        } | null
-      }
-    ).pendingDiscovery = {
-      resolve: exts => {
-        resolvedExtensions = exts
-      },
-      timeout: setTimeout(() => {}, 10_000),
+    const internal = client as unknown as {
+      handleMessage: (msg: Record<string, unknown>) => void
+      discoverAndSelectExtension: () => Promise<void>
+      waitForPeerConnected: (ms: number) => Promise<boolean>
+      selectedDeviceId: string | undefined
+      pinnedSessionDeviceId: string | undefined
+      pendingPingAckTimer: ReturnType<typeof setTimeout> | null
     }
-    ;(
-      client as unknown as {
-        handleMessage: (msg: Record<string, unknown>) => void
-      }
-    ).handleMessage({
+
+    // 1. Pin session to dev-pinned. listConnectedExtensions() must still see ALL connected browsers.
+    client.selectExtensionById('dev-pinned', 'My Chrome')
+    const listPromise = client.listConnectedExtensions()
+    await new Promise(r => setTimeout(r, 10))
+    internal.handleMessage({
       type: 'extensions_list',
       extensions: [
-        { deviceId: 'dev-other', name: 'Other Session Chrome', connectedAt: 2 },
+        { deviceId: 'dev-pinned', name: 'My Chrome', connectedAt: 1 },
+        { deviceId: 'dev-other', name: 'Other Chrome', connectedAt: 2 },
       ],
     })
-    // Must return [] rather than hijacking dev-other
-    expect(resolvedExtensions).toEqual([])
+    const listed = await listPromise
+    expect(listed.map(e => e.deviceId)).toEqual(['dev-pinned', 'dev-other'])
 
-    // 2. Ping timeout while connected sets lastAnswerTimedOut = true
+    // 2. While pinned to dev-pinned, peer_connected for dev-other must NOT wake peerConnectedWaiters.
+    const waiterPromise = internal.waitForPeerConnected(60)
+    internal.handleMessage({ type: 'peer_connected', deviceId: 'dev-other' })
+    expect(await waiterPromise).toBe(false)
+
+    // 3. When dev-pinned disconnects and only dev-other is connected, discoverAndSelectExtension() must NOT hijack dev-other.
+    internal.selectedDeviceId = undefined
+    const discoverPromise = internal.discoverAndSelectExtension()
+    // Respond to initial list_extensions with only dev-other
+    await new Promise(r => setTimeout(r, 10))
+    internal.handleMessage({
+      type: 'extensions_list',
+      extensions: [
+        { deviceId: 'dev-other', name: 'Other Chrome', connectedAt: 2 },
+      ],
+    })
+    // Wait a tick for discoverAndSelectExtension to enter waitForPeerConnected
+    await new Promise(r => setTimeout(r, 10))
+    internal.handleMessage({ type: 'peer_connected', deviceId: 'dev-pinned' })
+    await new Promise(r => setTimeout(r, 10))
+    // Respond to second list_extensions still missing dev-pinned
+    internal.handleMessage({
+      type: 'extensions_list',
+      extensions: [
+        { deviceId: 'dev-other', name: 'Other Chrome', connectedAt: 2 },
+      ],
+    })
+    await discoverPromise
+    expect(internal.selectedDeviceId).toBeUndefined()
+    expect(internal.pinnedSessionDeviceId).toBe('dev-pinned')
+
+    // 4. switchBrowser() sees all connected browsers (does not return 'no_other_browsers') and updates pinnedSessionDeviceId on switch!
+    client.selectExtensionById('dev-pinned', 'My Chrome')
+    const switchPromise = client.switchBrowser()
+    await new Promise(r => setTimeout(r, 10))
+    internal.handleMessage({
+      type: 'extensions_list',
+      extensions: [
+        { deviceId: 'dev-pinned', name: 'My Chrome', connectedAt: 1 },
+        { deviceId: 'dev-other', name: 'Other Chrome', connectedAt: 2 },
+      ],
+    })
+    await new Promise(r => setTimeout(r, 10))
+    const pairingFrame = fake.sent
+      .map(s => JSON.parse(s) as Record<string, unknown>)
+      .reverse()
+      .find(m => m.type === 'pairing_request')
+    expect(pairingFrame).toBeDefined()
+    internal.handleMessage({
+      type: 'pairing_response',
+      request_id: pairingFrame!.request_id,
+      device_id: 'dev-other',
+      name: 'Other Chrome',
+    })
+    const switched = await switchPromise
+    expect(switched).toEqual({ deviceId: 'dev-other', name: 'Other Chrome' })
+    expect(internal.pinnedSessionDeviceId).toBe('dev-other')
+
+    // 5. Ping timeout sets lastAnswerTimedOut = true, tool_result resets it, and disconnect clears pendingPingAckTimer.
     expect(client.isLastAnswerTimedOut()).toBe(false)
     expect(client.probePingResponsiveness(15)).toBe(true)
     await new Promise(r => setTimeout(r, 40))
     expect(client.isLastAnswerTimedOut()).toBe(true)
-
-    // Receiving pong clears lastAnswerTimedOut
-    ;(
-      client as unknown as {
-        handleMessage: (msg: Record<string, unknown>) => void
-      }
-    ).handleMessage({ type: 'pong' })
+    internal.handleMessage({ type: 'tool_result', tool_use_id: 'unknown-id' })
     expect(client.isLastAnswerTimedOut()).toBe(false)
+
+    expect(client.probePingResponsiveness(10_000)).toBe(true)
+    expect(internal.pendingPingAckTimer).not.toBeNull()
     client.disconnect()
+    expect(internal.pendingPingAckTimer).toBeNull()
   })
 })

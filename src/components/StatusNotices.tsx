@@ -72,6 +72,12 @@ export function collectPluginInstallFailures(
   if (!plugins) return [];
   const managedPlugins = managedSettings?.enabledPlugins ?? {};
   const managedMarketplaces = managedSettings?.extraKnownMarketplaces ?? {};
+  const isManagedPluginEnabled = (key: string | undefined): boolean =>
+    key !== undefined && Object.hasOwn(managedPlugins, key) && managedPlugins[key] === true;
+  const isManagedMarketplace = (name: string | undefined): boolean =>
+    name !== undefined && Object.hasOwn(managedMarketplaces, name) && Boolean(managedMarketplaces[name]);
+  const marketplaceFromId = (id: string | undefined): string | undefined =>
+    id !== undefined && id.includes('@') ? id.split('@')[1] : undefined;
   const failures: PluginInstallFailureNoticeItem[] = [];
   const seen = new Set<string>();
 
@@ -81,7 +87,7 @@ export function collectPluginInstallFailures(
     failures.push({
       name: m.name,
       error: m.error,
-      isManaged: Object.hasOwn(managedMarketplaces, m.name),
+      isManaged: isManagedMarketplace(m.name),
     });
   }
 
@@ -93,17 +99,22 @@ export function collectPluginInstallFailures(
     failures.push({
       name: p.name || p.id,
       error: p.error,
-      isManaged: Object.hasOwn(managedPlugins, p.id) || Object.hasOwn(managedPlugins, p.name),
+      isManaged:
+        isManagedPluginEnabled(p.id) ||
+        isManagedPluginEnabled(p.name) ||
+        isManagedMarketplace(marketplaceFromId(p.id)) ||
+        isManagedMarketplace(marketplaceFromId(p.name)),
     });
   }
 
   for (const err of plugins.errors ?? []) {
     if (!INSTALL_FAILURE_ERROR_TYPES.has(err.type)) continue;
-    const marketplaceName = err.source.includes('@') ? err.source.split('@')[1] : undefined;
+    const marketplaceName = marketplaceFromId(err.source);
     const isManaged =
-      Object.hasOwn(managedPlugins, err.source) ||
-      (err.plugin !== undefined && Object.hasOwn(managedPlugins, err.plugin)) ||
-      (marketplaceName !== undefined && Object.hasOwn(managedMarketplaces, marketplaceName));
+      isManagedPluginEnabled(err.source) ||
+      isManagedPluginEnabled(err.plugin) ||
+      isManagedMarketplace(marketplaceName) ||
+      isManagedMarketplace(err.source);
     if (!isManaged) continue;
     const key = err.source || err.plugin || err.type;
     if (seen.has(key)) continue;
@@ -128,8 +139,19 @@ const SLOT_PLAIN_INDENT = 2;
  */
 export function StatusNotices({ agentDefinitions, showAllNotices = false }: Props = {}): React.ReactNode {
   useSettings();
-  const pluginsState = useAppStateMaybeOutsideOfProvider(s => s.plugins);
-  const pluginInstallFailures = collectPluginInstallFailures(pluginsState, getSettingsForSource('policySettings'));
+  const pluginErrors = useAppStateMaybeOutsideOfProvider(s => s.plugins?.errors);
+  const pluginInstallationStatus = useAppStateMaybeOutsideOfProvider(s => s.plugins?.installationStatus);
+  const policySettings = getSettingsForSource('policySettings');
+  const pluginInstallFailures = React.useMemo(
+    () =>
+      collectPluginInstallFailures(
+        pluginErrors === undefined && pluginInstallationStatus === undefined
+          ? undefined
+          : { errors: pluginErrors, installationStatus: pluginInstallationStatus },
+        policySettings,
+      ),
+    [pluginErrors, pluginInstallationStatus, policySettings],
+  );
   const context: StatusNoticeContext = {
     config: getGlobalConfig(),
     agentDefinitions,

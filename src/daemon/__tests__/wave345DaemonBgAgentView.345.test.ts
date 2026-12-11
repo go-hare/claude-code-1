@@ -14,6 +14,7 @@ import {
   RETIRE_GRACE_MS,
   detectMacOsLogoutTokenLost,
   formatCronCarryNote,
+  getActiveScheduledTaskLeaseCountForTests,
   hashCarriedPrompts,
   releaseScheduledTaskLease,
   resetScheduledTaskLeasesForTests,
@@ -160,6 +161,39 @@ describe('2.1.345 Daemon / BG / AgentView / Workflows (#43, #150, #205-#207, #21
     ])
     expect(note).toContain('check CI')
     expect(note).toContain('*/5 * * * *')
+
+    // Expired lease entries are pruned on subsequent acquire/release calls
+    resetScheduledTaskLeasesForTests()
+    expect(
+      tryAcquireScheduledTaskLease({
+        taskId: 'cron-old-1',
+        fireBucket: 100,
+        sessionId: 'sess-A',
+        ttlMs: 1_000,
+        nowMs: 1_000,
+      }),
+    ).toBe(true)
+    expect(
+      tryAcquireScheduledTaskLease({
+        taskId: 'cron-old-2',
+        fireBucket: 101,
+        sessionId: 'sess-A',
+        ttlMs: 1_000,
+        nowMs: 1_000,
+      }),
+    ).toBe(true)
+    expect(getActiveScheduledTaskLeaseCountForTests()).toBe(2)
+    // Advancing past expiry prunes both stale leases when a new lease is acquired
+    expect(
+      tryAcquireScheduledTaskLease({
+        taskId: 'cron-new',
+        fireBucket: 200,
+        sessionId: 'sess-B',
+        ttlMs: 1_000,
+        nowMs: 5_000,
+      }),
+    ).toBe(true)
+    expect(getActiveScheduledTaskLeaseCountForTests()).toBe(1)
   })
 
   test('#206 CLAUDE_BG_CARRIED_PROMPTS_SHA256 & parked_at_restart prevent replaying initial prompt/tool call', () => {

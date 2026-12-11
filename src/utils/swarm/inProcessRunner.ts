@@ -87,6 +87,7 @@ import {
 } from '../../utils/messages.js'
 import { evictTaskOutput } from '../../utils/task/diskOutput.js'
 import { evictTerminalTask } from '../../utils/task/framework.js'
+import { monotonicNowMs } from '../sleep.js'
 import {
   tokenCountWithEstimation,
   getTokenCountFromUsage,
@@ -416,7 +417,7 @@ export function createInProcessCanUseTool(
     if (setToolUseConfirmQueue || bridgeCallbacks) {
       return new Promise<PermissionDecision>(resolve => {
         let decisionMade = false
-        const permissionStartMs = Date.now()
+        const permissionStartMs = monotonicNowMs()
         const bridgeRequestId = bridgeCallbacks ? randomUUID() : undefined
         let bridgeUnsubscribe: (() => void) | undefined
 
@@ -434,7 +435,9 @@ export function createInProcessCanUseTool(
         // subtracted from the displayed elapsed time.
         const reportPermissionWait = () => {
           clearPermissionWait()
-          onPermissionWaitMs?.(Date.now() - permissionStartMs)
+          onPermissionWaitMs?.(
+            Math.max(0, monotonicNowMs() - permissionStartMs),
+          )
         }
 
         const applyLeaderPermissionUpdates = (

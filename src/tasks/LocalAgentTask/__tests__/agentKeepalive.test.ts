@@ -1304,4 +1304,126 @@ describe('agent keepalive Gge/tB', () => {
     rewireOrphanedOwnerNotifications('owner', reg(s))
     expect(zeoQueueView().length).toBe(0)
   })
+
+  test('#340 armIdleWindowTimer excludes Windows QPC sleep jump and expires only after active idleWindowMs', async () => {
+    const s = store()
+    seedOwner(s)
+    spawnChild(s, 'sleep-kid')
+    completeAgentTask(
+      {
+        agentId: 'sleep-kid',
+        totalTokens: 1,
+        totalToolUseCount: 0,
+        content: [],
+      } as any,
+      reg(s),
+    )
+    s.set((p: any) => ({
+      tasks: {
+        ...p.tasks,
+        'sleep-kid': {
+          ...p.tasks['sleep-kid'],
+          keepaliveReasons: new Set([IDLE_WINDOW_KEEPALIVE_REASON]),
+        },
+      },
+    }))
+
+    // Simulate Windows QPC where both monotonic & wall jump +2 hours on first heartbeat.
+    let mono = 1_000
+    let wall = 1_700_000_000_000
+    let sampleCount = 0
+    armIdleWindowTimer('sleep-kid', s.set as any, s.get as any, {
+      idleWindowMs: 120,
+      heartbeatMs: 15,
+      nowMonotonic: () => {
+        sampleCount++
+        if (sampleCount === 2) {
+          // 2-hour sleep jump on first heartbeat
+          mono += 7_200_000
+        } else if (sampleCount > 2) {
+          mono += 20
+        }
+        return mono
+      },
+      nowWall: () => {
+        if (sampleCount === 2) {
+          wall += 7_200_000
+        } else if (sampleCount > 2) {
+          wall += 20
+        }
+        return wall
+      },
+    })
+
+    // After first heartbeat (30ms), 2-hour sleep jump was clamped to maxTickJumpMs (30ms < 120ms),
+    // so keepalive MUST STILL BE PRESENT (not prematurely expired on wake).
+    await new Promise(r => setTimeout(r, 25))
+    expect(
+      s
+        .get()
+        .tasks['sleep-kid'].keepaliveReasons?.has(IDLE_WINDOW_KEEPALIVE_REASON),
+    ).toBe(true)
+
+    // After enough active heartbeats (~150ms), idle window expires.
+    await new Promise(r => setTimeout(r, 140))
+    expect(
+      s
+        .get()
+        .tasks['sleep-kid'].keepaliveReasons?.has(IDLE_WINDOW_KEEPALIVE_REASON),
+    ).toBe(false)
+    clearAllIdleWindowTimersForTests()
+  })
+
+  test('#340 completeAgentTask stamps backgroundWaitFirstIdle on Date.now() wall clock', () => {
+    const s = store()
+    seedOwner(s)
+    spawnChild(s, 'clock-kid')
+    // Give clock-kid a keepalive reason so it parks and stamps backgroundWaitFirstIdle
+    s.set((p: any) => ({
+      tasks: {
+        ...p.tasks,
+        'clock-kid': {
+          ...p.tasks['clock-kid'],
+          keepaliveReasons: new Set(['agent:sub-child']),
+        },
+        'sub-child': {
+          id: 'sub-child',
+          type: 'local_agent',
+          status: 'running',
+          description: 'sub',
+          startTime: Date.now(),
+          outputFile: '/t',
+          outputOffset: 0,
+          notified: false,
+          agentId: 'sub-child',
+          prompt: '',
+          agentType: 'g',
+          retrieved: false,
+          lastReportedToolCount: 0,
+          lastReportedTokenCount: 0,
+          isBackgrounded: true,
+          pendingMessages: [],
+          retain: false,
+          diskLoaded: false,
+          ownerAgentId: 'clock-kid',
+          parentAgentId: 'clock-kid',
+        },
+      },
+    }))
+    const before = Date.now()
+    completeAgentTask(
+      {
+        agentId: 'clock-kid',
+        totalTokens: 1,
+        totalToolUseCount: 0,
+        content: [],
+      } as any,
+      reg(s),
+    )
+    const after = Date.now()
+    const firstIdle = s.get().tasks['clock-kid'].backgroundWaitFirstIdle
+    expect(typeof firstIdle).toBe('number')
+    expect(firstIdle).toBeGreaterThanOrEqual(before)
+    expect(firstIdle).toBeLessThanOrEqual(after)
+  })
 })

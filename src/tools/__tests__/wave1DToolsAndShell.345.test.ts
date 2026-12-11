@@ -600,11 +600,54 @@ describe('Wave 1D (2.1.337 -> 2.1.345): Tools, Shell, CodeMode, Computer Use, Ch
       hasEdits: true,
     })
     expect(editDeleteIndex.ok).toBe(false)
+
+    // Path traversal, backslashes, leading /, and escaping rootDir must be rejected
+    for (const badPath of [
+      '../secret.html',
+      'sub/../../etc/passwd',
+      '/etc/passwd',
+      'sub\\file.js',
+    ]) {
+      const bad = resolveCombinedPublishFiles({
+        files: { [badPath]: 'local.js' },
+        root: '/tmp/site',
+        targetPath: 'index.html',
+        isExistingArtifact: true,
+        hasEdits: false,
+      })
+      expect(bad.ok).toBe(false)
+    }
+
+    // Defensive null files handling
+    const nullFiles = resolveCombinedPublishFiles({
+      files: null as never,
+      root: '/tmp/site',
+      targetPath: 'index.html',
+      isExistingArtifact: true,
+      hasEdits: false,
+    })
+    expect(nullFiles.ok).toBe(true)
+
+    // Array form schema accepts nullable file_path for deletion entries
+    const { inputSchema } =
+      require('../ArtifactTool/artifactInputSchemas.js') as typeof import('../ArtifactTool/artifactInputSchemas.js')
+    const parsedArr = inputSchema().safeParse({
+      files: [{ path: 'old.css', file_path: null }],
+    })
+    expect(parsedArr.success).toBe(true)
   })
 
-  test('#135 applyComputerUsePostLoginRegistration dynamically registers computer-use MCP config and allowedTools', () => {
-    let dynamicCfg: Record<string, unknown> | undefined
+  test('#135 applyComputerUsePostLoginRegistration dynamically registers computer-use MCP config using functional updater without clobbering existing servers', () => {
+    let dynamicCfg: Record<string, unknown> = {
+      'claude-in-chrome': {
+        type: 'stdio',
+        command: 'chrome',
+        args: [],
+        scope: 'dynamic',
+      },
+    }
     const addedRules: string[] = []
+    let receivedUpdaterFn = false
     const applied = applyComputerUsePostLoginRegistration(
       {
         enabled: true,
@@ -620,9 +663,13 @@ describe('Wave 1D (2.1.337 -> 2.1.345): Tools, Shell, CodeMode, Computer Use, Ch
         allowedTools: ['mcp__computer-use__screenshot'],
       },
       {
-        dynamicMcpConfig: {},
-        onChangeDynamicMcpConfig: cfg => {
-          dynamicCfg = cfg
+        onChangeDynamicMcpConfig: next => {
+          if (typeof next === 'function') {
+            receivedUpdaterFn = true
+            dynamicCfg = next(dynamicCfg as never)
+          } else {
+            dynamicCfg = next
+          }
         },
         setAppState: updater => {
           const next = updater({
@@ -642,7 +689,9 @@ describe('Wave 1D (2.1.337 -> 2.1.345): Tools, Shell, CodeMode, Computer Use, Ch
       },
     )
     expect(applied).toBe(true)
+    expect(receivedUpdaterFn).toBe(true)
     expect(dynamicCfg).toHaveProperty('computer-use')
+    expect(dynamicCfg).toHaveProperty('claude-in-chrome')
     expect(addedRules).toContain('mcp__computer-use__screenshot')
   })
 
@@ -747,5 +796,74 @@ describe('Wave 1D (2.1.337 -> 2.1.345): Tools, Shell, CodeMode, Computer Use, Ch
     expect(
       isSafeWorktreeLoopOrSourceCommand('source /tmp/wt/env.sh', root),
     ).toBe(true)
+
+    // #314 cd option flags (-L, -P, -e, -@, --) must NOT bypass path validation
+    for (const bypassCmd of [
+      'for f in a; do cd -P /etc && echo "$f"; done',
+      'for f in a; do cd -L /tmp/wt-evil && echo "$f"; done',
+      'for f in a; do cd -e /etc && echo "$f"; done',
+      'for f in a; do cd -@ /etc && echo "$f"; done',
+      'for f in a; do cd -- /etc && echo "$f"; done',
+      'for f in a; do cd -LP -- ../escape && echo "$f"; done',
+      'for f in a; do cd -P && echo "$f"; done',
+    ]) {
+      expect(isSafeWorktreeLoopOrSourceCommand(bypassCmd, root)).toBe(false)
+    }
+    expect(
+      isSafeWorktreeLoopOrSourceCommand(
+        'for f in a; do cd -P /tmp/wt/sub && echo "$f"; done',
+        root,
+      ),
+    ).toBe(true)
+    expect(
+      isSafeWorktreeLoopOrSourceCommand(
+        'for f in a; do cd -- sub && echo "$f"; done',
+        root,
+      ),
+    ).toBe(true)
+
+    // #314 pushd outside worktree / stack rotation / bare pushd must be rejected
+    for (const badPushd of [
+      'for f in a; do pushd /etc && echo "$f"; done',
+      'for f in a; do pushd .. && echo "$f"; done',
+      'for f in a; do pushd -n /etc && echo "$f"; done',
+      'for f in a; do pushd +1 && echo "$f"; done',
+      'for f in a; do pushd && echo "$f"; done',
+    ]) {
+      expect(isSafeWorktreeLoopOrSourceCommand(badPushd, root)).toBe(false)
+    }
+    expect(
+      isSafeWorktreeLoopOrSourceCommand(
+        'for f in a; do pushd /tmp/wt/sub && echo "$f"; done',
+        root,
+      ),
+    ).toBe(true)
+  })
+
+  test('#239 COMPACT_SUMMARY_OUTPUT_LIMIT_RETRY_PROMPT does not instruct leaving out <analysis> block', () => {
+    const { COMPACT_SUMMARY_OUTPUT_LIMIT_RETRY_PROMPT } =
+      require('../../services/compact/compact.js') as typeof import('../../services/compact/compact.js')
+    expect(COMPACT_SUMMARY_OUTPUT_LIMIT_RETRY_PROMPT).not.toContain(
+      'leave out the <analysis> block',
+    )
+    expect(COMPACT_SUMMARY_OUTPUT_LIMIT_RETRY_PROMPT).toContain(
+      'Think only briefly.',
+    )
+  })
+
+  test('#167 getDefaultComputerUseAppMode is deduplicated across gates.ts and catalogBehaviorAndIntegrationsRows.tsx', () => {
+    const gates =
+      require('../../utils/computerUse/gates.js') as typeof import('../../utils/computerUse/gates.js')
+    const rows =
+      require('../../components/Settings/config/catalogBehaviorAndIntegrationsRows.js') as typeof import('../../components/Settings/config/catalogBehaviorAndIntegrationsRows.js')
+    expect(rows.getDefaultComputerUseAppMode).toBe(
+      gates.getDefaultComputerUseAppMode,
+    )
+    expect(gates.getDefaultComputerUseAppMode('darwin', '24.1.0')).toBe(
+      'background',
+    )
+    expect(gates.getDefaultComputerUseAppMode('darwin', '23.5.0')).toBe(
+      'foreground',
+    )
   })
 })

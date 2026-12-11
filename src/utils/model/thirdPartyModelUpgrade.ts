@@ -502,6 +502,53 @@ const TIER_TO_DEFAULT_MODEL_ENV: Record<ThirdPartyModelTier, string> = {
   haiku: 'ANTHROPIC_DEFAULT_HAIKU_MODEL',
 }
 
+export const THIRD_PARTY_LIVE_PROBE_TIMEOUT_MS = 3_000
+
+/**
+ * Official 2.1.345 (#306): Check whether minimal credentials/config exist for
+ * a bounded startup live probe on a 3P cloud provider.
+ */
+export function hasThirdPartyLiveProbeCredentials(
+  provider: 'bedrock' | 'vertex' | 'foundry',
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  switch (provider) {
+    case 'bedrock':
+      return (
+        !isEnvTruthy(env.CLAUDE_CODE_SKIP_BEDROCK_AUTH) &&
+        Boolean(
+          env.AWS_ACCESS_KEY_ID ||
+            env.AWS_SECRET_ACCESS_KEY ||
+            env.AWS_SESSION_TOKEN ||
+            env.AWS_BEARER_TOKEN_BEDROCK ||
+            env.AWS_PROFILE ||
+            env.AWS_WEB_IDENTITY_TOKEN_FILE ||
+            env.AWS_CONTAINER_CREDENTIALS_RELATIVE_URI,
+        )
+      )
+    case 'vertex':
+      return (
+        !isEnvTruthy(env.CLAUDE_CODE_SKIP_VERTEX_AUTH) &&
+        Boolean(
+          env.ANTHROPIC_VERTEX_PROJECT_ID ||
+            env.GOOGLE_CLOUD_PROJECT ||
+            env.GCLOUD_PROJECT ||
+            env.GOOGLE_APPLICATION_CREDENTIALS,
+        )
+      )
+    case 'foundry':
+      return (
+        !isEnvTruthy(env.CLAUDE_CODE_SKIP_FOUNDRY_AUTH) &&
+        Boolean(
+          env.ANTHROPIC_FOUNDRY_API_KEY ||
+            env.ANTHROPIC_FOUNDRY_BASE_URL ||
+            env.ANTHROPIC_FOUNDRY_RESOURCE ||
+            env.AZURE_CLIENT_ID,
+        )
+      )
+  }
+}
+
 /**
  * Official 2.1.345 (#306): Real lightweight provider availability/config probe
  * for Bedrock, Vertex, and Foundry startup. Checks allowlist/denylist, cloud
@@ -514,6 +561,7 @@ export async function probeThirdPartyModelAvailability(
   opts?: {
     env?: NodeJS.ProcessEnv
     liveProbe?: boolean
+    timeoutMs?: number
   },
 ): Promise<boolean> {
   const trimmed = modelId.trim()
@@ -560,25 +608,52 @@ export async function probeThirdPartyModelAvailability(
   if (
     opts?.liveProbe === true &&
     process.env.NODE_ENV !== 'test' &&
-    !isEnvTruthy(env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC)
+    !isEnvTruthy(env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC) &&
+    hasThirdPartyLiveProbeCredentials(provider, env)
   ) {
+    const timeoutMs = Math.max(
+      1,
+      opts.timeoutMs ?? THIRD_PARTY_LIVE_PROBE_TIMEOUT_MS,
+    )
+    const controller = new AbortController()
+    let timer: ReturnType<typeof setTimeout> | undefined
     try {
-      const { getAnthropicClient } = await import(
-        '../../services/api/client.js'
-      )
-      const client = await getAnthropicClient({
-        maxRetries: 0,
-        model: trimmed,
-        source: '3p_startup_probe',
+      const probePromise = (async () => {
+        const { getAnthropicClient } = await import(
+          '../../services/api/client.js'
+        )
+        const client = await getAnthropicClient({
+          maxRetries: 0,
+          model: trimmed,
+          source: '3p_startup_probe',
+        })
+        await client.beta.messages.countTokens(
+          {
+            model: baseId,
+            messages: [{ role: 'user', content: 'ping' }],
+          },
+          { signal: controller.signal },
+        )
+      })()
+      // Attach rejection sink so a late-rejecting probe after timeout never
+      // surfaces an unhandled rejection.
+      probePromise.catch(() => {})
+      const timeoutPromise = new Promise<'timeout'>(resolve => {
+        timer = setTimeout(() => {
+          controller.abort()
+          resolve('timeout')
+        }, timeoutMs)
+        timer.unref?.()
       })
-      await client.beta.messages.countTokens({
-        model: baseId,
-        messages: [{ role: 'user', content: 'ping' }],
-      })
+      await Promise.race([probePromise, timeoutPromise])
     } catch (err) {
       const status = (err as { status?: number } | null)?.status
       if (status === 400 || status === 403 || status === 404) {
         return false
+      }
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer)
       }
     }
   }
@@ -597,6 +672,8 @@ export async function probeAndApplyThirdPartyTierDefaults(
     env?: NodeJS.ProcessEnv
     extraCandidatesByTier?: Partial<Record<ThirdPartyModelTier, string[]>>
     probeModel?: (modelId: string) => Promise<boolean>
+    liveProbe?: boolean
+    timeoutMs?: number
   },
 ): Promise<
   Partial<Record<ThirdPartyModelTier, ThirdPartyProbeFallbackResult>>
@@ -605,7 +682,12 @@ export async function probeAndApplyThirdPartyTierDefaults(
   const catalog = getDensableModelCatalog()
   const probe =
     opts?.probeModel ??
-    ((id: string) => probeThirdPartyModelAvailability(provider, id, { env }))
+    ((id: string) =>
+      probeThirdPartyModelAvailability(provider, id, {
+        env,
+        liveProbe: opts?.liveProbe,
+        timeoutMs: opts?.timeoutMs,
+      }))
   const results: Partial<
     Record<ThirdPartyModelTier, ThirdPartyProbeFallbackResult>
   > = {}

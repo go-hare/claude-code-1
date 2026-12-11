@@ -175,6 +175,13 @@ export function getHookMatcherProjectRoot(matcher: object): string | undefined {
   return hookMatcherProjectRootMap.get(matcher)
 }
 
+export function copyHookMatcherProjectRoot(from: object, to: object): void {
+  const projectRoot = hookMatcherProjectRootMap.get(from)
+  if (projectRoot !== undefined) {
+    hookMatcherProjectRootMap.set(to, projectRoot)
+  }
+}
+
 function annotateProjectHooksWithRoot(
   mergedHooks: HooksSettings,
 ): HooksSettings {

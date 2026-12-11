@@ -10,7 +10,7 @@ import { FILE_EDIT_TOOL_NAME } from 'src/tools/FileEditTool/constants.js'
 import { FILE_READ_TOOL_NAME } from 'src/tools/FileReadTool/prompt.js'
 import { WEB_FETCH_TOOL_NAME } from 'src/tools/WebFetchTool/prompt.js'
 import { spawnSync } from 'child_process'
-import { readFileSync } from 'fs'
+import { accessSync, constants, existsSync, readFileSync } from 'fs'
 import { isIP } from 'node:net'
 import { URL as NodeURL } from 'node:url'
 import { logForDebugging } from '../../debug.js'
@@ -210,8 +210,12 @@ export function resolveSandboxRuntimeOnPath(opts?: {
     opts?.existsFn ??
     ((p: string): boolean => {
       try {
+        if (process.platform === 'win32') {
+          // eslint-disable-next-line custom-rules/no-sync-fs -- sync PATH probe
+          return existsSync(p)
+        }
         // eslint-disable-next-line custom-rules/no-sync-fs -- sync PATH probe
-        readFileSync(p, { flag: 'r' })
+        accessSync(p, constants.X_OK)
         return true
       } catch {
         return false

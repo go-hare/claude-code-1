@@ -194,13 +194,16 @@ export function useReplRewindAndActions(params: {
       })
 
       // Official 2.1.340 (#141): defer SessionStart hook outputs across an
-      // earlier-message rewind/edit so they are retained and re-injected on the
-      // edited turn instead of being dropped.
+      // earlier-message rewind/edit when the cut removed initial SessionStart
+      // messages so they are retained and re-injected on the edited turn.
       try {
         // eslint-disable-next-line @typescript-eslint/no-require-imports
         const { deferSessionStartHooks } =
           require('../../utils/hooks/hookSessionAndPromptEvents.js') as typeof import('../../utils/hooks/hookSessionAndPromptEvents.js')
-        deferSessionStartHooks(getSessionId())
+        deferSessionStartHooks(getSessionId(), {
+          keptMessages,
+          removedMessages: slicedMessages,
+        })
       } catch {
         // best-effort
       }

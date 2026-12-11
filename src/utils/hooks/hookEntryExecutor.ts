@@ -325,47 +325,52 @@ export async function* runSingleMatchedHook({
       // `sandbox.network.allowedDomains` before sending the HTTP request.
       if (hook.type === 'http') {
         try {
-          const { evaluateRunnerSandboxHttpHook } = await import(
-            '../../self-hosted-runner/egressProxyAuth.js'
+          const { SandboxManager } = await import(
+            '../sandbox/sandbox-adapter.js'
           )
-          const { getSettings_DEPRECATED } = await import(
-            '../settings/settings.js'
-          )
-          const settings = getSettings_DEPRECATED()
-          const allowedDomains = settings?.sandbox?.network?.allowedDomains
-          const runnerGate = evaluateRunnerSandboxHttpHook(
-            hook.url,
-            allowedDomains,
-          )
-          if (!runnerGate.allowed) {
-            const reason =
-              runnerGate.reason ??
-              `HTTP hook URL "${hook.url}" is not listed in sandbox.network.allowedDomains`
-            cleanup?.()
-            emitHookResponse({
-              hookId,
-              hookName,
-              hookEvent,
-              output: reason,
-              stdout: '',
-              stderr: reason,
-              exitCode: 1,
-              outcome: 'error',
-            })
-            yield {
-              message: createAttachmentMessage({
-                type: 'hook_non_blocking_error',
+          if (SandboxManager.isSandboxingEnabled()) {
+            const { evaluateRunnerSandboxHttpHook } = await import(
+              '../../self-hosted-runner/egressProxyAuth.js'
+            )
+            const { getSettings_DEPRECATED } = await import(
+              '../settings/settings.js'
+            )
+            const settings = getSettings_DEPRECATED()
+            const allowedDomains = settings?.sandbox?.network?.allowedDomains
+            const runnerGate = evaluateRunnerSandboxHttpHook(
+              hook.url,
+              allowedDomains,
+            )
+            if (!runnerGate.allowed) {
+              const reason =
+                runnerGate.reason ??
+                `HTTP hook URL "${hook.url}" is not listed in sandbox.network.allowedDomains`
+              cleanup?.()
+              emitHookResponse({
+                hookId,
                 hookName,
-                toolUseID,
                 hookEvent,
-                stderr: reason,
+                output: reason,
                 stdout: '',
+                stderr: reason,
                 exitCode: 1,
-              }),
-              outcome: 'non_blocking_error' as const,
-              hook,
+                outcome: 'error',
+              })
+              yield {
+                message: createAttachmentMessage({
+                  type: 'hook_non_blocking_error',
+                  hookName,
+                  toolUseID,
+                  hookEvent,
+                  stderr: reason,
+                  stdout: '',
+                  exitCode: 1,
+                }),
+                outcome: 'non_blocking_error' as const,
+                hook,
+              }
+              return
             }
-            return
           }
         } catch {
           // Proceed normally if runner auth helper is unavailable in isolated tests

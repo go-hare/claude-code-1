@@ -18,7 +18,7 @@ const EMOJI_REGEX = emojiRegex()
  * which correctly treats ambiguous-width characters as narrow (width 1) as
  * recommended by the Unicode standard for Western contexts.
  */
-function stringWidthJavaScript(str: string): number {
+export function stringWidthJavaScript(str: string): number {
   if (typeof str !== 'string' || str.length === 0) {
     return 0
   }
@@ -166,8 +166,9 @@ function isZeroWidth(codePoint: number): boolean {
   // Indic script non-spacing combining marks (covers Devanagari through Malayalam).
   // Official 2.1.341 (#233): spacing combining marks (Unicode category Mc,
   // e.g. Devanagari ा/ि/ी/ः, Bengali া/ি/ী/ে/ো/ঃ) advance the cursor and
-  // MUST NOT be treated as zero-width.
-  if (codePoint >= 0x0900 && codePoint <= 0x0dff) {
+  // MUST NOT be treated as zero-width. Scoped strictly to 0x0900..0x0d7f so
+  // Sinhala consonants (U+0DBA..U+0DC6) are not caught by the offset heuristic.
+  if (codePoint >= 0x0900 && codePoint <= 0x0d7f) {
     const ch = String.fromCodePoint(codePoint)
     if (INDIC_WIDE_VOWEL_RE.test(ch)) return false
     const offset = codePoint & 0x7f
@@ -175,6 +176,16 @@ function isZeroWidth(codePoint: number): boolean {
     if (offset >= 0x3a && offset <= 0x4f) return true // Non-spacing vowel signs, virama
     if (offset >= 0x51 && offset <= 0x57) return true // Stress signs
     if (offset >= 0x62 && offset <= 0x63) return true // Vowel signs
+  }
+
+  // Sinhala (U+0D80..U+0DFF) non-spacing combining marks (Unicode category Mn).
+  if (
+    codePoint === 0x0d81 ||
+    codePoint === 0x0dca ||
+    (codePoint >= 0x0dd2 && codePoint <= 0x0dd4) ||
+    codePoint === 0x0dd6
+  ) {
+    return true
   }
 
   // Thai/Lao combining marks

@@ -1760,14 +1760,10 @@ async function* runAgentInner({
   const hasScheduledEnv =
     isEnvTruthy(process.env.CLAUDE_CODE_SCHEDULED_RUN) ||
     Boolean(process.env.CCR_TRIGGER_SOURCE?.trim())
-  const hasScheduledFraming = rawAgentSystemPrompt.some(
-    seg =>
-      seg.includes('CLAUDE_CODE_SCHEDULED_RUN') ||
-      seg.includes('CCR_TRIGGER_SOURCE') ||
-      seg.includes(
-        '[SCHEDULED TASK - AUTOMATED FIRING OF A CONFIGURED PROMPT]',
-      ) ||
-      /<scheduled-task\b/i.test(seg),
+  const hasScheduledFraming = rawAgentSystemPrompt.some(seg =>
+    SCHEDULED_TASK_SYSTEM_FRAMING_PATTERNS.some(
+      pattern => seg.search(pattern) !== -1,
+    ),
   )
   const agentSystemPrompt =
     hasScheduledFraming || (hasScheduledEnv && !useExactTools)

@@ -653,6 +653,89 @@ export class HeadlessControlPlane {
     return this.questionCardMerger.getOpenAsk()
   }
 
+  /**
+   * Official 2.1.339 (#39): observe outgoing `AskUserQuestion` control_request
+   * prompts so partial remote card answers can be recorded and merged when the
+   * user types their final answer as a plain message.
+   */
+  observeOutgoingControlRequest(request: SDKControlRequest): void {
+    const req = request.request as Record<string, unknown> | undefined
+    if (!req || req.subtype !== 'can_use_tool') return
+    if (req.tool_name !== 'AskUserQuestion') return
+    const input = req.input as { questions?: unknown } | undefined
+    const rawQuestions = Array.isArray(input?.questions) ? input.questions : []
+    const questionIds = rawQuestions.map((q, idx) => {
+      if (q && typeof q === 'object') {
+        const rec = q as Record<string, unknown>
+        if (typeof rec.id === 'string' && rec.id) return rec.id
+        if (typeof rec.question === 'string' && rec.question) {
+          return rec.question
+        }
+        if (typeof rec.header === 'string' && rec.header) return rec.header
+      }
+      return `q${idx + 1}`
+    })
+    this.openRemoteQuestionPrompt({
+      requestId: request.request_id,
+      questionIds,
+    })
+  }
+
+  /**
+   * Official 2.1.339 (#39): observe incoming `control_response` payloads for
+   * partial multi-question card selections (`keepsOpenAsk` / `typeInstead`) or
+   * completed prompt resolution.
+   */
+  observeControlResponse(message: SDKControlResponse): void {
+    const resp = message.response as unknown as
+      | Record<string, unknown>
+      | undefined
+    const requestId =
+      typeof resp?.request_id === 'string' ? resp.request_id : undefined
+    if (!requestId) return
+    if (resp?.subtype !== 'success') {
+      this.clearRemoteQuestionPrompt(requestId)
+      return
+    }
+    const payload = resp.response as Record<string, unknown> | undefined
+    const updatedInput = payload?.updatedInput as
+      | Record<string, unknown>
+      | undefined
+    const rawAnswers =
+      payload?.remoteBrowserCardAnswers ??
+      updatedInput?.answers ??
+      payload?.answers
+    const keepsOpen =
+      payload?.keepsOpenAsk === true || payload?.typeInstead === true
+    if (
+      rawAnswers &&
+      typeof rawAnswers === 'object' &&
+      !Array.isArray(rawAnswers)
+    ) {
+      const stringAnswers: Record<string, string> = {}
+      for (const [k, v] of Object.entries(
+        rawAnswers as Record<string, unknown>,
+      )) {
+        if (typeof v === 'string') {
+          stringAnswers[k] = v
+        }
+      }
+      if (Object.keys(stringAnswers).length > 0 && keepsOpen) {
+        if (!this.getOpenRemoteQuestionPrompt()) {
+          this.openRemoteQuestionPrompt({
+            requestId,
+            questionIds: Object.keys(stringAnswers),
+          })
+        }
+        this.recordRemoteQuestionCardAnswers(requestId, stringAnswers)
+        return
+      }
+    }
+    if (!keepsOpen) {
+      this.clearRemoteQuestionPrompt(requestId)
+    }
+  }
+
   handleApplyFlagSettings(
     msg: SDKControlRequest & {
       request: {

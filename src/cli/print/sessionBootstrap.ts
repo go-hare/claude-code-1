@@ -3,6 +3,7 @@
  * and StructuredIO / RemoteIO stream construction.
  */
 import {
+  getMainLoopModelOverride,
   getSessionId,
   isSessionPersistenceDisabled,
   switchSession,
@@ -90,11 +91,16 @@ import {
   hasMissingEarlierMessages,
   type LoadedRewindCut,
 } from 'src/utils/sessionStorage/transcriptLoader.js'
-import { resolveCurrentSessionOwner } from 'src/utils/sessionStorage/transcriptWriter.js'
+import {
+  resolveCurrentSessionOwner,
+  saveSessionOwner,
+} from 'src/utils/sessionStorage/transcriptWriter.js'
 import {
   evaluateSessionOwnerMismatch,
   type SessionOwnerInfo,
 } from 'src/utils/accountSwitch.js'
+import { resolveResumedSessionModelForGateway } from 'src/utils/model/model.js'
+import { isCustomAnthropicBaseUrlProxy } from 'src/utils/model/providers.js'
 import { enqueueSdkEvent } from 'src/utils/sdkEventQueue.js'
 import { getCoordinatorModeModule } from './featureLoaders.js'
 import { reportPrintStartupFatalToJobDir } from './startupAndAccount.js'
@@ -238,11 +244,91 @@ export type LoadInitialMessagesResult = {
   sessionOwner?: SessionOwnerInfo
 }
 
+function parseEnvResumeSessionOwner(
+  env: NodeJS.ProcessEnv = process.env,
+): SessionOwnerInfo | undefined {
+  const raw = env.CLAUDE_CODE_RESUME_SESSION_OWNER_JSON
+  if (!raw) return undefined
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown> | null
+    if (!parsed || typeof parsed !== 'object') return undefined
+    const authKind = parsed.authKind
+    if (
+      authKind !== 'claudeai' &&
+      authKind !== 'apiKey' &&
+      authKind !== 'other'
+    ) {
+      return undefined
+    }
+    return {
+      authKind,
+      ...(typeof parsed.accountUuid === 'string' && parsed.accountUuid
+        ? { accountUuid: parsed.accountUuid }
+        : {}),
+      ...(typeof parsed.accountEmail === 'string' && parsed.accountEmail
+        ? { accountEmail: parsed.accountEmail }
+        : {}),
+      ...(typeof parsed.organizationUuid === 'string' && parsed.organizationUuid
+        ? { organizationUuid: parsed.organizationUuid }
+        : {}),
+      ...(typeof parsed.workspaceName === 'string' && parsed.workspaceName
+        ? { workspaceName: parsed.workspaceName }
+        : {}),
+    }
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Official 2.1.345 (#308): Preserve recorded gateway model ID verbatim on `-p`
+ * `--resume` / `--continue` behind a custom `ANTHROPIC_BASE_URL` proxy unless
+ * the caller already specified an explicit `--model` override.
+ */
+export function applyPrintGatewayResumedSessionModel(
+  result: {
+    sessionModel?: string | null
+    messages?: Message[]
+  },
+  setAppState: (f: (prev: AppState) => AppState) => void,
+  env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  if (!isCustomAnthropicBaseUrlProxy(env) || getMainLoopModelOverride()) {
+    return undefined
+  }
+  let recordedModel = result.sessionModel ?? undefined
+  if (!recordedModel && Array.isArray(result.messages)) {
+    for (let i = result.messages.length - 1; i >= 0; i--) {
+      const msg = result.messages[i]
+      if (
+        msg &&
+        msg.type === 'assistant' &&
+        'message' in msg &&
+        msg.message &&
+        typeof (msg.message as { model?: unknown }).model === 'string'
+      ) {
+        recordedModel = (msg.message as { model: string }).model
+        break
+      }
+    }
+  }
+  const preserved = resolveResumedSessionModelForGateway(recordedModel, env)
+  if (!preserved) return undefined
+  setMainLoopModelOverride(preserved)
+  setAppState(prev =>
+    prev.mainLoopModel === preserved
+      ? prev
+      : { ...prev, mainLoopModel: preserved },
+  )
+  return preserved
+}
+
 /**
  * Official 2.1.339 (#2/#3) & 2.1.341 (#251): enforce cross-account resume
  * protection on `-p --resume` / `-p --continue` using the real hydrated
- * transcript `sessionOwner`. Returns `{ allowed: false }` after emitting the
- * error and initiating shutdown when a cross-account resume is refused.
+ * transcript `sessionOwner` (with `CLAUDE_CODE_RESUME_SESSION_OWNER_JSON` env
+ * fallback). Returns `{ allowed: false }` after emitting the error and
+ * initiating shutdown when a cross-account resume is refused.
  */
 export function enforcePrintSessionOwnerMatch(params: {
   sessionId: string
@@ -252,11 +338,17 @@ export function enforcePrintSessionOwnerMatch(params: {
   forkSession?: boolean
   outputFormat?: string
   currentOwner?: SessionOwnerInfo | null
-}): { allowed: boolean; sessionOwner?: SessionOwnerInfo } {
+  env?: NodeJS.ProcessEnv
+}): {
+  allowed: boolean
+  sessionOwner?: SessionOwnerInfo
+  switchedToOwner?: SessionOwnerInfo
+} {
   const sessionOwner =
     params.hydratedOwner ??
     getLoadedSessionOwner(params.transcriptPath) ??
-    getLoadedSessionOwner(params.sessionId)
+    getLoadedSessionOwner(params.sessionId) ??
+    parseEnvResumeSessionOwner(params.env)
   if (!sessionOwner || params.forkSession) {
     return { allowed: true, sessionOwner }
   }
@@ -278,7 +370,13 @@ export function enforcePrintSessionOwnerMatch(params: {
     gracefulShutdownSync(1)
     return { allowed: false, sessionOwner }
   }
-  return { allowed: true, sessionOwner }
+  return {
+    allowed: true,
+    sessionOwner,
+    ...(evalRes.mismatch && evalRes.bypassed && currentOwner
+      ? { switchedToOwner: currentOwner }
+      : {}),
+  }
 }
 
 function applyPrintPlanModeResume<TState extends HeadlessAppState = AppState>(
@@ -376,8 +474,7 @@ export async function loadInitialMessages<
         const ownerCheck = enforcePrintSessionOwnerMatch({
           sessionId: result.sessionId ?? getSessionId(),
           transcriptPath: result.fullPath,
-          hydratedOwner: (result as { sessionOwner?: SessionOwnerInfo })
-            .sessionOwner,
+          hydratedOwner: result.sessionOwner,
           allowAccountSwitch: options.allowAccountSwitch,
           forkSession: options.forkSession,
           outputFormat: options.outputFormat,
@@ -385,6 +482,7 @@ export async function loadInitialMessages<
         if (!ownerCheck.allowed) {
           return { messages: [] }
         }
+        applyPrintGatewayResumedSessionModel(result, setAppState)
         // Match coordinator mode to the resumed session's mode.
         // When lazy require yields an incomplete namespace, still flip env so
         // tool filter / footer match the transcript (saveMode already does).
@@ -461,6 +559,13 @@ export async function loadInitialMessages<
           }
           if (persistSession && result.sessionId) {
             adoptResumedSessionFile()
+            if (ownerCheck.switchedToOwner) {
+              saveSessionOwner(
+                result.sessionId,
+                ownerCheck.switchedToOwner,
+                result.fullPath,
+              )
+            }
           }
         }
 
@@ -851,8 +956,7 @@ export async function loadInitialMessages<
         sessionId: result.sessionId ?? parsedSessionId.sessionId,
         transcriptPath:
           result.fullPath ?? (parsedSessionId.jsonlFile || undefined),
-        hydratedOwner: (result as { sessionOwner?: SessionOwnerInfo })
-          .sessionOwner,
+        hydratedOwner: result.sessionOwner,
         allowAccountSwitch: options.allowAccountSwitch,
         forkSession: options.forkSession,
         outputFormat: options.outputFormat,
@@ -860,6 +964,7 @@ export async function loadInitialMessages<
       if (!resumeOwnerCheck.allowed) {
         return { messages: [] }
       }
+      applyPrintGatewayResumedSessionModel(result, setAppState)
 
       // Handle resumeSessionAt feature
       if (options.resumeSessionAt) {
@@ -951,6 +1056,13 @@ export async function loadInitialMessages<
         }
         if (persistSession && result.sessionId) {
           adoptResumedSessionFile()
+          if (resumeOwnerCheck.switchedToOwner) {
+            saveSessionOwner(
+              result.sessionId,
+              resumeOwnerCheck.switchedToOwner,
+              result.fullPath,
+            )
+          }
         }
       }
 

@@ -363,12 +363,17 @@ export async function runInteractiveSetupScreens(params: {
   // availability/config probing on Bedrock, Vertex, AND Foundry startup,
   // writing `CLAUDE_CODE_3P_PROBE_WROTE_*` and applying stepped-down defaults.
   if (startupProvider === 'bedrock' || startupProvider === 'vertex' || startupProvider === 'foundry') {
+    const liveProbe = process.env.NODE_ENV !== 'test';
     void import('../../utils/model/thirdPartyModelUpgrade.js')
       .then(async mod => {
+        const probeOptions = {
+          liveProbe: liveProbe && mod.hasThirdPartyLiveProbeCredentials(startupProvider),
+          timeoutMs: mod.THIRD_PARTY_LIVE_PROBE_TIMEOUT_MS,
+        };
         const extraCandidatesByTier: Partial<Record<'opus' | 'sonnet' | 'haiku', string[]>> = {};
         if (startupProvider === 'bedrock' || startupProvider === 'vertex') {
           const undecided = await mod.discoverUndecidedThirdPartyUpgradeCandidates(startupProvider, {
-            probeModel: id => mod.probeThirdPartyModelAvailability(startupProvider, id),
+            probeModel: id => mod.probeThirdPartyModelAvailability(startupProvider, id, probeOptions),
           });
           if (undecided.length > 0) {
             logForDebugging(
@@ -383,9 +388,14 @@ export async function runInteractiveSetupScreens(params: {
         }
         await mod.probeAndApplyThirdPartyTierDefaults(startupProvider, {
           extraCandidatesByTier,
+          ...probeOptions,
         });
       })
-      .catch(() => {});
+      .catch(err => {
+        logForDebugging(
+          `[${startupProvider}-probe] startup probe skipped: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      });
   }
 
   return {

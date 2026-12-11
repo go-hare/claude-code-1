@@ -371,6 +371,12 @@ export function applyRewrittenModelCompletePrompt(
     ) {
       delete nextInput.promptBlocks
     }
+    if (
+      initialInput.rawPrompt !== undefined &&
+      nextInput.rawPrompt === initialInput.rawPrompt
+    ) {
+      delete nextInput.rawPrompt
+    }
     return nextInput
   }
   return finalInput
@@ -531,6 +537,7 @@ export async function runModelComplete(
       if (forkPromptRewritten) {
         delete nextInput.promptMessages
         delete nextInput.promptBlocks
+        delete nextInput.rawPrompt
       }
       return runModelCompleteCore(nextInput, plugin, opts, {
         fromParam,
@@ -539,7 +546,12 @@ export async function runModelComplete(
       })
     }
 
+    const resolvedForkModel =
+      typeof input.model === 'string' && input.model !== ''
+        ? input.model
+        : await resolveModelIdForFrom(fromParam, prefixCacheParams)
     const forkPayload: Record<string, unknown> = {
+      ...(resolvedForkModel !== '' ? { model: resolvedForkModel } : {}),
       prompt,
       ...(effort !== undefined ? { effort } : {}),
       from: fromParam,
@@ -714,8 +726,10 @@ async function runModelCompleteCore(
       } as unknown as ReturnType<typeof createUserMessage>
     })
   } else {
+    const effectivePrompt =
+      typeof input.rawPrompt === 'string' ? input.rawPrompt : prompt
     const userContent = buildCachedBlocks(
-      prompt,
+      effectivePrompt,
       dropCacheMarks
         ? promptBlocks?.map(b => ({ text: b.text }))
         : promptBlocks,

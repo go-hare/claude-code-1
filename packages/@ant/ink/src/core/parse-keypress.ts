@@ -6,10 +6,7 @@
  */
 import { Buffer } from 'buffer'
 import { StringDecoder } from 'string_decoder'
-import {
-  isNamedSpecialKey,
-  SPECIAL_KEY_NAMES,
-} from './events/keyboard-event.js'
+import { SPECIAL_KEY_NAMES } from './events/keyboard-event.js'
 import { familyFromTerm } from './terminalCapabilities.js'
 import { attacherCaps } from './termio/osc.js'
 import { FOCUS_IN, FOCUS_OUT, PASTE_END, PASTE_START } from './termio/csi.js'
@@ -1471,31 +1468,21 @@ function parseMouseEvent(s: string): ParsedMouse | null {
  * parseKeypress still sees a lone CR/LF and names return/enter.
  */
 /**
- * Official 2.1.341 (#231): emit a literal text slice as a single keypress
- * event with `name: ''` so multi-char words matching special key names (such
- * as "up", "down", "escape", "return", "tab") are never parsed as arrow/escape
- * keys and never trigger menu/question navigation or cancel.
+ * Official 2.1.341 (#231): split literal multi-character text bursts whose
+ * lowercase spelling matches a special key name (such as "up", "down",
+ * "escape", "return", "tab") into per-character key events so
+ * `new KeyboardEvent(...)` never produces a special `event.key` that misfires
+ * navigation/cancel/submit handlers.
  */
 function pushLiteralTextKey(keys: ParsedInput[], slice: string): void {
-  const parsed = parseKeypress(slice)
   const lower = slice.toLowerCase()
-  if (
-    slice.length > 1 &&
-    (SPECIAL_KEY_NAMES.has(lower) ||
-      isNamedSpecialKey(
-        { key: parsed.sequence ?? '', name: parsed.name ?? '' },
-        lower,
-      ))
-  ) {
-    keys.push({
-      ...parsed,
-      name: '',
-      sequence: slice,
-      raw: slice,
-    })
+  if (slice.length > 1 && SPECIAL_KEY_NAMES.has(lower)) {
+    for (const ch of slice) {
+      keys.push(parseKeypress(ch))
+    }
     return
   }
-  keys.push(parsed)
+  keys.push(parseKeypress(slice))
 }
 
 function emitParsedTextKeys(keys: ParsedInput[], text: string): void {

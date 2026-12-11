@@ -1403,7 +1403,7 @@ export function handleServerControlRequest(
       const after = typeof req.after === 'number' ? req.after : undefined
       const maxBytes =
         typeof req.max_bytes === 'number' ? req.max_bytes : undefined
-      const follow = req.follow === true
+      const follow = typeof req.follow === 'boolean' ? req.follow : undefined
       void onGetTaskOutput({
         task_id: taskId,
         after,

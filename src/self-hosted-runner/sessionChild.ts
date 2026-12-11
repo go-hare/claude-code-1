@@ -205,6 +205,7 @@ export function expandSessionArgsFileInArgv(
  */
 export function resolveRunnerSystemPromptSemantics(opts: {
   serverSystemPrompt?: string
+  serverAppendSystemPrompt?: string
   wrapperSystemPrompt?: string
   wrapperAppendSystemPrompt?: string
   wrapperSystemPromptFileContent?: string
@@ -214,13 +215,29 @@ export function resolveRunnerSystemPromptSemantics(opts: {
   appendSystemPrompt?: string
   replacedServerSlot: boolean
 } {
+  const pushUnique = (parts: string[], val: string | undefined): void => {
+    if (typeof val !== 'string' || val.trim().length === 0) return
+    if (!parts.includes(val)) parts.push(val)
+  }
+
   const replacedServerSlot =
     opts.wrapperSystemPromptFileContent !== undefined ||
     opts.wrapperAppendSystemPromptFileContent !== undefined
   if (opts.wrapperSystemPromptFileContent !== undefined) {
+    if (opts.wrapperAppendSystemPromptFileContent !== undefined) {
+      return {
+        systemPrompt: opts.wrapperSystemPromptFileContent,
+        appendSystemPrompt: opts.wrapperAppendSystemPromptFileContent,
+        replacedServerSlot: true,
+      }
+    }
+    const appendParts: string[] = []
+    pushUnique(appendParts, opts.serverAppendSystemPrompt)
+    pushUnique(appendParts, opts.wrapperAppendSystemPrompt)
     return {
       systemPrompt: opts.wrapperSystemPromptFileContent,
-      appendSystemPrompt: opts.wrapperAppendSystemPromptFileContent,
+      appendSystemPrompt:
+        appendParts.length > 0 ? appendParts.join('\n\n') : undefined,
       replacedServerSlot: true,
     }
   }
@@ -231,17 +248,18 @@ export function resolveRunnerSystemPromptSemantics(opts: {
       replacedServerSlot: true,
     }
   }
-  const parts = [
-    opts.serverSystemPrompt,
-    opts.wrapperSystemPrompt,
-    opts.wrapperAppendSystemPrompt,
-  ].filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+  const appendParts: string[] = []
+  pushUnique(appendParts, opts.serverAppendSystemPrompt)
+  if (opts.wrapperSystemPrompt !== opts.serverSystemPrompt) {
+    pushUnique(appendParts, opts.wrapperSystemPrompt)
+  }
+  if (opts.wrapperAppendSystemPrompt !== opts.serverSystemPrompt) {
+    pushUnique(appendParts, opts.wrapperAppendSystemPrompt)
+  }
   return {
     systemPrompt: opts.serverSystemPrompt,
     appendSystemPrompt:
-      parts.length > 0
-        ? parts.slice(opts.serverSystemPrompt ? 1 : 0).join('\n\n') || undefined
-        : undefined,
+      appendParts.length > 0 ? appendParts.join('\n\n') : undefined,
     replacedServerSlot,
   }
 }
@@ -659,8 +677,10 @@ export type BuildSessionChildEnvOpts = {
   managedSettings?: ManagedRunnerAuthSettings
   /** Official 2.1.328 (#679): lifecycle phase controlling whether Anthropic-managed git env is active. */
   phase?: WrapperScriptPhase
-  /** Official 2.1.345 (#369): server-provided system prompt passed into child env for runner semantics. */
+  /** Official 2.1.345 (#369): server-provided system prompt (`--system-prompt` slot) passed into child env for runner semantics. */
   serverSystemPrompt?: string
+  /** Official 2.1.345 (#369): server/runner-provided append prompt (`--append-system-prompt`) for deduplication against wrapper flags. */
+  serverAppendSystemPrompt?: string
 }
 
 /**
@@ -808,6 +828,12 @@ export function buildSessionChildEnv(
     CLAUDE_CODE_SELF_HOSTED_RUNNER: '1',
     ...(opts.serverSystemPrompt !== undefined
       ? { CLAUDE_CODE_RUNNER_SERVER_SYSTEM_PROMPT: opts.serverSystemPrompt }
+      : {}),
+    ...(opts.serverAppendSystemPrompt !== undefined
+      ? {
+          CLAUDE_CODE_RUNNER_SERVER_APPEND_SYSTEM_PROMPT:
+            opts.serverAppendSystemPrompt,
+        }
       : {}),
     DISABLE_AUTOUPDATER: '1',
     CLAUDE_ENABLE_STREAM_WATCHDOG: '1',

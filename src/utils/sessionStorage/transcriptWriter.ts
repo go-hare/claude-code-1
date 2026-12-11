@@ -1812,24 +1812,39 @@ export function resolveCurrentSessionOwner():
     const auth =
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       require('../auth.js') as typeof import('../auth.js')
-    const oauthAcct =
-      auth.getOauthAccountInfoFromDisk?.() ?? auth.getOauthAccountInfo?.()
-    if (oauthAcct && (oauthAcct.accountUuid || oauthAcct.emailAddress)) {
-      return {
-        authKind: 'claudeai',
-        ...(oauthAcct.accountUuid
-          ? { accountUuid: oauthAcct.accountUuid }
-          : {}),
-        ...(oauthAcct.emailAddress
-          ? { accountEmail: oauthAcct.emailAddress }
-          : {}),
-        ...(oauthAcct.organizationUuid
-          ? { organizationUuid: oauthAcct.organizationUuid }
-          : {}),
-        ...(oauthAcct.organizationName
-          ? { workspaceName: oauthAcct.organizationName }
-          : {}),
+    const buildClaudeAiOwner = ():
+      | import('../accountSwitch.js').SessionOwnerInfo
+      | null => {
+      const oauthAcct =
+        auth.getOauthAccountInfo?.() ?? auth.getOauthAccountInfoFromDisk?.()
+      if (oauthAcct && (oauthAcct.accountUuid || oauthAcct.emailAddress)) {
+        return {
+          authKind: 'claudeai',
+          ...(oauthAcct.accountUuid
+            ? { accountUuid: oauthAcct.accountUuid }
+            : {}),
+          ...(oauthAcct.emailAddress
+            ? { accountEmail: oauthAcct.emailAddress }
+            : {}),
+          ...(oauthAcct.organizationUuid
+            ? { organizationUuid: oauthAcct.organizationUuid }
+            : {}),
+          ...(oauthAcct.organizationName
+            ? { workspaceName: oauthAcct.organizationName }
+            : {}),
+        }
       }
+      return null
+    }
+    const isSubscriber =
+      typeof auth.isClaudeAISubscriber === 'function'
+        ? auth.isClaudeAISubscriber()
+        : undefined
+    // Check active auth source BEFORE falling back to oauthAccount on disk so
+    // ANTHROPIC_API_KEY / --bare sessions are stamped as `apiKey`.
+    if (isSubscriber === true) {
+      const claudeAi = buildClaudeAiOwner()
+      if (claudeAi) return claudeAi
     }
     const apiKeyInfo = auth.getAnthropicApiKeyWithSource?.()
     if (apiKeyInfo?.key) {
@@ -1840,6 +1855,10 @@ export function resolveCurrentSessionOwner():
           ? { workspaceName: acctInfo.organization }
           : {}),
       }
+    }
+    if (isSubscriber === undefined) {
+      const claudeAi = buildClaudeAiOwner()
+      if (claudeAi) return claudeAi
     }
   } catch {
     // auth module unavailable in minimal test contexts

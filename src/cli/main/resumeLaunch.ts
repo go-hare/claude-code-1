@@ -38,7 +38,6 @@ import {
   evaluateSessionOwnerMismatch,
   type SessionOwnerInfo,
 } from '../../utils/accountSwitch.js'
-import { getGlobalConfig } from '../../utils/config.js'
 import { resolveResumedSessionModelForGateway } from '../../utils/model/model.js'
 import { isCustomAnthropicBaseUrlProxy } from '../../utils/model/providers.js'
 import { createSystemMessage } from '../../utils/messages.js'
@@ -54,6 +53,8 @@ import {
   saveMode,
   searchSessionsByCustomTitle,
 } from '../../utils/sessionStorage.js'
+import { getLoadedSessionOwner } from '../../utils/sessionStorage/transcriptLoader.js'
+import { resolveCurrentSessionOwner } from '../../utils/sessionStorage/transcriptWriter.js'
 import { profileCheckpoint } from '../../utils/startupProfiler.js'
 import type { ThinkingConfig } from '../../utils/thinking.js'
 import { validateUuid } from '../../utils/uuid.js'
@@ -130,7 +131,7 @@ function applyGatewayResumedSessionModel(
   }
 }
 
-async function enforceSessionOwnerOnResume(params: {
+export async function enforceSessionOwnerOnResume(params: {
   root: InteractiveRenderHandles['root']
   result: unknown
   fallbackLog?: LogOption | null
@@ -148,23 +149,20 @@ async function enforceSessionOwnerOnResume(params: {
     isNonInteractiveSession,
     initialNotifications,
   } = params
+  const resultFullPath =
+    (result as { fullPath?: string } | null | undefined)?.fullPath ??
+    fallbackLog?.fullPath
   const recordedOwner =
-    (result as { sessionOwner?: SessionOwnerInfo }).sessionOwner ??
+    (result as { sessionOwner?: SessionOwnerInfo } | null | undefined)
+      ?.sessionOwner ??
     (fallbackLog as { sessionOwner?: SessionOwnerInfo } | null | undefined)
-      ?.sessionOwner
+      ?.sessionOwner ??
+    getLoadedSessionOwner(resultFullPath) ??
+    getLoadedSessionOwner(sessionId)
   if (!recordedOwner || options.forkSession) {
     return true
   }
-  const oauthAcct = getGlobalConfig().oauthAccount
-  const currentOwner: SessionOwnerInfo = oauthAcct
-    ? {
-        authKind: 'claudeai',
-        accountUuid: oauthAcct.accountUuid,
-        accountEmail: oauthAcct.emailAddress,
-        organizationUuid: oauthAcct.organizationUuid,
-        workspaceName: oauthAcct.organizationName ?? undefined,
-      }
-    : { authKind: 'apiKey' }
+  const currentOwner = resolveCurrentSessionOwner()
   const ownerEval = evaluateSessionOwnerMismatch({
     sessionId,
     sessionOwner: recordedOwner,
@@ -181,7 +179,7 @@ async function enforceSessionOwnerOnResume(params: {
     )
     return false
   }
-  if (process.env.NODE_ENV !== 'test') {
+  if (process.env.NODE_ENV !== 'test' && currentOwner) {
     const { promptAccountSwitchDialog } = await import(
       '../../components/AccountSwitchDialog.js'
     )
@@ -927,6 +925,7 @@ export async function launchResumeLikeSession(params: {
         ...sessionConfig,
         initialSearchQuery: searchTerm,
         forkSession: options.forkSession,
+        allowAccountSwitch: Boolean(options.allowAccountSwitch),
         filterByPr,
       },
     )

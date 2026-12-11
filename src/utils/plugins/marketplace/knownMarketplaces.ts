@@ -46,8 +46,16 @@ import {
   shouldSkipWorktreeRepoPluginSettings,
 } from '../worktreePluginSettings.js'
 import isEqual from 'lodash-es/isEqual.js'
-import { readFileSync, realpathSync } from 'fs'
-import { isAbsolute, join, relative, resolve, sep } from 'path'
+import { readFileSync, realpathSync, statSync } from 'fs'
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  sep,
+} from 'path'
 import { readCachedMarketplace } from './catalogParser.js'
 import {
   asKnownMarketplacesStorage,
@@ -111,8 +119,30 @@ function normalizePathForContainment(targetPath: string): string {
   const abs = resolve(targetPath)
   try {
     return realpathSync(abs)
-  } catch {
-    return abs
+  } catch (err) {
+    if (!isENOENT(err)) {
+      return abs
+    }
+    // Resolve the deepest existing ancestor so a not-yet-created file under a
+    // symlinked directory (e.g. /tmp/mp/newfile.ts vs /private/tmp/mp on macOS)
+    // still resolves to the canonical parent root.
+    const trailing: string[] = []
+    let cur = abs
+    while (true) {
+      const parent = dirname(cur)
+      if (parent === cur) {
+        return abs
+      }
+      trailing.push(basename(cur))
+      cur = parent
+      try {
+        return join(realpathSync(cur), ...trailing.reverse())
+      } catch (ancestorErr) {
+        if (!isENOENT(ancestorErr)) {
+          return abs
+        }
+      }
+    }
   }
 }
 
@@ -124,6 +154,42 @@ export function isPathInsideDir(targetPath: string, baseDir: string): boolean {
     rel === '' ||
     (!isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`))
   )
+}
+
+type KnownMarketplacesSyncCacheEntry = {
+  filePath: string
+  mtimeMs: number
+  size: number
+  config: KnownMarketplacesConfig
+}
+
+let knownMarketplacesSyncCache: KnownMarketplacesSyncCacheEntry | null = null
+
+function readKnownMarketplacesSyncCached(): KnownMarketplacesConfig {
+  const filePath = getKnownMarketplacesFile()
+  try {
+    const st = statSync(filePath)
+    if (
+      knownMarketplacesSyncCache !== null &&
+      knownMarketplacesSyncCache.filePath === filePath &&
+      knownMarketplacesSyncCache.mtimeMs === st.mtimeMs &&
+      knownMarketplacesSyncCache.size === st.size
+    ) {
+      return knownMarketplacesSyncCache.config
+    }
+    const raw = readFileSync(filePath, 'utf-8')
+    const parsed = jsonParse(raw) as KnownMarketplacesConfig
+    knownMarketplacesSyncCache = {
+      filePath,
+      mtimeMs: st.mtimeMs,
+      size: st.size,
+      config: parsed,
+    }
+    return parsed
+  } catch {
+    knownMarketplacesSyncCache = null
+    return {}
+  }
 }
 
 function collectLocalMarketplaceRoots(
@@ -164,15 +230,10 @@ export function isPathInLocalMarketplacePluginSync(
   knownMarketplacesOverride?: KnownMarketplacesConfig,
 ): boolean {
   if (!filePath) return false
-  let config: KnownMarketplacesConfig = knownMarketplacesOverride ?? {}
-  if (knownMarketplacesOverride === undefined) {
-    try {
-      const raw = readFileSync(getKnownMarketplacesFile(), 'utf-8')
-      config = jsonParse(raw) as KnownMarketplacesConfig
-    } catch {
-      config = {}
-    }
-  }
+  const config =
+    knownMarketplacesOverride !== undefined
+      ? knownMarketplacesOverride
+      : readKnownMarketplacesSyncCached()
   for (const root of collectLocalMarketplaceRoots(config)) {
     if (isPathInsideDir(filePath, root)) {
       return true

@@ -642,4 +642,126 @@ describe('Wave 2C (2.1.339–2.1.345) Print, Headless, SessionStorage & Teleport
       rmSync(base, { recursive: true, force: true })
     }
   })
+
+  test('#2/#3/#251 loadMessagesFromJsonlPath hydrates sessionOwner and enforcePrintSessionOwnerMatch supports CLAUDE_CODE_RESUME_SESSION_OWNER_JSON', async () => {
+    const { mkdtempSync, rmSync, writeFileSync } = await import('fs')
+    const { tmpdir } = await import('os')
+    const { randomUUID } = await import('crypto')
+    const { loadMessagesFromJsonlPath } = await import(
+      '../../../utils/conversationRecovery.js'
+    )
+    const { clearLoadedSessionOwnerForTests } = await import(
+      '../../../utils/sessionStorage/transcriptLoader.js'
+    )
+    const { enforcePrintSessionOwnerMatch } = await import(
+      '../sessionBootstrap.js'
+    )
+
+    const dir = mkdtempSync(join(tmpdir(), 'cc-jsonl-owner-345-'))
+    try {
+      const sid = randomUUID()
+      const msgUuid = randomUUID()
+      const filePath = join(dir, `${sid}.jsonl`)
+      const ownerA = {
+        authKind: 'claudeai' as const,
+        accountUuid: 'acct-jsonl-1',
+        accountEmail: 'jsonl@example.com',
+        organizationUuid: 'org-jsonl-1',
+      }
+      const ownerB = {
+        authKind: 'apiKey' as const,
+        workspaceName: 'Console Org',
+      }
+      const lines = [
+        JSON.stringify({
+          type: 'user',
+          uuid: msgUuid,
+          parentUuid: null,
+          sessionId: sid,
+          timestamp: new Date().toISOString(),
+          message: { role: 'user', content: 'hello' },
+        }),
+        JSON.stringify({
+          type: 'session-owner',
+          sessionId: sid,
+          sessionOwner: ownerA,
+        }),
+      ]
+      writeFileSync(filePath, `${lines.join('\n')}\n`, 'utf8')
+
+      const loaded = await loadMessagesFromJsonlPath(filePath)
+      expect(loaded.sessionId).toBe(sid)
+      expect(loaded.sessionOwner).toEqual(ownerA)
+
+      // Env fallback when no hydrated/cached owner is present
+      clearLoadedSessionOwnerForTests()
+      const envRes = enforcePrintSessionOwnerMatch({
+        sessionId: randomUUID(),
+        currentOwner: ownerB,
+        allowAccountSwitch: true,
+        env: {
+          CLAUDE_CODE_RESUME_SESSION_OWNER_JSON: JSON.stringify(ownerA),
+        },
+      })
+      expect(envRes.allowed).toBe(true)
+      expect(envRes.sessionOwner).toEqual(ownerA)
+      expect(envRes.switchedToOwner).toEqual(ownerB)
+    } finally {
+      clearLoadedSessionOwnerForTests()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('#308 applyPrintGatewayResumedSessionModel preserves gateway model on -p resume behind ANTHROPIC_BASE_URL', async () => {
+    const { getMainLoopModelOverride, setMainLoopModelOverride } = await import(
+      '../../../bootstrap/state.js'
+    )
+    const { applyPrintGatewayResumedSessionModel } = await import(
+      '../sessionBootstrap.js'
+    )
+
+    const prevOverride = getMainLoopModelOverride()
+    try {
+      setMainLoopModelOverride(undefined)
+      let state = {
+        mainLoopModel: 'claude-sonnet-4-6',
+      } as unknown as import('../../../state/AppStateStore.js').AppState
+      const setAppState = (
+        f: (
+          prev: import('../../../state/AppStateStore.js').AppState,
+        ) => import('../../../state/AppStateStore.js').AppState,
+      ) => {
+        state = f(state)
+      }
+
+      const preserved = applyPrintGatewayResumedSessionModel(
+        {
+          sessionModel: 'corp-gateway/claude-sonnet-custom',
+          messages: [],
+        },
+        setAppState,
+        { ANTHROPIC_BASE_URL: 'https://gateway.internal.example.com' },
+      )
+      expect(preserved).toBe('corp-gateway/claude-sonnet-custom')
+      expect(state.mainLoopModel).toBe('corp-gateway/claude-sonnet-custom')
+      expect(getMainLoopModelOverride()).toBe(
+        'corp-gateway/claude-sonnet-custom',
+      )
+
+      // Does not override when explicit --model override is already set
+      setMainLoopModelOverride('explicit-model')
+      const skipped = applyPrintGatewayResumedSessionModel(
+        {
+          sessionModel: 'corp-gateway/other-model',
+          messages: [],
+        },
+        setAppState,
+        { ANTHROPIC_BASE_URL: 'https://gateway.internal.example.com' },
+      )
+      expect(skipped).toBeUndefined()
+      expect(getMainLoopModelOverride()).toBe('explicit-model')
+    } finally {
+      setMainLoopModelOverride(prevOverride)
+    }
+  })
 })

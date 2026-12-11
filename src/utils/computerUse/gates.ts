@@ -107,14 +107,19 @@ export function getChicagoEnabled(): boolean {
   return hasRequiredSubscription() && readConfig().enabled
 }
 
-export function getDefaultComputerUseAppMode(
-  releaseStr: string = osRelease(),
+export function isMacOs15OrLater(
   platform: NodeJS.Platform = process.platform,
-): ComputerUseAppMode {
-  const major = getMacOSMajorVersion(releaseStr, platform)
+  kernelRelease: string = osRelease(),
+): boolean {
+  const major = getMacOSMajorVersion(kernelRelease, platform)
   return major !== null && major >= MACOS_BACKGROUND_MODE_MIN_VERSION
-    ? 'background'
-    : 'foreground'
+}
+
+export function getDefaultComputerUseAppMode(
+  platform: NodeJS.Platform = process.platform,
+  kernelRelease: string = osRelease(),
+): ComputerUseAppMode {
+  return isMacOs15OrLater(platform, kernelRelease) ? 'background' : 'foreground'
 }
 
 /**

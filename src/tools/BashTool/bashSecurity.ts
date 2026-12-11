@@ -1,5 +1,6 @@
 import { resolve as resolvePath } from 'path'
 import { logEvent } from 'src/services/analytics/index.js'
+import { getCwd } from 'src/utils/cwd.js'
 import {
   inspectWorktreeBacklinkTrust,
   UNTRUSTED_WORKTREE_GITDIR_PROMPT,
@@ -2353,14 +2354,28 @@ export const WINDOWS_GIT_BASH_LINK_ASK_MESSAGE =
 export const WINDOWS_GIT_BASH_LINK_COMPLEX_MESSAGE =
   'This command is too complex to check for files that Git Bash follows as links'
 
+const WINDOWS_MUTATING_PATH_CMD_RE =
+  /(?:^|[\s;&|])(?:rm|mv|cp|ln|touch|chmod|chown|truncate|tee|dd|install|unlink|rmdir)\b/i
+
 const WINDOWS_MUTATING_BASH_CMD_RE =
-  /(?:^|[\s;&|])(?:rm|mv|cp|ln|touch|chmod|chown|truncate|tee|dd|install|unlink|rmdir)\b|[>]{1,2}\s*\S/i
+  /(?:^|[\s;&|])(?:rm|mv|cp|ln|mklink|touch|chmod|chown|truncate|tee|dd|install|unlink|rmdir)\b|[>]{1,2}\s*\S/i
+
+const WINDOWS_LINK_CREATING_CMD_RE = /(?:^|[\s;&|])(?:ln|mklink)\b/i
 
 const WINDOWS_LNK_OR_SYSFILE_RE =
   /(?:^|[\s"'/\\=])(?:[^"'/\\\s]+\.lnk|desktop\.ini|thumbs\.db)(?:$|[\s"';&|])/i
 
-const WINDOWS_LINK_COMPLEX_CMD_RE =
-  /\$\(|`|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|\b(?:eval|xargs)\b/
+const WINDOWS_EVAL_OR_XARGS_RE = /(?:^|[\s;&|])(?:eval|xargs)\b/i
+
+// Redirection target containing variable expansion or command substitution
+// (e.g. `> $OUT`, `>> "$OUT"`, `> $(...)`, `> \`...\``).
+const WINDOWS_DYNAMIC_REDIRECT_TARGET_RE =
+  /[>]{1,2}\s*(?:"[^"]*(?:\$\(|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|`)[^"]*"|[^\s"'&|;]*(?:\$\(|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|`)[^\s"'&|;]*)/
+
+// Unquoted variable expansion or command substitution inside a mutating file
+// command's unquoted content (avoids over-prompting benign quoted payload args
+// like `echo "$MSG" > out.txt`).
+const WINDOWS_UNQUOTED_VAR_OR_SUB_RE = /\$\(|`|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?/
 
 export function validateWindowsGitBashLinkWrite(
   context: ValidationContext,
@@ -2373,7 +2388,10 @@ export function validateWindowsGitBashLinkWrite(
   if (!WINDOWS_MUTATING_BASH_CMD_RE.test(cmd)) {
     return { behavior: 'passthrough', message: 'Not a mutating command' }
   }
-  if (WINDOWS_LNK_OR_SYSFILE_RE.test(cmd)) {
+  if (
+    WINDOWS_LNK_OR_SYSFILE_RE.test(cmd) ||
+    WINDOWS_LINK_CREATING_CMD_RE.test(cmd)
+  ) {
     logEvent('tengu_bash_git_bash_link', {})
     return {
       behavior: 'ask',
@@ -2385,7 +2403,16 @@ export function validateWindowsGitBashLinkWrite(
       },
     }
   }
-  if (WINDOWS_LINK_COMPLEX_CMD_RE.test(cmd)) {
+  const hasEvalOrXargs = WINDOWS_EVAL_OR_XARGS_RE.test(cmd)
+  const hasDynamicRedirectTarget = WINDOWS_DYNAMIC_REDIRECT_TARGET_RE.test(cmd)
+  const hasMutatingPathCmdWithDynamicTarget =
+    WINDOWS_MUTATING_PATH_CMD_RE.test(cmd) &&
+    WINDOWS_UNQUOTED_VAR_OR_SUB_RE.test(context.unquotedContent)
+  if (
+    hasEvalOrXargs ||
+    hasDynamicRedirectTarget ||
+    hasMutatingPathCmdWithDynamicTarget
+  ) {
     logEvent('tengu_bash_git_bash_link', {})
     return {
       behavior: 'ask',
@@ -2415,7 +2442,7 @@ export function validateGitWorktreeBacklinkTrust(
   if (!match) {
     return { behavior: 'passthrough', message: 'Not a git command' }
   }
-  const cwd = process.cwd()
+  const cwd = getCwd()
   const cFlagMatch =
     /\bgit\s+(?:-\S+\s+)*-C\s+(?:"([^"]+)"|'([^']+)'|(\S+))/.exec(cmd)
   const targetDir = cFlagMatch

@@ -1906,6 +1906,8 @@ export async function loadMessagesFromJsonlPath(path: string): Promise<{
   permissionMode?: PermissionMode
   /** Persisted user-selected model (`session-model` JSONL entry). */
   sessionModel?: string
+  /** Official 2.1.339 (#2/#3) & 2.1.341 (#251): hydrated transcript session owner. */
+  sessionOwner?: import('./accountSwitch.js').SessionOwnerInfo
   /** Official 2.1.332 (#7): true when transcript reading stopped early / was truncated. */
   readTruncated?: boolean
 }> {
@@ -1918,6 +1920,7 @@ export async function loadMessagesFromJsonlPath(path: string): Promise<{
     devModsFolders,
     permissionModes,
     sessionModels,
+    sessionOwners,
     readTruncated,
   } = await loadTranscriptFile(path)
   let tip: (typeof byUuid extends Map<UUID, infer T> ? T : never) | null = null
@@ -1951,6 +1954,7 @@ export async function loadMessagesFromJsonlPath(path: string): Promise<{
     devModsFolder: sessionId ? devModsFolders.get(sessionId) : undefined,
     permissionMode: sessionId ? permissionModes?.get(sessionId) : undefined,
     sessionModel: sessionId ? sessionModels?.get(sessionId) : undefined,
+    sessionOwner: sessionId ? sessionOwners?.get(sessionId) : undefined,
     ...(readTruncated ? { readTruncated: true } : {}),
   }
 }
@@ -2140,6 +2144,8 @@ export async function loadConversationForResume(
   permissionMode?: PermissionMode
   /** Persisted user-selected model (`session-model` JSONL entry). */
   sessionModel?: string
+  /** Official 2.1.339 (#2/#3) & 2.1.341 (#251): hydrated transcript session owner. */
+  sessionOwner?: import('./accountSwitch.js').SessionOwnerInfo
   /** #520: SessionStart hooks still running after CLAUDE_CODE_RESUME_SESSIONSTART_HOOKS_WAIT_MS. */
   overdueSessionStartHooks?: OverdueSessionStartHooks
   /** Official 2.1.332 (#7): true when transcript reading stopped early / was truncated. */
@@ -2179,6 +2185,9 @@ export async function loadConversationForResume(
     let devModsFromJsonl: string | undefined
     let permissionModeFromJsonl: PermissionMode | undefined
     let sessionModelFromJsonl: string | undefined
+    let sessionOwnerFromJsonl:
+      | import('./accountSwitch.js').SessionOwnerInfo
+      | undefined
     let readTruncatedFromJsonl: boolean | undefined
 
     if (source === undefined) {
@@ -2220,6 +2229,7 @@ export async function loadConversationForResume(
       devModsFromJsonl = loaded.devModsFolder
       permissionModeFromJsonl = loaded.permissionMode
       sessionModelFromJsonl = loaded.sessionModel
+      sessionOwnerFromJsonl = loaded.sessionOwner
       readTruncatedFromJsonl = loaded.readTruncated
       if (sessionId) {
         fireSessionResolved(sessionId, sourceJsonlFile)
@@ -2402,6 +2412,14 @@ export async function loadConversationForResume(
       // Persisted permissionMode & sessionModel for processResumedConversation
       permissionMode: log?.permissionMode ?? permissionModeFromJsonl,
       sessionModel: log?.sessionModel ?? sessionModelFromJsonl,
+      sessionOwner:
+        (
+          log as
+            | (LogOption & {
+                sessionOwner?: import('./accountSwitch.js').SessionOwnerInfo
+              })
+            | null
+        )?.sessionOwner ?? sessionOwnerFromJsonl,
       deferredToolUse,
       overdueSessionStartHooks,
       ...(log?.readTruncated || readTruncatedFromJsonl

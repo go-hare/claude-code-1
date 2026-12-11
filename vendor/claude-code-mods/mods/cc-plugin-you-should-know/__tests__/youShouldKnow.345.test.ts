@@ -255,6 +255,24 @@ describe('cc-plugin-you-should-know 2.1.345 alignment (#174 & #255)', () => {
       expect(sessions.find(s => s.id === 'sess-345')?.view?.kind).toBe('asked')
       expect(h.timers.length).toBe(1)
       expect(h.timers[0]!.ms).toBe(ysk.ASKED_MS)
+      expect(h.store.get('unansweredReadsInARow')).toBe(1)
+
+      // Answering negatively on the 1-in-5 follow-up survey must NOT double-count
+      // unansweredReadsInARow (already incremented on initial dismiss).
+      const askedTree = await uiRender(
+        h.api,
+        {
+          surface: 'terminal',
+          component: 'AbovePrompt',
+          props: { isWorking: false, maxRows: 8, bodyColumns: 80 },
+        },
+        () => null,
+      )
+      const notRelevantBtn = findButton(askedTree, p => p.hotkey === '2')
+      expect(notRelevantBtn).toBeDefined()
+      ;(notRelevantBtn!.onPress as () => void)()
+      await new Promise(resolve => setTimeout(resolve, 25))
+      expect(h.store.get('unansweredReadsInARow')).toBe(1)
     })
 
     test('explained card Dismiss also obeys ASKED_CHANCE gating', async () => {

@@ -704,104 +704,6 @@ export async function runHeadlessLaunch(params: {
       process.stderr.write(`${pluginAgentNotice}\n`)
     }
   }
-  // Official 2.1.341 (#251): In `claude -p` resuming another account's or API
-  // key's session without `--allow-account-switch` or
-  // `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1`, refuse to send and print guidance.
-  // Reads real hydrated `sessionOwner` from the resumed session when available,
-  // keeping `CLAUDE_CODE_RESUME_SESSION_OWNER_JSON` only as an explicit fallback.
-  if ((options.resume || options.continue) && !options.forkSession) {
-    try {
-      const { evaluateSessionOwnerMismatch } = await import(
-        '../../utils/accountSwitch.js'
-      )
-      type SessionOwnerParam = Parameters<
-        typeof evaluateSessionOwnerMismatch
-      >[0]['sessionOwner']
-      let recordedOwner: SessionOwnerParam
-      let resolvedSessionId =
-        typeof options.resume === 'string' ? options.resume : 'session'
-      try {
-        const {
-          getLastSessionLog,
-          getLogByIndex,
-          getSessionIdFromLog,
-          getTranscriptPathForSession,
-          loadTranscriptFromFile,
-          searchSessionsByCustomTitle,
-        } = await import('../../utils/sessionStorage.js')
-        const { validateUuid } = await import('../../utils/uuid.js')
-        let logOption: unknown
-        if (options.continue) {
-          const latest = await getLogByIndex(0)
-          logOption = latest
-          const latestId = latest ? getSessionIdFromLog(latest) : undefined
-          if (latestId) resolvedSessionId = latestId
-        } else if (typeof options.resume === 'string') {
-          const maybeId = validateUuid(options.resume)
-          if (maybeId) {
-            resolvedSessionId = maybeId
-            logOption =
-              (await getLastSessionLog(maybeId).catch(() => null)) ??
-              (await loadTranscriptFromFile(
-                getTranscriptPathForSession(maybeId),
-              ).catch(() => undefined))
-          } else {
-            const trimmed = options.resume.trim()
-            if (trimmed) {
-              const matches = await searchSessionsByCustomTitle(trimmed, {
-                exact: true,
-              }).catch(() => [])
-              if (matches.length === 1) {
-                logOption = matches[0]
-                const matchedId = getSessionIdFromLog(matches[0]!)
-                if (matchedId) resolvedSessionId = matchedId
-              }
-            }
-          }
-        }
-        const hydratedOwner = (
-          logOption as { sessionOwner?: SessionOwnerParam } | null | undefined
-        )?.sessionOwner
-        if (hydratedOwner) {
-          recordedOwner = hydratedOwner
-        }
-      } catch {
-        // Proceed to optional env fallback if transcript inspection fails
-      }
-      if (!recordedOwner && process.env.CLAUDE_CODE_RESUME_SESSION_OWNER_JSON) {
-        recordedOwner = JSON.parse(
-          process.env.CLAUDE_CODE_RESUME_SESSION_OWNER_JSON,
-        ) as SessionOwnerParam
-      }
-      if (recordedOwner) {
-        const { getGlobalConfig } = await import('../../utils/config.js')
-        const oauthAcct = getGlobalConfig().oauthAccount
-        const currentOwner = oauthAcct
-          ? {
-              authKind: 'claudeai' as const,
-              accountUuid: oauthAcct.accountUuid,
-              accountEmail: oauthAcct.emailAddress,
-              organizationUuid: oauthAcct.organizationUuid,
-              workspaceName: oauthAcct.organizationName ?? undefined,
-            }
-          : { authKind: 'apiKey' as const }
-        const evalRes = evaluateSessionOwnerMismatch({
-          sessionId: resolvedSessionId,
-          sessionOwner: recordedOwner,
-          currentOwner,
-          allowAccountSwitch: Boolean(options.allowAccountSwitch),
-        })
-        if (evalRes.mismatch && !evalRes.bypassed) {
-          process.stderr.write(
-            `${evalRes.interactiveNotice}\n${evalRes.printGuidance}\n`,
-          )
-          process.exit(1)
-        }
-      }
-    } catch {
-      // ignore malformed env override
-    }
-  }
 
   logSessionTelemetry()
   profileCheckpoint('before_print_import')
@@ -852,6 +754,7 @@ export async function runHeadlessLaunch(params: {
         sessionMirror: Boolean(sessionMirror),
         forwardSubagentText: effectiveForwardSubagentText,
         forkSession: options.forkSession || false,
+        allowAccountSwitch: Boolean(options.allowAccountSwitch),
         replyOnResume: options.replyOnResume || false,
         resumeSessionAt: options.resumeSessionAt || undefined,
         rewindFiles: options.rewindFiles,

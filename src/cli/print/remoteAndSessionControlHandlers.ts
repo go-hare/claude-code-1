@@ -106,9 +106,13 @@ import { extractInboundMessageFields } from 'src/bridge/inboundMessages.js'
 import { markSessionStoppedForPluginInput } from 'src/utils/plugins/functionHooksModules.js'
 import {
   isFastModeEnabled,
+  isFastModeSupportedByModel,
+  getFastModeState,
+  getFastModeUnavailableReason,
   clearFastModeCooldown,
   applyFastModeOnModelSwitch,
 } from 'src/utils/fastMode.js'
+import { buildBridgeFastModeSnapshot } from 'src/bridge/wave345BridgeRuntime.js'
 import { notifySessionMetadataChanged } from 'src/utils/sessionState.js'
 import type { StdoutMessage } from 'src/entrypoints/sdk/controlTypes.js'
 import { getSessionIngressAuthToken } from 'src/utils/sessionIngressAuth.js'
@@ -1032,10 +1036,67 @@ export async function handleRemoteAndSessionControlRequest(
               void streamCtx.run()
             },
             onPermissionResponse(response) {
+              // Official 2.1.339 (#39): observe partial question card responses
+              streamCtx.controlPlane.observeControlResponse(response)
               // Forward bridge permission responses into the
               // stdin processing loop so they resolve pending
               // permission requests from the SDK consumer.
               streamCtx.structuredIO.injectControlResponse(response)
+            },
+            // Official 2.1.339 (#5): live running status for paginated/follow get_task_output
+            isTaskRunning: taskId =>
+              streamCtx.getAppState().tasks?.[taskId]?.status === 'running',
+            // Official 2.1.345 (#392): read/write real AppState.fastMode over Remote Control
+            getFastModeSnapshot: () => {
+              const state = streamCtx.getAppState()
+              const activeModel =
+                state.mainLoopModelForSession ??
+                state.mainLoopModel ??
+                streamCtx.activeUserSpecifiedModel ??
+                getMainLoopModel()
+              const fastModeState = getFastModeState(
+                activeModel,
+                Boolean(state.fastMode),
+              )
+              const disabledReason =
+                fastModeState === 'off'
+                  ? (getFastModeUnavailableReason() ?? undefined)
+                  : undefined
+              return buildBridgeFastModeSnapshot({
+                fastModeState,
+                fastModeDisabledReason: disabledReason,
+              })
+            },
+            onSetFastMode: enabled => {
+              const state = streamCtx.getAppState()
+              const activeModel =
+                state.mainLoopModelForSession ??
+                state.mainLoopModel ??
+                streamCtx.activeUserSpecifiedModel ??
+                getMainLoopModel()
+              if (enabled && !isFastModeSupportedByModel(activeModel)) {
+                return {
+                  ok: false as const,
+                  error: `Fast mode is not supported by model ${activeModel ?? 'default'}`,
+                }
+              }
+              streamCtx.setAppState(prev =>
+                prev.fastMode === enabled
+                  ? prev
+                  : { ...prev, fastMode: enabled },
+              )
+              const fastModeState = getFastModeState(activeModel, enabled)
+              const disabledReason =
+                fastModeState === 'off'
+                  ? (getFastModeUnavailableReason() ?? undefined)
+                  : undefined
+              return {
+                ok: true as const,
+                fast_mode_state: fastModeState,
+                ...(disabledReason
+                  ? { fast_mode_disabled_reason: disabledReason }
+                  : {}),
+              }
             },
             onInterrupt() {
               markSessionStoppedForPluginInput()
@@ -1159,10 +1220,11 @@ export async function handleRemoteAndSessionControlRequest(
                 getWorkerBearerToken: () => getSessionIngressAuthToken(),
               },
             )
-            // Forward permission requests to the bridge
-            streamCtx.structuredIO.setOnControlRequestSent(request =>
-              handle.sendControlRequest(request),
-            )
+            // Forward permission requests to the bridge (and track AskUserQuestion prompts for #39)
+            streamCtx.structuredIO.setOnControlRequestSent(request => {
+              streamCtx.controlPlane.observeOutgoingControlRequest(request)
+              return handle.sendControlRequest(request)
+            })
             // Official 2.1.332 (#20): report blocking dialog to Remote Control
             // whenever the host (Desktop, VS Code, Agent SDK) is waiting on a
             // host-only dialog, unforwarded permission prompt, or MCP elicitation.
@@ -1182,6 +1244,7 @@ export async function handleRemoteAndSessionControlRequest(
                   )
                 }),
             ]) {
+              streamCtx.controlPlane.observeOutgoingControlRequest(pending)
               const forwarded = handle.sendControlRequest(pending)
               if (
                 !forwarded &&
@@ -1208,6 +1271,7 @@ export async function handleRemoteAndSessionControlRequest(
             // Cancel stale bridge permission prompts when the SDK
             // consumer resolves a can_use_tool request first.
             streamCtx.structuredIO.setOnControlRequestResolved(requestId => {
+              streamCtx.controlPlane.clearRemoteQuestionPrompt(requestId)
               handle.sendControlCancelRequest(requestId)
             })
             streamCtx.sendControlResponseSuccess(msg, {

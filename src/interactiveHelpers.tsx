@@ -335,6 +335,13 @@ export async function showSetupScreens(
       process.env.NODE_ENV !== 'test' &&
       requiresFolderTrustForSession({ isBgSession: true })
     ) {
+      if (!process.stdin.isTTY || !process.stdout.isTTY) {
+        await exitWithError(
+          root,
+          'Folder trust is required for this directory before starting a background session. Run `claude` interactively in this directory once to accept trust.',
+        );
+        return setupScreensResult(false);
+      }
       const { TrustDialog } = await import('./components/TrustDialog/TrustDialog.js');
       await showSetupDialog(root, done => <TrustDialog commands={commands} onDone={done} />);
     }
@@ -352,7 +359,7 @@ export async function showSetupScreens(
   if (process.env.NODE_ENV === 'test' || isEnvTruthy(false)) {
     return setupScreensResult(false);
   }
-  const isDemoMode = Boolean(process.env.IS_DEMO);
+  const isDemoMode = isEnvTruthy(process.env.IS_DEMO);
   if (isDemoMode) {
     if (!isEnvTruthy(process.env.CLAUBBIT) && requiresFolderTrustForSession({ isDemo: true })) {
       const { TrustDialog } = await import('./components/TrustDialog/TrustDialog.js');

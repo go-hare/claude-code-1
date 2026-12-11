@@ -917,16 +917,40 @@ export function onChangeAppState({
       .catch(() => {})
   }
 
-  // Official 2.1.345 (#392): mirror Fast mode changes to Remote Control bridge
-  // so `claude.ai/code`'s model menu reflects the active Fast mode switch state.
-  if (newState.fastMode !== oldState.fastMode) {
+  // Official 2.1.345 (#392): mirror effective Fast mode state to Remote Control
+  // bridge so `claude.ai/code`'s model menu reflects the real active state
+  // (accounting for model support and cooldown via `getFastModeState`).
+  if (
+    newState.fastMode !== oldState.fastMode ||
+    (newState.fastMode === true &&
+      (newState.mainLoopModel !== oldState.mainLoopModel ||
+        newState.mainLoopModelForSession !== oldState.mainLoopModelForSession))
+  ) {
+    const activeModel =
+      newState.mainLoopModelForSession ?? newState.mainLoopModel
     const fastEnabled = newState.fastMode === true
-    void import('../bridge/replBridgeHandle.js')
-      .then(({ getReplBridgeHandle }) => {
-        getReplBridgeHandle()?.reportMetadata?.({
-          fast_mode_state: fastEnabled ? 'on' : 'off',
-        })
-      })
+    void Promise.all([
+      import('../bridge/replBridgeHandle.js'),
+      import('../utils/fastMode.js'),
+    ])
+      .then(
+        ([
+          { getReplBridgeHandle },
+          { getFastModeState, getFastModeUnavailableReason },
+        ]) => {
+          const effectiveState = getFastModeState(activeModel, fastEnabled)
+          const disabledReason =
+            effectiveState === 'off'
+              ? (getFastModeUnavailableReason() ?? undefined)
+              : undefined
+          getReplBridgeHandle()?.reportMetadata?.({
+            fast_mode_state: effectiveState,
+            ...(disabledReason
+              ? { fast_mode_disabled_reason: disabledReason }
+              : {}),
+          })
+        },
+      )
       .catch(() => {})
   }
 

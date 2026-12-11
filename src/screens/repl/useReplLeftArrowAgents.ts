@@ -6,10 +6,6 @@ import { logEvent } from 'src/services/analytics/index.js'
 import { getSessionId } from '../../bootstrap/state.js'
 import type { Notification } from '../../context/notifications.js'
 import { addToHistory } from '../../history.js'
-import {
-  codeModeBackgroundRefusal,
-  isCodeModeEnabled,
-} from '../../services/codeMode/optIn.js'
 import type { AppState } from '../../state/AppStateStore.js'
 import type { Store } from '../../state/store.js'
 import type { TaskState } from '../../tasks/types.js'
@@ -535,9 +531,6 @@ export function useReplLeftArrowAgents(params: {
         memoryToggledOff,
         replyOnResume,
         abortAfterFlush,
-      }
-      if (isCodeModeEnabled()) {
-        return codeModeBackgroundRefusal()
       }
       leftArrowToAgentsFired.current = true
       handOverInFlight.setState(() => true)

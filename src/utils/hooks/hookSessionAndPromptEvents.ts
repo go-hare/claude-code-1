@@ -935,7 +935,9 @@ export async function* executeSessionStartHooks(
     if (orphaned?.aborted) {
       return
     }
-    if (
+    if (source === 'clear') {
+      clearSessionStartHookState(resolvedId)
+    } else if (
       (source === 'startup' || source === 'resume' || source === 'fork') &&
       sessionStartOptions?.newPluginsOnly === undefined
     ) {
@@ -1016,6 +1018,39 @@ function resetCapturedSessionStartResultsForSession(sessionId: string): void {
 }
 
 /**
+ * Official 2.1.340 (#141): clear all captured/deferred/overdue SessionStart
+ * hook state for a session on reset or `/clear` so stale startup outputs are
+ * never re-injected into a fresh conversation.
+ */
+export function clearSessionStartHookState(
+  sessionId: string = getSessionId(),
+): void {
+  const state = getDeferredSessionStartState()
+  state.capturedResults.delete(sessionId)
+  state.deferredSessions.delete(sessionId)
+  state.deferredResults.delete(sessionId)
+  state.overdueSessionStartHooks.delete(sessionId)
+}
+
+function isSessionStartHookMessage(msg: Message): boolean {
+  if (msg.type === 'attachment') {
+    const att = msg.attachment as Record<string, unknown> | undefined
+    if (
+      att &&
+      (att.hookEvent === 'SessionStart' || att.hookName === 'SessionStart')
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+export type DeferSessionStartHooksOptions = {
+  keptMessages?: readonly Message[]
+  removedMessages?: readonly Message[]
+}
+
+/**
  * Official 2.1.340 (#141): capture `SessionStart` hook outputs unconditionally
  * on `startup` / `resume` / `fork` so a later rewind/edit can queue them into
  * `overdueSessionStartHooks` and re-inject them on the edited turn.
@@ -1068,13 +1103,62 @@ function queueOverdueSessionStartResults(
  * while editing an earlier message (e.g. Desktop/REPL/SDK rewind/edit flow) so
  * captured SessionStart outputs are queued into `overdueSessionStartHooks` and
  * re-injected on the edited turn instead of being dropped.
+ *
+ * When `options` (`keptMessages` / `removedMessages`) are provided by a rewind,
+ * captured SessionStart outputs are only queued if the rewind cut actually
+ * removed initial SessionStart messages (avoiding duplicate re-injection when
+ * rewinding a later turn whose SessionStart outputs are still in `keptMessages`).
  */
 export function deferSessionStartHooks(
   sessionId: string = getSessionId(),
+  options?: DeferSessionStartHooksOptions,
 ): void {
   const state = getDeferredSessionStartState()
-  state.deferredSessions.add(sessionId)
   const captured = state.capturedResults.get(sessionId)
+  if (options !== undefined) {
+    const keptMessages = options.keptMessages ?? []
+    const removedMessages = options.removedMessages ?? []
+    const capturedUuids = new Set<string>()
+    for (const r of captured ?? []) {
+      if (
+        r.message &&
+        'uuid' in r.message &&
+        typeof r.message.uuid === 'string'
+      ) {
+        capturedUuids.add(r.message.uuid)
+      }
+    }
+    const cutRemovedSessionStart =
+      keptMessages.length === 0 ||
+      removedMessages.some(
+        m =>
+          isSessionStartHookMessage(m) ||
+          ('uuid' in m &&
+            typeof m.uuid === 'string' &&
+            capturedUuids.has(m.uuid)),
+      )
+    if (!cutRemovedSessionStart) {
+      return
+    }
+    state.deferredSessions.add(sessionId)
+    if (captured && captured.length > 0) {
+      const keptUuids = new Set<string>()
+      for (const m of keptMessages) {
+        if ('uuid' in m && typeof m.uuid === 'string') {
+          keptUuids.add(m.uuid)
+        }
+      }
+      const missingCaptured = captured.filter(r => {
+        const u = r.message && 'uuid' in r.message ? r.message.uuid : undefined
+        return typeof u !== 'string' || !keptUuids.has(u)
+      })
+      if (missingCaptured.length > 0) {
+        queueOverdueSessionStartResults(state, sessionId, missingCaptured)
+      }
+    }
+    return
+  }
+  state.deferredSessions.add(sessionId)
   if (captured && captured.length > 0) {
     queueOverdueSessionStartResults(state, sessionId, captured)
   }

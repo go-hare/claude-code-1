@@ -276,6 +276,7 @@ export type InitBridgeOptions = {
   onStartupConsentRequired?: (
     guard: RemoteControlStartupPromptGuard,
   ) => boolean | Promise<boolean>
+  onAutostartDeclined?: (reason: string) => void
   /**
    * Official 2.1.340 (#159): Requeue unread inbound bridge messages received
    * within `requeue_if_interrupted_within_ms` on shutdown/teardown.
@@ -417,6 +418,7 @@ export async function initReplBridge(
     userConsented,
     startupPromptGuard,
     onStartupConsentRequired,
+    onAutostartDeclined,
     onRequeueUnreadMessages,
     isTaskRunning: isTaskRunningOpt,
     getFastModeSnapshot: getFastModeSnapshotOpt,
@@ -729,7 +731,8 @@ export async function initReplBridge(
   // Official 2.1.339 (#54) & 2.1.340 (#134): Resolve startup autostart consent
   // (managed policy auto-starts silently; default asks in terminal while
   // isolating startup typeahead via RemoteControlStartupPromptGuard).
-  if (autostart) {
+  // Restored-session reattach (`reattachSessionId`) is never treated as autostart.
+  if (autostart && !reattachSessionId) {
     const consent = resolveRemoteControlStartupConsent({
       userRemoteControlAtStartup,
       hasUserConsentDecision,
@@ -740,6 +743,7 @@ export async function initReplBridge(
         'autostart_disabled',
         `[bridge:repl] Skipping: Remote Control autostart disabled (${consent.reason})`,
       )
+      onAutostartDeclined?.(consent.reason)
       return null
     }
     if (consent.shouldPromptInTerminal) {
@@ -759,6 +763,7 @@ export async function initReplBridge(
           'autostart_consent_required',
           '[bridge:repl] Skipping: Remote Control terminal startup consent required or declined',
         )
+        onAutostartDeclined?.('terminal_consent_declined')
         return null
       }
     }
@@ -1484,12 +1489,18 @@ export async function initReplBridge(
       follow: req.follow,
       isTaskRunning: running,
     })
-    if (req.follow && running && !page.done) {
+    if (req.follow === true && running && !page.done) {
+      if (teardownStarted) {
+        return page
+      }
       stopTaskOutputFollow(req.task_id)
       const state = {
         nextAfter: page.next_after,
         maxBytes: req.max_bytes,
         inFlight: false,
+      }
+      if (teardownStarted) {
+        return page
       }
       const timer = setInterval(() => {
         if (teardownStarted || state.inFlight) {

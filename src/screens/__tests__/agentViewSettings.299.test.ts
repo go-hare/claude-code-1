@@ -2,7 +2,12 @@ import { describe, expect, test } from 'bun:test'
 import fs from 'fs'
 import path from 'path'
 import {
+  KeyboardEvent,
+  SPECIAL_KEY_NAMES,
+} from '../../../packages/@ant/ink/src/core/events/keyboard-event.js'
+import {
   INITIAL_STATE,
+  type ParsedKey,
   parseMultipleKeypresses,
 } from '../../../packages/@ant/ink/src/core/parse-keypress.js'
 
@@ -31,15 +36,17 @@ describe('2.1.299-300 AgentView alignment', () => {
     )
   })
 
-  test('#771 burst words "up", "down", "escape" are not parsed as arrow/escape keys and are guarded in AgentView', () => {
-    for (const word of ['up', 'down', 'escape']) {
+  test('#771 burst words "up", "down", "escape", "return", "tab" emit literal characters and never produce special KeyboardEvent keys', () => {
+    for (const word of ['up', 'down', 'escape', 'return', 'tab']) {
       const [events] = parseMultipleKeypresses(INITIAL_STATE, word)
-      expect(events.length).toBe(1)
-      const ev = events[0]!
-      expect('name' in ev).toBe(true)
-      if ('name' in ev) {
-        expect(ev.name).toBe('')
-        expect(ev.sequence).toBe(word)
+      const keys = events.filter((ev): ev is ParsedKey => ev.kind === 'key')
+      expect(keys.length).toBe(word.length)
+      expect(keys.map(k => k.sequence).join('')).toBe(word)
+      for (const k of keys) {
+        const kbEvent = new KeyboardEvent(k)
+        expect(SPECIAL_KEY_NAMES.has(kbEvent.key)).toBe(false)
+        expect(SPECIAL_KEY_NAMES.has(kbEvent.name)).toBe(false)
+        expect(kbEvent.key.length).toBe(1)
       }
     }
     const src = readAgentViewSrc()

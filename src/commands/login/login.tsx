@@ -11,7 +11,7 @@ import { applyPermissionUpdate } from '../../utils/permissions/PermissionUpdate.
 import { Box, Dialog, PANE_PADDING_X_INLINE, PANE_PADDING_X_MODAL, useInput, useIsInsideModal } from '@anthropic/ink';
 import { useMainLoopModel } from '../../hooks/useMainLoopModel.js';
 import { Text } from '@anthropic/ink';
-import { refreshGrowthBookAfterAuthChange } from '../../services/analytics/growthbook.js';
+import { initializeGrowthBook, refreshGrowthBookAfterAuthChange } from '../../services/analytics/growthbook.js';
 import type { LocalJSXCommandOnDone } from '../../types/command.js';
 import { createSystemMessage, stripSignatureBlocks } from '../../utils/messages.js';
 import type { Message } from '../../types/message.js';
@@ -118,8 +118,7 @@ export function applyComputerUsePostLoginRegistration(
     allowedTools?: string[];
   },
   session: {
-    dynamicMcpConfig?: Record<string, ScopedMcpServerConfig>;
-    onChangeDynamicMcpConfig?: (config: Record<string, ScopedMcpServerConfig>) => void;
+    onChangeDynamicMcpConfig?: LocalJSXCommandContext['onChangeDynamicMcpConfig'];
     setAppState?: LocalJSXCommandContext['setAppState'];
   },
 ): boolean {
@@ -147,10 +146,11 @@ export function applyComputerUsePostLoginRegistration(
     });
   }
   if (session.onChangeDynamicMcpConfig) {
-    session.onChangeDynamicMcpConfig({
-      ...(session.dynamicMcpConfig ?? {}),
-      ...recheck.mcpConfig,
-    });
+    const mcpConfig = recheck.mcpConfig;
+    session.onChangeDynamicMcpConfig(prev => ({
+      ...(prev ?? {}),
+      ...mcpConfig,
+    }));
   }
   return true;
 }
@@ -178,9 +178,6 @@ export async function call(onDone: LocalJSXCommandOnDone, context: LocalJSXComma
     <Login
       authStatus={authStatus}
       startingMessage={startingMessage}
-      dynamicMcpConfig={context.options.dynamicMcpConfig}
-      onChangeDynamicMcpConfig={context.onChangeDynamicMcpConfig}
-      setAppState={context.setAppState}
       onDone={success => {
         context.onChangeAPIKey();
         // Signature-bearing blocks (thinking, connector_text) are bound to the API key —
@@ -260,18 +257,22 @@ export async function call(onDone: LocalJSXCommandOnDone, context: LocalJSXComma
             // Clear user data cache BEFORE GrowthBook refresh so it picks up fresh credentials
             resetUserCache();
             // Refresh GrowthBook after login to get updated feature flags (e.g., for claude.ai MCPs)
-            refreshGrowthBookAfterAuthChange();
-            // Official 2.1.340 (#135): re-evaluate Computer Use after GB refresh too (idempotent)
-            try {
-              const { recheckComputerUseAfterCredentialsChange } = await import('../../utils/computerUse/setup.js');
-              applyComputerUsePostLoginRegistration(recheckComputerUseAfterCredentialsChange(), {
-                dynamicMcpConfig: context.options.dynamicMcpConfig,
-                onChangeDynamicMcpConfig: context.onChangeDynamicMcpConfig,
-                setAppState: context.setAppState,
+            await Promise.resolve(refreshGrowthBookAfterAuthChange());
+            // Official 2.1.340 (#135): wait for GrowthBook refresh to finish
+            // (strictly after validateForceLoginOrg() succeeded) before
+            // re-evaluating Computer Use and registering its dynamic MCP config.
+            const computerUseRecheckPromise = initializeGrowthBook()
+              .catch(() => null)
+              .then(async () => {
+                const { recheckComputerUseAfterCredentialsChange } = await import('../../utils/computerUse/setup.js');
+                applyComputerUsePostLoginRegistration(recheckComputerUseAfterCredentialsChange(), {
+                  onChangeDynamicMcpConfig: context.onChangeDynamicMcpConfig,
+                  setAppState: context.setAppState,
+                });
+              })
+              .catch(() => {
+                // best-effort
               });
-            } catch {
-              // best-effort
-            }
             // Clear any stale trusted device token from a previous account before
             // re-enrolling — prevents sending the old token on bridge calls while
             // the async enrollTrustedDevice() is in-flight.
@@ -357,7 +358,7 @@ export async function call(onDone: LocalJSXCommandOnDone, context: LocalJSXComma
               authChangeGeneration: prev.authChangeGeneration + 1,
               authVersion: prev.authVersion + 1,
             }));
-            await Promise.all([enrollPromise, autoModePromise]);
+            await Promise.all([enrollPromise, autoModePromise, computerUseRecheckPromise]);
           })().catch(err => {
             logForDebugging(
               `[login] background post-login refresh failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -402,9 +403,6 @@ export function Login(props: {
   startingMessage?: string;
   /** Pre-computed auth status snapshot — passed from call() to avoid re-computing */
   authStatus?: import('./getAuthStatus.js').AuthStatus;
-  dynamicMcpConfig?: Record<string, ScopedMcpServerConfig>;
-  onChangeDynamicMcpConfig?: (config: Record<string, ScopedMcpServerConfig>) => void;
-  setAppState?: LocalJSXCommandContext['setAppState'];
 }): React.ReactNode {
   const mainLoopModel = useMainLoopModel();
   // densable I() / V / x — urlOutdent is Pane paddingX (modal 1, inline 2)
@@ -480,28 +478,15 @@ export function Login(props: {
     setShowWorkspaceKeyInput(false);
   }, [refreshLiveStatus]);
 
-  const { onDone, dynamicMcpConfig, onChangeDynamicMcpConfig, setAppState } = props;
+  const { onDone } = props;
 
   const handleDialogCancel = React.useCallback(() => {
     onDone(false, mainLoopModel);
   }, [onDone, mainLoopModel]);
 
   const handleOAuthDone = React.useCallback(() => {
-    // Official 2.1.340 (#135): immediately re-evaluate Computer Use availability
-    // after signing in and dynamically register/connect the `computer-use` MCP
-    // server and its allowedTools into the active session.
-    void import('../../utils/computerUse/setup.js')
-      .then(({ recheckComputerUseAfterCredentialsChange }) => {
-        const recheck = recheckComputerUseAfterCredentialsChange();
-        applyComputerUsePostLoginRegistration(recheck, {
-          dynamicMcpConfig,
-          onChangeDynamicMcpConfig,
-          setAppState,
-        });
-      })
-      .catch(() => {});
     onDone(true, mainLoopModel);
-  }, [onDone, mainLoopModel, dynamicMcpConfig, onChangeDynamicMcpConfig, setAppState]);
+  }, [onDone, mainLoopModel]);
 
   const handleWorkspaceKeyCancel = React.useCallback(() => {
     setShowWorkspaceKeyInput(false);

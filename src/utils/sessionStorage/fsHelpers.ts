@@ -430,7 +430,13 @@ export function appendEntryToFile(
       const actualDir = ensureProjectDirSync(
         dirname(fullPath),
         { recursive: true, mode: 0o700 },
-        (dir, opts) => fs.mkdirSync(dir, { mode: opts?.mode }),
+        (dir, opts) => {
+          const mkdirOpts = {
+            recursive: opts?.recursive ?? true,
+            mode: opts?.mode,
+          }
+          fs.mkdirSync(dir, mkdirOpts)
+        },
       )
       const targetPath =
         actualDir === dirname(fullPath)

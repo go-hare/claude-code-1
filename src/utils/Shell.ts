@@ -481,12 +481,30 @@ function isPathStrictlyInsideIsolationRoot(
   return target === normalizedRoot || target.startsWith(`${normalizedRoot}/`)
 }
 
+function isUnsafeWorktreeDirTarget(
+  rawTarget: string,
+  normalizedRoot: string,
+): boolean {
+  const target = rawTarget.replace(/\/+$/, '') || rawTarget
+  return (
+    target === '-' ||
+    target.startsWith('~') ||
+    target.includes('$') ||
+    target.includes('`') ||
+    target === '..' ||
+    target.startsWith('../') ||
+    target.includes('/..') ||
+    (target.startsWith('/') &&
+      !isPathStrictlyInsideIsolationRoot(target, normalizedRoot))
+  )
+}
+
 /**
  * Official 2.1.345 (#314): ordinary Bash constructs like `for`/`while`/`until`
  * loops and `source`/`.` that do not invoke `git`/`scalar` or set `GIT_*`
- * redirect variables (and do not `cd` or `source`/`.` outside the worktree)
- * must not be refused by `checkZRuGitRedirectCommand`'s "too complex" fallback
- * in worktree sessions and subagents.
+ * redirect variables (and do not `cd`, `pushd`, or `source`/`.` outside the
+ * worktree) must not be refused by `checkZRuGitRedirectCommand`'s "too complex"
+ * fallback in worktree sessions and subagents.
  */
 export function isSafeWorktreeLoopOrSourceCommand(
   command: string,
@@ -500,29 +518,74 @@ export function isSafeWorktreeLoopOrSourceCommand(
   }
   const normalizedRoot = isolationRoot.replace(/\/+$/, '') || isolationRoot
 
-  // Check every `cd` invocation (including bare `cd`, `cd ~`, `cd -`, `cd $VAR`,
-  // relative `..`, and path-boundary-checked absolute paths).
+  // Check every `cd` invocation (skipping `cd` option flags like `-L`, `-P`,
+  // `-e`, `-@`, `--` so `cd -P /outside` cannot bypass path validation;
+  // rejecting bare `cd`, `cd ~`, `cd -`, `cd $VAR`, relative `..`, unknown
+  // flags, and absolute paths outside isolationRoot).
   const cdMatches = command.matchAll(
-    /(?:^|[\s;|&(])cd(?=$|[\s;|&)`'"])(?:[ \t]+([^\s;|&)`'"]+))?/g,
+    /(?:^|[\s;|&(])cd(?=$|[\s;|&)`'"])((?:[ \t]+[^\s;|&)`'"]+)*)/g,
   )
   for (const m of cdMatches) {
-    const rawTarget = m[1]
-    if (!rawTarget) {
-      // Bare `cd` jumps to $HOME outside isolationRoot
+    const tokens = (m[1] ?? '')
+      .trim()
+      .split(/[ \t]+/)
+      .filter(Boolean)
+    let idx = 0
+    while (idx < tokens.length) {
+      const tok = tokens[idx]!
+      if (tok === '--') {
+        idx++
+        break
+      }
+      if (/^-[LPe@]+$/.test(tok)) {
+        idx++
+        continue
+      }
+      if (tok.startsWith('-') && tok !== '-') {
+        // Unknown option flag — fail closed
+        return false
+      }
+      break
+    }
+    const rawTarget = tokens[idx]
+    if (!rawTarget || isUnsafeWorktreeDirTarget(rawTarget, normalizedRoot)) {
       return false
     }
-    const target = rawTarget.replace(/\/+$/, '') || rawTarget
-    if (
-      target === '-' ||
-      target.startsWith('~') ||
-      target.includes('$') ||
-      target.includes('`') ||
-      target === '..' ||
-      target.startsWith('../') ||
-      target.includes('/..') ||
-      (target.startsWith('/') &&
-        !isPathStrictlyInsideIsolationRoot(target, normalizedRoot))
-    ) {
+  }
+
+  // Check every `pushd` invocation (skipping `-n` / `--`; rejecting bare
+  // `pushd`, directory-stack rotations like `+1`/`-0`, unknown flags, and any
+  // target outside isolationRoot).
+  const pushdMatches = command.matchAll(
+    /(?:^|[\s;|&(])pushd(?=$|[\s;|&)`'"])((?:[ \t]+[^\s;|&)`'"]+)*)/g,
+  )
+  for (const m of pushdMatches) {
+    const tokens = (m[1] ?? '')
+      .trim()
+      .split(/[ \t]+/)
+      .filter(Boolean)
+    let idx = 0
+    while (idx < tokens.length) {
+      const tok = tokens[idx]!
+      if (tok === '--') {
+        idx++
+        break
+      }
+      if (tok === '-n') {
+        idx++
+        continue
+      }
+      if (/^[+-]\d+$/.test(tok)) {
+        // Directory stack rotation could jump to a directory outside worktree
+        return false
+      }
+      if (tok.startsWith('-') && tok !== '-') {
+        return false
+      }
+      break
+    }
+    const rawTarget = tokens[idx]
+    if (!rawTarget || isUnsafeWorktreeDirTarget(rawTarget, normalizedRoot)) {
       return false
     }
   }

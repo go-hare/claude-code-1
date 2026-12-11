@@ -318,6 +318,14 @@ const activeScheduledTaskLeases = new Map<
  * concurrent sessions via a per-task/fire-bucket lease so a scheduled task
  * never fires in several sessions at once.
  */
+function pruneExpiredScheduledTaskLeases(now: number): void {
+  for (const [k, entry] of activeScheduledTaskLeases) {
+    if (entry.expiresAtMs <= now) {
+      activeScheduledTaskLeases.delete(k)
+    }
+  }
+}
+
 export function tryAcquireScheduledTaskLease(opts: {
   taskId: string
   fireBucket: string | number
@@ -327,6 +335,7 @@ export function tryAcquireScheduledTaskLease(opts: {
 }): boolean {
   const now = opts.nowMs ?? Date.now()
   const ttl = opts.ttlMs ?? 60_000
+  pruneExpiredScheduledTaskLeases(now)
   const key = `${opts.taskId}\0${opts.fireBucket}`
   const existing = activeScheduledTaskLeases.get(key)
   if (existing && existing.expiresAtMs > now) {
@@ -343,12 +352,19 @@ export function releaseScheduledTaskLease(
   taskId: string,
   fireBucket: string | number,
   sessionId: string,
+  nowMs?: number,
 ): void {
+  const now = nowMs ?? Date.now()
+  pruneExpiredScheduledTaskLeases(now)
   const key = `${taskId}\0${fireBucket}`
   const existing = activeScheduledTaskLeases.get(key)
   if (existing && existing.ownerSessionId === sessionId) {
     activeScheduledTaskLeases.delete(key)
   }
+}
+
+export function getActiveScheduledTaskLeaseCountForTests(): number {
+  return activeScheduledTaskLeases.size
 }
 
 export function resetScheduledTaskLeasesForTests(): void {

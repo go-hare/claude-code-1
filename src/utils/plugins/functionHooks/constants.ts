@@ -1422,22 +1422,35 @@ export function normalizeModelCompleteInput(
     promptText = extractPromptTextFromMessages(copiedMessages)
   }
 
-  // Official 2.1.345 (#8): with `tools`, `prompt` spells all their text, tools first.
+  // Official 2.1.345 (#8): with `tools`, `prompt` spells all their text, tools
+  // first, for hook inspection/matching while `rawPrompt` retains the caller's
+  // unprefixed prompt so `runModelCompleteCore` sends only the actual user
+  // prompt to the API unless a hook explicitly rewrites `e.prompt`.
+  let rawPrompt: string | undefined
   if (
     copiedTools !== undefined &&
     copiedTools.length > 0 &&
     typeof promptText === 'string'
   ) {
+    if (copiedMessages === undefined) {
+      rawPrompt = promptText
+    }
     const toolText = extractPromptTextFromTools(copiedTools)
     promptText = promptText === '' ? toolText : `${toolText}\n${promptText}`
   }
 
   const normalizedPrompt: Record<string, unknown> =
     promptBlocks !== undefined
-      ? { prompt: promptText, promptBlocks }
+      ? {
+          prompt: promptText,
+          promptBlocks,
+          ...(rawPrompt !== undefined ? { rawPrompt } : {}),
+        }
       : copiedMessages !== undefined
         ? { prompt: promptText, promptMessages: copiedMessages }
-        : { prompt: promptText }
+        : rawPrompt !== undefined
+          ? { prompt: promptText, rawPrompt }
+          : { prompt: promptText }
 
   const systemBlocks = copyPromptBlockList(system)
   const normalizedSystem =

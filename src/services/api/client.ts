@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'crypto'
 import type { GoogleAuth } from 'google-auth-library'
 import {
   checkAndRefreshOAuthTokenIfNeeded,
+  detectActiveConsoleFallbackCredential,
   ensureHomeEnvForCloudCredentials,
   getAnthropicApiKey,
   getAnthropicApiKeyWithSource,
@@ -800,11 +801,15 @@ export async function getAnthropicClient({
 
   // Official 2.1.340 (#168): When a Team/Enterprise hybrid organization lock is
   // active and claude.ai OAuth expired, stop instead of silently continuing on
-  // saved Console API-key credentials.
+  // saved Console API-key or Console profile credentials.
   if (requestProvider === 'firstParty') {
-    const { isAnthropicCredentialSetAsideForHybrid } = await import(
-      '../../utils/auth/hybridOrgLock.js'
-    )
+    const [
+      { isAnthropicCredentialSetAsideForHybrid },
+      { isProfileAuthActive },
+    ] = await Promise.all([
+      import('../../utils/auth/hybridOrgLock.js'),
+      import('../../utils/anthropicProfile.js'),
+    ])
     const oauthTokens = getClaudeAIOAuthTokens()
     const oauthValid =
       Boolean(oauthTokens?.accessToken) &&
@@ -812,10 +817,14 @@ export async function getAnthropicClient({
         typeof oauthTokens?.expiresAt === 'number' &&
         oauthTokens.expiresAt <= Date.now()
       )
-    const hasConsoleFallback = Boolean(
-      getAnthropicApiKeyWithSource({ skipRetrievingKeyFromApiKeyHelper: true })
-        .key,
-    )
+    const hasConsoleFallback =
+      Boolean(detectActiveConsoleFallbackCredential()) ||
+      Boolean(
+        getAnthropicApiKeyWithSource({
+          skipRetrievingKeyFromApiKeyHelper: true,
+        }).key,
+      ) ||
+      isProfileAuthActive({ storedClaudeAiLogin: oauthValid })
     const hybridCheck = isAnthropicCredentialSetAsideForHybrid({
       oauthValid,
       hasConsoleFallbackCredential: hasConsoleFallback,
@@ -1007,7 +1016,11 @@ export async function getAnthropicClient({
       const session = getActiveGatewayIdpSession('foundry')
       foundryIdpToken = getActiveGatewayIdpBearerToken('foundry')
       foundryHasIdpSession = Boolean(session || foundryIdpToken)
-      if (!process.env.ANTHROPIC_FOUNDRY_BASE_URL && session) {
+      if (
+        !process.env.ANTHROPIC_FOUNDRY_BASE_URL &&
+        !process.env.ANTHROPIC_FOUNDRY_RESOURCE &&
+        session
+      ) {
         foundryIdpBaseUrl =
           session.connection.entra?.foundryBaseUrl || session.connection.url
       }
@@ -1048,7 +1061,8 @@ export async function getAnthropicClient({
     const foundryArgs: ConstructorParameters<typeof AnthropicFoundry>[0] = {
       ...ARGS,
       ...(foundryIdpBaseUrl &&
-        !(ARGS as { baseURL?: string }).baseURL && {
+        !(ARGS as { baseURL?: string }).baseURL &&
+        !process.env.ANTHROPIC_FOUNDRY_RESOURCE && {
           baseURL: foundryIdpBaseUrl,
         }),
       ...(azureADTokenProvider && { azureADTokenProvider }),
@@ -1112,6 +1126,11 @@ export async function getAnthropicClient({
       subject: string
     } | null = null
 
+    const resolvedVertexIdpProjectId =
+      hasProjectEnvVar ||
+      process.env.ANTHROPIC_VERTEX_PROJECT_ID ||
+      vertexIdpSession?.connection.wif?.projectNumber
+
     const googleAuth = skipVertexAuth
       ? ({
           // Mock GoogleAuth for testing/proxy scenarios
@@ -1122,6 +1141,7 @@ export async function getAnthropicClient({
       : useVertexIdpAuth
         ? ({
             getClient: async () => ({
+              projectId: resolvedVertexIdpProjectId,
               getRequestHeaders: async () => {
                 let bearer =
                   vertexIdpModule?.getActiveGatewayIdpBearerToken('vertex')
@@ -1179,10 +1199,9 @@ export async function getAnthropicClient({
     const vertexArgs: ConstructorParameters<typeof AnthropicVertex>[0] = {
       ...ARGS,
       region: getVertexRegionForModel(model),
-      ...(!hasProjectEnvVar &&
-        !process.env.ANTHROPIC_VERTEX_PROJECT_ID &&
-        vertexIdpSession?.connection.wif?.projectNumber && {
-          projectId: vertexIdpSession.connection.wif.projectNumber,
+      ...(useVertexIdpAuth &&
+        resolvedVertexIdpProjectId && {
+          projectId: resolvedVertexIdpProjectId,
         }),
       // Boundary cast required: @anthropic-ai/vertex-sdk declares GoogleAuth<JSONClient>
       // from its bundled google-auth-library types (distinct `#private` brand) whereas

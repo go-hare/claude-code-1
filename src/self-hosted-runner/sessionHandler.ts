@@ -434,6 +434,8 @@ export type SpawnSessionChildOpts = {
   trustWorkspace?: boolean
   /** Official 2.1.328 (#640/#661): appended system prompt notes for missing repos / resumed work verification. */
   appendSystemPrompt?: string
+  /** Official 2.1.345 (#369): optional server-supplied replacement `--system-prompt` slot (distinct from `appendSystemPrompt`). */
+  serverSystemPrompt?: string
   /** Official 2.1.345 (#367): runner baseDir for sandbox write protection */
   baseDir?: string
   /** Official 2.1.345 (#176): managed settings cloud provider & sign-in preservation */
@@ -734,6 +736,25 @@ export async function spawnSessionChild(
     argv: rawChildArgs,
     onDebug: opts.onDebug,
   })
+  const serverSystemPrompt =
+    opts.serverSystemPrompt ??
+    (typeof opts.claudeCodeArgs?.['system-prompt'] === 'string' &&
+    opts.claudeCodeArgs['system-prompt'].length > 0
+      ? opts.claudeCodeArgs['system-prompt']
+      : undefined)
+  const serverAppendFromArgs =
+    typeof opts.claudeCodeArgs?.['append-system-prompt'] === 'string' &&
+    opts.claudeCodeArgs['append-system-prompt'].length > 0
+      ? opts.claudeCodeArgs['append-system-prompt']
+      : undefined
+  const runnerAppend =
+    opts.appendSystemPrompt && opts.appendSystemPrompt.trim().length > 0
+      ? opts.appendSystemPrompt
+      : undefined
+  const serverAppendSystemPrompt =
+    serverAppendFromArgs && runnerAppend
+      ? `${serverAppendFromArgs}\n\n${runnerAppend}`
+      : (serverAppendFromArgs ?? runnerAppend)
   const env = buildSessionChildEnv({
     sessionId: opts.sessionId,
     sessionToken: opts.sessionToken,
@@ -753,7 +774,8 @@ export async function spawnSessionChild(
     trustWorkspace: opts.trustWorkspace,
     baseDir: opts.baseDir,
     managedSettings: opts.managedSettings,
-    serverSystemPrompt: opts.appendSystemPrompt,
+    serverSystemPrompt,
+    serverAppendSystemPrompt,
   })
 
   opts.onDebug(

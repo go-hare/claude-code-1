@@ -17,6 +17,7 @@ import {
 } from '../execHttpHook.js'
 import { createFileChangedBatcher } from '../fileChangedWatcher.js'
 import {
+  getMatchingHooks,
   isOfficialSecurityGuidancePluginId,
   shouldBypassSecurityGuidanceHook,
 } from '../hookConfigRegistry.js'
@@ -31,12 +32,19 @@ import {
   setAllHookEventsEnabled,
 } from '../hookEvents.js'
 import {
+  clearSessionStartHookState,
   consumeOverdueSessionStartHooks,
   deferSessionStartHooks,
   recordCapturedSessionStartResult,
   releaseDeferredSessionStartHooks,
   resetDeferredSessionStartHooksForTests,
 } from '../hookSessionAndPromptEvents.js'
+import {
+  captureHooksConfigSnapshot,
+  copyHookMatcherProjectRoot,
+  getHookMatcherProjectRoot,
+  resetHooksConfigSnapshot,
+} from '../hooksConfigSnapshot.js'
 import { resolveOwnProjectDir } from '../hookShellRunner.js'
 import { didHookRewriteToolInput } from '../hookToolEvents.js'
 import {
@@ -136,44 +144,66 @@ describe('Wave 2B hooks & HTTP alignment (2.1.339-2.1.345)', () => {
     expect(routing.bypassGlobalProxyAgent).toBe(true)
   })
 
-  test('#69: runSingleMatchedHook blocks sandboxed HTTP hook when host is missing from allowedDomains under runner forwarder', async () => {
+  test('#69: runSingleMatchedHook blocks sandboxed HTTP hook only when Bash sandbox is enabled under runner forwarder', async () => {
+    const { SandboxManager } = await import('../../sandbox/sandbox-adapter.js')
+    const origIsSandboxingEnabled = SandboxManager.isSandboxingEnabled
     process.env.CLAUDE_CODE_RUNNER_FORWARDER_ORIGIN = 'http://127.0.0.1:43123'
-    const results = []
-    for await (const res of runSingleMatchedHook({
-      matchedHook: {
-        hook: {
-          type: 'http',
-          url: 'https://unlisted.evil.example/hook',
+    const runHook = async (url: string) => {
+      const results = []
+      for await (const res of runSingleMatchedHook({
+        matchedHook: {
+          hook: {
+            type: 'http',
+            url,
+          },
+          hookSource: 'settings',
+          isManagedHook: false,
+          matcherIsMatchAll: true,
         },
-        hookSource: 'settings',
-        isManagedHook: false,
-        matcherIsMatchAll: true,
-      },
-      hookIndex: 0,
-      hookInput: {
-        session_id: 's1',
-        transcript_path: '/tmp/t.jsonl',
-        cwd: '/tmp',
-        hook_event_name: 'PreToolUse',
-        tool_name: 'Bash',
-        tool_input: { command: 'ls' },
-        tool_use_id: 'tu_1',
-      },
-      hookEvent: 'PreToolUse',
-      hookName: 'PreToolUse:http',
-      toolUseID: 'tu_1',
-      signal: new AbortController().signal,
-      timeoutMs: 5000,
-      getJsonInput: () => ({ ok: true, value: '{}' }),
-    })) {
-      results.push(res)
+        hookIndex: 0,
+        hookInput: {
+          session_id: 's1',
+          transcript_path: '/tmp/t.jsonl',
+          cwd: '/tmp',
+          hook_event_name: 'PreToolUse',
+          tool_name: 'Bash',
+          tool_input: { command: 'ls' },
+          tool_use_id: 'tu_1',
+        },
+        hookEvent: 'PreToolUse',
+        hookName: 'PreToolUse:http',
+        toolUseID: 'tu_1',
+        signal: new AbortController().signal,
+        timeoutMs: 5000,
+        getJsonInput: () => ({ ok: true, value: '{}' }),
+      })) {
+        results.push(res)
+      }
+      return results
     }
-    expect(results).toHaveLength(1)
-    expect(results[0]?.outcome).toBe('non_blocking_error')
-    const att = results[0]?.message?.attachment as
-      | { stderr?: string }
-      | undefined
-    expect(att?.stderr).toContain('sandbox.network.allowedDomains')
+    try {
+      // 1. Sandbox ON -> unlisted host is blocked by runner sandbox gate
+      SandboxManager.isSandboxingEnabled = () => true
+      const blocked = await runHook('https://unlisted.evil.example/hook')
+      expect(blocked).toHaveLength(1)
+      expect(blocked[0]?.outcome).toBe('non_blocking_error')
+      const blockedAtt = blocked[0]?.message?.attachment as
+        | { stderr?: string }
+        | undefined
+      expect(blockedAtt?.stderr).toContain('sandbox.network.allowedDomains')
+
+      // 2. Sandbox OFF -> runner sandbox gate must NOT block HTTP hook
+      SandboxManager.isSandboxingEnabled = () => false
+      const unblocked = await runHook('http://127.0.0.1:1/unreachable-hook')
+      const unblockedAtt = unblocked[0]?.message?.attachment as
+        | { stderr?: string }
+        | undefined
+      expect(unblockedAtt?.stderr ?? '').not.toContain(
+        'sandbox.network.allowedDomains',
+      )
+    } finally {
+      SandboxManager.isSandboxingEnabled = origIsSandboxingEnabled
+    }
   })
 
   test('#139: didHookRewriteToolInput detects actual PreToolUse updatedInput rewrites', () => {
@@ -251,6 +281,47 @@ describe('Wave 2B hooks & HTTP alignment (2.1.339-2.1.345)', () => {
       startupResult,
     ])
     expect(consumeOverdueSessionStartHooks('sess-rewind')).toEqual([])
+
+    // Rewind that keeps initial SessionStart messages must NOT queue duplicates
+    const keptSessionMsg = {
+      type: 'attachment',
+      uuid: 'ss-uuid-1',
+      attachment: {
+        type: 'hook_additional_context',
+        hookEvent: 'SessionStart',
+        hookName: 'SessionStart',
+        content: ['kept-init'],
+      },
+    } as unknown as Message
+    const laterTurnMsg = {
+      type: 'user',
+      uuid: 'turn-2-user',
+      message: { role: 'user', content: 'later turn' },
+    } as unknown as Message
+    recordCapturedSessionStartResult('sess-late-rewind', {
+      message: keptSessionMsg as never,
+      additionalContexts: ['kept-init'],
+    })
+    deferSessionStartHooks('sess-late-rewind', {
+      keptMessages: [keptSessionMsg],
+      removedMessages: [laterTurnMsg],
+    })
+    expect(releaseDeferredSessionStartHooks('sess-late-rewind')).toEqual([])
+    expect(consumeOverdueSessionStartHooks('sess-late-rewind')).toEqual([])
+
+    // Rewind that cuts initial SessionStart messages DOES queue them
+    deferSessionStartHooks('sess-late-rewind', {
+      keptMessages: [],
+      removedMessages: [keptSessionMsg, laterTurnMsg],
+    })
+    expect(releaseDeferredSessionStartHooks('sess-late-rewind')).toHaveLength(1)
+    expect(consumeOverdueSessionStartHooks('sess-late-rewind')).toHaveLength(1)
+
+    // Session reset/clear wipes capturedResults so subsequent rewinds do not re-inject stale startup outputs
+    clearSessionStartHookState('sess-late-rewind')
+    deferSessionStartHooks('sess-late-rewind')
+    expect(releaseDeferredSessionStartHooks('sess-late-rewind')).toEqual([])
+    expect(consumeOverdueSessionStartHooks('sess-late-rewind')).toEqual([])
   })
 
   test('#69: resolveHttpHookProxyRouting routes sandboxed HTTP hooks through CLAUDE_CODE_RUNNER_FORWARDER_ORIGIN', () => {
@@ -452,12 +523,82 @@ describe('Wave 2B hooks & HTTP alignment (2.1.339-2.1.345)', () => {
     expect(additional).toContain('lint failed on src/app.ts')
   })
 
-  test('#312: resolveOwnProjectDir preserves hook declaring project root across /cd changes', () => {
+  test('#312: resolveOwnProjectDir preserves hook declaring project root across /cd changes and getHooksConfig preserves WeakMap projectRoot across matcher clones', async () => {
     setProjectRoot('/tmp/after-cd-dir')
     expect(resolveOwnProjectDir('/tmp/original-project')).toBe(
       '/tmp/original-project',
     )
     expect(resolveOwnProjectDir(undefined)).toBe('/tmp/after-cd-dir')
+
+    // End-to-end behavior test: real project settings file -> captureHooksConfigSnapshot -> /cd -> getHooksConfig() clones matcher while preserving WeakMap projectRoot
+    const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import('fs')
+    const { tmpdir } = await import('os')
+    const { join } = await import('path')
+    const { getOriginalCwd, getProjectRoot, setOriginalCwd } = await import(
+      '../../../bootstrap/state.js'
+    )
+    const { resetSettingsCache } = await import(
+      '../../settings/settingsCache.js'
+    )
+    const origRoot = getProjectRoot()
+    const origCwd = getOriginalCwd()
+    const projDir = mkdtempSync(join(tmpdir(), 'hook-proj-root-'))
+    try {
+      mkdirSync(join(projDir, '.claude'), { recursive: true })
+      writeFileSync(
+        join(projDir, '.claude', 'settings.json'),
+        JSON.stringify({
+          hooks: {
+            PreToolUse: [
+              {
+                matcher: 'Bash',
+                hooks: [{ type: 'command', command: 'echo proj-hook-312' }],
+              },
+            ],
+          },
+        }),
+      )
+      setOriginalCwd(projDir)
+      setProjectRoot(projDir)
+      resetSettingsCache()
+      resetHooksConfigSnapshot()
+      captureHooksConfigSnapshot()
+
+      // Simulate /cd to a completely different directory
+      setProjectRoot('/tmp/after-cd-elsewhere')
+      const matched = await getMatchingHooks(
+        undefined,
+        'sess-312',
+        'PreToolUse',
+        {
+          session_id: 'sess-312',
+          transcript_path: '/tmp/t.jsonl',
+          cwd: '/tmp/after-cd-elsewhere',
+          hook_event_name: 'PreToolUse',
+          tool_name: 'Bash',
+          tool_input: { command: 'ls' },
+          tool_use_id: 'tu-312',
+        },
+      )
+      const projMatched = matched.find(
+        m =>
+          m.hook.type === 'command' && m.hook.command === 'echo proj-hook-312',
+      )
+      expect(projMatched).toBeDefined()
+      expect(projMatched?.ownProjectRoot).toBe(projDir)
+
+      // Direct copyHookMatcherProjectRoot check
+      const fromObj = {}
+      const toObj = {}
+      copyHookMatcherProjectRoot(fromObj, toObj)
+      expect(getHookMatcherProjectRoot(toObj)).toBeUndefined()
+    } finally {
+      setOriginalCwd(origCwd)
+      setProjectRoot(origRoot)
+      resetSettingsCache()
+      resetHooksConfigSnapshot()
+      rmSync(projDir, { recursive: true, force: true })
+    }
   })
 
   test('#361: emitHookResponse broadcasts unchecked_tool_call: true on failing PreToolUse hook response', () => {

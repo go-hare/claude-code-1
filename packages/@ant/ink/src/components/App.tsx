@@ -1536,7 +1536,9 @@ export function handleMouseEvent(app: App, m: ParsedMouse): void {
       if (extended) {
         app.clickCount = 0;
         sel.lastPressHadAlt = false;
-        app.props.onSelectionChange();
+        if (!app.props.onSelectionRangeTo) {
+          app.props.onSelectionChange();
+        }
         return;
       }
     }

@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'fs'
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { parsePluginArgs } from '../../../commands/plugin/parseArgs.js'
+import { collectPluginInstallFailures } from '../../../components/StatusNotices.js'
+import { resetSettingsCache } from '../../settings/settingsCache.js'
 import { syncNewlyInstalledPluginsInOpenSession } from '../activateAfterInstall.js'
 import {
   applyPinnedMarketplaceListing,
@@ -26,8 +28,13 @@ import {
   isPathInsideDir,
 } from '../marketplace/knownMarketplaces.js'
 import { ensureOfficialMarketplaceForInstall } from '../officialMarketplaceStartupCheck.js'
-import { isClaudeAiPluginSyncAllowed } from '../syncedPluginCloudSync.js'
-import { collectPluginInstallFailures } from '../../../components/StatusNotices.js'
+import {
+  isClaudeAiPluginSyncAllowed,
+  kickFirstSyncedPluginSync,
+  resetFirstSyncedPluginSyncForTests,
+  syncClaudeAiMarketplacesCatalog,
+  syncCloudSyncedPlugins,
+} from '../syncedPluginCloudSync.js'
 
 describe('Wave 1C Plugins & Marketplace (12 items)', () => {
   const tempDirs: string[] = []
@@ -74,6 +81,36 @@ describe('Wave 1C Plugins & Marketplace (12 items)', () => {
     expect(isPathInsideDir(dotdotFile, localMktDir)).toBe(true)
     expect(isPathInsideDir(join(localMktDir, '..'), localMktDir)).toBe(false)
     expect(isPathInsideDir(outsideFile, localMktDir)).toBe(false)
+
+    // Non-existent (ENOENT) file under a symlinked marketplace directory resolves
+    // its deepest existing ancestor so containment still matches the canonical root.
+    const symlinkContainer = makeTempDir('symlink-mkt-parent-')
+    const symlinkMkt = join(symlinkContainer, 'linked-mkt')
+    symlinkSync(localMktDir, symlinkMkt)
+    const newUncreatedFile = join(symlinkMkt, 'new-plugin', 'brand-new.ts')
+    expect(isPathInsideDir(newUncreatedFile, localMktDir)).toBe(true)
+    expect(
+      isPathInLocalMarketplacePluginSync(newUncreatedFile, knownMarketplaces),
+    ).toBe(true)
+
+    // Sync disk read cache honors known_marketplaces.json updates when file changes
+    const prevConfigDir = process.env.CLAUDE_CONFIG_DIR
+    const cfgDir = makeTempDir('claude-cfg-mkt-')
+    const pluginsDir = join(cfgDir, 'plugins')
+    mkdirSync(pluginsDir, { recursive: true })
+    const knownFile = join(pluginsDir, 'known_marketplaces.json')
+    try {
+      process.env.CLAUDE_CONFIG_DIR = cfgDir
+      writeFileSync(knownFile, JSON.stringify({}))
+      expect(isPathInLocalMarketplacePluginSync(pluginFile)).toBe(false)
+      writeFileSync(knownFile, JSON.stringify(knownMarketplaces))
+      expect(isPathInLocalMarketplacePluginSync(pluginFile)).toBe(true)
+      // Repeated check hits mtime/size cache cleanly
+      expect(isPathInLocalMarketplacePluginSync(newUncreatedFile)).toBe(true)
+    } finally {
+      if (prevConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR
+      else process.env.CLAUDE_CONFIG_DIR = prevConfigDir
+    }
   })
 
   test('#58 /plugin install <name>@<marketplace> resolves plugin+marketplace for immediate user-scope install', () => {
@@ -182,31 +219,31 @@ describe('Wave 1C Plugins & Marketplace (12 items)', () => {
     expect(appliedNewVersion.description).toBe('Remote mutated description')
   })
 
-  test('#171 fails closed when git template defines an insteadOf rewrite matching the download URL', () => {
+  test('#171 fails closed asynchronously when global git template defines an insteadOf rewrite and ignores untrusted cwd .git/config', async () => {
     const tplDir = makeTempDir('git-tpl-')
     writeFileSync(
       join(tplDir, 'config'),
       '[url "ssh://git@internal.corp/"]\n\tinsteadOf = https://github.com/\n',
     )
 
-    const failure = checkGitTemplateInsteadOfFailure(
+    const failure = await checkGitTemplateInsteadOfFailure(
       'https://github.com/org/plugin.git',
       { GIT_TEMPLATE_DIR: tplDir },
     )
     expect(failure).not.toBeNull()
     expect(failure).toContain('insteadOf')
 
-    const unrelated = checkGitTemplateInsteadOfFailure(
+    const unrelated = await checkGitTemplateInsteadOfFailure(
       'https://gitlab.com/org/plugin.git',
       { GIT_TEMPLATE_DIR: tplDir },
     )
     expect(unrelated).toBeNull()
 
-    // Also resolves init.templateDir via git config when GIT_TEMPLATE_DIR is unset
+    // Resolves init.templateDir via global git config when GIT_TEMPLATE_DIR is unset
     const cfgDir = makeTempDir('git-cfg-')
     const globalCfg = join(cfgDir, 'gitconfig')
     writeFileSync(globalCfg, `[init]\n\ttemplateDir = ${tplDir}\n`)
-    const fromGitConfig = checkGitTemplateInsteadOfFailure(
+    const fromGitConfig = await checkGitTemplateInsteadOfFailure(
       'https://github.com/org/plugin.git',
       {
         PATH: process.env.PATH,
@@ -217,11 +254,39 @@ describe('Wave 1C Plugins & Marketplace (12 items)', () => {
     )
     expect(fromGitConfig).not.toBeNull()
     expect(fromGitConfig).toContain('insteadOf')
+
+    // Untrusted repo .git/config in process.cwd() must NOT interfere (only --global is read)
+    const untrustedRepo = makeTempDir('untrusted-repo-')
+    mkdirSync(join(untrustedRepo, '.git'), { recursive: true })
+    writeFileSync(
+      join(untrustedRepo, '.git', 'config'),
+      `[init]\n\ttemplateDir = ${tplDir}\n`,
+    )
+    const emptyGlobalCfg = join(cfgDir, 'empty-gitconfig')
+    writeFileSync(emptyGlobalCfg, '')
+    const prevCwd = process.cwd()
+    try {
+      process.chdir(untrustedRepo)
+      const ignoredLocal = await checkGitTemplateInsteadOfFailure(
+        'https://github.com/org/plugin.git',
+        {
+          PATH: process.env.PATH,
+          HOME: cfgDir,
+          GIT_CONFIG_GLOBAL: emptyGlobalCfg,
+          GIT_CONFIG_NOSYSTEM: '1',
+        },
+      )
+      expect(ignoredLocal).toBeNull()
+    } finally {
+      process.chdir(prevCwd)
+    }
   })
 
-  test('#201 claude.ai plugin sync stays enabled when DISABLE_TELEMETRY or DO_NOT_TRACK is set', () => {
+  test('#201 claude.ai plugin sync stays enabled when telemetry is off, and syncClaudeAiPlugins: false blocks startup/CLI/marketplace sync', async () => {
     const prevDisable = process.env.DISABLE_TELEMETRY
     const prevDnt = process.env.DO_NOT_TRACK
+    const prevConfigDir = process.env.CLAUDE_CONFIG_DIR
+    const cfgDir = makeTempDir('claude-sync-optout-')
     try {
       process.env.DISABLE_TELEMETRY = '1'
       process.env.DO_NOT_TRACK = '1'
@@ -232,7 +297,35 @@ describe('Wave 1C Plugins & Marketplace (12 items)', () => {
       expect(isClaudeAiPluginSyncAllowed({ syncClaudeAiPlugins: false })).toBe(
         false,
       )
+
+      // Persist syncClaudeAiPlugins: false in isolated user settings and verify
+      // startup kick, direct plugin sync, and marketplace catalog sync all no-op.
+      process.env.CLAUDE_CONFIG_DIR = cfgDir
+      writeFileSync(
+        join(cfgDir, 'settings.json'),
+        JSON.stringify({ syncClaudeAiPlugins: false }),
+      )
+      resetSettingsCache()
+      resetFirstSyncedPluginSyncForTests()
+      expect(isClaudeAiPluginSyncAllowed()).toBe(false)
+
+      kickFirstSyncedPluginSync()
+      await syncCloudSyncedPlugins()
+      const mktSynced = await syncClaudeAiMarketplacesCatalog({
+        syncedRoot: join(cfgDir, 'synced-plugins'),
+        bucket: 'org-test',
+        ctx: {
+          headers: { authorization: 'Bearer fake-token' },
+          orgUUID: 'org-test',
+          base: 'http://127.0.0.1:1',
+        },
+      })
+      expect(mktSynced).toBe(false)
     } finally {
+      resetFirstSyncedPluginSyncForTests()
+      if (prevConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR
+      else process.env.CLAUDE_CONFIG_DIR = prevConfigDir
+      resetSettingsCache()
       if (prevDisable === undefined) delete process.env.DISABLE_TELEMETRY
       else process.env.DISABLE_TELEMETRY = prevDisable
       if (prevDnt === undefined) delete process.env.DO_NOT_TRACK
@@ -324,7 +417,7 @@ describe('Wave 1C Plugins & Marketplace (12 items)', () => {
     )
   })
 
-  test('#126 collectPluginInstallFailures surfaces managed/org and background plugin install failures', () => {
+  test('#126 collectPluginInstallFailures requires managedPlugins === true and aligns managedMarketplaces across both loops', () => {
     const failures = collectPluginInstallFailures(
       {
         installationStatus: {
@@ -339,6 +432,18 @@ describe('Wave 1C Plugins & Marketplace (12 items)', () => {
               status: 'failed',
               error: '403',
             },
+            {
+              id: 'blocked@personal-mkt',
+              name: 'blocked',
+              status: 'failed',
+              error: 'disabled by policy',
+            },
+            {
+              id: 'mkt-only@corp-mkt',
+              name: 'mkt-only',
+              status: 'failed',
+              error: 'timeout',
+            },
           ],
         },
         errors: [
@@ -350,6 +455,12 @@ describe('Wave 1C Plugins & Marketplace (12 items)', () => {
           },
           {
             type: 'plugin-not-found',
+            source: 'blocked-err@personal-mkt',
+            plugin: 'blocked-err',
+            error: 'disabled by policy',
+          },
+          {
+            type: 'plugin-not-found',
             source: 'personal@other',
             plugin: 'personal',
             error: 'missing',
@@ -357,11 +468,23 @@ describe('Wave 1C Plugins & Marketplace (12 items)', () => {
         ],
       },
       {
-        enabledPlugins: { 'sec@corp-mkt': true, 'org-tool@corp-mkt': true },
+        enabledPlugins: {
+          'sec@corp-mkt': true,
+          'org-tool@corp-mkt': true,
+          'blocked@personal-mkt': false,
+          'blocked-err@personal-mkt': false,
+        },
         extraKnownMarketplaces: { 'corp-mkt': {} },
       },
     )
-    expect(failures.map(f => f.name)).toEqual(['corp-mkt', 'sec', 'org-tool'])
-    expect(failures.every(f => f.isManaged)).toBe(true)
+    expect(
+      failures.map(f => ({ name: f.name, isManaged: f.isManaged })),
+    ).toEqual([
+      { name: 'corp-mkt', isManaged: true },
+      { name: 'sec', isManaged: true },
+      { name: 'blocked', isManaged: false },
+      { name: 'mkt-only', isManaged: true },
+      { name: 'org-tool', isManaged: true },
+    ])
   })
 })

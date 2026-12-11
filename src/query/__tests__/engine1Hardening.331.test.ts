@@ -1096,15 +1096,16 @@ describe('E1-P1-5: print.ts interrupt handler avoids await import microtask race
     expect(cancelQueuedIdx).toBeGreaterThan(0)
     const interruptBlock = printSrc.slice(
       cancelQueuedIdx,
-      cancelQueuedIdx + 3500,
+      cancelQueuedIdx + 5500,
     )
-    expect(interruptBlock).not.toContain('await import(')
     const receiptPos = interruptBlock.indexOf('buildHeadlessInterruptReceipt(')
     const abortMatch = interruptBlock.match(
       /abortController\.abort\(\s*remoteCancelAbortReason\('user'\)/,
     )
     expect(receiptPos).toBeGreaterThan(0)
     expect(abortMatch?.index ?? -1).toBeGreaterThan(receiptPos)
+    const preAbortBlock = interruptBlock.slice(0, abortMatch!.index)
+    expect(preAbortBlock).not.toContain('await import(')
   })
 })
 

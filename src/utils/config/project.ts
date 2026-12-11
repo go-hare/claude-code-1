@@ -1,5 +1,9 @@
-import { createHash } from 'crypto'
 import { resolve } from 'path'
+import {
+  ECRYPTFS_MAX_FILENAME_BYTES,
+  getProjectDirCandidateNamesForLookup,
+  shortenProjectDirForEncryptedHome,
+} from '../sessionStoragePortable.js'
 import { getOriginalCwd } from '../../bootstrap/state.js'
 import { logEvent } from '../../services/analytics/index.js'
 import { logForDebugging } from '../debug.js'
@@ -304,39 +308,8 @@ export function saveCurrentProjectConfig(
   }
 }
 
-/**
- * Official 2.1.339 (#16): On encrypted Linux home folders (eCryptfs 143-byte
- * filename limit / fscrypt), long sanitized project directory names trigger
- * `ENAMETOOLONG`. Cap shortened project dir names to `<= 143` UTF-8 bytes with
- * a deterministic hash suffix and return both candidate names for dual lookup.
- */
-export const ECRYPTFS_MAX_FILENAME_BYTES = 143
-
-export function shortenProjectDirForEncryptedHome(
-  sanitizedName: string,
-  maxBytes: number = ECRYPTFS_MAX_FILENAME_BYTES,
-): string {
-  if (Buffer.byteLength(sanitizedName, 'utf8') <= maxBytes) {
-    return sanitizedName
-  }
-  const hash = createHash('sha256')
-    .update(sanitizedName)
-    .digest('hex')
-    .slice(0, 12)
-  const suffix = `-${hash}`
-  const budget = Math.max(1, maxBytes - Buffer.byteLength(suffix, 'utf8'))
-  let prefix = sanitizedName
-  while (Buffer.byteLength(prefix, 'utf8') > budget && prefix.length > 0) {
-    prefix = prefix.slice(0, -1)
-  }
-  return `${prefix}${suffix}`
-}
-
-export function getProjectDirCandidateNamesForLookup(
-  sanitizedName: string,
-): string[] {
-  const shortened = shortenProjectDirForEncryptedHome(sanitizedName)
-  return shortened === sanitizedName
-    ? [sanitizedName]
-    : [sanitizedName, shortened]
+export {
+  ECRYPTFS_MAX_FILENAME_BYTES,
+  getProjectDirCandidateNamesForLookup,
+  shortenProjectDirForEncryptedHome,
 }

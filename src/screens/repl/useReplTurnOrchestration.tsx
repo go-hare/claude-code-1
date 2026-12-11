@@ -26,7 +26,7 @@ import {
   didSessionEndDuringCodeModeScript,
   shouldAutoStartCodeModeTurnAfterCommand,
 } from '../../services/codeMode/executor.js';
-import { codeModeBackgroundRefusal, isCodeModeEnabled } from '../../services/codeMode/optIn.js';
+import { isCodeModeEnabled } from '../../services/codeMode/optIn.js';
 import type { MCPServerConnection } from '../../services/mcp/types.js';
 import type { ActiveSpeculationState } from '../../services/PromptSuggestion/speculation.js';
 import {
@@ -451,17 +451,6 @@ export function useReplTurnOrchestration(params: {
 
   const handleBackgroundQuery = useCallback(() => {
     const abortController = turnController.abortController;
-    if (isCodeModeEnabled()) {
-      addNotification({
-        key: 'code-mode-bg-refusal',
-        kind: 'warning',
-        priority: 'immediate',
-        wrap: true,
-        color: 'warning',
-        text: codeModeBackgroundRefusal(),
-      });
-      return;
-    }
     abortController?.abort('background');
     const removedNotifications = collapseBacklogTaskNotifications(
       messageQueue.removeByFilter(cmd => cmd.mode === 'task-notification'),

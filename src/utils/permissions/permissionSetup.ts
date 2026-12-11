@@ -761,12 +761,15 @@ export function transitionPermissionMode(
       void autoModeStateModule
         ?.checkManagedDisableAutoModeOnEntry({
           refreshManagedSettings: async () => {
-            const [{ clearMdmSettingsCache }, { resetSettingsCache }] =
-              await Promise.all([
-                import('../settings/mdm/settings.js'),
-                import('../settings/settingsCache.js'),
-              ])
-            clearMdmSettingsCache()
+            const [
+              { refreshMdmSettings, setMdmSettingsCache },
+              { resetSettingsCache },
+            ] = await Promise.all([
+              import('../settings/mdm/settings.js'),
+              import('../settings/settingsCache.js'),
+            ])
+            const { mdm, hkcu } = await refreshMdmSettings()
+            setMdmSettingsCache(mdm, hkcu)
             resetSettingsCache()
           },
         })

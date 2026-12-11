@@ -122,6 +122,26 @@ export async function performLogout({
     // gatewayEnv optional in isolation
   }
 
+  // Official 2.1.340 (#153, #168): Clear Enterprise Admin Console IdP sessions
+  // and hybrid organization lock on every logout path (`claude /logout`,
+  // `claude auth logout`, and fleet logout).
+  try {
+    const { clearEnterpriseAdminConsoleIdpSessions } = await import(
+      '../services/oauth/gatewayIdp.js'
+    )
+    clearEnterpriseAdminConsoleIdpSessions()
+  } catch {
+    // gatewayIdp optional in isolation
+  }
+  try {
+    const { clearHybridOrganizationLock } = await import(
+      './auth/hybridOrgLock.js'
+    )
+    clearHybridOrganizationLock()
+  } catch {
+    // hybridOrgLock optional in isolation
+  }
+
   await clearAuthRelatedCaches()
   saveGlobalConfig(current => {
     const updated = { ...current }
