@@ -17,7 +17,11 @@ import {
   setResolvedOrgDefault,
 } from '../../bootstrap/state.js'
 import { getGlobalConfig } from '../config.js'
-import { getSettings_DEPRECATED } from '../settings/settings.js'
+import { getBootstrapSessionHost, HostSlot } from '../sessionHost.js'
+import {
+  getSettings_DEPRECATED,
+  getSettingsForSource,
+} from '../settings/settings.js'
 import {
   isModelAllowed,
   stepDownBlockedDefaultModel,
@@ -218,16 +222,16 @@ export type InitialModelSettingLayer =
   | 'userSettings'
   | 'none'
 
-let initialModelSettingLayerState: InitialModelSettingLayer | null = null
+const initialModelSettingLayerSlot = new HostSlot<{
+  layer: InitialModelSettingLayer | null
+}>(() => ({ layer: null }))
 
 export function getInitialModelSettingLayer(): InitialModelSettingLayer {
-  if (initialModelSettingLayerState !== null) {
-    return initialModelSettingLayerState
+  const hostState = initialModelSettingLayerSlot.of(getBootstrapSessionHost())
+  if (hostState.layer !== null) {
+    return hostState.layer
   }
   try {
-    const { getSettingsForSource } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../settings/settings.js') as typeof import('../settings/settings.js')
     const order: readonly Exclude<InitialModelSettingLayer, 'none'>[] = [
       'policySettings',
       'flagSettings',
@@ -238,21 +242,21 @@ export function getInitialModelSettingLayer(): InitialModelSettingLayer {
     for (const source of order) {
       const m = getSettingsForSource(source)?.model
       if (typeof m === 'string' && m.trim().length > 0) {
-        initialModelSettingLayerState = source
+        hostState.layer = source
         return source
       }
     }
   } catch {
     // ignore bootstrap/mock failures
   }
-  initialModelSettingLayerState = 'none'
+  hostState.layer = 'none'
   return 'none'
 }
 
 export function replaceInitialModelSettingLayer(
   layer: InitialModelSettingLayer | null,
 ): void {
-  initialModelSettingLayerState = layer
+  initialModelSettingLayerSlot.of(getBootstrapSessionHost()).layer = layer
 }
 
 /**

@@ -755,8 +755,87 @@ export function transitionPermissionMode(
         throw new Error('Cannot transition to auto mode: gate is not enabled')
       }
       autoModeStateModule?.setAutoModeActive(true)
-      void autoModeStateModule?.checkManagedDisableAutoModeOnEntry()
       context = stripDangerousPermissionsForAutoMode(context)
+      const fallbackMode =
+        fromMode !== 'auto' && fromMode !== 'plan' ? fromMode : 'default'
+      void autoModeStateModule
+        ?.checkManagedDisableAutoModeOnEntry({
+          refreshManagedSettings: async () => {
+            const [{ clearMdmSettingsCache }, { resetSettingsCache }] =
+              await Promise.all([
+                import('../settings/mdm/settings.js'),
+                import('../settings/settingsCache.js'),
+              ])
+            clearMdmSettingsCache()
+            resetSettingsCache()
+          },
+        })
+        .then(async res => {
+          if (!res?.disabled) return
+          autoModeStateModule?.setAutoModeCircuitBroken(true)
+          setNeedsAutoModeExitAttachment(true)
+          const notice =
+            res.reason ??
+            'Auto mode has been disabled by your organization managed settings.'
+          logForDebugging(`[auto-mode] ${notice}`, { level: 'warn' })
+          try {
+            const { getBootstrapSession } = await import('../sessionHost.js')
+            const store = getBootstrapSession().engineStore.current as
+              | {
+                  setState?: (
+                    updater: (
+                      prev: Record<string, unknown>,
+                    ) => Record<string, unknown>,
+                  ) => void
+                }
+              | undefined
+            if (store?.setState) {
+              store.setState(prev => {
+                const prevCtx = prev.toolPermissionContext as
+                  | ToolPermissionContext
+                  | undefined
+                if (!prevCtx || prevCtx.mode !== 'auto') {
+                  return prev
+                }
+                const restored = restoreDangerousPermissions({
+                  ...prevCtx,
+                  mode: fallbackMode as PermissionMode,
+                  isAutoModeAvailable: false,
+                })
+                const prevNotifs = prev.notifications as
+                  | {
+                      current?: unknown
+                      queue?: unknown[]
+                      pinned?: unknown[]
+                    }
+                  | undefined
+                const nextNotif = {
+                  key: 'auto-mode-disabled-by-managed-settings',
+                  text: notice,
+                  color: 'warning',
+                  priority: 'immediate',
+                }
+                return {
+                  ...prev,
+                  toolPermissionContext: restored,
+                  ...(prevNotifs
+                    ? {
+                        notifications: {
+                          ...prevNotifs,
+                          current: prevNotifs.current ?? nextNotif,
+                          queue: prevNotifs.current
+                            ? [...(prevNotifs.queue ?? []), nextNotif]
+                            : (prevNotifs.queue ?? []),
+                        },
+                      }
+                    : {}),
+                }
+              })
+            }
+          } catch {
+            // Non-store context (unit test or early bootstrap)
+          }
+        })
     } else if (fromUsesClassifier && !toUsesClassifier) {
       autoModeStateModule?.setAutoModeActive(false)
       setNeedsAutoModeExitAttachment(true)

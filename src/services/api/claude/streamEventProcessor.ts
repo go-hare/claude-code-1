@@ -58,6 +58,7 @@ import {
   API_ERROR_MESSAGE_PREFIX,
   type Context1mBetaRetryPhase,
   getErrorMessageIfRefusal,
+  resolveCryptanalysisSafeguardFallback,
 } from '../errors.js'
 import { EMPTY_USAGE } from '../logging.js'
 import { checkResponseForCacheBreak } from '../promptCacheBreakDetection.js'
@@ -1041,10 +1042,16 @@ export async function* processStreamEvent(deps: {
             }
           ).stop_details
           const apiRefusalCategory = stopDetails?.category ?? null
+          const cryptanalysisFallback = resolveCryptanalysisSafeguardFallback(
+            options.model,
+            apiRefusalCategory,
+          )
           const armedFallback =
-            options.refusalFallbackModel ?? options.fallbackModel
+            cryptanalysisFallback?.targetModel ??
+            options.refusalFallbackModel ??
+            options.fallbackModel
           if (
-            isRefusalFallbackEnabled() &&
+            (cryptanalysisFallback !== null || isRefusalFallbackEnabled()) &&
             armedFallback &&
             armedFallback !== options.model
           ) {
@@ -1054,7 +1061,7 @@ export async function* processStreamEvent(deps: {
               modelLane: options.refusalFallbackModelLane,
             })
             let targetModel: string | undefined = armedFallback
-            if (apiRefusalCategory != null) {
+            if (apiRefusalCategory != null && cryptanalysisFallback === null) {
               const routed = resolveStreamRefusalFallbackTarget({
                 originalModel: options.model,
                 armedFallbackModel: armedFallback,

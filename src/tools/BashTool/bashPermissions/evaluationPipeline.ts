@@ -1,5 +1,4 @@
 import { feature } from 'bun:bundle'
-import { isSandboxAutoAllowSuspendedInLayers } from 'src/engine/hostPermissionLayers.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from 'src/services/analytics/growthbook.js'
 import { logEvent } from 'src/services/analytics/index.js'
 import type { ToolUseContext } from 'src/Tool.js'
@@ -42,6 +41,7 @@ import { extractRules } from 'src/utils/permissions/PermissionUpdate.js'
 import type { PermissionUpdate } from 'src/utils/permissions/PermissionUpdateSchema.js'
 import { permissionRuleValueToString } from 'src/utils/permissions/permissionRuleParser.js'
 import { createPermissionRequestMessage } from 'src/utils/permissions/permissions.js'
+import { isSandboxAutoAllowSuspended as isSandboxAutoAllowSuspendedForContext } from 'src/utils/permissions/ruleMatching.js'
 import { getPlatform } from 'src/utils/platform.js'
 import { SandboxManager } from 'src/utils/sandbox/sandbox-adapter.js'
 import { windowsPathToPosixPath } from 'src/utils/windowsPaths.js'
@@ -356,12 +356,10 @@ async function bashToolHasPermissionInner(
     // command (`cat <<EOF | python3`) can be auto-allowed by the sandbox
     // (unless outside-reads block is active and NOT fenced by the sandbox).
     const isSandboxAutoAllowSuspendedForHeredoc =
-      (
-        appState.toolPermissionContext as {
-          sandboxAutoAllowSuspended?: boolean
-        }
-      ).sandboxAutoAllowSuspended === true ||
-      isSandboxAutoAllowSuspendedInLayers(context.permissionLayers)
+      isSandboxAutoAllowSuspendedForContext(
+        appState.toolPermissionContext,
+        context,
+      )
     const canTryPlainUnquotedHeredoc =
       !context.forRemoteExecution &&
       !isSandboxAutoAllowSuspendedForHeredoc &&
@@ -563,10 +561,10 @@ async function bashToolHasPermissionInner(
     }
   }
 
-  const isSandboxAutoAllowSuspended =
-    (appState.toolPermissionContext as { sandboxAutoAllowSuspended?: boolean })
-      .sandboxAutoAllowSuspended === true ||
-    isSandboxAutoAllowSuspendedInLayers(context.permissionLayers)
+  const sandboxAutoAllowSuspended = isSandboxAutoAllowSuspendedForContext(
+    appState.toolPermissionContext,
+    context,
+  )
 
   const outsideReadsBlockedAndUnfencedForAutoAllow =
     appState.toolPermissionContext.blockReadsOutsideWorkingDirectories ===
@@ -577,7 +575,7 @@ async function bashToolHasPermissionInner(
   // deny/ask rules, checkPathConstraints (Read/Edit deny & safetyChecks), and
   // cd+git checks so compound/control-flow payloads can never bypass them.
   const sandboxAutoAllowEligible =
-    !isSandboxAutoAllowSuspended &&
+    !sandboxAutoAllowSuspended &&
     !outsideReadsBlockedAndUnfencedForAutoAllow &&
     SandboxManager.isSandboxingEnabled() &&
     SandboxManager.isAutoAllowBashIfSandboxedEnabled() &&

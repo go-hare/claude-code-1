@@ -43,6 +43,7 @@ import { getToolSearchOrReadInfo } from '../../utils/collapseReadSearch.js';
 import { isDisklessActive } from '../../utils/disklessGuards.js';
 import { dequeueAllMatching, enqueuePendingNotification, getCommandQueue } from '../../utils/messageQueueManager.js';
 import { logForDebugging } from '../../utils/debug.js';
+import { createSleepAwareElapsedTracker, monotonicNowMs } from '../../utils/sleep.js';
 import { logError } from '../../utils/log.js';
 import { exclusiveCallQueuedBehind } from '../../services/tools/StreamingToolExecutor.js';
 import {
@@ -842,7 +843,7 @@ export function registerAgentPermissionWait(
   requestId: string,
   agentId: string,
   tool: { name: string; isMcp?: boolean } | string,
-  openedAt: number = Date.now(),
+  openedAt: number = monotonicNowMs(),
 ): () => void {
   const waitsBySession = getAgentPermissionWaitsBySession();
   let map = waitsBySession.get(sessionKey);
@@ -930,7 +931,7 @@ export function getAgentAskNoticeAttachment(
   registry: Pick<TaskRegistry, 'get'>,
   messages: readonly unknown[],
   recentMessages: readonly unknown[] = messages,
-  nowMs: number = Date.now(),
+  nowMs: number = monotonicNowMs(),
 ): AgentAskNoticeAttachment[] {
   const entries = agentPermissionWaitsByHost.peek(getBootstrapSessionHost())?.get(sessionKey);
   const open: string[] = [];
@@ -2244,7 +2245,7 @@ export function shouldThrottleSubagentTokenUpdate(options: {
   if (!options.tokenOnlyChange) return false;
   if (options.runningSubagentCount <= SUBAGENT_TOKEN_THROTTLE_RUNNING_THRESHOLD) return false;
   if (options.viewingAgentTaskId === options.taskId) return false;
-  const now = options.nowMs ?? Date.now();
+  const now = options.nowMs ?? monotonicNowMs();
   const flushMs = getLastSubagentTokenFlushMs();
   const last = flushMs.get(options.taskId);
   if (last !== undefined && now - last < SUBAGENT_TOKEN_THROTTLE_INTERVAL_MS) {
@@ -2345,7 +2346,7 @@ export function updateAgentProgress(taskId: string, progress: AgentProgress, set
         return prev;
       }
     } else if (tokenChanged) {
-      getLastSubagentTokenFlushMs().set(taskId, Date.now());
+      getLastSubagentTokenFlushMs().set(taskId, monotonicNowMs());
     }
     return {
       ...prev,
@@ -2597,14 +2598,24 @@ export function armIdleWindowTimer(taskId: string, setAppState: SetAppState, get
   clearIdleWindowTimer(taskId);
   const timers = getIdleWindowTimers();
   const rootSessionRef = new WeakRef(getBootstrapSession().root);
-  const timer = setTimeout(() => {
-    const session = rootSessionRef.deref();
-    if (!session) return;
-    runWithSession(session, () => expireIdleWindowKeepalive(taskId, setAppState, getAppState));
-  }, IDLE_WINDOW_MS);
-  // densable: u.unref?.()
-  timer.unref?.();
-  timers.set(taskId, timer);
+  // Official 2.1.345 (#340): exclude laptop/Windows sleep jumps from idle-window expiration.
+  const tracker = createSleepAwareElapsedTracker({ maxTickJumpMs: IDLE_WINDOW_MS });
+  const schedule = (delayMs: number) => {
+    const timer = setTimeout(() => {
+      const session = rootSessionRef.deref();
+      if (!session) return;
+      const activeElapsed = tracker.elapsedMs();
+      if (tracker.sleptMs() > 0 && activeElapsed < IDLE_WINDOW_MS) {
+        schedule(Math.max(100, IDLE_WINDOW_MS - activeElapsed));
+        return;
+      }
+      runWithSession(session, () => expireIdleWindowKeepalive(taskId, setAppState, getAppState));
+    }, delayMs);
+    // densable: u.unref?.()
+    timer.unref?.();
+    timers.set(taskId, timer);
+  };
+  schedule(IDLE_WINDOW_MS);
 }
 
 /**
@@ -2676,7 +2687,7 @@ export function completeAgentTask(result: AgentToolResult, registry: TaskRegistr
       sharedBackgroundWaitFirstIdle = advanceSharedPrintBgWaitFirstIdle({
         firstIdleAt: inheritedFirstIdle,
         hasRunningBgTasks: true,
-        now: Date.now(),
+        now: monotonicNowMs(),
       });
     }
 

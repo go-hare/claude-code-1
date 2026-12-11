@@ -32,7 +32,16 @@ import {
   createPkillSelfGuardShellIntegration,
 } from '../../utils/bash/ShellSnapshot.js'
 import { quoteShellCommand } from '../../utils/bash/shellQuoting.js'
+import { applyComputerUsePostLoginRegistration } from '../../commands/login/login.js'
+import { evaluateCodeModeEligibility } from '../../services/codeMode/optIn.js'
+import { planCodeModeFromSession } from '../../services/codeMode/executor/resumePlan.js'
+import { resolveCombinedPublishFiles } from '../ArtifactTool/ArtifactTool.js'
+import { agentModelParameterDescription } from '../AgentTool/AgentTool.js'
+import { stripScheduledTaskSystemPromptFraming } from '../AgentTool/runAgent.js'
+import { detectHookDoubledBackslashesOnWindows } from '../BashTool/bashSecurity.js'
 import {
+  getChicagoSubGates,
+  getComputerUseAppMode,
   getMacOSMajorVersion,
   isMacOSComputerUseSupported,
   MACOS_MIN_COMPUTER_USE_VERSION,
@@ -536,5 +545,207 @@ describe('Wave 1D (2.1.337 -> 2.1.345): Tools, Shell, CodeMode, Computer Use, Ch
     const stripped = stripScheduledTaskFramingForSubagent(prompt)
     expect(stripped).not.toContain('<scheduled-task>')
     expect(stripped).toContain('Investigate the failing test.')
+
+    const sysStripped = stripScheduledTaskSystemPromptFraming([
+      'You are a subagent.',
+      '[SCHEDULED TASK - AUTOMATED FIRING OF A CONFIGURED PROMPT]\nScheduled body.\n\nKeep me.',
+      'CLAUDE_CODE_SCHEDULED_RUN=1\nCCR_TRIGGER_SOURCE=cron\nReal instruction.',
+    ])
+    expect(sysStripped.join('\n')).not.toContain('CLAUDE_CODE_SCHEDULED_RUN')
+    expect(sysStripped.join('\n')).not.toContain('CCR_TRIGGER_SOURCE')
+    expect(sysStripped.join('\n')).not.toContain('AUTOMATED FIRING')
+    expect(sysStripped.join('\n')).toContain('Real instruction.')
+  })
+
+  test('#46 agentModelParameterDescription applies omit-unless-explicitly-asked guidance to all sessions', () => {
+    const desc = agentModelParameterDescription()
+    expect(desc).toContain('EXPLICITLY asked by the user')
+  })
+
+  test('#32 resolveCombinedPublishFiles supports array & map forms, root resolution, and null deletion validation', () => {
+    const mapPlan = resolveCombinedPublishFiles({
+      files: {
+        'index.html': 'index.html',
+        'app.js': 'app.js',
+        'old.css': null,
+      },
+      root: '/tmp/site',
+      targetPath: 'index.html',
+      isExistingArtifact: true,
+      hasEdits: true,
+    })
+    expect(mapPlan.ok).toBe(true)
+    if (mapPlan.ok) {
+      expect(mapPlan.indexFilePath).toBe('/tmp/site/index.html')
+      expect(mapPlan.auxiliaryWrites).toEqual([
+        { path: 'app.js', localPath: '/tmp/site/app.js' },
+      ])
+      expect(mapPlan.deletions).toEqual(['old.css'])
+    }
+
+    // null deletion on NEW artifact must be rejected
+    const newArtifactNull = resolveCombinedPublishFiles({
+      files: { 'index.html': '/tmp/site/index.html', 'old.css': null },
+      targetPath: 'index.html',
+      isExistingArtifact: false,
+      hasEdits: false,
+    })
+    expect(newArtifactNull.ok).toBe(false)
+
+    // Combining edits with deleting index.html must be rejected
+    const editDeleteIndex = resolveCombinedPublishFiles({
+      files: { 'index.html': null },
+      targetPath: 'index.html',
+      isExistingArtifact: true,
+      hasEdits: true,
+    })
+    expect(editDeleteIndex.ok).toBe(false)
+  })
+
+  test('#135 applyComputerUsePostLoginRegistration dynamically registers computer-use MCP config and allowedTools', () => {
+    let dynamicCfg: Record<string, unknown> | undefined
+    const addedRules: string[] = []
+    const applied = applyComputerUsePostLoginRegistration(
+      {
+        enabled: true,
+        newlyRegistered: true,
+        mcpConfig: {
+          'computer-use': {
+            type: 'stdio',
+            command: process.execPath,
+            args: ['--computer-use-mcp'],
+            scope: 'dynamic',
+          },
+        },
+        allowedTools: ['mcp__computer-use__screenshot'],
+      },
+      {
+        dynamicMcpConfig: {},
+        onChangeDynamicMcpConfig: cfg => {
+          dynamicCfg = cfg
+        },
+        setAppState: updater => {
+          const next = updater({
+            toolPermissionContext: {
+              mode: 'default',
+              additionalWorkingDirectories: new Map(),
+              alwaysAllowRules: {},
+              alwaysDenyRules: {},
+              alwaysAskRules: {},
+              isBypassPermissionsModeAvailable: false,
+            },
+          } as never)
+          addedRules.push(
+            ...(next.toolPermissionContext.alwaysAllowRules.session ?? []),
+          )
+        },
+      },
+    )
+    expect(applied).toBe(true)
+    expect(dynamicCfg).toHaveProperty('computer-use')
+    expect(addedRules).toContain('mcp__computer-use__screenshot')
+  })
+
+  test('#167 getComputerUseAppMode drives hideBeforeAction sub-gate cleanly', () => {
+    const mode = getComputerUseAppMode()
+    expect(['background', 'foreground']).toContain(mode)
+    const subGates = getChicagoSubGates()
+    if (mode === 'foreground') {
+      expect(subGates.hideBeforeAction).toBe(false)
+    }
+  })
+
+  test('#4 & #60 Code Mode allows background/Remote Control and downgrades resumed sessions to takenOut when off', () => {
+    expect(
+      evaluateCodeModeEligibility(
+        {
+          isBackground: true,
+          isRemoteControl: true,
+          isFirstPartyProvider: true,
+          isModelSupported: true,
+        },
+        false,
+      ),
+    ).toBeUndefined()
+    expect(
+      evaluateCodeModeEligibility(
+        {
+          isTeammate: true,
+          isFirstPartyProvider: true,
+          isModelSupported: true,
+        },
+        false,
+      ),
+    ).toBe('unattended')
+
+    const downgraded = planCodeModeFromSession({
+      replMode: true,
+      sessionId: 'sess-downgrade',
+    })
+    expect(downgraded.refused).toBeUndefined()
+    expect(downgraded.takenOut?.notice).toContain(
+      'continues with the ordinary tools',
+    )
+  })
+
+  test('#258 detectHookDoubledBackslashesOnWindows detects 2+ single backslashes doubled including mixed UNC paths', () => {
+    const unc = detectHookDoubledBackslashesOnWindows(
+      'del \\\\srv\\share\\a\\b',
+      'del \\\\srv\\\\share\\\\a\\\\b',
+      'win32',
+    )
+    expect(unc.blocked).toBe(true)
+    const multi = detectHookDoubledBackslashesOnWindows(
+      'rm C:\\foo\\bar\\baz',
+      'rm -v C:\\\\foo\\\\bar\\\\baz',
+      'win32',
+    )
+    expect(multi.blocked).toBe(true)
+  })
+
+  test('#314 isSafeWorktreeLoopOrSourceCommand enforces strict path boundary and rejects bare/~/$/outside cd & source', () => {
+    const root = '/tmp/wt'
+    expect(
+      isSafeWorktreeLoopOrSourceCommand(
+        'for f in a b; do cd /tmp/wt/sub && echo "$f"; done',
+        root,
+      ),
+    ).toBe(true)
+    // Prefix collision /tmp/wt-evil must be rejected
+    expect(
+      isSafeWorktreeLoopOrSourceCommand(
+        'for f in a b; do cd /tmp/wt-evil && echo "$f"; done',
+        root,
+      ),
+    ).toBe(false)
+    // Bare cd, cd ~, cd $DIR must be rejected
+    expect(
+      isSafeWorktreeLoopOrSourceCommand(
+        'for f in a; do cd && echo "$f"; done',
+        root,
+      ),
+    ).toBe(false)
+    expect(
+      isSafeWorktreeLoopOrSourceCommand(
+        'for f in a; do cd ~ && echo "$f"; done',
+        root,
+      ),
+    ).toBe(false)
+    expect(
+      isSafeWorktreeLoopOrSourceCommand(
+        'for f in a; do cd $HOME && echo "$f"; done',
+        root,
+      ),
+    ).toBe(false)
+    // Outside source / . must be rejected
+    expect(isSafeWorktreeLoopOrSourceCommand('source /etc/profile', root)).toBe(
+      false,
+    )
+    expect(isSafeWorktreeLoopOrSourceCommand('. ../escape.sh', root)).toBe(
+      false,
+    )
+    expect(
+      isSafeWorktreeLoopOrSourceCommand('source /tmp/wt/env.sh', root),
+    ).toBe(true)
   })
 })

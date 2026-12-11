@@ -554,6 +554,9 @@ export type GlobalConfig = {
   // 'unrestricted' | 'small' | 'medium' | 'large' | positive agent cap number
   workflowSizeGuideline?: 'unrestricted' | 'small' | 'medium' | 'large' | number
 
+  // Official 2.1.340 (#167): Computer Use app execution mode (macOS 15+ defaults to background)
+  computerUseAppMode?: 'background' | 'foreground'
+
   // Opus 4.5 Pro migration tracking
   opusProMigrationComplete?: boolean
   opusProMigrationTimestamp?: number

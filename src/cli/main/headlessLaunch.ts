@@ -65,6 +65,7 @@ import {
 import { getBranch } from '../../utils/git.js'
 import { gracefulShutdown } from '../../utils/gracefulShutdown.js'
 import { applyConfigEnvironmentVariables } from '../../utils/managedEnv.js'
+import { tryResolveMaxTurnsFromEnv } from '../../utils/maxTurnsEnv.js'
 import {
   initializeGrowthBook,
   resetGrowthBook,
@@ -706,41 +707,96 @@ export async function runHeadlessLaunch(params: {
   // Official 2.1.341 (#251): In `claude -p` resuming another account's or API
   // key's session without `--allow-account-switch` or
   // `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1`, refuse to send and print guidance.
-  if (
-    (options.resume || options.continue) &&
-    !options.forkSession &&
-    process.env.CLAUDE_CODE_RESUME_SESSION_OWNER_JSON
-  ) {
+  // Reads real hydrated `sessionOwner` from the resumed session when available,
+  // keeping `CLAUDE_CODE_RESUME_SESSION_OWNER_JSON` only as an explicit fallback.
+  if ((options.resume || options.continue) && !options.forkSession) {
     try {
       const { evaluateSessionOwnerMismatch } = await import(
         '../../utils/accountSwitch.js'
       )
-      const { getGlobalConfig } = await import('../../utils/config.js')
-      const recordedOwner = JSON.parse(
-        process.env.CLAUDE_CODE_RESUME_SESSION_OWNER_JSON,
-      ) as Parameters<typeof evaluateSessionOwnerMismatch>[0]['sessionOwner']
-      const oauthAcct = getGlobalConfig().oauthAccount
-      const currentOwner = oauthAcct
-        ? {
-            authKind: 'claudeai' as const,
-            accountUuid: oauthAcct.accountUuid,
-            accountEmail: oauthAcct.emailAddress,
-            organizationUuid: oauthAcct.organizationUuid,
-            workspaceName: oauthAcct.organizationName ?? undefined,
+      type SessionOwnerParam = Parameters<
+        typeof evaluateSessionOwnerMismatch
+      >[0]['sessionOwner']
+      let recordedOwner: SessionOwnerParam
+      let resolvedSessionId =
+        typeof options.resume === 'string' ? options.resume : 'session'
+      try {
+        const {
+          getLastSessionLog,
+          getLogByIndex,
+          getSessionIdFromLog,
+          getTranscriptPathForSession,
+          loadTranscriptFromFile,
+          searchSessionsByCustomTitle,
+        } = await import('../../utils/sessionStorage.js')
+        const { validateUuid } = await import('../../utils/uuid.js')
+        let logOption: unknown
+        if (options.continue) {
+          const latest = await getLogByIndex(0)
+          logOption = latest
+          const latestId = latest ? getSessionIdFromLog(latest) : undefined
+          if (latestId) resolvedSessionId = latestId
+        } else if (typeof options.resume === 'string') {
+          const maybeId = validateUuid(options.resume)
+          if (maybeId) {
+            resolvedSessionId = maybeId
+            logOption =
+              (await getLastSessionLog(maybeId).catch(() => null)) ??
+              (await loadTranscriptFromFile(
+                getTranscriptPathForSession(maybeId),
+              ).catch(() => undefined))
+          } else {
+            const trimmed = options.resume.trim()
+            if (trimmed) {
+              const matches = await searchSessionsByCustomTitle(trimmed, {
+                exact: true,
+              }).catch(() => [])
+              if (matches.length === 1) {
+                logOption = matches[0]
+                const matchedId = getSessionIdFromLog(matches[0]!)
+                if (matchedId) resolvedSessionId = matchedId
+              }
+            }
           }
-        : { authKind: 'apiKey' as const }
-      const evalRes = evaluateSessionOwnerMismatch({
-        sessionId:
-          typeof options.resume === 'string' ? options.resume : 'session',
-        sessionOwner: recordedOwner,
-        currentOwner,
-        allowAccountSwitch: Boolean(options.allowAccountSwitch),
-      })
-      if (evalRes.mismatch && !evalRes.bypassed) {
-        process.stderr.write(
-          `${evalRes.interactiveNotice}\n${evalRes.printGuidance}\n`,
-        )
-        process.exit(1)
+        }
+        const hydratedOwner = (
+          logOption as { sessionOwner?: SessionOwnerParam } | null | undefined
+        )?.sessionOwner
+        if (hydratedOwner) {
+          recordedOwner = hydratedOwner
+        }
+      } catch {
+        // Proceed to optional env fallback if transcript inspection fails
+      }
+      if (!recordedOwner && process.env.CLAUDE_CODE_RESUME_SESSION_OWNER_JSON) {
+        recordedOwner = JSON.parse(
+          process.env.CLAUDE_CODE_RESUME_SESSION_OWNER_JSON,
+        ) as SessionOwnerParam
+      }
+      if (recordedOwner) {
+        const { getGlobalConfig } = await import('../../utils/config.js')
+        const oauthAcct = getGlobalConfig().oauthAccount
+        const currentOwner = oauthAcct
+          ? {
+              authKind: 'claudeai' as const,
+              accountUuid: oauthAcct.accountUuid,
+              accountEmail: oauthAcct.emailAddress,
+              organizationUuid: oauthAcct.organizationUuid,
+              workspaceName: oauthAcct.organizationName ?? undefined,
+            }
+          : { authKind: 'apiKey' as const }
+        const evalRes = evaluateSessionOwnerMismatch({
+          sessionId: resolvedSessionId,
+          sessionOwner: recordedOwner,
+          currentOwner,
+          allowAccountSwitch: Boolean(options.allowAccountSwitch),
+        })
+        if (evalRes.mismatch && !evalRes.bypassed) {
+          process.stderr.write(
+            `${evalRes.interactiveNotice}\n${evalRes.printGuidance}\n`,
+          )
+          process.exit(1)
+        }
       }
     } catch {
       // ignore malformed env override
@@ -771,11 +827,7 @@ export async function runHeadlessLaunch(params: {
         permissionPromptToolName: options.permissionPromptTool,
         allowedTools,
         thinkingConfig,
-        maxTurns:
-          options.maxTurns ??
-          (
-            require('../../utils/maxTurnsEnv.js') as typeof import('../../utils/maxTurnsEnv.js')
-          ).tryResolveMaxTurnsFromEnv(),
+        maxTurns: options.maxTurns ?? tryResolveMaxTurnsFromEnv(),
         maxBudgetUsd: options.maxBudgetUsd,
         taskBudget: options.taskBudget
           ? { total: options.taskBudget }

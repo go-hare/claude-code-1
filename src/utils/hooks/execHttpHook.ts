@@ -1,5 +1,5 @@
 import { randomBytes } from 'crypto'
-import axios from 'axios'
+import axios, { type AxiosRequestConfig } from 'axios'
 import type { HookEvent } from 'src/entrypoints/agentSdkTypes.js'
 import { createCombinedAbortSignal } from '../combinedAbortSignal.js'
 import { logForDebugging } from '../debug.js'
@@ -32,20 +32,63 @@ export function isLocalhostHttpHookUrl(hookUrl: string): boolean {
   }
 }
 
+export type HttpHookProxyConfig = {
+  host: string
+  port: number
+  protocol: string
+}
+
 /**
- * Official 2.1.339 (#61): evaluate sandbox + corporate-proxy routing for HTTP
- * hooks. When the Bash sandbox proxy is active, HTTP hooks MUST traverse the
- * sandbox proxy (never bypass it via corporate HTTP_PROXY/HTTPS_PROXY) and
- * require the hook host in `sandbox.network.allowedDomains`.
+ * Official 2.1.345 (#69): parse `CLAUDE_CODE_RUNNER_FORWARDER_ORIGIN` into an
+ * axios proxy config so sandboxed HTTP hooks route through the runner forwarder
+ * proxy instead of bypassing it via corporate proxy agents.
+ */
+export function parseRunnerForwarderProxy(
+  origin: string | undefined = process.env.CLAUDE_CODE_RUNNER_FORWARDER_ORIGIN,
+): (HttpHookProxyConfig & { origin: string }) | undefined {
+  const trimmed = origin?.trim()
+  if (!trimmed) return undefined
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return undefined
+    }
+    const port = parsed.port
+      ? Number(parsed.port)
+      : parsed.protocol === 'https:'
+        ? 443
+        : 80
+    if (!Number.isFinite(port) || port <= 0) return undefined
+    return {
+      host: parsed.hostname,
+      port,
+      protocol: parsed.protocol.slice(0, -1),
+      origin: parsed.origin,
+    }
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Official 2.1.339 (#61) & 2.1.345 (#69): evaluate sandbox + runner forwarder +
+ * corporate-proxy routing for HTTP hooks. When the Bash sandbox proxy is active,
+ * HTTP hooks MUST traverse the sandbox / runner forwarder proxy (never bypass it
+ * via corporate HTTP_PROXY/HTTPS_PROXY) and require the hook host in
+ * `sandbox.network.allowedDomains`.
  */
 export function resolveHttpHookProxyRouting(opts: {
   hookUrl: string
-  sandboxProxy: { host: string; port: number; protocol: string } | undefined
+  sandboxProxy: HttpHookProxyConfig | undefined
   envProxyUrl: string | undefined
   bypassEnvProxy: boolean
+  runnerForwarderOrigin?: string
+  isSandboxed?: boolean
 }): {
   useSandboxProxy: boolean
+  useRunnerForwarderProxy: boolean
   useEnvProxy: boolean
+  effectiveProxy: HttpHookProxyConfig | undefined
   forwardedSandboxHost: string | undefined
   bypassGlobalProxyAgent: boolean
 } {
@@ -55,10 +98,31 @@ export function resolveHttpHookProxyRouting(opts: {
   } catch {
     hostname = undefined
   }
+  const isSandboxed =
+    opts.isSandboxed === true || opts.sandboxProxy !== undefined
+  const runnerForwarderProxy = isSandboxed
+    ? parseRunnerForwarderProxy(opts.runnerForwarderOrigin)
+    : undefined
+  if (runnerForwarderProxy) {
+    return {
+      useSandboxProxy: true,
+      useRunnerForwarderProxy: true,
+      useEnvProxy: false,
+      effectiveProxy: {
+        host: runnerForwarderProxy.host,
+        port: runnerForwarderProxy.port,
+        protocol: runnerForwarderProxy.protocol,
+      },
+      forwardedSandboxHost: hostname,
+      bypassGlobalProxyAgent: true,
+    }
+  }
   if (opts.sandboxProxy) {
     return {
       useSandboxProxy: true,
+      useRunnerForwarderProxy: false,
       useEnvProxy: false,
+      effectiveProxy: opts.sandboxProxy,
       forwardedSandboxHost:
         opts.envProxyUrl !== undefined ? hostname : undefined,
       // Override global corporate-proxy axios agents so the request actually
@@ -73,7 +137,9 @@ export function resolveHttpHookProxyRouting(opts: {
     !isLocalhost && opts.envProxyUrl !== undefined && !opts.bypassEnvProxy
   return {
     useSandboxProxy: false,
+    useRunnerForwarderProxy: false,
     useEnvProxy,
+    effectiveProxy: undefined,
     forwardedSandboxHost: undefined,
     bypassGlobalProxyAgent: isLocalhost && opts.envProxyUrl !== undefined,
   }
@@ -532,23 +598,38 @@ export async function execHttpHook(
       }
     }
 
-    // Route through sandbox network proxy when available (#61). The proxy
-    // enforces sandbox.network.allowedDomains and returns 403 for blocked
-    // domains, even when a corporate HTTP_PROXY/HTTPS_PROXY is configured.
+    // Route through sandbox / runner forwarder proxy when available (#61, #69).
+    // The proxy enforces sandbox.network.allowedDomains and returns 403 for
+    // blocked domains, even when a corporate HTTP_PROXY/HTTPS_PROXY is configured.
     const sandboxProxy = await getSandboxProxyConfig()
+    let isSandboxed = sandboxProxy !== undefined
+    if (!isSandboxed && process.env.CLAUDE_CODE_RUNNER_FORWARDER_ORIGIN) {
+      try {
+        const { SandboxManager } = await import('../sandbox/sandbox-adapter.js')
+        isSandboxed = SandboxManager.isSandboxingEnabled()
+      } catch {
+        isSandboxed = false
+      }
+    }
     const envProxyUrl = getProxyUrl()
     const routing = resolveHttpHookProxyRouting({
       hookUrl: hook.url,
       sandboxProxy,
       envProxyUrl,
       bypassEnvProxy: shouldBypassProxy(hook.url),
+      runnerForwarderOrigin: process.env.CLAUDE_CODE_RUNNER_FORWARDER_ORIGIN,
+      isSandboxed,
     })
 
-    if (routing.useSandboxProxy && sandboxProxy) {
+    if (routing.useRunnerForwarderProxy && routing.effectiveProxy) {
+      logForDebugging(
+        `Hooks: HTTP hook POST to ${hook.url} (via runner forwarder proxy ${routing.effectiveProxy.host}:${routing.effectiveProxy.port})`,
+      )
+    } else if (routing.useSandboxProxy && routing.effectiveProxy) {
       logForDebugging(
         routing.forwardedSandboxHost
-          ? `Hooks: HTTP hook POST to ${hook.url} (via sandbox proxy :${sandboxProxy.port}, forwarded_sandbox_host=${routing.forwardedSandboxHost})`
-          : `Hooks: HTTP hook POST to ${hook.url} (via sandbox proxy :${sandboxProxy.port})`,
+          ? `Hooks: HTTP hook POST to ${hook.url} (via sandbox proxy :${routing.effectiveProxy.port}, forwarded_sandbox_host=${routing.forwardedSandboxHost})`
+          : `Hooks: HTTP hook POST to ${hook.url} (via sandbox proxy :${routing.effectiveProxy.port})`,
       )
     } else if (routing.useEnvProxy) {
       logForDebugging(
@@ -558,7 +639,16 @@ export async function execHttpHook(
       logForDebugging(`Hooks: HTTP hook POST to ${hook.url}`)
     }
 
-    const response = await axios.post<string>(hook.url, jsonInput, {
+    // Use a dedicated axios instance when bypassing global corporate-proxy
+    // agents (#61, #69, #141a) so configureGlobalAgents()'s request interceptor
+    // cannot overwrite httpAgent/httpsAgent with the corporate proxyAgent.
+    const httpClient =
+      routing.bypassGlobalProxyAgent && typeof axios.create === 'function'
+        ? axios.create()
+        : axios
+    const requestConfig: AxiosRequestConfig & {
+      bypassGlobalProxyAgent?: boolean
+    } = {
       headers,
       signal: combinedSignal,
       responseType: 'text',
@@ -567,12 +657,13 @@ export async function execHttpHook(
       // Explicit false prevents axios's own env-var proxy detection; when an
       // env-var proxy is configured, the global axios interceptor installed
       // by configureGlobalAgents() handles it via httpsAgent instead.
-      // When Bash sandbox proxy is active (#61) or targeting localhost (#141),
-      // clear httpAgent/httpsAgent so corporate proxy agents do not bypass
-      // sandbox domain enforcement or refuse localhost hooks.
-      proxy: routing.useSandboxProxy && sandboxProxy ? sandboxProxy : false,
+      proxy: routing.effectiveProxy ?? false,
       ...(routing.bypassGlobalProxyAgent
-        ? { httpAgent: undefined, httpsAgent: undefined }
+        ? {
+            bypassGlobalProxyAgent: true,
+            httpAgent: undefined,
+            httpsAgent: undefined,
+          }
         : {}),
       // SSRF guard: validate resolved IPs, block private/link-local ranges
       // (but allow loopback for local dev). Skipped when any proxy is in
@@ -583,7 +674,12 @@ export async function execHttpHook(
         routing.useSandboxProxy || routing.useEnvProxy
           ? undefined
           : ssrfGuardedLookup,
-    })
+    }
+    const response = await httpClient.post<string>(
+      hook.url,
+      jsonInput,
+      requestConfig,
+    )
 
     cleanup()
 

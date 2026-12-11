@@ -38,6 +38,7 @@ import {
   resolveSyncPluginsDownloadStallMs,
 } from '../residualFinalEnvGates.js'
 import { isSessionRefsSyncEnabled } from '../sessionRefsGate.js'
+import { getInitialSettings } from '../settings/settings.js'
 import {
   getActiveSessionFromAls,
   getBootstrapSessionHost,
@@ -2151,7 +2152,9 @@ async function syncCloudSyncedPluginsImpl(): Promise<void> {
 export function isClaudeAiPluginSyncAllowed(
   settings?: { syncClaudeAiPlugins?: boolean } | null,
 ): boolean {
-  if (settings?.syncClaudeAiPlugins === false) {
+  const effectiveSettings =
+    settings === undefined ? getInitialSettings() : settings
+  if (effectiveSettings?.syncClaudeAiPlugins === false) {
     return false
   }
   return true

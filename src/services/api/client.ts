@@ -57,6 +57,7 @@ import {
   getAWSRegion,
   getVertexRegionForModel,
   isEnvTruthy,
+  parsePositiveEnvInt,
 } from '../../utils/envUtils.js'
 import { applyGzipRequestBodyInit } from '../../utils/gzipRequestBodies.js'
 import {
@@ -805,12 +806,18 @@ export async function getAnthropicClient({
       '../../utils/auth/hybridOrgLock.js'
     )
     const oauthTokens = getClaudeAIOAuthTokens()
+    const oauthValid =
+      Boolean(oauthTokens?.accessToken) &&
+      !(
+        typeof oauthTokens?.expiresAt === 'number' &&
+        oauthTokens.expiresAt <= Date.now()
+      )
     const hasConsoleFallback = Boolean(
       getAnthropicApiKeyWithSource({ skipRetrievingKeyFromApiKeyHelper: true })
         .key,
     )
     const hybridCheck = isAnthropicCredentialSetAsideForHybrid({
-      oauthValid: Boolean(oauthTokens?.accessToken),
+      oauthValid,
       hasConsoleFallbackCredential: hasConsoleFallback,
     })
     if (hybridCheck.setAside && hybridCheck.message) {
@@ -843,7 +850,7 @@ export async function getAnthropicClient({
   } = {
     defaultHeaders,
     maxRetries,
-    timeout: parseInt(process.env.API_TIMEOUT_MS || String(600 * 1000), 10),
+    timeout: parsePositiveEnvInt(process.env.API_TIMEOUT_MS) ?? 600 * 1000,
     dangerouslyAllowBrowser: true,
     fetchOptions: baseFetchOptions,
     ...(resolvedFetch && {
@@ -915,9 +922,8 @@ export async function getAnthropicClient({
     let bedrockGatewayIdpUrl: string | undefined
     let bedrockBearerToken = process.env.AWS_BEARER_TOKEN_BEDROCK?.trim()
     try {
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
       const { getActiveGatewayIdpBearerToken, getActiveGatewayIdpSession } =
-        require('../oauth/gatewayIdp.js') as typeof import('../oauth/gatewayIdp.js')
+        await import('../oauth/gatewayIdp.js')
       if (!bedrockBearerToken) {
         bedrockBearerToken = getActiveGatewayIdpBearerToken('bedrock')
       }
@@ -984,6 +990,33 @@ export async function getAnthropicClient({
   }
   if (requestProvider === 'foundry' && useFoundry) {
     const { AnthropicFoundry } = await import('@anthropic-ai/foundry-sdk')
+    // Official 2.1.340 (#125, #153, #293): Wire Enterprise Admin Console
+    // Microsoft Entra / Foundry IdP session token and baseURL before falling
+    // back to DefaultAzureCredential / az CLI.
+    let foundryIdpToken: string | undefined
+    let foundryIdpBaseUrl: string | undefined
+    let foundryHasIdpSession = false
+    let getFoundryIdpBearer: (() => string | undefined) | undefined
+    let refreshFoundryIdp: (() => Promise<string | undefined>) | undefined
+    try {
+      const {
+        getActiveGatewayIdpBearerToken,
+        getActiveGatewayIdpSession,
+        maybeRefreshGatewayIdpSession,
+      } = await import('../oauth/gatewayIdp.js')
+      const session = getActiveGatewayIdpSession('foundry')
+      foundryIdpToken = getActiveGatewayIdpBearerToken('foundry')
+      foundryHasIdpSession = Boolean(session || foundryIdpToken)
+      if (!process.env.ANTHROPIC_FOUNDRY_BASE_URL && session) {
+        foundryIdpBaseUrl =
+          session.connection.entra?.foundryBaseUrl || session.connection.url
+      }
+      getFoundryIdpBearer = () => getActiveGatewayIdpBearerToken('foundry')
+      refreshFoundryIdp = () => maybeRefreshGatewayIdpSession('foundry')
+    } catch {
+      // Optional gatewayIdp module
+    }
+
     // Determine Azure AD token provider based on configuration
     // SDK reads ANTHROPIC_FOUNDRY_API_KEY by default
     let azureADTokenProvider: (() => Promise<string>) | undefined
@@ -991,6 +1024,14 @@ export async function getAnthropicClient({
       if (skipFoundryAuth) {
         // Mock token provider for testing/proxy scenarios (similar to Vertex mock GoogleAuth)
         azureADTokenProvider = () => Promise.resolve('')
+      } else if (foundryHasIdpSession) {
+        azureADTokenProvider = async () => {
+          const live = getFoundryIdpBearer?.()
+          if (live) return live
+          const refreshed = await refreshFoundryIdp?.()
+          if (refreshed) return refreshed
+          return foundryIdpToken ?? ''
+        }
       } else {
         // Use real Azure AD authentication with DefaultAzureCredential
         const {
@@ -1006,6 +1047,10 @@ export async function getAnthropicClient({
 
     const foundryArgs: ConstructorParameters<typeof AnthropicFoundry>[0] = {
       ...ARGS,
+      ...(foundryIdpBaseUrl &&
+        !(ARGS as { baseURL?: string }).baseURL && {
+          baseURL: foundryIdpBaseUrl,
+        }),
       ...(azureADTokenProvider && { azureADTokenProvider }),
       ...(isDebugToStdErr() && { logger: createStderrLogger() }),
     }
@@ -1016,9 +1061,31 @@ export async function getAnthropicClient({
     // Official 2.1.325 #2294: fall back to os.homedir() when HOME is unset so
     // Google Cloud ADC (~/.config/gcloud/application_default_credentials.json) works.
     ensureHomeEnvForCloudCredentials()
+
+    // Official 2.1.340 (#125, #153, #293): Wire Enterprise Admin Console
+    // Vertex Workforce Identity IdP bearer/STS token before falling back to
+    // gcloud ADC.
+    let vertexIdpToken: string | undefined
+    let vertexIdpSession:
+      | Awaited<
+          ReturnType<
+            typeof import('../oauth/gatewayIdp.js')['getActiveGatewayIdpSession']
+          >
+        >
+      | undefined
+    let vertexIdpModule: typeof import('../oauth/gatewayIdp.js') | undefined
+    try {
+      vertexIdpModule = await import('../oauth/gatewayIdp.js')
+      vertexIdpSession = vertexIdpModule.getActiveGatewayIdpSession('vertex')
+      vertexIdpToken = vertexIdpModule.getActiveGatewayIdpBearerToken('vertex')
+    } catch {
+      // Optional gatewayIdp module
+    }
+    const useVertexIdpAuth = Boolean(vertexIdpToken || vertexIdpSession)
+
     // Refresh GCP credentials if gcpAuthRefresh is configured and credentials are expired
     // This is similar to how we handle AWS credential refresh for Bedrock
-    if (!skipVertexAuth) {
+    if (!skipVertexAuth && !useVertexIdpAuth) {
       await refreshGcpCredentialsIfNeeded()
     }
 
@@ -1039,6 +1106,12 @@ export async function getAnthropicClient({
       process.env['GOOGLE_APPLICATION_CREDENTIALS'] ||
       process.env['google_application_credentials']
 
+    let cachedVertexSts: {
+      token: string
+      expiresAtMs: number
+      subject: string
+    } | null = null
+
     const googleAuth = skipVertexAuth
       ? ({
           // Mock GoogleAuth for testing/proxy scenarios
@@ -1046,17 +1119,71 @@ export async function getAnthropicClient({
             getRequestHeaders: () => ({}),
           }),
         } as unknown as GoogleAuth)
-      : await buildVertexGoogleAuth({
-          ...(hasProjectEnvVar || hasKeyFile
-            ? {}
-            : {
-                projectId: process.env.ANTHROPIC_VERTEX_PROJECT_ID,
-              }),
-        })
+      : useVertexIdpAuth
+        ? ({
+            getClient: async () => ({
+              getRequestHeaders: async () => {
+                let bearer =
+                  vertexIdpModule?.getActiveGatewayIdpBearerToken('vertex')
+                if (!bearer && vertexIdpModule) {
+                  const refreshed =
+                    await vertexIdpModule.maybeRefreshGatewayIdpSession(
+                      'vertex',
+                    )
+                  if (refreshed) {
+                    bearer = refreshed
+                  }
+                }
+                bearer = bearer ?? vertexIdpToken
+                const liveSession =
+                  vertexIdpModule?.getActiveGatewayIdpSession('vertex') ??
+                  vertexIdpSession
+                if (
+                  bearer &&
+                  vertexIdpModule &&
+                  liveSession?.connection.wif &&
+                  liveSession.connection.oidc.bearerTokenType === 'id_token'
+                ) {
+                  if (
+                    cachedVertexSts &&
+                    cachedVertexSts.subject === bearer &&
+                    cachedVertexSts.expiresAtMs - Date.now() > 60_000
+                  ) {
+                    bearer = cachedVertexSts.token
+                  } else {
+                    const sts =
+                      await vertexIdpModule.exchangeWorkforceIdentityStsToken({
+                        subjectToken: bearer,
+                        wif: liveSession.connection.wif,
+                      })
+                    cachedVertexSts = {
+                      token: sts.accessToken,
+                      expiresAtMs: Date.now() + sts.expiresInSec * 1000,
+                      subject: bearer,
+                    }
+                    bearer = sts.accessToken
+                  }
+                }
+                return bearer ? { Authorization: `Bearer ${bearer}` } : {}
+              },
+            }),
+          } as unknown as GoogleAuth)
+        : await buildVertexGoogleAuth({
+            ...(hasProjectEnvVar || hasKeyFile
+              ? {}
+              : {
+                  projectId: process.env.ANTHROPIC_VERTEX_PROJECT_ID,
+                }),
+          })
 
     const vertexArgs: ConstructorParameters<typeof AnthropicVertex>[0] = {
       ...ARGS,
       region: getVertexRegionForModel(model),
+      ...(!hasProjectEnvVar &&
+        !process.env.ANTHROPIC_VERTEX_PROJECT_ID &&
+        vertexIdpSession?.connection.wif?.projectNumber && {
+          projectId: vertexIdpSession.connection.wif.projectNumber,
+        }),
       // Boundary cast required: @anthropic-ai/vertex-sdk declares GoogleAuth<JSONClient>
       // from its bundled google-auth-library types (distinct `#private` brand) whereas
       // root installs google-auth-library v10 (GoogleAuth<AuthClient>).

@@ -33,6 +33,7 @@ import {
 import {
   consumeOverdueSessionStartHooks,
   deferSessionStartHooks,
+  recordCapturedSessionStartResult,
   releaseDeferredSessionStartHooks,
   resetDeferredSessionStartHooksForTests,
 } from '../hookSessionAndPromptEvents.js'
@@ -232,11 +233,44 @@ describe('Wave 2B hooks & HTTP alignment (2.1.339-2.1.345)', () => {
     expect(localRouting.bypassGlobalProxyAgent).toBe(true)
   })
 
-  test('#141b: deferSessionStartHooks retains and releases overdue SessionStart hook outputs', () => {
+  test('#141b: deferSessionStartHooks retains and releases captured SessionStart hook outputs for rewind/edit', () => {
     deferSessionStartHooks('sess-edit')
     const releasedEmpty = releaseDeferredSessionStartHooks('sess-edit')
     expect(releasedEmpty).toEqual([])
     expect(consumeOverdueSessionStartHooks('sess-edit')).toEqual([])
+
+    // Capture at startup BEFORE any rewind/edit deferral is active
+    const startupResult = { additionalContexts: ['session-init-context'] }
+    recordCapturedSessionStartResult('sess-rewind', startupResult)
+    // Later user rewinds/edits -> deferSessionStartHooks queues captured output
+    deferSessionStartHooks('sess-rewind')
+    const released = releaseDeferredSessionStartHooks('sess-rewind')
+    expect(released).toEqual([startupResult])
+    // Next turn consumes it once without duplication
+    expect(consumeOverdueSessionStartHooks('sess-rewind')).toEqual([
+      startupResult,
+    ])
+    expect(consumeOverdueSessionStartHooks('sess-rewind')).toEqual([])
+  })
+
+  test('#69: resolveHttpHookProxyRouting routes sandboxed HTTP hooks through CLAUDE_CODE_RUNNER_FORWARDER_ORIGIN', () => {
+    const routed = resolveHttpHookProxyRouting({
+      hookUrl: 'https://hooks.corp.example/post',
+      sandboxProxy: { host: '127.0.0.1', port: 18080, protocol: 'http' },
+      envProxyUrl: 'http://corp-proxy.internal:3128',
+      bypassEnvProxy: false,
+      runnerForwarderOrigin: 'http://127.0.0.1:43123',
+      isSandboxed: true,
+    })
+    expect(routed.useRunnerForwarderProxy).toBe(true)
+    expect(routed.useSandboxProxy).toBe(true)
+    expect(routed.useEnvProxy).toBe(false)
+    expect(routed.bypassGlobalProxyAgent).toBe(true)
+    expect(routed.effectiveProxy).toEqual({
+      host: '127.0.0.1',
+      port: 43123,
+      protocol: 'http',
+    })
   })
 
   test('#148: official security-guidance hooks do not block SendMessage or subagent UserPromptSubmit', () => {

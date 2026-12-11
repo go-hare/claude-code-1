@@ -312,6 +312,10 @@ import { getBootstrapSessionHost, HostSlot } from './utils/sessionHost.js'
 import uniqBy from 'lodash-es/uniqBy.js'
 import { isUsing3PServices, isClaudeAISubscriber } from './utils/auth.js'
 import { isFirstPartyAnthropicBaseUrl } from './utils/model/providers.js'
+import {
+  hasEnterpriseAdminConsole3PIdpSession,
+  resolveConfiguredGatewayIdpConnection,
+} from './services/oauth/gatewayIdp.js'
 import env from './commands/env/index.js'
 import exit from './commands/exit/index.js'
 import exportCommand from './commands/export/index.js'
@@ -553,7 +557,42 @@ const COMMANDS = memoizePerHost<[], Command[], undefined>((): Command[] => [
   hooks,
   exportCommand,
   sandboxToggle,
-  ...(!isUsing3PServices() ? [logout, login()] : []),
+  // Official 2.1.340 (#125, #153, #293): Always register /logout and /login in
+  // COMMANDS and gate 3P visibility dynamically via isEnabled() so Enterprise
+  // Admin Console 3P IdP sign-in/sign-out works on Bedrock, Vertex, and Foundry.
+  {
+    ...logout,
+    isEnabled: () => {
+      if (!isUsing3PServices()) return logout.isEnabled()
+      if (hasEnterpriseAdminConsole3PIdpSession()) return true
+      const conn = resolveConfiguredGatewayIdpConnection()
+      const has3PIdp =
+        conn !== undefined &&
+        (conn.provider === 'bedrock' ||
+          conn.provider === 'vertex' ||
+          conn.provider === 'foundry')
+      return has3PIdp && logout.isEnabled()
+    },
+  },
+  (() => {
+    const loginCmd = login()
+    return {
+      ...loginCmd,
+      isEnabled: () => {
+        if (!isUsing3PServices()) return loginCmd.isEnabled()
+        if (hasEnterpriseAdminConsole3PIdpSession()) {
+          return loginCmd.isEnabled()
+        }
+        const conn = resolveConfiguredGatewayIdpConnection()
+        const has3PIdp =
+          conn !== undefined &&
+          (conn.provider === 'bedrock' ||
+            conn.provider === 'vertex' ||
+            conn.provider === 'foundry')
+        return has3PIdp && loginCmd.isEnabled()
+      },
+    }
+  })(),
   designConsent,
   designRevoke,
   designLogin,

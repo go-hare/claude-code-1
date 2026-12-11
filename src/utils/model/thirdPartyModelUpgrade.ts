@@ -22,7 +22,8 @@ import {
   type DensableModelCatalog,
 } from './modelCatalogCapabilities.js'
 import { isModelAllowed } from './modelAllowlist.js'
-import { getAPIProvider } from './providers.js'
+import { isModelDenied } from './entitlementOverlay.js'
+import { detectCloudModelConfigWarnings, getAPIProvider } from './providers.js'
 
 export type ThirdPartyModelTier = 'opus' | 'sonnet' | 'haiku'
 
@@ -487,4 +488,165 @@ export async function resolveUsable3PModelFallback(opts: {
     probeRefutedDocumentDefaults: refutedModelIds.length > 0,
     refutedModelIds,
   }
+}
+
+const TIER_TO_PROBE_WROTE_ENV: Record<ThirdPartyModelTier, string> = {
+  opus: THIRD_PARTY_PROBE_ENV_KEYS.probeWroteOpus,
+  sonnet: THIRD_PARTY_PROBE_ENV_KEYS.probeWroteSonnet,
+  haiku: THIRD_PARTY_PROBE_ENV_KEYS.probeWroteHaiku,
+}
+
+const TIER_TO_DEFAULT_MODEL_ENV: Record<ThirdPartyModelTier, string> = {
+  opus: 'ANTHROPIC_DEFAULT_OPUS_MODEL',
+  sonnet: 'ANTHROPIC_DEFAULT_SONNET_MODEL',
+  haiku: 'ANTHROPIC_DEFAULT_HAIKU_MODEL',
+}
+
+/**
+ * Official 2.1.345 (#306): Real lightweight provider availability/config probe
+ * for Bedrock, Vertex, and Foundry startup. Checks allowlist/denylist, cloud
+ * region/config compatibility, catalog provider IDs, and optional live countTokens
+ * check when credentials/live probing are active.
+ */
+export async function probeThirdPartyModelAvailability(
+  provider: 'bedrock' | 'vertex' | 'foundry',
+  modelId: string,
+  opts?: {
+    env?: NodeJS.ProcessEnv
+    liveProbe?: boolean
+  },
+): Promise<boolean> {
+  const trimmed = modelId.trim()
+  if (!trimmed) return false
+  const env = opts?.env ?? process.env
+  if (!isModelAllowed(trimmed) || isModelDenied(trimmed)) {
+    return false
+  }
+  if (provider === 'bedrock' || provider === 'vertex') {
+    const warnings = detectCloudModelConfigWarnings({
+      provider,
+      configuredModel: trimmed,
+      env,
+    })
+    if (
+      warnings.some(
+        w =>
+          w.code === 'bedrock_region_mismatch' ||
+          w.code === 'vertex_region_mismatch',
+      )
+    ) {
+      return false
+    }
+  }
+  const catalog = getDensableModelCatalog()
+  const catalogProviderIds = new Set(
+    catalog.models
+      .map(m => m.provider_ids[provider])
+      .filter((id): id is string => typeof id === 'string' && id.length > 0),
+  )
+  // For Foundry, accept configured deployments or catalog IDs; for Bedrock/Vertex
+  // verify provider-specific ID format or catalog membership.
+  const baseId = trimmed.replace(/\[1m\]$/i, '')
+  const looksValidForProvider =
+    catalogProviderIds.has(baseId) ||
+    (provider === 'bedrock' &&
+      (baseId.includes('anthropic.claude') ||
+        baseId.includes('application-inference-profile'))) ||
+    (provider === 'vertex' && /^claude-/i.test(baseId)) ||
+    (provider === 'foundry' && /^[A-Za-z0-9._:@/-]+$/.test(baseId))
+  if (!looksValidForProvider) {
+    return false
+  }
+  if (
+    opts?.liveProbe === true &&
+    process.env.NODE_ENV !== 'test' &&
+    !isEnvTruthy(env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC)
+  ) {
+    try {
+      const { getAnthropicClient } = await import(
+        '../../services/api/client.js'
+      )
+      const client = await getAnthropicClient({
+        maxRetries: 0,
+        model: trimmed,
+        source: '3p_startup_probe',
+      })
+      await client.beta.messages.countTokens({
+        model: baseId,
+        messages: [{ role: 'user', content: 'ping' }],
+      })
+    } catch (err) {
+      const status = (err as { status?: number } | null)?.status
+      if (status === 400 || status === 403 || status === 404) {
+        return false
+      }
+    }
+  }
+  return true
+}
+
+/**
+ * Official 2.1.345 (#306): Build ordered fallback candidates for a 3P provider
+ * tier (seeded/configured -> catalog default -> older catalog models in same
+ * family), probe them, and write `CLAUDE_CODE_3P_PROBE_WROTE_*` + stepped-down
+ * default env var when the initial candidate is unusable.
+ */
+export async function probeAndApplyThirdPartyTierDefaults(
+  provider: 'bedrock' | 'vertex' | 'foundry',
+  opts?: {
+    env?: NodeJS.ProcessEnv
+    extraCandidatesByTier?: Partial<Record<ThirdPartyModelTier, string[]>>
+    probeModel?: (modelId: string) => Promise<boolean>
+  },
+): Promise<
+  Partial<Record<ThirdPartyModelTier, ThirdPartyProbeFallbackResult>>
+> {
+  const env = opts?.env ?? process.env
+  const catalog = getDensableModelCatalog()
+  const probe =
+    opts?.probeModel ??
+    ((id: string) => probeThirdPartyModelAvailability(provider, id, { env }))
+  const results: Partial<
+    Record<ThirdPartyModelTier, ThirdPartyProbeFallbackResult>
+  > = {}
+  const tiers: readonly ThirdPartyModelTier[] = ['opus', 'sonnet', 'haiku']
+  for (const tier of tiers) {
+    const seededKey =
+      tier === 'opus'
+        ? THIRD_PARTY_PROBE_ENV_KEYS.seededOpus
+        : tier === 'sonnet'
+          ? THIRD_PARTY_PROBE_ENV_KEYS.seededSonnet
+          : undefined
+    const rawCandidates: Array<string | null | undefined> = [
+      ...(opts?.extraCandidatesByTier?.[tier] ?? []),
+      seededKey ? env[seededKey] : undefined,
+      env[TIER_TO_DEFAULT_MODEL_ENV[tier]],
+      ...catalog.models
+        .filter(m => m.id.toLowerCase().includes(tier))
+        .map(m => m.provider_ids[provider]),
+    ]
+    const seen = new Set<string>()
+    const candidates: string[] = []
+    for (const c of rawCandidates) {
+      const trimmed = c?.trim()
+      if (trimmed && !seen.has(trimmed)) {
+        seen.add(trimmed)
+        candidates.push(trimmed)
+      }
+    }
+    if (candidates.length === 0) continue
+    const fallbackResult = await resolveUsable3PModelFallback({
+      candidates,
+      probeModel: probe,
+    })
+    results[tier] = fallbackResult
+    if (fallbackResult.probeRefutedDocumentDefaults && fallbackResult.modelId) {
+      env[TIER_TO_PROBE_WROTE_ENV[tier]] = fallbackResult.modelId
+      env[TIER_TO_DEFAULT_MODEL_ENV[tier]] = fallbackResult.modelId
+      logForDebugging(
+        `[${provider}-probe] ${tier}: refuted (${fallbackResult.refutedModelIds.join(', ')}); stepped down to ${fallbackResult.modelId} (${TIER_TO_PROBE_WROTE_ENV[tier]})`,
+      )
+    }
+  }
+  return results
 }

@@ -73,6 +73,7 @@ import { getProjectMcpServerStatusStrict } from 'src/services/mcp/utils.js'
 import { isClaudeInChromeMCPServer } from 'src/utils/claudeInChrome/common.js'
 import { isComputerUseMCPServer } from 'src/utils/computerUse/common.js'
 import { isEnvTruthy } from 'src/utils/envUtils.js'
+import { setAgentRequestCacheSafeParams } from 'src/utils/plugins/functionHooks/state.js'
 import { advanceSharedPrintBgWaitFirstIdle } from 'src/utils/printBgWaitCore.js'
 import {
   assertHostNotSsrfBlocked,
@@ -1738,7 +1739,9 @@ async function* runAgentInner({
 
   // Official ENABLE_APPEND_SUBAGENT_PROMPT: append CLI/SDK extra to non-fork
   // subagents (useExactTools fork children skip to preserve cache prefix).
-  const agentSystemPrompt = override?.systemPrompt
+  // Official 2.1.345 (#316): strip scheduled-task system prompt framing from
+  // subagent system prompts (unless fork exact-prefix caching has no framing).
+  const rawAgentSystemPrompt = override?.systemPrompt
     ? override.systemPrompt
     : asSystemPrompt(
         mergeAppendSubagentSystemPrompt({
@@ -1754,6 +1757,24 @@ async function* runAgentInner({
           useExactTools,
         }),
       )
+  const hasScheduledEnv =
+    isEnvTruthy(process.env.CLAUDE_CODE_SCHEDULED_RUN) ||
+    Boolean(process.env.CCR_TRIGGER_SOURCE?.trim())
+  const hasScheduledFraming = rawAgentSystemPrompt.some(
+    seg =>
+      seg.includes('CLAUDE_CODE_SCHEDULED_RUN') ||
+      seg.includes('CCR_TRIGGER_SOURCE') ||
+      seg.includes(
+        '[SCHEDULED TASK - AUTOMATED FIRING OF A CONFIGURED PROMPT]',
+      ) ||
+      /<scheduled-task\b/i.test(seg),
+  )
+  const agentSystemPrompt =
+    hasScheduledFraming || (hasScheduledEnv && !useExactTools)
+      ? asSystemPrompt(
+          stripScheduledTaskSystemPromptFraming(rawAgentSystemPrompt),
+        )
+      : rawAgentSystemPrompt
 
   // Determine abortController:
   // - Override takes precedence
@@ -2217,14 +2238,18 @@ async function* runAgentInner({
   }
 
   // Expose cache-safe params for background summarization (prompt cache sharing)
+  // and Official 2.1.345 (#8): record latest per-agentId cache-safe params so
+  // function-hook `$.model.complete({ from: { agentId } })` works in live runs.
+  const agentCacheSafeParams = {
+    systemPrompt: agentSystemPrompt,
+    userContext: resolvedUserContext,
+    systemContext: resolvedSystemContext,
+    toolUseContext: agentToolUseContext,
+    forkContextMessages: initialMessages,
+  }
+  setAgentRequestCacheSafeParams(agentId, agentCacheSafeParams)
   if (onCacheSafeParams) {
-    onCacheSafeParams({
-      systemPrompt: agentSystemPrompt,
-      userContext: resolvedUserContext,
-      systemContext: resolvedSystemContext,
-      toolUseContext: agentToolUseContext,
-      forkContextMessages: initialMessages,
-    })
+    onCacheSafeParams(agentCacheSafeParams)
   }
 
   // Record initial messages before the query loop starts, plus the agentType
@@ -2968,6 +2993,36 @@ async function getAgentSystemPrompt(
       enabledToolNames,
     )
   }
+}
+
+const SCHEDULED_TASK_SYSTEM_FRAMING_PATTERNS = [
+  /\[SCHEDULED TASK - AUTOMATED FIRING OF A CONFIGURED PROMPT\][\s\S]*?(?:\n\n|$)/gi,
+  /<scheduled-task\b[^>]*>[\s\S]*?<\/scheduled-task>/gi,
+  /^.*(?:CLAUDE_CODE_SCHEDULED_RUN|CCR_TRIGGER_SOURCE).*$\n?/gim,
+  /^.*(?:This session was started by a scheduled task|scheduled task on this account, delivered by the scheduler).*$\n?/gim,
+]
+
+/**
+ * Official 2.1.345 (#316): exclude/strip scheduled-task system prompt framing
+ * (`CLAUDE_CODE_SCHEDULED_RUN`, `CCR_TRIGGER_SOURCE`, scheduled-task system
+ * directives) when spawning subagents so delegated workers receive only their
+ * own task instructions.
+ */
+export function stripScheduledTaskSystemPromptFraming(
+  segments: readonly string[],
+): string[] {
+  const out: string[] = []
+  for (const segment of segments) {
+    let cleaned = segment
+    for (const pattern of SCHEDULED_TASK_SYSTEM_FRAMING_PATTERNS) {
+      cleaned = cleaned.replace(pattern, '')
+    }
+    cleaned = cleaned.trim()
+    if (cleaned.length > 0) {
+      out.push(cleaned)
+    }
+  }
+  return out
 }
 
 /**

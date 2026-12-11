@@ -65,10 +65,8 @@ function readModuleTree(entryPath: string, subDir: string): string {
 describe('densable 2.1.246 generateSessionTitle fe/B', () => {
   test('source-locks official W prompt, J=10, B session wrap, and REPL gate', () => {
     const src = readFileSync(join(utilsRoot, 'sessionTitle.ts'), 'utf8')
-    expect(src).toContain(
-      'You are naming a coding session so the user can pick it out of a long list of sessions',
-    )
-    expect(src).toContain('not a sentence describing the task')
+    expect(src).toContain('SESSION_TITLE_GOAL_PROMPT')
+    expect(src).not.toContain('not a sentence describing the task')
     expect(src).toContain('SESSION_TITLE_MIN_LENGTH = 10')
     expect(src).toContain('<session>')
     expect(src).toContain('stripMarkdownJsonFence')

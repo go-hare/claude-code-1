@@ -35,6 +35,7 @@ import {
   selectRangeTo,
   selectsOnShiftClick,
   shiftAnchor,
+  shiftSelection,
   startSelection,
   updateSelection,
 } from '../selection.js'
@@ -206,7 +207,7 @@ describe('Wave 2D — official 2.1.339–2.1.345 Ink alignment', () => {
     modes.resetAll()
   })
 
-  test('#231 literal special key words split into single chars so typing/dictation never navigates or cancels', () => {
+  test('#231 literal special key words emit a single nameless text key so typing/dictation never navigates or cancels', () => {
     expect(SPECIAL_KEY_NAMES.has('down')).toBe(true)
     expect(isNamedSpecialKey({ key: 'escape', name: 'escape' }, 'escape')).toBe(
       true,
@@ -214,12 +215,18 @@ describe('Wave 2D — official 2.1.339–2.1.345 Ink alignment', () => {
     expect(isNamedSpecialKey({ key: 'escape', name: '' }, 'escape')).toBe(false)
 
     const state = { ...INITIAL_STATE }
-    for (const word of ['down', 'escape', 'return', 'tab']) {
+    for (const word of ['up', 'down', 'escape', 'return', 'tab']) {
       const [parsed] = parseMultipleKeypresses(state, word)
       const keys = parsed.filter((k): k is ParsedKey => k.kind === 'key')
-      expect(keys.map(k => k.sequence).join('')).toBe(word)
-      expect(keys.every(k => k.name !== word)).toBe(true)
-      expect(keys.length).toBe(word.length)
+      expect(keys.length).toBe(1)
+      expect(keys[0]!.name).toBe('')
+      expect(keys[0]!.sequence).toBe(word)
+      expect(
+        isNamedSpecialKey(
+          { key: keys[0]!.sequence ?? '', name: keys[0]!.name ?? '' },
+          word,
+        ),
+      ).toBe(false)
     }
   })
 
@@ -256,6 +263,16 @@ describe('Wave 2D — official 2.1.339–2.1.345 Ink alignment', () => {
     dragFromRangeEnd(sel, 11, 0)
     expect(getSelectedText(sel, screen)).toBe('abcdef ghijk')
     finishRange(sel)
+
+    // Bare click sets rangeStart without an active anchor; scrolling must shift
+    // rangeStart so a subsequent Shift-click anchors at the scrolled row.
+    const scrolled = createSelectionState()
+    keepRangeStart(scrolled, 2, 10)
+    expect(scrolled.anchor).toBeNull()
+    shiftAnchor(scrolled, -3, 0, 20)
+    expect(scrolled.rangeStart).toEqual({ col: 2, row: 7 })
+    shiftSelection(scrolled, -2, 0, 20, 80)
+    expect(scrolled.rangeStart).toEqual({ col: 2, row: 5 })
   })
 
   test('#329 shiftAnchor reconciles scrolled-off lines without duplicate or out-of-order text', () => {

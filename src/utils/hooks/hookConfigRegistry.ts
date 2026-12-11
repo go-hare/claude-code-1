@@ -35,6 +35,7 @@ import {
 } from './hookCore.js'
 import { shouldFailClosedHookInput } from './hookInputHelpers.js'
 import {
+  getHookMatcherProjectRoot,
   getHooksConfigFromSnapshot,
   shouldAllowManagedHooksOnly,
   shouldDisableAllHooksIncludingManaged,
@@ -566,8 +567,9 @@ function hookDedupKey(m: MatchedHook, payload: string): string {
   // hook command. Namespace async command hooks by host vs project scope.
   const isAsync =
     m.hook.type === 'command' && Boolean((m.hook as { async?: boolean }).async)
+  const asyncProjectRoot = m.ownProjectRoot ?? m.projectRoot
   const asyncScope = isAsync
-    ? `\0async:${m.projectRoot ? `project:${m.projectRoot}` : 'host'}`
+    ? `\0async:${asyncProjectRoot ? `project:${asyncProjectRoot}` : 'host'}`
     : ''
   return `${m.pluginRoot ?? m.skillRoot ?? ''}${asyncScope}\0${payload}`
 }
@@ -1021,6 +1023,16 @@ export async function getMatchingHooks(
           !('origin' in matcher)
             ? { projectRoot: matcher.projectRoot }
             : {}),
+          ...(() => {
+            const ownRoot = getHookMatcherProjectRoot(matcher)
+            return ownRoot !== undefined &&
+              !('pluginRoot' in matcher) &&
+              !('skillRoot' in matcher) &&
+              !('deviceOwner' in matcher) &&
+              !('origin' in matcher)
+              ? { ownProjectRoot: ownRoot }
+              : {}
+          })(),
           ...(asOwnTool && {
             asOwnTool: true,
             asStandIn: directHit,

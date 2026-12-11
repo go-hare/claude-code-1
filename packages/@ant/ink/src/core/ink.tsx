@@ -650,7 +650,8 @@ export default class Ink {
   dropsInput(target: dom.DOMElement, input: string, pressedAt: number | undefined, detail?: unknown): boolean {
     if (pressedAt === undefined || !this.isTimingPresses()) return false;
     this.noteQueueWritten();
-    return this.inputGate.drops(target, input, pressedAt, detail);
+    const at = this.inputGate.asArrivedAt(pressedAt, this.pressClock());
+    return this.inputGate.drops(target, input, at, detail);
   }
 
   noteIfStray(event: KeyboardEvent | PasteEvent, target: dom.DOMElement): void {
@@ -665,12 +666,16 @@ export default class Ink {
   }
 
   private noteFrameWritten(): void {
+    const now = this.pressClock();
     const frame = (this.rootNode.lastFrame = this.rootNode.nextFrame ?? {
       writtenAt: Number.POSITIVE_INFINITY,
     });
-    this.queuedFrames.push({ frame, queuedAt: this.pressClock() });
+    this.queuedFrames.push({ frame, queuedAt: now });
     this.rootNode.nextFrame = { writtenAt: Number.POSITIVE_INFINITY };
     this.noteQueueWritten();
+    if (!this.rootNode.firstFrame || !Number.isFinite(this.rootNode.firstFrame.writtenAt)) {
+      this.noteDrawn(this.rootNode, now);
+    }
   }
 
   private noteQueueWritten(): void {
@@ -3190,6 +3195,14 @@ export default class Ink {
     this.releasePointerCapture(col, row, mods, fine);
     const target = findPointerHoverTarget(this.rootNode, col, row);
     if (!target) return false;
+    if (this.isTimingPresses() && pressedAt !== undefined) {
+      this.noteQueueWritten();
+      const at = this.inputGate.asArrivedAt(pressedAt, this.pressClock());
+      if (this.inputGate.isDroppedClick(target, at)) {
+        this.inputGate.drops(target, 'click', at);
+        return true;
+      }
+    }
     this.pointer.capture = { node: target, button, col, row, pressedAt };
     dispatchPointer(target, 'down', col, row, button, mods, fine);
     return true;

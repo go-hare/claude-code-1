@@ -1,6 +1,7 @@
 import type { ToolUseBlock } from '@anthropic-ai/sdk/resources/index.mjs'
 import type { QuerySource } from '../constants/querySource.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../services/analytics/growthbook.js'
+import { resolveCryptanalysisSafeguardFallback } from '../services/api/errors.js'
 import type { ToolUseContext } from '../Tool.js'
 import type {
   AssistantMessage,
@@ -534,8 +535,9 @@ export function maybeSkillInlineCommandHandoffNotRun(
 export function resolveRefusalFallbackCandidate(input: {
   currentModel: string
   fallbackModel?: string
+  apiRefusalCategory?: unknown
 }): string | undefined {
-  const { currentModel, fallbackModel } = input
+  const { currentModel, fallbackModel, apiRefusalCategory } = input
   const isCandidateUsable = (
     candidate: string | undefined,
   ): candidate is string => {
@@ -557,6 +559,19 @@ export function resolveRefusalFallbackCandidate(input: {
       // Entitlement overlay unavailable in minimal test environments
     }
     return true
+  }
+
+  // Official 2.1.345 (#292): On `cryptanalysis` safeguard refusals, auto-switch
+  // claude-fable-5-2 -> claude-fable-5-1 and claude-opus-5-5 -> claude-opus-5
+  // (preserving `[1m]`).
+  if (apiRefusalCategory === 'cryptanalysis') {
+    const cryptFallback = resolveCryptanalysisSafeguardFallback(
+      currentModel,
+      apiRefusalCategory,
+    )
+    if (cryptFallback && isCandidateUsable(cryptFallback.targetModel)) {
+      return cryptFallback.targetModel
+    }
   }
 
   const raw =

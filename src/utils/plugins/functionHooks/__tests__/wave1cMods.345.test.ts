@@ -23,7 +23,11 @@ import {
   validateModelMessages,
   validateModelTools,
 } from '../constants.js'
-import { runModelComplete } from '../toolsAndAgents.js'
+import {
+  applyRewrittenModelCompletePrompt,
+  resolveMaxTokensFromPrefix,
+  runModelComplete,
+} from '../toolsAndAgents.js'
 import { handleHostOp } from '../hostOp.js'
 
 describe('Wave 1C Mods Runtime (#8, #65)', () => {
@@ -309,6 +313,71 @@ describe('Wave 1C Mods Runtime (#8, #65)', () => {
           { prompt: 'Risks?', from: { agentId: 'agent-a' } },
         ]),
       ).rejects.toThrow(/cannot add or drop `from`/)
+    })
+
+    test('populates resolved conversation model before model.complete hooks when from omits model, applies rewritten e.prompt on promptMessages, and reads prefix maxTokens', async () => {
+      let seenModelInHook: unknown
+      setAgentRequestCacheSafeParams('agent-model', {
+        forkContextMessages: [
+          {
+            type: 'user',
+            uuid: 'u1',
+            message: { role: 'user', content: 'hi' },
+          } as never,
+        ],
+        systemPrompt: [] as never,
+        userContext: {},
+        systemContext: {},
+        toolUseContext: {
+          options: {
+            mainLoopModel: 'claude-opus-4-6',
+            maxTokens: 12345,
+          },
+        } as never,
+      })
+
+      setLoadedFunctionHooksModules([
+        {
+          name: 'inspect-model-mod',
+          patterns: ['model.complete'],
+          hooks: [
+            {
+              pattern: 'model.complete',
+              hook: async (_api, ev) => {
+                seenModelInHook = ev.model
+                return { isAnswered: true, text: 'ok', usage: {} }
+              },
+            },
+          ],
+        },
+      ])
+
+      await handleHostOp('model.complete', [
+        { prompt: 'Summarize', from: { agentId: 'agent-model' } },
+      ])
+      expect(seenModelInHook).toBe('claude-opus-4-6')
+
+      // Rewriting e.prompt on a promptMessages call drops stale promptMessages
+      const initial = normalizeModelCompleteInput({
+        model: 'claude-sonnet-4-6',
+        prompt: [{ role: 'user', content: 'original msg' }],
+      })
+      const rewritten = applyRewrittenModelCompletePrompt(initial, {
+        ...initial,
+        prompt: 'rewritten by hook',
+      })
+      expect(rewritten.prompt).toBe('rewritten by hook')
+      expect(rewritten.promptMessages).toBeUndefined()
+
+      // Leaving e.prompt untouched preserves promptMessages
+      const unchanged = applyRewrittenModelCompletePrompt(initial, {
+        ...initial,
+      })
+      expect(Array.isArray(unchanged.promptMessages)).toBe(true)
+
+      // Prefix maxTokens resolution reads conversation maxTokens from prefixCacheParams
+      const params = getAgentRequestCacheSafeParams('agent-model')!
+      expect(resolveMaxTokensFromPrefix(params)).toBe(12345)
     })
   })
 })

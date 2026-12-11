@@ -51,6 +51,7 @@ import {
   baseIsSupportedPlatform,
   isSandboxingEnabled,
   isSandboxRequired,
+  resolveSandboxRuntimeOnPath,
 } from './diagnostics.js'
 import {
   cleanupLinuxSandboxPlaceholderFiles,
@@ -263,6 +264,18 @@ export async function initialize(
       const settings = getSettings_DEPRECATED()
       const runtimeConfig = convertToSandboxRuntimeConfig(settings)
       const platForInit = getPlatform()
+      // Official 2.1.345 (#356): Probe `@anthropic-ai/sandbox-runtime` (srt) on
+      // PATH (including `~/.npm-global/bin`) during lifecycle initialization so
+      // missing runtime diagnostics surface actionable `--prefix ~/.npm-global`
+      // reinstall guidance.
+      const runtimeProbe = resolveSandboxRuntimeOnPath()
+      if (runtimeProbe.found && runtimeProbe.path) {
+        logForDebugging(
+          `[sandbox] Resolved sandbox runtime on PATH: ${runtimeProbe.path}`,
+        )
+      } else if (runtimeProbe.guidance) {
+        logForDebugging(`[sandbox] ${runtimeProbe.guidance}`, { level: 'warn' })
+      }
       if (platForInit === 'linux' || platForInit === 'wsl') {
         hostState.srtAllowNestedUserns =
           getSrtAllowNestedUsernsEnv(settings)[SRT_ALLOW_NESTED_USERNS_ENV]

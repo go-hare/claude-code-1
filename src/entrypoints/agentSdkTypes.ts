@@ -30,10 +30,22 @@ export * from './sdk/toolTypes.js'
 // ============================================================================
 
 import type {
+  HookInputBase,
   SDKResultMessage,
   SDKSessionInfo,
   SDKUserMessage,
 } from './sdk/coreTypes.js'
+
+/**
+ * Official 2.1.345 (#296): common fields shared by hook input payloads,
+ * including `model` and `context_window.context_window_size`.
+ */
+export type BaseHookInput = HookInputBase & {
+  model?: string
+  context_window?: {
+    context_window_size: number
+  }
+}
 // Import types needed for function signatures
 import type {
   AnyZodRawShape,

@@ -26,6 +26,10 @@ import {
 } from './git/gitFilesystem.js'
 import { RootSessionSlot } from './hostSlot.js'
 import { logError } from './log.js'
+import {
+  isMacosTccProtectedHomeSubdir,
+  shouldSkipRecursiveHomeWatch,
+} from './macosTcc.js'
 import { memoizeWithLRU } from './memoize.js'
 import { getBootstrapSession } from './sessionRoot.js'
 import { internalToolSubprocessEnv } from './subprocessEnv.js'
@@ -235,12 +239,23 @@ function probeGitRoot(startPath: string): string | typeof GIT_ROOT_NOT_FOUND {
   let current = resolve(startPath)
   const root = current.substring(0, current.indexOf(sep) + 1) || sep
   let statCount = 0
+  let cwdIsHome = false
+  try {
+    cwdIsHome = shouldSkipRecursiveHomeWatch(getCwd())
+  } catch {
+    cwdIsHome = false
+  }
 
   while (current !== root) {
     // 2.1.323 #2161: Do not probe autofs map roots (e.g. `/home` on Linux)
     // or entries in `CLAUDE_CODE_AUTOMOUNT_ROOTS` — looking up `.git` there
     // can trigger slow/hanging automounter lookups.
-    if (!isAutomountMapRoot(current)) {
+    // Official 2.1.339 (#47) + 2.1.345 (#330): When cwd is `$HOME`, skip
+    // probing macOS TCC-protected subdirectories (Desktop, Documents, etc.).
+    if (
+      !isAutomountMapRoot(current) &&
+      !(cwdIsHome && isMacosTccProtectedHomeSubdir(current))
+    ) {
       try {
         const gitPath = join(current, '.git')
         statCount++

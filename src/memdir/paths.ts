@@ -449,12 +449,22 @@ export function hasAutoMemPathOverride(): boolean {
 }
 
 /**
+ * Official 2.1.339 (#42): normalize Windows drive-letter casing so git
+ * worktrees returning lowercase `c:\...` inherit the same auto-memory
+ * directory as main checkouts using uppercase `C:\...`.
+ */
+export function normalizeWindowsDriveLetter(p: string): string {
+  return /^[a-z]:[\\/]/.test(p) ? p[0]!.toUpperCase() + p.slice(1) : p
+}
+
+/**
  * Returns the canonical git repo root if available, otherwise falls back to
  * the stable project root. Uses findCanonicalGitRoot so all worktrees of the
  * same repo share one auto-memory directory (anthropics/claude-code#24382).
  */
 function getAutoMemBase(): string {
-  return findCanonicalGitRoot(getProjectRoot()) ?? getProjectRoot()
+  const base = findCanonicalGitRoot(getProjectRoot()) ?? getProjectRoot()
+  return normalizeWindowsDriveLetter(base)
 }
 
 /**

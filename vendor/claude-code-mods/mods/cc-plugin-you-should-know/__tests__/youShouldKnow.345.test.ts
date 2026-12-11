@@ -157,10 +157,10 @@ describe('cc-plugin-you-should-know 2.1.345 alignment (#174 & #255)', () => {
   })
 
   describe('#174 dismissal follow-up survey gated to ~1-in-5 (ASKED_CHANCE)', () => {
-    test('exposes ASKED_CHANCE (~0.2), ASKED_MS (20000), and ASKED_WAYS', () => {
+    test('exposes ASKED_CHANCE (~0.2), ASKED_MS (20000), and REWRITE_DIRECTIONS', () => {
       expect(ysk.ASKED_CHANCE).toBeCloseTo(0.2, 5)
       expect(ysk.ASKED_MS).toBe(20000)
-      expect(ysk.ASKED_WAYS).toEqual({
+      expect(ysk.REWRITE_DIRECTIONS).toEqual({
         simpler_words: 'in simpler words',
         less_detail: 'with less detail',
         more_detail: 'in more detail',

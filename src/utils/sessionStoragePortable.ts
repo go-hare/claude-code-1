@@ -7,8 +7,8 @@
  */
 
 import type { UUID } from 'crypto'
-import { type Dirent, lstatSync } from 'fs'
-import { open as fsOpen, lstat, readdir, realpath } from 'fs/promises'
+import { type Dirent, lstatSync, mkdirSync } from 'fs'
+import { open as fsOpen, lstat, mkdir, readdir, realpath } from 'fs/promises'
 import {
   basename,
   dirname,
@@ -811,10 +811,111 @@ export function projectDirNameOverrideCacheKey(
   return `${env.CLAUDE_CONFIG_DIR ?? ''}\0${env.CLAUDE_CODE_PROJECT_DIR_NAME ?? ''}`
 }
 
+/**
+ * Official 2.1.339 (#16): Real filesystem `ENAMETOOLONG` 143-byte project
+ * directory fallback for encrypted Linux home directories (eCryptfs/fscrypt).
+ * Uses lazy require of `./config/project.js` to avoid a static cycle through
+ * `path.ts` → `sessionStoragePortable.ts`.
+ */
+const encryptedHomeDirFallbacks = new Map<string, string>()
+
+function loadEncryptedHomeShortener(): {
+  shortenProjectDirForEncryptedHome: (name: string) => string
+  getProjectDirCandidateNamesForLookup: (name: string) => string[]
+} {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  return require('./config/project.js') as typeof import('./config/project.js')
+}
+
+export function isNameTooLongError(err: unknown): boolean {
+  return (
+    err !== null &&
+    typeof err === 'object' &&
+    'code' in err &&
+    (err as { code?: unknown }).code === 'ENAMETOOLONG'
+  )
+}
+
+export function getShortenedProjectDirNameForEncryptedHome(
+  sanitizedName: string,
+): string {
+  return loadEncryptedHomeShortener().shortenProjectDirForEncryptedHome(
+    sanitizedName,
+  )
+}
+
+export function getProjectDirCandidateNames(sanitizedName: string): string[] {
+  return loadEncryptedHomeShortener().getProjectDirCandidateNamesForLookup(
+    sanitizedName,
+  )
+}
+
+export function shortenProjectDirPathOnENAMETOOLONG(
+  dirPath: string,
+): string | null {
+  const dirName = basename(dirPath)
+  const shortened = getShortenedProjectDirNameForEncryptedHome(dirName)
+  if (shortened === dirName) return null
+  encryptedHomeDirFallbacks.set(dirName, shortened)
+  return join(dirname(dirPath), shortened)
+}
+
+export function ensureProjectDirSync(
+  dirPath: string,
+  opts: { recursive?: boolean; mode?: number } = {
+    recursive: true,
+    mode: 0o700,
+  },
+  mkdirFn: (
+    path: string,
+    options?: { recursive?: boolean; mode?: number },
+  ) => unknown = mkdirSync,
+): string {
+  try {
+    mkdirFn(dirPath, opts)
+    return dirPath
+  } catch (err) {
+    if (!isNameTooLongError(err)) throw err
+    const fallbackDir = shortenProjectDirPathOnENAMETOOLONG(dirPath)
+    if (!fallbackDir) throw err
+    mkdirFn(fallbackDir, opts)
+    return fallbackDir
+  }
+}
+
+export async function ensureProjectDirAsync(
+  dirPath: string,
+  opts: { recursive?: boolean; mode?: number } = {
+    recursive: true,
+    mode: 0o700,
+  },
+  mkdirFn: (
+    path: string,
+    options?: { recursive?: boolean; mode?: number },
+  ) => Promise<unknown> = mkdir,
+): Promise<string> {
+  try {
+    await mkdirFn(dirPath, opts)
+    return dirPath
+  } catch (err) {
+    if (!isNameTooLongError(err)) throw err
+    const fallbackDir = shortenProjectDirPathOnENAMETOOLONG(dirPath)
+    if (!fallbackDir) throw err
+    await mkdirFn(fallbackDir, opts)
+    return fallbackDir
+  }
+}
+
+export function resetEncryptedHomeFallbackForTests(): void {
+  encryptedHomeDirFallbacks.clear()
+}
+
 export function getProjectDir(projectDir: string): string {
   // densable XLe: (CLAUDE_CONFIG_DIR ? bws(PROJECT_DIR_NAME) : void 0) ?? sanitize
   const override = getProjectDirNameOverride()
-  return join(getProjectsDir(), override ?? sanitizePath(projectDir))
+  const baseName = override ?? sanitizePath(projectDir)
+  const effectiveName = encryptedHomeDirFallbacks.get(baseName) ?? baseName
+  return join(getProjectsDir(), effectiveName)
 }
 
 /**
@@ -878,18 +979,39 @@ export async function findProjectDirs(projectPath: string): Promise<string[]> {
   const projectsDir = getProjectsDir()
   const exact = getProjectDir(projectPath)
   const found: string[] = []
-  try {
-    const exactStat = await lstat(exact)
-    if (
-      !exactStat.isSymbolicLink() &&
-      exactStat.isDirectory() &&
-      (await isPathWithinDir(exact, projectsDir))
-    ) {
-      await readdir(exact)
-      found.push(exact)
+  const seenExact = new Set<string>()
+  const caseInsensitive = process.platform === 'win32'
+  const norm = (s: string) => (caseInsensitive ? s.toLowerCase() : s)
+
+  // Official 2.1.339 (#16): probe BOTH the standard sanitized project dir AND
+  // its deterministic <=143-byte eCryptfs/encrypted-home shortened sibling.
+  const exactCandidates = [exact]
+  const override = getProjectDirNameOverride()
+  if (!override) {
+    for (const candidateName of getProjectDirCandidateNames(
+      sanitizePath(projectPath),
+    )) {
+      const candidatePath = join(projectsDir, candidateName)
+      if (!exactCandidates.some(p => norm(p) === norm(candidatePath))) {
+        exactCandidates.push(candidatePath)
+      }
     }
-  } catch {
-    // exact may be absent when only a hash-mismatched sibling exists
+  }
+  for (const candidate of exactCandidates) {
+    try {
+      const candidateStat = await lstat(candidate)
+      if (
+        !candidateStat.isSymbolicLink() &&
+        candidateStat.isDirectory() &&
+        (await isPathWithinDir(candidate, projectsDir))
+      ) {
+        await readdir(candidate)
+        found.push(candidate)
+        seenExact.add(norm(candidate))
+      }
+    } catch {
+      // candidate may be absent or ENAMETOOLONG on encrypted home
+    }
   }
 
   const sanitized = sanitizePath(projectPath)
@@ -897,10 +1019,7 @@ export async function findProjectDirs(projectPath: string): Promise<string[]> {
     return found
   }
 
-  const caseInsensitive = process.platform === 'win32'
-  const norm = (s: string) => (caseInsensitive ? s.toLowerCase() : s)
   const prefix = norm(sanitized.slice(0, MAX_SANITIZED_LENGTH) + '-')
-  const exactNorm = norm(exact)
 
   try {
     const dirents = await readdir(projectsDir, { withFileTypes: true })
@@ -908,7 +1027,7 @@ export async function findProjectDirs(projectPath: string): Promise<string[]> {
       if (!dirent.isDirectory()) continue
       if (!norm(dirent.name).startsWith(prefix)) continue
       const candidate = join(projectsDir, dirent.name)
-      if (norm(candidate) === exactNorm) continue
+      if (seenExact.has(norm(candidate))) continue
       if (await dirBelongsToProject(candidate, projectPath, caseInsensitive)) {
         found.push(candidate)
       }

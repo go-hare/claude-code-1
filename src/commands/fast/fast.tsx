@@ -16,6 +16,7 @@ import {
   getFastModeModel,
   getFastModeRuntimeState,
   getFastModeUnavailableReason,
+  isFastModeEffectivelyActive,
   isFastModeEnabled,
   isFastModeSupportedByModel,
   prefetchFastModeStatus,
@@ -95,8 +96,9 @@ export function FastModePicker({
 }): React.ReactNode {
   const model = useAppState(s => s.mainLoopModel);
   const initialFastMode = useAppState(s => s.fastMode);
+  const effectiveInitialFastMode = isFastModeEffectivelyActive(initialFastMode, model);
   const setAppState = useSetAppState();
-  const [enableFastMode, setEnableFastMode] = useState(initialFastMode ?? false);
+  const [enableFastMode, setEnableFastMode] = useState(effectiveInitialFastMode);
   const runtimeState = getFastModeRuntimeState();
   const isCooldown = runtimeState.status === 'cooldown';
   const isUnavailable = unavailableReason !== null;
@@ -136,7 +138,7 @@ export function FastModePicker({
       onDone('Fast mode OFF', { display: 'system' });
       return;
     }
-    const message = initialFastMode ? `${getFastIconString()} Kept Fast mode ON` : `Kept Fast mode OFF`;
+    const message = effectiveInitialFastMode ? `${getFastIconString()} Kept Fast mode ON` : `Kept Fast mode OFF`;
     onDone(message, { display: 'system' });
   }
 

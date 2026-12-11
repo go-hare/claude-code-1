@@ -26,6 +26,12 @@ import {
 } from '../bridge/bridgeStatusUtil.js';
 import type { LocalBridgeSessionHolder } from '../bridge/initReplBridge.js';
 import { REPL_WORKSPACE_DIFF_COMPUTE_BUDGET } from '../bridge/initReplBridge.js';
+import {
+  buildBridgeFastModeSnapshot,
+  RemoteControlStartupPromptGuard,
+  type TrackedInboundBridgeMessage,
+} from '../bridge/wave345BridgeRuntime.js';
+import { getGlobalConfig } from '../utils/config.js';
 import { getReplDiffHost } from '../utils/replDiffTab.js';
 import {
   clearBridgeSessionMeta,
@@ -345,6 +351,14 @@ export function useReplBridge(
   const deferredArchiveRef = useRef<DeferredArchiveCallback | undefined>(undefined);
   const transcriptCursorRef = useRef<ReplBridgeTranscriptCursor>({});
   const giTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  // Official 2.1.340 (#134 & #159): shared startup prompt guard and unread
+  // inbound bridge message UUID tracker for consumption acknowledgment.
+  const startupPromptGuardRef = useRef<RemoteControlStartupPromptGuard | null>(null);
+  const startupConsentDecisionRef = useRef<{ decided: boolean; consented: boolean }>({
+    decided: false,
+    consented: false,
+  });
+  const inboundBridgeUuidsRef = useRef(new Set<string>());
   const leftoverEnRef = useRef(false);
   const leftoverGRef = useRef(false);
   const leftoverURef = useRef(false);
@@ -755,6 +769,9 @@ export function useReplBridge(
 
               const preview = typeof content === 'string' ? content.slice(0, 80) : `[${content.length} content blocks]`;
               logForDebugging(`[bridge:repl] Injecting inbound user message: ${preview}${uuid ? ` uuid=${uuid}` : ''}`);
+              if (uuid) {
+                inboundBridgeUuidsRef.current.add(uuid);
+              }
               messageQueue.enqueue({
                 value: content,
                 mode: 'prompt' as const,
@@ -1125,12 +1142,140 @@ export function useReplBridge(
           const leftoverDt = suppressLatchSidRef.current === historySid;
           persistSuppressedRef.current = leftoverEt || leftoverDt || (leftoverGt && leftoverPn);
           const leftoverMo = leftoverGt && leftoverPn;
+          if (!startupPromptGuardRef.current) {
+            startupPromptGuardRef.current = new RemoteControlStartupPromptGuard();
+          }
+          const startupPromptGuard = startupPromptGuardRef.current;
+          const isAutostart = !replBridgeExplicit && !outboundOnly && !reviveInitiated && !bridgeReattachRef.current;
+          let userRemoteControlAtStartup: boolean | undefined;
+          try {
+            const rcPref = getGlobalConfig().remoteControlAtStartup;
+            if (typeof rcPref === 'boolean') {
+              userRemoteControlAtStartup = rcPref;
+            }
+          } catch {
+            // config unavailable in minimal test mocks
+          }
           const initOptions: Parameters<typeof initReplBridge>[0] = {
             host: getReplDiffHost(),
             workspaceDiffComputeBudget: REPL_WORKSPACE_DIFF_COMPUTE_BUDGET,
             getToolPermissionContext: () => store.getState().toolPermissionContext,
             // Official 2.1.320 (#1860): report deduplicated slash commands on bridge `initialize`.
             getInitializeCommands: () => commandsRef.current,
+            // Official 2.1.339 (#54) & 2.1.340 (#134): startup consent + typeahead isolation
+            autostart: isAutostart,
+            userRemoteControlAtStartup,
+            hasUserConsentDecision: startupConsentDecisionRef.current.decided,
+            userConsented: startupConsentDecisionRef.current.consented,
+            startupPromptGuard,
+            onStartupConsentRequired: async guard => {
+              if (process.stdin.isTTY !== true || process.env.NODE_ENV === 'test') {
+                return false;
+              }
+              const accepted = await new Promise<boolean>(resolve => {
+                let settled = false;
+                const finish = (choice: boolean) => {
+                  if (settled) return;
+                  settled = true;
+                  process.stdin.off('data', onData);
+                  clearTimeout(timeout);
+                  startupConsentDecisionRef.current = { decided: true, consented: choice };
+                  resolve(choice);
+                };
+                const onData = (chunk: Buffer | string) => {
+                  const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+                  if (!guard.shouldAcceptAsPromptAnswer({ text, receivedAtMs: Date.now() })) {
+                    return;
+                  }
+                  const normalized = text.trim().toLowerCase();
+                  finish(normalized === 'y' || normalized === 'yes');
+                };
+                const timeout = setTimeout(() => finish(false), 30_000);
+                timeout.unref?.();
+                process.stdout.write('\nEnable Remote Control for this session? [y/N] ');
+                process.stdin.on('data', onData);
+              });
+              const preserved = guard.closePrompt();
+              if (preserved.length > 0) {
+                const preservedText = preserved.join('');
+                if (preservedText.trim().length > 0) {
+                  messageQueue.enqueue({
+                    value: preservedText,
+                    mode: 'prompt' as const,
+                  });
+                }
+              }
+              return accepted;
+            },
+            // Official 2.1.340 (#159): requeue unread inbound bridge messages on teardown/restart
+            onRequeueUnreadMessages: (unreadMessages: TrackedInboundBridgeMessage[]) => {
+              const seenInTranscript = new Set<string>(messagesRef.current.map(m => m.uuid));
+              for (const entry of unreadMessages) {
+                if (flushedUUIDsRef.current.has(entry.uuid) || seenInTranscript.has(entry.uuid)) {
+                  continue;
+                }
+                if (typeof entry.content !== 'string' && !Array.isArray(entry.content)) {
+                  continue;
+                }
+                inboundBridgeUuidsRef.current.add(entry.uuid);
+                messageQueue.enqueue({
+                  value: entry.content as string | ContentBlockParam[],
+                  mode: 'prompt' as const,
+                  uuid: entry.uuid as import('crypto').UUID,
+                  skipSlashCommands: true,
+                  bridgeOrigin: true,
+                });
+              }
+            },
+            // Official 2.1.339 (#5): live running status for paginated/follow get_task_output
+            isTaskRunning: taskId => store.getState().tasks[taskId]?.status === 'running',
+            // Official 2.1.345 (#392): read/write real AppState.fastMode over Remote Control
+            getFastModeSnapshot: () => {
+              try {
+                const { getFastModeState, getFastModeUnavailableReason } =
+                  require('../utils/fastMode.js') as typeof import('../utils/fastMode.js');
+                const state = store.getState();
+                const activeModel = state.mainLoopModelForSession ?? mainLoopModelRef.current;
+                const fastModeState = getFastModeState(activeModel, Boolean(state.fastMode));
+                const disabledReason =
+                  fastModeState === 'off' ? (getFastModeUnavailableReason() ?? undefined) : undefined;
+                return buildBridgeFastModeSnapshot({
+                  fastModeState,
+                  fastModeDisabledReason: disabledReason,
+                });
+              } catch {
+                return buildBridgeFastModeSnapshot({ fastModeState: 'off' });
+              }
+            },
+            onSetFastMode: enabled => {
+              try {
+                const { getFastModeState, getFastModeUnavailableReason, isFastModeSupportedByModel } =
+                  require('../utils/fastMode.js') as typeof import('../utils/fastMode.js');
+                const currentState = store.getState();
+                const activeModel = currentState.mainLoopModelForSession ?? mainLoopModelRef.current;
+                if (
+                  enabled &&
+                  typeof isFastModeSupportedByModel === 'function' &&
+                  !isFastModeSupportedByModel(activeModel)
+                ) {
+                  return {
+                    ok: false as const,
+                    error: `Fast mode is not supported by model ${activeModel ?? 'default'}`,
+                  };
+                }
+                setAppState(prev => (prev.fastMode === enabled ? prev : { ...prev, fastMode: enabled }));
+                const fastModeState = getFastModeState(activeModel, enabled);
+                const disabledReason =
+                  fastModeState === 'off' ? (getFastModeUnavailableReason() ?? undefined) : undefined;
+                return {
+                  ok: true as const,
+                  fast_mode_state: fastModeState,
+                  ...(disabledReason ? { fast_mode_disabled_reason: disabledReason } : {}),
+                };
+              } catch (err) {
+                return { ok: false as const, error: errorMessage(err) };
+              }
+            },
             outboundOnly,
             reattachSessionId: leftoverPn ? undefined : lastBridgeSessionIdRef.current,
             reattachOrFail: leftoverPn
@@ -2103,6 +2248,13 @@ export function useReplBridge(
         const pendingUpload: Message[] = [];
         for (let qt = ce; qt < messages.length; qt++) {
           const Lt = messages[qt];
+          // Official 2.1.340 (#159): acknowledge consumption of inbound bridge
+          // messages once they enter the REPL transcript so teardown does not
+          // redundantly requeue them.
+          if (Lt && inboundBridgeUuidsRef.current.has(Lt.uuid)) {
+            inboundBridgeUuidsRef.current.delete(Lt.uuid);
+            handle.markInboundMessageConsumed?.(Lt.uuid);
+          }
           if (!Lt || !isEligibleBridgeMessage(Lt)) {
             if (Lt) {
               forwardAgentProgressSdkFrames(handle, Lt, ke, ge);

@@ -391,47 +391,81 @@ export async function attachToSession(
     resolveResult = r
   })
 
-  function finish(outcome: AttachOutcome, msg?: string): void {
-    if (done) return
-    done = true
+  // Official 2.1.341 (#230): synchronously restore terminal modes/raw-mode/cursor
+  // on SIGINT/SIGTERM/SIGHUP/SIGQUIT so externally killed `claude attach` never
+  // leaves the host terminal stuck in raw mode, alt screen, or mouse tracking.
+  const ATTACH_CLEANUP_SIGNALS: readonly NodeJS.Signals[] = [
+    'SIGINT',
+    'SIGTERM',
+    'SIGHUP',
+    'SIGQUIT',
+  ]
+  let signalHandlersRegistered = false
+  let terminalRestored = false
 
-    // Restore terminal state
+  function restoreTerminalSync(outcome: AttachOutcome): void {
+    if (terminalRestored) return
+    terminalRestored = true
     if (ackReceived) {
-      // Reset tracked DEC modes — but skip 1049 (alt screen) when alreadyInAlt,
-      // because the caller owns the alt screen lifecycle
-      let modes = decModes.snapshot()
-      if (
-        opts.alreadyInAlt ||
-        (outcome === 'disconnected' && opts.holdScreenOnDisconnect)
-      ) {
-        modes = modes.filter(m => m !== 1049)
-      }
-      const restoreModes = modes.map(decReset).reverse().join('')
-      const restore =
-        opts.alreadyInAlt ||
-        (outcome === 'disconnected' && opts.holdScreenOnDisconnect)
-          ? '' // Stay in alt screen (caller will handle)
-          : exitAltScreen()
-      // Official: she + snapshot.map(Hj).reverse + dT + (windows?Yot:"") + SGR/DECSTBM + WE
-      // #12 only lands Yot — leftover restoreModes / DECSTBM / alt-exit stay.
+      const keepAlt =
+        Boolean(opts.alreadyInAlt) ||
+        (outcome === 'disconnected' && Boolean(opts.holdScreenOnDisconnect))
+      const restoreModes = decModes.restoreSequence(
+        keepAlt ? [1049] : undefined,
+      )
+      const restore = keepAlt ? '' : exitAltScreen()
+      // Official: she + snapshot.map(Hj).reverse + dT + (windows?Yot:"") + SGR/DECSTBM + WE + show cursor
       stdout.write(
         restoreModes +
           (isWindows ? Yot : '') +
           '\x1B[0m\x1B7\x1B[r\x1B8' +
-          restore,
+          restore +
+          SHOW_CURSOR_SEQ.toString('ascii'),
       )
     }
-
-    // Restore raw mode
     if (stdin.setRawMode && !wasRaw) {
-      stdin.setRawMode(false)
+      try {
+        stdin.setRawMode(false)
+      } catch {
+        // best-effort on already-closed tty
+      }
     }
+  }
+
+  const signalHandlers = new Map<NodeJS.Signals, () => void>()
+  function registerSignalCleanup(): void {
+    if (signalHandlersRegistered) return
+    signalHandlersRegistered = true
+    for (const sig of ATTACH_CLEANUP_SIGNALS) {
+      const handler = () => {
+        restoreTerminalSync('detached')
+        finish('detached', `signal:${sig}`)
+      }
+      signalHandlers.set(sig, handler)
+      process.on(sig, handler)
+    }
+  }
+
+  function removeSignalCleanup(): void {
+    if (!signalHandlersRegistered) return
+    signalHandlersRegistered = false
+    for (const [sig, handler] of signalHandlers) {
+      process.removeListener(sig, handler)
+    }
+    signalHandlers.clear()
+  }
+
+  function finish(outcome: AttachOutcome, msg?: string): void {
+    if (done) return
+    done = true
+
+    removeSignalCleanup()
+    restoreTerminalSync(outcome)
 
     // Remove listeners
     stdin.removeListener('data', onStdinData)
     stdin.removeListener('readable', onReadable)
     stdin.removeListener('end', onEnd)
-    if (stdout.removeListener) stdout.removeListener('resize', onResize)
     if (stdout.removeListener) stdout.removeListener('resize', onResize)
     clearTimeout(resizeTimer)
     detachMachine.dispose()
@@ -735,6 +769,7 @@ export async function attachToSession(
     decModes.feed(modeSeq)
     if (stdin.ref) stdin.ref()
     if (stdin.setRawMode) stdin.setRawMode(true)
+    registerSignalCleanup()
     stdin.removeAllListeners('readable')
     stdin.on('readable', onReadable)
     if ('resume' in stdin && 'pause' in stdin) {

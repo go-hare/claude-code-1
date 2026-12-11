@@ -125,7 +125,7 @@ describe('Wave 2C (2.1.339–2.1.345) Bridge & Remote Control v1+v2 parity', () 
       { PATH: '/usr/bin' },
       { accessToken: 'tok', codeModeOptIn: true },
     )
-    expect(childEnv.CLAUDE_CODE_MODE_OPT_IN).toBe('1')
+    expect(childEnv.CLAUDE_CODE_EXPERIMENTAL_CODE_MODE).toBe('1')
   })
 
   test('#5 get_task_output supports cursor pagination (after), follow, done, lostOutput, appendTrailer, and swap refusal', async () => {
@@ -753,5 +753,74 @@ describe('Wave 2C (2.1.339–2.1.345) Bridge & Remote Control v1+v2 parity', () 
         },
       }),
     ).toBe('recover')
+  })
+
+  test('#40 setGoalReportedListener supports multiple independent listeners without clobbering', async () => {
+    const {
+      notifySessionMetadataChanged,
+      resetSessionStateForTests,
+      setGoalReportedListener,
+    } = await import('../../utils/sessionState.js')
+    resetSessionStateForTests()
+    const seenA: Array<string | null> = []
+    const seenB: Array<string | null> = []
+    const unsubA = setGoalReportedListener(g =>
+      seenA.push(g?.condition ?? null),
+    )
+    const unsubB = setGoalReportedListener(g =>
+      seenB.push(g?.condition ?? null),
+    )
+    notifySessionMetadataChanged({
+      goal: {
+        condition: 'Ship v2.1.345',
+        met: false,
+        iterations: 1,
+        set_at: Date.now(),
+        tokens_at_start: 0,
+      },
+    })
+    expect(seenA).toEqual(['Ship v2.1.345'])
+    expect(seenB).toEqual(['Ship v2.1.345'])
+    unsubA()
+    notifySessionMetadataChanged({
+      goal: {
+        condition: 'All tests green',
+        met: true,
+        iterations: 2,
+        set_at: Date.now(),
+        tokens_at_start: 100,
+      },
+    })
+    expect(seenA).toEqual(['Ship v2.1.345'])
+    expect(seenB).toEqual(['Ship v2.1.345', 'All tests green'])
+    unsubB()
+    resetSessionStateForTests()
+  })
+
+  test('#159, #54/#134, #5, #392 wiring in useReplBridge, initReplBridge, and RemoteSessionManager', () => {
+    const hookSrc = readFileSync(
+      join(import.meta.dir, '../../hooks/useReplBridge.tsx'),
+      'utf8',
+    )
+    const initSrc = readFileSync(
+      join(import.meta.dir, '../initReplBridge.ts'),
+      'utf8',
+    )
+    const rsmSrc = readFileSync(
+      join(import.meta.dir, '../../remote/RemoteSessionManager.ts'),
+      'utf8',
+    )
+    expect(hookSrc).toContain('onStartupConsentRequired')
+    expect(hookSrc).toContain('startupPromptGuard')
+    expect(hookSrc).toContain('onRequeueUnreadMessages')
+    expect(hookSrc).toContain('markInboundMessageConsumed')
+    expect(hookSrc).toContain('isTaskRunning:')
+    expect(hookSrc).toContain('getFastModeSnapshot:')
+    expect(hookSrc).toContain('onSetFastMode:')
+    expect(initSrc).not.toContain('CLAUDE_CODE_MODE_OPT_IN')
+    expect(initSrc).toContain('CODE_MODE_ENV_VAR')
+    expect(initSrc).toContain('sendLiveTaskOutput')
+    expect(rsmSrc).toContain('normalizeBridgeFastModeState')
+    expect(rsmSrc).toContain('spare_background_tasks')
   })
 })

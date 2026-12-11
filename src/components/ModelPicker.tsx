@@ -30,6 +30,7 @@ import {
   FAST_MODE_MODEL_DISPLAY,
   isFastModeAvailable,
   isFastModeCooldown,
+  isFastModeEffectivelyActive,
   isFastModeEnabled,
 } from 'src/utils/fastMode.js';
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../services/analytics/growthbook.js';
@@ -419,7 +420,9 @@ export function ModelPicker({
   // Official 2.1.326 #215: respect modal row budget in short fullscreen windows.
   const { rows, columns } = useModalOrTerminalSize(useTerminalSize());
   const isNarrow = columns <= 46;
-  const isFastMode = useAppState(s => (isFastModeEnabled() ? s.fastMode : false));
+  const isFastMode = useAppState(s =>
+    isFastModeEffectivelyActive(s.fastMode, s.mainLoopModelForSession ?? s.mainLoopModel),
+  );
   // Memoize all derived values to prevent re-renders
   const modelOptions = useMemo(() => optionsProp ?? getModelOptions(isFastMode ?? false), [optionsProp, isFastMode]);
 

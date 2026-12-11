@@ -1728,6 +1728,8 @@ export function restoreSessionMetadata(meta: {
   sessionHistorySuppressed?: boolean
   /** densable e.devModsFolder → currentSessionDevModsFolder when eln matches. */
   devModsFolder?: string
+  /** Official 2.1.339 (#2/#3) & 2.1.341 (#251): restored transcript owner identity. */
+  sessionOwner?: import('../accountSwitch.js').SessionOwnerInfo
 }): void {
   const project = getProject()
   // ??= so --name (cacheSessionTitle) wins over the resumed
@@ -1793,6 +1795,75 @@ export function restoreSessionMetadata(meta: {
   if (meta.sessionHistorySuppressed) {
     markSessionHistorySuppressed(getSessionId() as UUID)
   }
+  if (meta.sessionOwner) {
+    project.currentSessionOwner = meta.sessionOwner
+  }
+}
+
+/**
+ * Official 2.1.339 (#2/#3) & 2.1.341 (#251): resolve the current authenticated
+ * session owner identity (`claudeai` OAuth account or `apiKey`) for transcript
+ * stamping and cross-account resume enforcement.
+ */
+export function resolveCurrentSessionOwner():
+  | import('../accountSwitch.js').SessionOwnerInfo
+  | null {
+  try {
+    const auth =
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      require('../auth.js') as typeof import('../auth.js')
+    const oauthAcct =
+      auth.getOauthAccountInfoFromDisk?.() ?? auth.getOauthAccountInfo?.()
+    if (oauthAcct && (oauthAcct.accountUuid || oauthAcct.emailAddress)) {
+      return {
+        authKind: 'claudeai',
+        ...(oauthAcct.accountUuid
+          ? { accountUuid: oauthAcct.accountUuid }
+          : {}),
+        ...(oauthAcct.emailAddress
+          ? { accountEmail: oauthAcct.emailAddress }
+          : {}),
+        ...(oauthAcct.organizationUuid
+          ? { organizationUuid: oauthAcct.organizationUuid }
+          : {}),
+        ...(oauthAcct.organizationName
+          ? { workspaceName: oauthAcct.organizationName }
+          : {}),
+      }
+    }
+    const apiKeyInfo = auth.getAnthropicApiKeyWithSource?.()
+    if (apiKeyInfo?.key) {
+      const acctInfo = auth.getAccountInformation?.()
+      return {
+        authKind: 'apiKey',
+        ...(acctInfo?.organization
+          ? { workspaceName: acctInfo.organization }
+          : {}),
+      }
+    }
+  } catch {
+    // auth module unavailable in minimal test contexts
+  }
+  return null
+}
+
+/**
+ * Official 2.1.339 (#2/#3) & 2.1.341 (#251): persist a `session-owner`
+ * metadata entry to the transcript file and cache it on the active Project.
+ */
+export function saveSessionOwner(
+  sessionId: UUID,
+  sessionOwner: import('../accountSwitch.js').SessionOwnerInfo,
+  transcriptPath?: string,
+): void {
+  const project = getProject()
+  project.currentSessionOwner = sessionOwner
+  const targetPath = transcriptPath ?? getTranscriptPathForSession(sessionId)
+  appendEntryToFile(targetPath, {
+    type: 'session-owner',
+    sessionId,
+    sessionOwner,
+  } as unknown as Entry)
 }
 
 /**
@@ -1838,6 +1909,7 @@ export function clearSessionMetadata(
   // session's transcript, which restoreSessionMetadata then re-reads on every resume —
   // an unrecoverable suppression of a session that was never vetoed.
   project.currentSessionHistorySuppressed = undefined
+  project.currentSessionOwner = undefined
   notifySessionTitleChanged()
 }
 

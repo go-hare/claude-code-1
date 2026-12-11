@@ -7,7 +7,7 @@ import { logEvent } from 'src/services/analytics/index.js'
 import { isInBundledMode } from './bundledMode.js'
 import { logForDebugging } from './debug.js'
 import { distRoot } from './distRoot.js'
-import { isEnvDefinedFalsy } from './envUtils.js'
+import { isEnvDefinedFalsy, parsePositiveEnvInt } from './envUtils.js'
 import {
   getErrnoCode,
   TelemetrySafeError_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -335,7 +335,7 @@ const MAX_BUFFER_SIZE = RIPGREP_MAX_BUFFER_SIZE
 
 export function getGlobTimeoutMs(): number {
   const envSeconds =
-    parseInt(process.env.CLAUDE_CODE_GLOB_TIMEOUT_SECONDS || '', 10) || 0
+    parsePositiveEnvInt(process.env.CLAUDE_CODE_GLOB_TIMEOUT_SECONDS) ?? 0
   if (envSeconds > 0) {
     return Math.min(envSeconds * 1000, 2_147_483_647)
   }
@@ -576,7 +576,7 @@ function ripGrepRaw(
     if (parsedSeconds !== null) timeout = parsedSeconds * 1000
   } catch {
     const parsedSeconds =
-      parseInt(process.env.CLAUDE_CODE_GLOB_TIMEOUT_SECONDS || '', 10) || 0
+      parsePositiveEnvInt(process.env.CLAUDE_CODE_GLOB_TIMEOUT_SECONDS) ?? 0
     if (parsedSeconds > 0) timeout = parsedSeconds * 1000
   }
 

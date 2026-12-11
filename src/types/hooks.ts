@@ -1,6 +1,7 @@
 // biome-ignore-all assist/source/organizeImports: ANT-ONLY import markers must not be reordered
 import type {
   AsyncHookJSONOutput,
+  BaseHookInput as SdkBaseHookInput,
   HookInput,
   HookJSONOutput,
   InterruptHookInput,
@@ -11,6 +12,17 @@ import type { Message } from 'src/types/message.js'
 import type { PermissionResult } from 'src/utils/permissions/PermissionResult.js'
 import type { AppState } from '../state/AppState.js'
 import { HOOK_EVENTS, type HookEvent } from './hookEvents.js'
+
+/**
+ * Official 2.1.345 (#296): base hook input contract including `model` and
+ * `context_window.context_window_size`.
+ */
+export type BaseHookInput = SdkBaseHookInput & {
+  model?: string
+  context_window?: {
+    context_window_size: number
+  }
+}
 
 export { HOOK_EVENTS, type HookEvent, type InterruptHookInput }
 

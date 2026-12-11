@@ -3357,41 +3357,211 @@ export async function writePublishEditsBack(opts: {
   }
 }
 
+export type CombinedPublishFileEntry = {
+  path: string
+  localPath: string
+  contentType?: string
+}
+
+export type CombinedPublishFilesPlan =
+  | {
+      ok: true
+      indexFilePath: string | undefined
+      auxiliaryWrites: CombinedPublishFileEntry[]
+      deletions: string[]
+    }
+  | {
+      ok: false
+      error: string
+    }
+
+function normalizeArtifactPublishedPath(raw: string): string {
+  return raw.normalize('NFC').replace(/^\.\//, '')
+}
+
+/**
+ * Official 2.1.339 (#32): normalize combined `edits` + `files` / `root` publish
+ * inputs. Supports both array form (`Array<{ path, file_path?, contentType? }>`)
+ * and `Record<string, unknown>` map form (including `null` deletion entries),
+ * validates `null` deletions against new vs existing artifacts, and rejects
+ * combining inline `edits` with deleting the edited target page.
+ */
+export function resolveCombinedPublishFiles(opts: {
+  filePath?: string
+  files?:
+    | Array<{
+        path: string
+        contentType?: string
+        file_path?: string | null
+      }>
+    | Record<string, unknown>
+  root?: string
+  targetPath: string
+  isExistingArtifact: boolean
+  hasEdits: boolean
+}): CombinedPublishFilesPlan {
+  const normalizedTarget = normalizeArtifactPublishedPath(opts.targetPath)
+  const rootDir =
+    typeof opts.root === 'string' && opts.root.trim() !== ''
+      ? opts.root
+      : undefined
+  let indexFilePath =
+    typeof opts.filePath === 'string' && opts.filePath !== ''
+      ? opts.filePath
+      : undefined
+  const auxiliaryWrites: CombinedPublishFileEntry[] = []
+  const deletions: string[] = []
+
+  const resolveLocalPath = (
+    publishedPath: string,
+    explicitLocal?: string,
+  ): string | undefined => {
+    if (typeof explicitLocal === 'string' && explicitLocal.trim() !== '') {
+      if (
+        rootDir !== undefined &&
+        !explicitLocal.startsWith('/') &&
+        !/^[A-Za-z]:[\\/]/.test(explicitLocal)
+      ) {
+        return join(rootDir, explicitLocal)
+      }
+      return explicitLocal
+    }
+    if (rootDir !== undefined) {
+      return join(rootDir, publishedPath)
+    }
+    return undefined
+  }
+
+  const recordEntry = (
+    rawPath: string,
+    value: unknown,
+  ): { ok: true } | { ok: false; error: string } => {
+    const pubPath = normalizeArtifactPublishedPath(rawPath.trim())
+    if (!pubPath) {
+      return { ok: false, error: 'files entry has an empty published path' }
+    }
+    if (value === null) {
+      if (!opts.isExistingArtifact) {
+        return {
+          ok: false,
+          error: `Cannot delete "${pubPath}" with null when publishing a new artifact; null file deletions are only valid when updating an existing artifact.`,
+        }
+      }
+      if (opts.hasEdits && pubPath === normalizedTarget) {
+        return {
+          ok: false,
+          error: `Cannot combine inline edits with deleting "${pubPath}".`,
+        }
+      }
+      deletions.push(pubPath)
+      return { ok: true }
+    }
+    let explicitFilePath: string | undefined
+    let contentType: string | undefined
+    if (typeof value === 'string') {
+      explicitFilePath = value
+    } else if (value !== null && typeof value === 'object') {
+      const rec = value as Record<string, unknown>
+      if (rec.file_path === null) {
+        return recordEntry(rawPath, null)
+      }
+      if (typeof rec.file_path === 'string') {
+        explicitFilePath = rec.file_path
+      }
+      if (typeof rec.contentType === 'string') {
+        contentType = rec.contentType
+      }
+    } else if (value !== undefined) {
+      return {
+        ok: false,
+        error: `Invalid files entry for "${pubPath}": expected a local file path, object, or null.`,
+      }
+    }
+    const resolvedLocal = resolveLocalPath(pubPath, explicitFilePath)
+    if (!resolvedLocal) {
+      return {
+        ok: false,
+        error: `files entry "${pubPath}" requires file_path or root to locate the local file.`,
+      }
+    }
+    if (pubPath === normalizedTarget) {
+      indexFilePath ??= resolvedLocal
+    } else {
+      auxiliaryWrites.push({
+        path: pubPath,
+        localPath: resolvedLocal,
+        ...(contentType !== undefined ? { contentType } : {}),
+      })
+    }
+    return { ok: true }
+  }
+
+  if (Array.isArray(opts.files)) {
+    for (const item of opts.files) {
+      const res = recordEntry(item.path, item)
+      if (!res.ok) return res
+    }
+  } else if (opts.files !== undefined && typeof opts.files === 'object') {
+    for (const [pubPath, val] of Object.entries(opts.files)) {
+      const res = recordEntry(pubPath, val)
+      if (!res.ok) return res
+    }
+  }
+
+  if (indexFilePath === undefined && rootDir !== undefined) {
+    indexFilePath = join(rootDir, normalizedTarget)
+  }
+
+  return {
+    ok: true,
+    indexFilePath,
+    auxiliaryWrites,
+    deletions,
+  }
+}
+
 async function callUpload(
   input: ArtifactInput,
   context?: Partial<ToolUseContext>,
   baseDir?: string,
 ): Promise<{ data: ArtifactOutput }> {
-  // Official 2.1.339 (#32): allow publish when Claude sends inline `edits`
-  // alongside auxiliary `files` / `root` (resolving `file_path` from `root`
-  // or `files` if omitted).
-  let file_path = input.file_path
-  if (typeof file_path !== 'string' || file_path === '') {
-    const rootDir = (input as { root?: string }).root
-    const filesInput = (
+  const { hash } = input
+  const parsedUrlEarly = parsedInputUrlAnyCase(input.url)
+  const targetPathEarly = normalizeArtifactPublishedPath(
+    input.path ?? 'index.html',
+  )
+  const rawEditsEarly = (input as { edits?: readonly PublishEdit[] }).edits
+  const hasEditsEarly = rawEditsEarly !== undefined && rawEditsEarly.length > 0
+
+  // Official 2.1.339 (#32): full combined `edits` + `files` / `root` handling
+  // (array and Record map forms, auxiliary uploads alongside inline edits, and
+  // `null` deletion validation for new vs existing artifacts).
+  const combinedPlan = resolveCombinedPublishFiles({
+    filePath: input.file_path,
+    files: (
       input as {
         files?:
-          | Array<{ path: string; file_path?: string }>
+          | Array<{
+              path: string
+              contentType?: string
+              file_path?: string | null
+            }>
           | Record<string, unknown>
       }
-    ).files
-    if (Array.isArray(filesInput)) {
-      const indexEntry = filesInput.find(
-        f => f.path === 'index.html' || f.path === './index.html',
-      )
-      if (indexEntry?.file_path) {
-        file_path = indexEntry.file_path
-      } else if (rootDir && indexEntry?.path) {
-        file_path = join(rootDir, indexEntry.path)
-      }
-    } else if (rootDir) {
-      file_path = join(rootDir, 'index.html')
-    }
+    ).files,
+    root: (input as { root?: string }).root,
+    targetPath: targetPathEarly,
+    isExistingArtifact:
+      parsedUrlEarly !== null || (typeof hash === 'string' && hash.length > 0),
+    hasEdits: hasEditsEarly,
+  })
+  if (!combinedPlan.ok) {
+    return emptyErr(combinedPlan.error)
   }
+  const file_path = combinedPlan.indexFilePath
   if (typeof file_path !== 'string' || file_path === '') {
     return emptyErr('file_path is required to upload')
   }
-  const { hash } = input
   const ttl = input.ttl ?? 7
   // Cloud-artifacts upload always uploads/creates a new artifact (never updates
   // an existing hosted `input.url`), so treat every callUpload as a new artifact
@@ -3737,10 +3907,96 @@ async function callUpload(
   const bodySha256 = sha256Hex(Buffer.from(rawContent, 'utf8'))
   const withEdits = edits !== undefined
   const forced = input.force === true
-  const parsedUrl = parsedInputUrlAnyCase(input.url)
-  const targetPath = (input.path ?? 'index.html')
-    .normalize('NFC')
-    .replace(/^\.\//, '')
+  const parsedUrl = parsedUrlEarly
+  const targetPath = targetPathEarly
+
+  // Official 2.1.339 (#32): read and validate auxiliary files before publishing
+  // anything so combined `edits` + `files`/`root` stays atomic.
+  const preparedAuxFiles: Array<{
+    path: string
+    expandedPath: string
+    bytes: Buffer
+    sha256: string
+    contentType?: string
+  }> = []
+  for (const aux of combinedPlan.auxiliaryWrites) {
+    const auxExpanded = expandPath(aux.localPath, baseDir)
+    if (
+      isDeviceOrNtNamespacePath(auxExpanded) ||
+      isDeviceOrNtNamespacePath(aux.localPath)
+    ) {
+      return emptyErr(
+        `files["${aux.path}"]: device- or NT-namespace paths cannot be published — spell the path plainly`,
+      )
+    }
+    if (normalizedPerms !== undefined) {
+      const { checkReadPermissionForTool } = await import(
+        'src/utils/permissions/filesystem.js'
+      )
+      const { FileReadTool } = await import('../FileReadTool/FileReadTool.js')
+      const auxReadVerdict = checkReadPermissionForTool(
+        FileReadTool,
+        { file_path: auxExpanded },
+        normalizedPerms,
+      )
+      if (auxReadVerdict.behavior === 'deny') {
+        return emptyErr(auxReadVerdict.message)
+      }
+    }
+    try {
+      const auxStat = await lstat(auxExpanded, { bigint: true })
+      const auxTarget = auxStat.isSymbolicLink()
+        ? await realpath(auxExpanded)
+        : auxExpanded
+      const auxFh = await open(
+        auxTarget,
+        fsConstants.O_RDONLY |
+          (fsConstants.O_NONBLOCK ?? 0) |
+          (fsConstants.O_NOFOLLOW ?? 0),
+      )
+      try {
+        const st = await auxFh.stat({ bigint: true })
+        if (!st.isFile()) {
+          return emptyErr(
+            `Auxiliary file "${aux.path}" is not a regular file: ${auxExpanded}`,
+          )
+        }
+        const auxSize = Number(st.size)
+        if (auxSize > 10 * 1024 * 1024) {
+          return emptyErr(
+            `Auxiliary file "${aux.path}" is ${auxSize} bytes; backend limit is 10MB.`,
+          )
+        }
+        const auxBuf = Buffer.allocUnsafe(auxSize)
+        let auxRead = 0
+        while (auxRead < auxSize) {
+          const { bytesRead } = await auxFh.read(
+            auxBuf,
+            auxRead,
+            auxSize - auxRead,
+            auxRead,
+          )
+          if (bytesRead <= 0) break
+          auxRead += bytesRead
+        }
+        preparedAuxFiles.push({
+          path: aux.path,
+          expandedPath: auxExpanded,
+          bytes: auxBuf.subarray(0, auxRead),
+          sha256: sha256Hex(auxBuf.subarray(0, auxRead)),
+          ...(aux.contentType !== undefined
+            ? { contentType: aux.contentType }
+            : {}),
+        })
+      } finally {
+        await auxFh.close().catch(() => {})
+      }
+    } catch {
+      return emptyErr(
+        `Auxiliary file "${aux.path}" does not exist or is not readable: ${auxExpanded}`,
+      )
+    }
+  }
 
   const {
     diffPublishPathPins,
@@ -3820,8 +4076,11 @@ async function callUpload(
           pins: artifactStore.pathPins.get(parsedUrl.slug),
           live,
           liveDocs,
-          writes: [{ path: targetPath, sha256: bodySha256 }],
-          removes: [],
+          writes: [
+            { path: targetPath, sha256: bodySha256 },
+            ...preparedAuxFiles.map(f => ({ path: f.path, sha256: f.sha256 })),
+          ],
+          removes: combinedPlan.deletions,
           acknowledged,
         })
         if (conflicts.length > 0) {
@@ -3908,6 +4167,12 @@ async function callUpload(
 
     const publishedSlug = parsedUrl?.slug ?? hash ?? result.id
     let droppedDbAccessRules: ArtifactDbAccessRule[] | undefined
+    const uploadedAuxResults: Array<{
+      path: string
+      id?: string
+      url?: string
+      sha256: string
+    }> = []
     if (publishedSlug) {
       artifactStore.refusedPublishBodies.delete(publishedSlug)
       clearDbUndeclared(publishedSlug)
@@ -3924,9 +4189,43 @@ async function callUpload(
               : undefined,
         }),
       }))
+      if (preparedAuxFiles.length > 0 && isArtifactToolRegistered()) {
+        const { uploadArtifactAsset } = await import(
+          'src/services/artifactAutoReact/restApis.js'
+        )
+        for (const aux of preparedAuxFiles) {
+          const auxUpload = await uploadArtifactAsset({
+            slug: publishedSlug,
+            filePath: aux.expandedPath,
+            bytes: aux.bytes,
+            signal: context?.abortController?.signal,
+          })
+          if (auxUpload.kind === 'error') {
+            return emptyErr(
+              `Failed to upload auxiliary file "${aux.path}": ${auxUpload.message}`,
+            )
+          }
+          uploadedAuxResults.push({
+            path: aux.path,
+            id: auxUpload.asset.id,
+            url: auxUpload.asset.url,
+            sha256: aux.sha256,
+          })
+        }
+      } else if (preparedAuxFiles.length > 0) {
+        for (const aux of preparedAuxFiles) {
+          uploadedAuxResults.push({
+            path: aux.path,
+            sha256: aux.sha256,
+          })
+        }
+      }
       recordPublishedPathPins(publishedSlug, result.expiresAt || '1', {
-        written: [{ path: targetPath, sha256: bodySha256 }],
-        removed: [],
+        written: [
+          { path: targetPath, sha256: bodySha256 },
+          ...preparedAuxFiles.map(f => ({ path: f.path, sha256: f.sha256 })),
+        ],
+        removed: combinedPlan.deletions,
       })
       if (declaredDbRules !== undefined) {
         const prevRules = storedDbAccessRules.get(publishedSlug) ?? []
@@ -4020,6 +4319,9 @@ async function callUpload(
         ...(droppedDbAccessRules !== undefined &&
         droppedDbAccessRules.length > 0
           ? { dropped_db_access_rules: droppedDbAccessRules }
+          : {}),
+        ...(uploadedAuxResults.length > 0
+          ? { asset_uploads: uploadedAuxResults }
           : {}),
         ...(edits !== undefined
           ? {

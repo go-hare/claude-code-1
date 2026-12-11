@@ -23,7 +23,7 @@ import {
 } from '../../../utils/config.js';
 import { parseCustomThemeRef } from '../../../utils/customThemes.js';
 import { errorMessage } from '../../../utils/errors.js';
-import { isFastModeAvailable, isFastModeEnabled, isFastModeSupportedByModel } from '../../../utils/fastMode.js';
+import { isFastModeEffectivelyActive } from '../../../utils/fastMode.js';
 import { getDisplayPath } from '../../../utils/file.js';
 import { isLeftArrowFleetEnabled } from '../../../utils/leftArrowVia.js';
 import { logError } from '../../../utils/log.js';
@@ -459,11 +459,7 @@ export function ConfigSubmenus(props: ConfigSubmenusProps): React.ReactNode {
             setShowSubmenu(null);
             setTabsHidden(false);
           }}
-          showFastModeNotice={
-            isFastModeEnabled()
-              ? isFastMode && isFastModeSupportedByModel(mainLoopModel) && isFastModeAvailable()
-              : false
-          }
+          showFastModeNotice={isFastModeEffectivelyActive(isFastMode, mainLoopModel)}
         />
         <Text dimColor>
           <Byline>

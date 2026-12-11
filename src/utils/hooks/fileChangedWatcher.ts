@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'async_hooks'
 import chokidar, { type FSWatcher } from 'chokidar'
 import {
   existsSync,
@@ -212,6 +213,9 @@ export function createFileChangedBatcher(
     1,
     opts?.chunkSize ?? FILE_CHANGED_FANOUT_CHUNK_SIZE,
   )
+  const runInCapturedContext = AsyncLocalStorage.snapshot()
+  const dispatchInContext = (path: string, event: FileChangedEventType): void =>
+    runInCapturedContext(() => onDispatch(path, event))
   const pending = new Map<string, FileChangedEventType>()
   let batchTimer: ReturnType<typeof setTimeout> | null = null
   let chunkTimer: ReturnType<typeof setTimeout> | null = null
@@ -223,7 +227,7 @@ export function createFileChangedBatcher(
       chunkTimer = null
       const slice = drainQueue.splice(0, chunkSize)
       for (const [p, evt] of slice) {
-        onDispatch(p, evt)
+        dispatchInContext(p, evt)
       }
       if (drainQueue.length > 0) {
         scheduleNextChunk()
@@ -242,14 +246,14 @@ export function createFileChangedBatcher(
     pending.clear()
     if (items.length <= chunkSize && drainQueue.length === 0) {
       for (const [p, evt] of items) {
-        onDispatch(p, evt)
+        dispatchInContext(p, evt)
       }
       return
     }
     drainQueue.push(...items)
     const firstSlice = drainQueue.splice(0, chunkSize)
     for (const [p, evt] of firstSlice) {
-      onDispatch(p, evt)
+      dispatchInContext(p, evt)
     }
     if (drainQueue.length > 0) {
       scheduleNextChunk()

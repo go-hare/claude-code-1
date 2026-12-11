@@ -15,7 +15,10 @@ import {
 } from '../services/api/claude/apiErrorAdaptation.js'
 import { AdvisorRejectionError } from '../services/api/claude/types.js'
 import { isResumedUsageMessageDelta } from '../services/api/claude/streamResumption.js'
-import { isPromptTooLongMessage } from '../services/api/errors.js'
+import {
+  isPromptTooLongMessage,
+  resolveCryptanalysisSafeguardFallback,
+} from '../services/api/errors.js'
 import { FallbackTriggeredError } from '../services/api/withRetry.js'
 import { recordSentClaudeMdTokens } from '../services/compact/autoCompact.js'
 import { applyStreamMediaReplay } from '../services/compact/streamMediaReplay.js'
@@ -699,6 +702,7 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
                     resolveRefusalFallbackCandidate({
                       currentModel,
                       fallbackModel,
+                      apiRefusalCategory: lastFallbackApiRefusalCategory,
                     }),
                 })
                 const silentRearm = resolveSilentRearmModel({
@@ -1559,6 +1563,16 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
         if (loopState.pendingCallerFallbackRequest !== undefined) {
           const fbReq = loopState.pendingCallerFallbackRequest
           loopState.pendingCallerFallbackRequest = undefined
+          // Official 2.1.345 (#292): On `cryptanalysis` safeguard refusals,
+          // switch claude-fable-5-2 -> claude-fable-5-1 / claude-opus-5-5 ->
+          // claude-opus-5 (preserving `[1m]`) and surface the cyber safeguards
+          // support URL.
+          const cryptanalysisFallback = resolveCryptanalysisSafeguardFallback(
+            fbReq.originalModel,
+            fbReq.apiRefusalCategory,
+          )
+          const effectiveFallbackModel =
+            cryptanalysisFallback?.targetModel ?? fbReq.fallbackModel
           let choice = loopState.refusalFallbackPreferenceChoice
           let suppressReason: string | undefined
           if (
@@ -1585,11 +1599,13 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
                 signal: toolUseContext.abortController.signal,
                 payload: {
                   originalModel: fbReq.originalModel,
-                  fallbackModel: fbReq.fallbackModel,
+                  fallbackModel: effectiveFallbackModel,
                   apiRefusalCategory: fbReq.apiRefusalCategory ?? null,
-                  guidanceText: getProviderRefusalFallbackGuidanceText(
-                    getAPIProvider() === 'firstParty',
-                  ),
+                  guidanceText:
+                    cryptanalysisFallback?.notice ??
+                    getProviderRefusalFallbackGuidanceText(
+                      getAPIProvider() === 'firstParty',
+                    ),
                 },
               })
               choice = flow.choice
@@ -1610,13 +1626,21 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
               return declinedOutcome
             }
           } else {
+            if (cryptanalysisFallback) {
+              toolUseContext.addNotification?.({
+                key: 'cryptanalysis-safeguard-fallback',
+                text: cryptanalysisFallback.notice,
+                color: 'warning',
+                priority: 'high',
+              })
+            }
             if (pendingCallerFallbackBanner !== undefined) {
               yield pendingCallerFallbackBanner
               pendingCallerFallbackBanner = undefined
             }
             throw new FallbackTriggeredError(
               fbReq.originalModel,
-              fbReq.fallbackModel,
+              effectiveFallbackModel,
               'refusal',
               undefined,
               pendingCallerFallbackCarriedEffort,

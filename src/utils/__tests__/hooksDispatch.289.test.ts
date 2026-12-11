@@ -12,6 +12,7 @@ import {
   isSdkHostOwnAskCallback,
   remapHookInputForMatchedHook,
   remapHookInputForOwnTool,
+  shouldBypassSecurityGuidanceHook,
 } from '../hooks/hookConfigRegistry.js'
 import {
   applyOnFailureBlockToAggregatedHookResult,
@@ -159,6 +160,7 @@ function harness(
     isSdkHostOwnAskCallback,
     remapHookInputForMatchedHook,
     remapHookInputForOwnTool,
+    shouldBypassSecurityGuidanceHook,
     bufferConstants,
     getFeatureValueWithSource: () => ({ value: false, source: 'fallback' }),
     getHookStdioError,

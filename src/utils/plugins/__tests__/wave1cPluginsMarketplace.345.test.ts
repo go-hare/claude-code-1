@@ -21,9 +21,13 @@ import {
   rewriteBitbucketSshUrl,
 } from '../marketplace/gitOps.js'
 import { getPluginGitTimeoutMs } from '../marketplace/gitSubmodules.js'
-import { isPathInLocalMarketplacePluginSync } from '../marketplace/knownMarketplaces.js'
+import {
+  isPathInLocalMarketplacePluginSync,
+  isPathInsideDir,
+} from '../marketplace/knownMarketplaces.js'
 import { ensureOfficialMarketplaceForInstall } from '../officialMarketplaceStartupCheck.js'
 import { isClaudeAiPluginSyncAllowed } from '../syncedPluginCloudSync.js'
+import { collectPluginInstallFailures } from '../../../components/StatusNotices.js'
 
 describe('Wave 1C Plugins & Marketplace (12 items)', () => {
   const tempDirs: string[] = []
@@ -63,6 +67,13 @@ describe('Wave 1C Plugins & Marketplace (12 items)', () => {
     expect(
       isPathInLocalMarketplacePluginSync(outsideFile, knownMarketplaces),
     ).toBe(false)
+
+    // File named `..foo` inside baseDir is still inside baseDir (not parent traversal)
+    const dotdotFile = join(localMktDir, '..foo')
+    writeFileSync(dotdotFile, 'ok\n')
+    expect(isPathInsideDir(dotdotFile, localMktDir)).toBe(true)
+    expect(isPathInsideDir(join(localMktDir, '..'), localMktDir)).toBe(false)
+    expect(isPathInsideDir(outsideFile, localMktDir)).toBe(false)
   })
 
   test('#58 /plugin install <name>@<marketplace> resolves plugin+marketplace for immediate user-scope install', () => {
@@ -190,6 +201,22 @@ describe('Wave 1C Plugins & Marketplace (12 items)', () => {
       { GIT_TEMPLATE_DIR: tplDir },
     )
     expect(unrelated).toBeNull()
+
+    // Also resolves init.templateDir via git config when GIT_TEMPLATE_DIR is unset
+    const cfgDir = makeTempDir('git-cfg-')
+    const globalCfg = join(cfgDir, 'gitconfig')
+    writeFileSync(globalCfg, `[init]\n\ttemplateDir = ${tplDir}\n`)
+    const fromGitConfig = checkGitTemplateInsteadOfFailure(
+      'https://github.com/org/plugin.git',
+      {
+        PATH: process.env.PATH,
+        HOME: cfgDir,
+        GIT_CONFIG_GLOBAL: globalCfg,
+        GIT_CONFIG_NOSYSTEM: '1',
+      },
+    )
+    expect(fromGitConfig).not.toBeNull()
+    expect(fromGitConfig).toContain('insteadOf')
   })
 
   test('#201 claude.ai plugin sync stays enabled when DISABLE_TELEMETRY or DO_NOT_TRACK is set', () => {
@@ -295,5 +322,46 @@ describe('Wave 1C Plugins & Marketplace (12 items)', () => {
     expect(BITBUCKET_SSH_MIGRATION_DIAGNOSTIC).toBe(
       'Bitbucket has moved SSH from bitbucket.org to ssh.bitbucket.org. Claude Code tried both. If this works in your terminal, use ssh.bitbucket.org in the address: ssh -T git@ssh.bitbucket.org',
     )
+  })
+
+  test('#126 collectPluginInstallFailures surfaces managed/org and background plugin install failures', () => {
+    const failures = collectPluginInstallFailures(
+      {
+        installationStatus: {
+          marketplaces: [
+            { name: 'corp-mkt', status: 'failed', error: 'auth failed' },
+            { name: 'ok-mkt', status: 'installed' },
+          ],
+          plugins: [
+            {
+              id: 'sec@corp-mkt',
+              name: 'sec',
+              status: 'failed',
+              error: '403',
+            },
+          ],
+        },
+        errors: [
+          {
+            type: 'plugin-not-found',
+            source: 'org-tool@corp-mkt',
+            plugin: 'org-tool',
+            error: 'missing',
+          },
+          {
+            type: 'plugin-not-found',
+            source: 'personal@other',
+            plugin: 'personal',
+            error: 'missing',
+          },
+        ],
+      },
+      {
+        enabledPlugins: { 'sec@corp-mkt': true, 'org-tool@corp-mkt': true },
+        extraKnownMarketplaces: { 'corp-mkt': {} },
+      },
+    )
+    expect(failures.map(f => f.name)).toEqual(['corp-mkt', 'sec', 'org-tool'])
+    expect(failures.every(f => f.isManaged)).toBe(true)
   })
 })

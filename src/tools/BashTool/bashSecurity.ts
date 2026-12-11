@@ -2311,14 +2311,23 @@ export function detectHookDoubledBackslashesOnWindows(
   }
   // Check if single backslashes in originalCommand were systematically doubled
   const doubledOriginal = originalCommand.replace(/\\/g, '\\\\')
+  const doubledSingleOnly = originalCommand.replace(/(?<!\\)\\(?!\\)/g, '\\\\')
   const origSingleCount = (originalCommand.match(/(?<!\\)\\(?!\\)/g) ?? [])
     .length
+  const origPairCount = (originalCommand.match(/\\\\/g) ?? []).length
   const updatedPairCount = (updatedCommand.match(/\\\\/g) ?? []).length
+  const updatedSingleCount = (updatedCommand.match(/(?<!\\)\\(?!\\)/g) ?? [])
+    .length
   if (
     updatedCommand === doubledOriginal ||
     (origSingleCount > 0 &&
-      updatedPairCount >= origSingleCount * 2 - 1 &&
-      updatedCommand.replace(/\\\\/g, '\\') === originalCommand)
+      (updatedCommand === doubledSingleOnly ||
+        (updatedPairCount >= origSingleCount &&
+          updatedPairCount > origPairCount &&
+          updatedSingleCount < origSingleCount &&
+          (updatedCommand.replace(/\\\\/g, '\\') === originalCommand ||
+            (updatedSingleCount === 0 &&
+              updatedPairCount - origPairCount >= origSingleCount)))))
   ) {
     logEvent('tengu_bash_security_check_triggered', {
       checkId: BASH_SECURITY_CHECK_IDS.BACKSLASH_ESCAPED_OPERATORS,

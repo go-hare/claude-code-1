@@ -307,20 +307,19 @@ describe('Wave 2B compact, query, cron, side-question & rewind alignment (2.1.33
     expect(breaker.consecutiveRapidRefills).toBe(2)
   })
 
-  test('#239: compact prompts instruct direct <summary> output without <analysis> draft while formatCompactSummary stays backward-compatible', () => {
+  test('#239: compact prompts omit <analysis> completely while formatCompactSummary stays backward-compatible', () => {
     const base = getCompactPrompt()
     expect(base).toContain('a <summary> block')
-    expect(base).not.toContain(
-      'an <analysis> block followed by a <summary> block',
-    )
-    expect(base).not.toContain('<example>\n<analysis>')
+    expect(base).not.toContain('<analysis>')
+    expect(base).not.toContain('</analysis>')
 
     const partialFrom = getPartialCompactPrompt(undefined, 'from')
-    expect(partialFrom).not.toContain('<example>\n<analysis>')
-    expect(partialFrom).toContain('without drafting an <analysis> block first')
+    expect(partialFrom).not.toContain('<analysis>')
+    expect(partialFrom).not.toContain('</analysis>')
 
     const partialUpTo = getPartialCompactPrompt(undefined, 'up_to')
-    expect(partialUpTo).not.toContain('<example>\n<analysis>')
+    expect(partialUpTo).not.toContain('<analysis>')
+    expect(partialUpTo).not.toContain('</analysis>')
 
     // Backward compatibility if a model still outputs <analysis>
     expect(

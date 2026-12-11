@@ -192,7 +192,7 @@ import {
 import type { AgentDefinition } from './loadAgentsDir.js';
 import { filterAgentsByMcpRequirements, hasRequiredMcpServers, isBuiltInAgent } from './loadAgentsDir.js';
 import { getPrompt } from './prompt.js';
-import { isRunAgentSpinnerMode, runAgent } from './runAgent.js';
+import { isRunAgentSpinnerMode, runAgent, stripScheduledTaskSystemPromptFraming } from './runAgent.js';
 import {
   renderGroupedAgentToolUse,
   renderToolResultMessage,
@@ -219,17 +219,14 @@ function getAutoBackgroundMs(): number {
 
 // Multi-agent type constants are defined inline inside gated blocks to enable dead code elimination
 
-/** densable Co model describe + Ta() coordinator addendum. */
-function agentModelParameterDescription(): string {
+/** densable Co model describe + Official 2.1.345 (#46): omit-unless-explicitly-asked guidance applies to ALL sessions. */
+export function agentModelParameterDescription(): string {
   const base =
     'Optional model override for this agent. Takes precedence over the agent definition\'s model frontmatter and the configured default subagent model. If omitted, uses the agent definition\'s model, else the default (inherits from the parent unless a default subagent model is configured). Ignored for subagent_type: "fork" — forks always inherit the parent model.';
-  if (isCoordinatorMode()) {
-    if (isEnvTruthy(process.env.CLAUDE_CODE_COORDINATOR_FORCE_WORKER_INHERIT_MODEL)) {
-      return `${base} Unavailable on this session: this parameter is ignored — do not set it.`;
-    }
-    return `${base} Set this only when EXPLICITLY asked by the user for a specific model, never because the task seems small, simple, or cheap; otherwise omit it so the worker uses the default (the session model, unless a default subagent model is configured).`;
+  if (isCoordinatorMode() && isEnvTruthy(process.env.CLAUDE_CODE_COORDINATOR_FORCE_WORKER_INHERIT_MODEL)) {
+    return `${base} Unavailable on this session: this parameter is ignored — do not set it.`;
   }
-  return base;
+  return `${base} Set this only when EXPLICITLY asked by the user for a specific model, never because the task seems small, simple, or cheap; otherwise omit it so the agent uses the default (the session model, unless a default subagent model is configured).`;
 }
 
 // Base input schema without multi-agent parameters
@@ -1125,9 +1122,12 @@ async function executeAgentCall(
   consumeSessionSpawnSlot(shouldRunAsync && !isRemoteIsolation);
 
   // Official 2.1.345 (#316): strip outer <scheduled-task> directive framing
-  // when spawning a subagent from a scheduled task so it only receives its
-  // scoped delegation prompt.
-  if (/<scheduled-task\b/i.test(prompt)) {
+  // and scheduled-task disclaimer banners when spawning a subagent so it only
+  // receives its scoped delegation prompt.
+  if (
+    /<scheduled-task\b/i.test(prompt) ||
+    prompt.includes('[SCHEDULED TASK - AUTOMATED FIRING OF A CONFIGURED PROMPT]')
+  ) {
     prompt = stripScheduledTaskFramingForSubagent(prompt);
   }
 
@@ -1268,11 +1268,10 @@ async function executeAgentCall(
         });
       }
 
-      // Apply environment details enhancement
-      enhancedSystemPrompt = await enhanceSystemPromptWithEnvDetails(
-        [agentPrompt],
-        resolvedAgentModel,
-        additionalWorkingDirectories,
+      // Apply environment details enhancement and strip scheduled-task
+      // system prompt framing for subagents (#316)
+      enhancedSystemPrompt = stripScheduledTaskSystemPromptFraming(
+        await enhanceSystemPromptWithEnvDetails([agentPrompt], resolvedAgentModel, additionalWorkingDirectories),
       );
     } catch (error) {
       logForDebugging(`Failed to get system prompt for agent ${selectedAgent.agentType}: ${errorMessage(error)}`);

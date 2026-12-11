@@ -230,4 +230,57 @@ describe('BridgeClient identity boundary (P1-#38, official 2.1.328 $Hs)', () => 
     expect(context.getCurrentUserId?.()).toBe('user-x')
     expect(context.isAccountMismatchEnforced?.()).toBe(true)
   })
+
+  test('#229: BridgeClient sets lastAnswerTimedOut on ping timeout and strictly isolates pinnedSessionDeviceId in extensions_list', async () => {
+    const { context } = makeContext({
+      getCurrentUserId: () => 'user-a',
+    })
+    const client = new BridgeClient(context)
+    const fake = makeFakeWs()
+    attachConnectedSocket(client, fake.ws, 'user-a', 'dev-pinned')
+
+    // 1. Pin session to dev-pinned, then send extensions_list containing only another session's browser
+    client.selectExtensionById('dev-pinned', 'My Chrome')
+    let resolvedExtensions: unknown[] | undefined
+    ;(
+      client as unknown as {
+        pendingDiscovery: {
+          resolve: (exts: unknown[]) => void
+          timeout: NodeJS.Timeout
+        } | null
+      }
+    ).pendingDiscovery = {
+      resolve: exts => {
+        resolvedExtensions = exts
+      },
+      timeout: setTimeout(() => {}, 10_000),
+    }
+    ;(
+      client as unknown as {
+        handleMessage: (msg: Record<string, unknown>) => void
+      }
+    ).handleMessage({
+      type: 'extensions_list',
+      extensions: [
+        { deviceId: 'dev-other', name: 'Other Session Chrome', connectedAt: 2 },
+      ],
+    })
+    // Must return [] rather than hijacking dev-other
+    expect(resolvedExtensions).toEqual([])
+
+    // 2. Ping timeout while connected sets lastAnswerTimedOut = true
+    expect(client.isLastAnswerTimedOut()).toBe(false)
+    expect(client.probePingResponsiveness(15)).toBe(true)
+    await new Promise(r => setTimeout(r, 40))
+    expect(client.isLastAnswerTimedOut()).toBe(true)
+
+    // Receiving pong clears lastAnswerTimedOut
+    ;(
+      client as unknown as {
+        handleMessage: (msg: Record<string, unknown>) => void
+      }
+    ).handleMessage({ type: 'pong' })
+    expect(client.isLastAnswerTimedOut()).toBe(false)
+    client.disconnect()
+  })
 })

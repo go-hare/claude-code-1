@@ -56,7 +56,11 @@ import {
   validateGitState,
   validateSessionRepository,
 } from '../../utils/teleport.js'
-import { fetchSession, prepareApiRequest } from '../../utils/teleport/api.js'
+import {
+  extractTeleportSessionId,
+  fetchSession,
+  prepareApiRequest,
+} from '../../utils/teleport/api.js'
 import type { ThinkingConfig } from '../../utils/thinking.js'
 import {
   CLOUD_ATTACH_DISABLED_ERROR,
@@ -659,12 +663,15 @@ export async function loadTeleportSessionMessages(params: {
     }
     messages = processMessagesForTeleportResume(teleportResult.log, branchError)
   } else if (typeof teleport === 'string') {
+    // Official 2.1.341 (#226): accept full claude.ai/code session links and
+    // normalize to the bare session ID upfront for API calls, info, and logs.
+    const sessionId = extractTeleportSessionId(teleport)
     logEvent('tengu_teleport_resume_session', {
       mode: 'direct' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
     })
     try {
       // First, fetch session and validate repository before checking git state
-      const sessionData = await fetchSession(teleport)
+      const sessionData = await fetchSession(sessionId)
       const repoValidation = await validateSessionRepository(sessionData)
 
       if (
@@ -691,9 +698,9 @@ export async function loadTeleportSessionMessages(params: {
             }
           } else {
             throw new TeleportOperationError(
-              `You must run claude --teleport ${teleport} from a checkout of ${sessionRepo}.`,
+              `You must run claude --teleport ${sessionId} from a checkout of ${sessionRepo}.`,
               chalk.red(
-                `You must run claude --teleport ${teleport} from a checkout of ${chalk.bold(sessionRepo)}.\n`,
+                `You must run claude --teleport ${sessionId} from a checkout of ${chalk.bold(sessionRepo)}.\n`,
               ),
             )
           }
@@ -712,7 +719,7 @@ export async function loadTeleportSessionMessages(params: {
       const { teleportWithProgress } = await import(
         '../../components/TeleportProgress.js'
       )
-      const result = await teleportWithProgress(root, teleport)
+      const result = await teleportWithProgress(root, sessionId)
       // Official 2.1.323 #2073 & 2.1.337 #351: do not open an empty session
       // when the server could not find history, and give a specific error for
       // empty Remote Control (`bridge`) sessions.
@@ -738,11 +745,13 @@ export async function loadTeleportSessionMessages(params: {
           )
         }
         throw new TeleportOperationError(
-          `Could not find session history for ${teleport}.`,
-          chalk.red(`Error: Could not find session history for ${teleport}.\n`),
+          `Could not find session history for ${sessionId}.`,
+          chalk.red(
+            `Error: Could not find session history for ${sessionId}.\n`,
+          ),
         )
       }
-      setTeleportedSessionInfo({ sessionId: teleport })
+      setTeleportedSessionInfo({ sessionId })
       messages = result.messages
     } catch (error) {
       if (error instanceof TeleportOperationError) {

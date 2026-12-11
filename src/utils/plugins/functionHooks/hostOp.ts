@@ -49,6 +49,7 @@ import {
   sessionSendCheck,
   stringArg,
   uiLogToCheck,
+  validateModelCompleteInput,
   validateNotifyKey,
   validateUiNotifyInput,
   waitClockMs,
@@ -135,10 +136,12 @@ import {
 } from './state.js'
 import { runThemeClear, runThemeSet, themeSetCheck } from './theme.js'
 import {
+  applyRewrittenModelCompletePrompt,
   disposePluginAgent,
   disposePluginTool,
   listPluginAgents,
   registerPluginAgent,
+  resolveModelIdForFrom,
   runAgentSpawn,
   runMcpCall,
   runMcpConnect,
@@ -152,7 +155,11 @@ import {
   runToolList,
   runToolRegister,
 } from './toolsAndAgents.js'
-import type { ConfigOverlayValue, HookServingContext } from './types.js'
+import type {
+  ConfigOverlayValue,
+  HookServingContext,
+  ModelFromRef,
+} from './types.js'
 import {
   attachedClientAnswering,
   runInterfaceCall,
@@ -1979,23 +1986,52 @@ async function handleHostOpInner(
   }
   if (op === 'model.complete') {
     const payload = rec ?? {}
+    const inputError = validateModelCompleteInput({
+      model: payload.model,
+      prompt: payload.prompt,
+      system: payload.system,
+      promptBlocks: payload.promptBlocks,
+      systemBlocks: payload.systemBlocks,
+      promptMessages: payload.promptMessages,
+      tools: payload.tools,
+      from: payload.from,
+    })
+    if (inputError !== undefined) {
+      hostCheck('model.complete', inputError, plugin)
+    }
     const hadFrom = payload.from !== undefined
+    let hookPayload = payload
+    if (
+      hadFrom &&
+      (typeof payload.model !== 'string' || payload.model === '')
+    ) {
+      const resolvedModel = await resolveModelIdForFrom(
+        payload.from as ModelFromRef,
+      )
+      if (resolvedModel !== '') {
+        hookPayload = { ...payload, model: resolvedModel }
+      }
+    }
     const completeSignal = isAbortSignal(payload.signal)
       ? payload.signal
       : undefined
-    if (hasMatchingFunctionHook('model.complete', payload)) {
+    if (hasMatchingFunctionHook('model.complete', hookPayload)) {
       let baseText: string | undefined
       const hookedResult = await runFunctionHookChain(
         'model.complete',
-        payload,
+        hookPayload,
         async finalInput => {
           if ((finalInput.from !== undefined) !== hadFrom) {
             throw new Error(
               'model.complete: a hook cannot add or drop `from` on a call',
             )
           }
-          const raw = await runModelComplete(
+          const effectiveInput = applyRewrittenModelCompletePrompt(
+            hookPayload,
             finalInput,
+          )
+          const raw = await runModelComplete(
+            effectiveInput,
             plugin,
             completeSignal ? { signal: completeSignal } : undefined,
           )
@@ -2026,7 +2062,7 @@ async function handleHostOpInner(
       return hookedResult
     }
     return runModelComplete(
-      payload,
+      hookPayload,
       plugin,
       completeSignal ? { signal: completeSignal } : undefined,
     )

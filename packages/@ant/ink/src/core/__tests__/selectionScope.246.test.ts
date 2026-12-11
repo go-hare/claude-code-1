@@ -36,7 +36,7 @@ describe('densable 2.1.246 Cy selectionScopeAt', () => {
     expect(inkSrc).toContain('selectionScopeAt(this.rootNode, col, row)')
     expect(
       inkSrc.match(/selectionScopeAt\(this\.rootNode, col, row\)/g)?.length,
-    ).toBe(3)
+    ).toBe(4)
   })
 
   test('no selectionScope ancestor → undefined', () => {

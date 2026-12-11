@@ -37,7 +37,7 @@ import {
   isContext1mBetaRefusedForModel,
   markContext1mBetaRefusedForModel,
 } from '../../utils/betaRefusals.js'
-import { isEnvDefinedFalsy } from '../../utils/envUtils.js'
+import { isEnvDefinedFalsy, parsePositiveEnvInt } from '../../utils/envUtils.js'
 import { checkStreamIdleSuspend } from '../../utils/firstByteWatchdog.js'
 import { captureAPIRequest } from '../../utils/log.js'
 import { createUserMessage } from '../../utils/messages.js'
@@ -716,7 +716,7 @@ async function* queryModel(
           process.env.CLAUDE_ENABLE_STREAM_WATCHDOG,
         )
         let STREAM_IDLE_TIMEOUT_MS = Math.max(
-          parseInt(process.env.CLAUDE_STREAM_IDLE_TIMEOUT_MS || '', 10) || 0,
+          parsePositiveEnvInt(process.env.CLAUDE_STREAM_IDLE_TIMEOUT_MS) ?? 0,
           300_000,
         )
         let byteStreamIdleTimeoutMs = STREAM_IDLE_TIMEOUT_MS

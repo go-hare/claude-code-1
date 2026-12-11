@@ -11,7 +11,7 @@ import type { AssistantMessage } from 'src/types/message.js'
 import type { Command } from '../../commands.js'
 import type { Tool } from '../../Tool.js'
 import { logForDebugging } from '../../utils/debug.js'
-import { isEnvDefinedFalsy } from '../../utils/envUtils.js'
+import { isEnvDefinedFalsy, parsePositiveEnvInt } from '../../utils/envUtils.js'
 import {
   AbortError,
   TelemetrySafeError_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -124,7 +124,7 @@ const IMAGE_MIME_TYPES = new Set([
  */
 export function getMcpToolTimeoutMs(): number {
   return (
-    parseInt(process.env.MCP_TOOL_TIMEOUT || '', 10) ||
+    parsePositiveEnvInt(process.env.MCP_TOOL_TIMEOUT) ??
     DEFAULT_MCP_TOOL_TIMEOUT_MS
   )
 }

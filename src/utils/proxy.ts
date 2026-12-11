@@ -930,6 +930,14 @@ export function configureGlobalAgents(): void {
 
     // Add axios request interceptor to handle NO_PROXY
     state.proxyInterceptorId = axios.interceptors.request.use(config => {
+      // Explicit per-request bypass (e.g. sandboxed or localhost HTTP hooks
+      // that must not be hijacked by the corporate env-var proxy agent).
+      if (
+        (config as { bypassGlobalProxyAgent?: boolean })
+          .bypassGlobalProxyAgent === true
+      ) {
+        return config
+      }
       // Check if URL should bypass proxy based on NO_PROXY
       if (config.url && shouldBypassProxy(config.url)) {
         // Bypass proxy - use mTLS agent or error-closing keep-alive agent if configured

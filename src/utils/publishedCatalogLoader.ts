@@ -588,6 +588,9 @@ export async function loadAndVerifyPublishedCatalog(opts?: {
   timeoutMs?: number
   signal?: AbortSignal
 }): Promise<PublishedCatalogLoadResult> {
+  if (isPublishedCatalogEnvOff(opts?.env)) {
+    return { ok: false, reason: 'env_off' }
+  }
   const resolved = resolvePublishedCatalogSource(opts)
   if (!resolved.ok) {
     return { ok: false, reason: resolved.reason }

@@ -1,5 +1,5 @@
 import { APIError } from '@anthropic-ai/sdk'
-import { describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { isEffortUnsupported } from '../../../bootstrap/state.js'
 import { query } from '../../../query.js'
 import type { ToolUseContext } from '../../../Tool.js'
@@ -400,6 +400,19 @@ describe('Wave 327-328 API, Compact & AgentSummary', () => {
   })
 
   describe('#526, #675 & #570 AgentSummary short notes + small fast model + leavesEffortSupportAlone', () => {
+    let savedAnthropicBaseUrl: string | undefined
+    beforeEach(() => {
+      savedAnthropicBaseUrl = process.env.ANTHROPIC_BASE_URL
+      delete process.env.ANTHROPIC_BASE_URL
+    })
+    afterEach(() => {
+      if (savedAnthropicBaseUrl === undefined) {
+        delete process.env.ANTHROPIC_BASE_URL
+      } else {
+        process.env.ANTHROPIC_BASE_URL = savedAnthropicBaseUrl
+      }
+    })
+
     test('uses short notes on Bedrock/Vertex/Foundry (own model) and Anthropic API (small fast model, also with telemetry off)', () => {
       for (const provider of ['bedrock', 'vertex', 'foundry'] as const) {
         const decision = resolveAgentSummaryMode({ provider })

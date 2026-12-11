@@ -2698,7 +2698,6 @@ export function register(on) {
 export {
   ASKED_CHANCE,
   Mr as ASKED_MS,
-  an as ASKED_WAYS,
   kr as CHECK_EVERY,
   Te as CHECKS_KEPT,
   Tr as CLEAR_AFTER_PROMPTS,
@@ -2706,6 +2705,7 @@ export {
   YskOwnLinesFlag as OWN_LINES_FLAG,
   QUIET_BASE_MS,
   QUIET_MAX_MS,
+  an as REWRITE_DIRECTIONS,
   isQuiet,
   markAnswered,
   markUnanswered,

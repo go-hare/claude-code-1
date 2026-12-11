@@ -157,6 +157,84 @@ export function clearLoadedRewindCutForTests(): void {
 }
 
 /**
+ * Official 2.1.339 (#2/#3) & 2.1.341 (#251): host-scoped cache of hydrated
+ * transcript `sessionOwner` metadata keyed by transcript path and sessionId,
+ * mirroring `loadedRewindCutSlot` so resume callers always see the real owner.
+ */
+type LoadedSessionOwner = import('../accountSwitch.js').SessionOwnerInfo
+
+const loadedSessionOwnerSlot = new HostSlot<{
+  byKey: Map<string, LoadedSessionOwner>
+}>(() => ({
+  byKey: new Map(),
+}))
+
+function parseSessionOwnerRecord(raw: unknown): LoadedSessionOwner | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const obj = raw as Record<string, unknown>
+  const authKind = obj.authKind
+  if (
+    authKind !== 'claudeai' &&
+    authKind !== 'apiKey' &&
+    authKind !== 'other'
+  ) {
+    return undefined
+  }
+  return {
+    authKind,
+    ...(typeof obj.accountUuid === 'string' && obj.accountUuid
+      ? { accountUuid: obj.accountUuid }
+      : {}),
+    ...(typeof obj.accountEmail === 'string' && obj.accountEmail
+      ? { accountEmail: obj.accountEmail }
+      : {}),
+    ...(typeof obj.organizationUuid === 'string' && obj.organizationUuid
+      ? { organizationUuid: obj.organizationUuid }
+      : {}),
+    ...(typeof obj.workspaceName === 'string' && obj.workspaceName
+      ? { workspaceName: obj.workspaceName }
+      : {}),
+  }
+}
+
+function recordLoadedSessionOwner(
+  filePath: string,
+  fileSessionId: UUID | null,
+  owner: LoadedSessionOwner | undefined,
+): void {
+  const slot = loadedSessionOwnerSlot.of(getBootstrapSessionHost())
+  if (slot.byKey.size > 64) {
+    slot.byKey.clear()
+  }
+  if (owner === undefined) {
+    slot.byKey.delete(filePath)
+    if (fileSessionId) {
+      slot.byKey.delete(fileSessionId)
+    }
+    return
+  }
+  slot.byKey.set(filePath, owner)
+  if (fileSessionId) {
+    slot.byKey.set(fileSessionId, owner)
+  }
+}
+
+export function getLoadedSessionOwner(
+  sessionIdOrPath?: string,
+): LoadedSessionOwner | undefined {
+  if (sessionIdOrPath === undefined) return undefined
+  const slot = loadedSessionOwnerSlot.peek(getBootstrapSessionHost())
+  if (!slot) return undefined
+  return slot.byKey.get(sessionIdOrPath)
+}
+
+export function clearLoadedSessionOwnerForTests(): void {
+  const slot = loadedSessionOwnerSlot.peek(getBootstrapSessionHost())
+  if (!slot) return
+  slot.byKey.clear()
+}
+
+/**
  * Loads a transcript from a JSON or JSONL file and converts it to LogOption format
  * @param filePath Path to the transcript file (.json or .jsonl)
  * @returns LogOption containing the transcript messages
@@ -193,6 +271,7 @@ export async function loadTranscriptFromFile(
       bridgeNoBackfill,
       bridgeOwnerAccountUuids,
       bridgeOwnerOrganizationUuids,
+      sessionOwners,
       historySuppressed,
       pluginTranscriptStates,
       latestPluginTranscriptState,
@@ -299,6 +378,9 @@ export async function loadTranscriptFromFile(
               latestPluginTranscriptState,
           }
         : {}),
+      ...(sessionOwners.get(sessionId) !== undefined
+        ? { sessionOwner: sessionOwners.get(sessionId) }
+        : {}),
       ...(readTruncated ? { readTruncated: true } : {}),
     }
     // densable 2.1.223 #8 — prefer last relocated stamp for projectPath
@@ -401,6 +483,7 @@ export async function loadFullLog(log: LogOption): Promise<LogOption> {
       bridgeNoBackfill,
       bridgeOwnerAccountUuids,
       bridgeOwnerOrganizationUuids,
+      sessionOwners,
       historySuppressed,
       pluginTranscriptStates,
       latestPluginTranscriptState,
@@ -444,11 +527,13 @@ export async function loadFullLog(log: LogOption): Promise<LogOption> {
       const restoredBridgeOwnerAccountUuid = bridgeOwnerAccountUuids.get(sid)
       const restoredBridgeOwnerOrganizationUuid =
         bridgeOwnerOrganizationUuids.get(sid)
+      const restoredSessionOwner = sessionOwners.get(sid)
       const restoredPluginTranscriptState =
         pluginTranscriptStates.get(sid) ?? latestPluginTranscriptState
 
       const hydratedEmpty: LogOption & {
         pluginTranscriptState?: TranscriptPersistedStateEntry[]
+        sessionOwner?: LoadedSessionOwner
       } = {
         ...log,
         ...(fallbackGoal ? { goal: fallbackGoal } : {}),
@@ -519,6 +604,9 @@ export async function loadFullLog(log: LogOption): Promise<LogOption> {
         ...(restoredPluginTranscriptState !== undefined
           ? { pluginTranscriptState: restoredPluginTranscriptState }
           : {}),
+        ...(restoredSessionOwner !== undefined
+          ? { sessionOwner: restoredSessionOwner }
+          : {}),
         ...(readTruncated ? { readTruncated: true } : {}),
       }
       return hydratedEmpty
@@ -547,8 +635,12 @@ export async function loadFullLog(log: LogOption): Promise<LogOption> {
     const restoredPluginTranscriptState =
       (sessionId ? pluginTranscriptStates.get(sessionId) : undefined) ??
       latestPluginTranscriptState
+    const restoredSessionOwner = sessionId
+      ? sessionOwners.get(sessionId)
+      : undefined
     const hydratedFull: LogOption & {
       pluginTranscriptState?: TranscriptPersistedStateEntry[]
+      sessionOwner?: LoadedSessionOwner
     } = {
       ...log,
       messages: dropMalformedAttachmentsOnLoad(removeExtraFields(transcript)),
@@ -643,6 +735,9 @@ export async function loadFullLog(log: LogOption): Promise<LogOption> {
           : {}),
       ...(restoredPluginTranscriptState !== undefined
         ? { pluginTranscriptState: restoredPluginTranscriptState }
+        : {}),
+      ...(restoredSessionOwner !== undefined
+        ? { sessionOwner: restoredSessionOwner }
         : {}),
       ...(readTruncated ? { readTruncated: true } : {}),
     }
@@ -1492,6 +1587,8 @@ export async function loadTranscriptFile(
   bridgeNoBackfill: Map<UUID, boolean>
   bridgeOwnerAccountUuids: Map<UUID, string>
   bridgeOwnerOrganizationUuids: Map<UUID, string>
+  /** Official 2.1.339 (#2/#3) & 2.1.341 (#251): last-wins `type:"session-owner"` per sessionId. */
+  sessionOwners: Map<UUID, LoadedSessionOwner>
   historySuppressed: Set<UUID>
   /** densable costStates — last-wins `type:"cost-state"` per sessionId. */
   costStates: Map<UUID, CostStateEntry>
@@ -1530,6 +1627,7 @@ export async function loadTranscriptFile(
   const bridgeNoBackfill = new Map<UUID, boolean>()
   const bridgeOwnerAccountUuids = new Map<UUID, string>()
   const bridgeOwnerOrganizationUuids = new Map<UUID, string>()
+  const sessionOwners = new Map<UUID, LoadedSessionOwner>()
   const historySuppressed = new Set<UUID>()
   const costStates = new Map<UUID, CostStateEntry>()
   const pluginTranscriptStates = new Map<
@@ -1665,6 +1763,7 @@ export async function loadTranscriptFile(
       bridgeNoBackfill,
       bridgeOwnerAccountUuids,
       bridgeOwnerOrganizationUuids,
+      sessionOwners,
       historySuppressed,
       costStates,
       pluginTranscriptStates,
@@ -1906,6 +2005,16 @@ export async function loadTranscriptFile(
           historySuppressed.add(entry.sessionId)
         } else if (entry.type === 'cost-state' && entry.sessionId) {
           costStates.set(entry.sessionId as UUID, entry)
+        } else if ((entry as { type?: string }).type === 'session-owner') {
+          const ownerEntry = entry as unknown as {
+            type: 'session-owner'
+            sessionId?: UUID
+            sessionOwner?: unknown
+          }
+          const parsedOwner = parseSessionOwnerRecord(ownerEntry.sessionOwner)
+          if (parsedOwner && ownerEntry.sessionId) {
+            sessionOwners.set(ownerEntry.sessionId, parsedOwner)
+          }
         } else if (
           (entry as { type?: string }).type === 'plugin-transcript-state'
         ) {
@@ -2176,6 +2285,16 @@ export async function loadTranscriptFile(
           historySuppressed.add(entry.sessionId)
         } else if (entry.type === 'cost-state' && entry.sessionId) {
           costStates.set(entry.sessionId as UUID, entry)
+        } else if ((entry as { type?: string }).type === 'session-owner') {
+          const ownerEntry = entry as unknown as {
+            type: 'session-owner'
+            sessionId?: UUID
+            sessionOwner?: unknown
+          }
+          const parsedOwner = parseSessionOwnerRecord(ownerEntry.sessionOwner)
+          if (parsedOwner && ownerEntry.sessionId) {
+            sessionOwners.set(ownerEntry.sessionId, parsedOwner)
+          }
         } else if (
           (entry as { type?: string }).type === 'plugin-transcript-state'
         ) {
@@ -2218,6 +2337,7 @@ export async function loadTranscriptFile(
       replModes.clear()
       worktreeStates.clear()
       devModsFolders.clear()
+      sessionOwners.clear()
       goals.clear()
       bridgeSessionIds.clear()
       bridgeLastSeqs.clear()
@@ -2427,6 +2547,10 @@ export async function loadTranscriptFile(
   // when custom-title is absent from the JSONL transcript.
   const fileSessionId = validateUuid(basename(filePath, '.jsonl'))
   recordLoadedRewindCut(filePath, fileSessionId, rewindCut)
+  const resolvedOwner =
+    (fileSessionId ? sessionOwners.get(fileSessionId) : undefined) ??
+    [...sessionOwners.values()].at(-1)
+  recordLoadedSessionOwner(filePath, fileSessionId, resolvedOwner)
   if (fileSessionId && !customTitles.has(fileSessionId)) {
     const sidecarTitle = await readCustomTitleSidecar(filePath, fileSessionId)
     if (sidecarTitle) {
@@ -2469,6 +2593,7 @@ export async function loadTranscriptFile(
     bridgeNoBackfill,
     bridgeOwnerAccountUuids,
     bridgeOwnerOrganizationUuids,
+    sessionOwners,
     historySuppressed,
     costStates,
     pluginTranscriptStates,
@@ -2904,6 +3029,7 @@ export async function loadAllLogsFromSessionFile(
     bridgeNoBackfill,
     bridgeOwnerAccountUuids,
     bridgeOwnerOrganizationUuids,
+    sessionOwners,
     historySuppressed,
     pluginTranscriptStates,
     latestPluginTranscriptState,
@@ -3014,6 +3140,9 @@ export async function loadAllLogsFromSessionFile(
               pluginTranscriptStates.get(sessionId) ??
               latestPluginTranscriptState,
           }
+        : {}),
+      ...(sessionOwners.get(sessionId) !== undefined
+        ? { sessionOwner: sessionOwners.get(sessionId) }
         : {}),
       ...(readTruncated ? { readTruncated: true } : {}),
     })

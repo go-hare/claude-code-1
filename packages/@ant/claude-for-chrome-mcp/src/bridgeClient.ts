@@ -133,6 +133,7 @@ export class BridgeClient implements SocketClient {
   private lastPongAt: number | undefined
   private lastRoutingAckAt: number | undefined
   private lastAnswerTimedOut = false
+  private pendingPingAckTimer: ReturnType<typeof setTimeout> | null = null
   /** True after first discovery attempt completes (success or timeout). */
   private discoveryComplete = false
   /** Shared promise so concurrent callTool invocations join the same discovery. */
@@ -366,10 +367,7 @@ export class BridgeClient implements SocketClient {
       !this.pairingInProgress
     ) {
       if (this.lastAnswerTimedOut || this.pinnedSessionDeviceId !== undefined) {
-        const pongAgeMs =
-          this.lastPongAt !== undefined
-            ? Date.now() - this.lastPongAt
-            : undefined
+        const pongAgeMs = this.getRoutingAckPongAgeMs()
         throw new BrowserUnresponsiveError(
           `[${serverName}] The connected Chrome browser stopped answering${pongAgeMs !== undefined ? ` (last pong ${pongAgeMs}ms ago)` : ''}. Check that Chrome and the extension are responsive and try again.`,
           pongAgeMs,
@@ -421,6 +419,9 @@ export class BridgeClient implements SocketClient {
             })
             resolve(this.mergeTabsResults(pending.results))
           } else {
+            if (this.canWrite()) {
+              this.lastAnswerTimedOut = true
+            }
             logger.warn(
               `[${serverName}] Tool call timeout: ${name} (${toolUseId.slice(0, 8)}) after ${durationMs}ms, pending calls: ${this.pendingCalls.size}`,
             )
@@ -662,6 +663,9 @@ export class BridgeClient implements SocketClient {
   private async queryBridgeExtensions(): Promise<ChromeExtensionInfo[]> {
     const raw: ChromeExtensionInfo[] = await new Promise(resolve => {
       const timeout = setTimeout(() => {
+        if (this.canWrite()) {
+          this.lastAnswerTimedOut = true
+        }
         this.pendingDiscovery = null
         resolve([])
       }, DISCOVERY_TIMEOUT_MS)
@@ -718,6 +722,32 @@ export class BridgeClient implements SocketClient {
 
   public clearPinnedSessionBrowser(): void {
     this.pinnedSessionDeviceId = undefined
+  }
+
+  /**
+   * Official 2.1.341 (#229): send a ping and mark `lastAnswerTimedOut = true`
+   * if no `pong` / `routing_ack` arrives before `timeoutMs` while connected.
+   */
+  public probePingResponsiveness(timeoutMs: number = 5_000): boolean {
+    if (!this.canWrite()) return false
+    if (this.pendingPingAckTimer !== null) {
+      clearTimeout(this.pendingPingAckTimer)
+      this.pendingPingAckTimer = null
+    }
+    const sent = this.sendFrame(JSON.stringify({ type: 'ping' }))
+    if (!sent) return false
+    this.pendingPingAckTimer = setTimeout(() => {
+      this.pendingPingAckTimer = null
+      if (this.canWrite()) {
+        this.lastAnswerTimedOut = true
+      }
+    }, timeoutMs)
+    this.pendingPingAckTimer.unref?.()
+    return true
+  }
+
+  public isLastAnswerTimedOut(): boolean {
+    return this.lastAnswerTimedOut
   }
 
   /**
@@ -1181,20 +1211,20 @@ export class BridgeClient implements SocketClient {
 
       case 'extensions_list':
         this.browserRosterVersion++
+        this.lastAnswerTimedOut = false
         // Response to list_extensions — resolve pending discovery
         if (this.pendingDiscovery) {
           clearTimeout(this.pendingDiscovery.timeout)
           const rawExtensions =
             (message.extensions as ChromeExtensionInfo[]) ?? []
-          // If session is pinned to a specific device and it is in the roster,
-          // keep routing strictly to that browser.
-          const filtered =
-            this.pinnedSessionDeviceId &&
-            rawExtensions.some(e => e.deviceId === this.pinnedSessionDeviceId)
-              ? rawExtensions.filter(
-                  e => e.deviceId === this.pinnedSessionDeviceId,
-                )
-              : rawExtensions
+          // Official 2.1.341 (#229): when this session is pinned to a specific
+          // browser device, strictly filter to [pinnedSessionDeviceId] (empty
+          // if absent) so another session's browser can never be hijacked.
+          const filtered = this.pinnedSessionDeviceId
+            ? rawExtensions.filter(
+                e => e.deviceId === this.pinnedSessionDeviceId,
+              )
+            : rawExtensions
           this.pendingDiscovery.resolve(filtered)
           this.pendingDiscovery = null
         }
@@ -1232,11 +1262,19 @@ export class BridgeClient implements SocketClient {
         break
 
       case 'pong':
+        if (this.pendingPingAckTimer !== null) {
+          clearTimeout(this.pendingPingAckTimer)
+          this.pendingPingAckTimer = null
+        }
         this.lastPongAt = Date.now()
         this.lastAnswerTimedOut = false
         break
 
       case 'routing_ack':
+        if (this.pendingPingAckTimer !== null) {
+          clearTimeout(this.pendingPingAckTimer)
+          this.pendingPingAckTimer = null
+        }
         this.lastRoutingAckAt = Date.now()
         this.lastAnswerTimedOut = false
         break

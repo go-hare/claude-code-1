@@ -45,11 +45,11 @@ describe('densable 2.1.289 classifierOnly empty-action deny', () => {
     expect(flagAllow).toBeGreaterThan(record)
   })
 
-  test('unavailable always denies; classifierOnly transcript overflow denies', () => {
+  test('unavailable falls back interactively and denies non-interactively; classifierOnly transcript overflow denies', () => {
     const src = readPermissionsEvalSource()
-    expect(src).toContain(
-      'Auto mode classifier unavailable, denying with retry guidance (fail closed)',
-    )
+    expect(src).toContain('tengu_auto_mode_fallback_to_ask')
+    expect(src).toContain("'asked_in_pane'")
+    expect(src).toContain('and nobody can be asked to approve it here')
     expect(src).not.toContain('tengu_iron_gate_closed')
     expect(src).not.toContain(
       'falling back to normal permission handling (fail open)',

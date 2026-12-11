@@ -113,9 +113,11 @@ describe('densable 2.1.248 #15 agentsTrustDecision T()', () => {
     expect(agentsTrustDecision()).toBe('trusted')
   })
 
-  test('IS_DEMO still skip', () => {
+  test('IS_DEMO no longer skips workspace trust (2.1.341 #249)', () => {
     process.env.IS_DEMO = '1'
-    expect(agentsTrustDecision()).toBe('skip')
+    expect(agentsTrustDecision()).toBe('ask')
+    checkHasTrustDialogAcceptedMock.mockReturnValue(true)
+    expect(agentsTrustDecision()).toBe('trusted')
   })
 
   test('CLAUBBIT still skip', () => {

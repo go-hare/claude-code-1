@@ -27,12 +27,11 @@ import { isBilledAsExtraUsage } from '../../utils/extraUsage.js';
 import {
   applyFastModeOnModelSwitch,
   clearFastModeCooldown,
-  isFastModeAvailable,
-  isFastModeCooldown,
+  isFastModeEffectivelyActive,
   isFastModeEnabled,
-  isFastModeSupportedByModel,
   resolveFastModeAfterModelSwitch,
 } from '../../utils/fastMode.js';
+import { replaceInitialModelSettingLayer } from '../../utils/model/orgDefaultModel.js';
 import { getOauthAccountInfo } from '../../utils/auth.js';
 import {
   clearRefusalFallbackModelLatch,
@@ -221,14 +220,7 @@ export async function saveModelWithConfigSetHook(
   previousModel: string | null | undefined,
   persistFn: (finalModel: string | null) => void = finalModel => {
     updateSettingsForSource('userSettings', { model: finalModel ?? undefined });
-    try {
-      const { replaceInitialModelSettingLayer } =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('../../utils/model/orgDefaultModel.js') as typeof import('../../utils/model/orgDefaultModel.js');
-      replaceInitialModelSettingLayer(finalModel ? 'userSettings' : null);
-    } catch {
-      // optional in isolated tests
-    }
+    replaceInitialModelSettingLayer(finalModel ? 'userSettings' : null);
   },
   signal?: AbortSignal,
 ): Promise<SaveModelHookResult> {
@@ -295,11 +287,7 @@ function ModelPickerWrapper({
   // Official 2.1.341 (#212): Only treat fast mode as active in `/model` when
   // available, not in cooldown, and supported by the active model.
   const activeModelForFastCheck = mainLoopModelForSession ?? mainLoopModel ?? getDefaultMainLoopModel();
-  const isFastMode =
-    rawFastMode &&
-    isFastModeAvailable() &&
-    !isFastModeCooldown() &&
-    isFastModeSupportedByModel(activeModelForFastCheck);
+  const isFastMode = isFastModeEffectivelyActive(rawFastMode, activeModelForFastCheck);
   const setAppState = useSetAppState();
   // densable 2.1.289: Enter → onSetDefault then select; s → select only.
   const saveAsDefaultRef = React.useRef(false);
@@ -611,9 +599,7 @@ function ModelPickerWrapper({
       onCancel={handleCancel}
       isStandaloneCommand
       deferEffortApply
-      showFastModeNotice={
-        isFastModeEnabled() && isFastMode && isFastModeSupportedByModel(mainLoopModel) && isFastModeAvailable()
-      }
+      showFastModeNotice={isFastModeEffectivelyActive(rawFastMode, activeModelForFastCheck)}
     />
   );
 }

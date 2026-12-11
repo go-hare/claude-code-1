@@ -667,7 +667,9 @@ export function evaluateCodeModeEligibility(
   if (input.isRemote || input.isThinClient || input.isNonInteractive) {
     return 'entrypoint'
   }
-  if (input.isBackground || input.isTeammate || input.isRemoteControl) {
+  // Official 2.1.339 (#4): background sessions and Remote Control are now
+  // eligible for Code Mode; keep in-process teammates restricted.
+  if (input.isTeammate) {
     return 'unattended'
   }
   if (input.isDemoOrCi) {
@@ -1462,7 +1464,7 @@ export function codeModeRefusalReasonText(why: CodeModeRefusalReason): string {
     case 'entrypoint':
       return 'for now it only works in the interactive terminal'
     case 'unattended':
-      return "for now it doesn't work in background jobs, in teammates' panes or with Remote Control"
+      return "for now it doesn't work in teammates' panes"
     case 'no_setup':
       return 'Claude Code skipped the start-up steps that check for it (it skips them while CI or IS_DEMO is set)'
     case 'tools':
@@ -1528,7 +1530,7 @@ export function codeModeBackgroundRefusal(): string {
 }
 
 export function codeModeRemoteControlNotice(): string {
-  return `Remote Control isn't available in ${CODE_MODE_EXPERIMENTAL_NAME} yet, so this session isn't connected. To use Remote Control, quit Claude Code and start it again with ${CODE_MODE_ENV_VAR} set to 0.`
+  return `${CODE_MODE_EXPERIMENTAL_NAME} continues with Remote Control connected; if you prefer the ordinary tools, start with ${CODE_MODE_ENV_VAR} set to 0.`
 }
 
 function codeModeExitAndRestartForChromeHint(): string {

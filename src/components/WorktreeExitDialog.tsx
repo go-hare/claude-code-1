@@ -8,6 +8,7 @@ import {
 import { logForDebugging } from 'src/utils/debug.js';
 import { logError } from 'src/utils/log.js';
 import { Box, Text, Dialog } from '@anthropic/ink';
+import { useAppStateStore } from '../state/AppState.js';
 import { hasScopedCwd } from '../utils/cwd.js';
 import { getPlansDirectory } from '../utils/plans.js';
 import { hasActiveSessionAls } from '../utils/sessionHost.js';
@@ -60,6 +61,7 @@ export function WorktreeExitDialog({ onDone, onCancel }: Props): React.ReactNode
   const [downloadsCount, setDownloadsCount] = useState<number | 'unknown'>(0);
   const [resultMessage, setResultMessage] = useState<string | undefined>();
   const worktreeSession = getCurrentWorktreeSession();
+  const appStateStore = useAppStateStore();
   const sessionTitle = useMemo(() => readCurrentSessionTitle(), []);
 
   useEffect(() => {
@@ -88,7 +90,9 @@ export function WorktreeExitDialog({ onDone, onCancel }: Props): React.ReactNode
         !sessionTitle
       ) {
         setStatus('removing-clean');
-        void cleanupWorktree()
+        void cleanupWorktree({
+          activeTasks: Object.values(appStateStore.getState().tasks ?? {}),
+        })
           .then(removed => {
             // Official 2.1.323 (#1988): resolve fallback targetDir when originalCwd was deleted.
             const { targetDir } = resolveWorktreeExitTargetDir(worktreeSession);
@@ -246,7 +250,10 @@ export function WorktreeExitDialog({ onDone, onCancel }: Props): React.ReactNode
         await killTmuxSession(worktreeSession.tmuxSessionName);
       }
       try {
-        const removed = await cleanupWorktree();
+        const removed = await cleanupWorktree({
+          activeTasks: Object.values(appStateStore.getState().tasks ?? {}),
+          force: true,
+        });
         const { targetDir } = resolveWorktreeExitTargetDir(worktreeSession);
         if (!hasActiveSessionAls() && !hasScopedCwd()) {
           process.chdir(targetDir);

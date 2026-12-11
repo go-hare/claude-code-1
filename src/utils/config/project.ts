@@ -1,3 +1,4 @@
+import { createHash } from 'crypto'
 import { resolve } from 'path'
 import { getOriginalCwd } from '../../bootstrap/state.js'
 import { logEvent } from '../../services/analytics/index.js'
@@ -46,14 +47,13 @@ function isWindowsStylePathKey(key: string): boolean {
   return /^[a-zA-Z]:/.test(key) || key.includes('\\')
 }
 
-export function getProjectConfigEntryForPath(
+export function resolveExistingProjectConfigKey(
   projects: Record<string, ProjectConfig | undefined> | null | undefined,
   pathKey: string,
-): ProjectConfig | undefined {
-  if (!projects) return undefined
+): string {
+  if (!projects) return pathKey
   for (const candidate of getProjectDirCandidateNamesForLookup(pathKey)) {
-    const match = projects[candidate]
-    if (match !== undefined) return match
+    if (projects[candidate] !== undefined) return candidate
   }
   if (isWindowsStylePathKey(pathKey)) {
     const targetNorm = normalizeWindowsProjectLookupKey(pathKey)
@@ -63,11 +63,20 @@ export function getProjectConfigEntryForPath(
         isWindowsStylePathKey(k) &&
         normalizeWindowsProjectLookupKey(k) === targetNorm
       ) {
-        return v
+        return k
       }
     }
   }
-  return undefined
+  return pathKey
+}
+
+export function getProjectConfigEntryForPath(
+  projects: Record<string, ProjectConfig | undefined> | null | undefined,
+  pathKey: string,
+): ProjectConfig | undefined {
+  if (!projects) return undefined
+  const matchedKey = resolveExistingProjectConfigKey(projects, pathKey)
+  return projects[matchedKey]
 }
 
 const projectPathForConfigByHost = new HostSlot<Map<string, string>>(
@@ -159,8 +168,12 @@ export function saveCurrentProjectConfig(
   if (isDisklessActive()) {
     const absolutePath = getProjectPathForConfig()
     return saveGlobalConfig(current => {
+      const projectKey = resolveExistingProjectConfigKey(
+        current.projects,
+        absolutePath,
+      )
       const currentProjectConfig =
-        current.projects?.[absolutePath] ?? DEFAULT_PROJECT_CONFIG
+        current.projects?.[projectKey] ?? DEFAULT_PROJECT_CONFIG
       const newProjectConfig = updater(currentProjectConfig)
       if (newProjectConfig === currentProjectConfig) {
         return current
@@ -169,7 +182,7 @@ export function saveCurrentProjectConfig(
         ...current,
         projects: {
           ...current.projects,
-          [absolutePath]: newProjectConfig,
+          [projectKey]: newProjectConfig,
         },
       }
     }, _storageV5)
@@ -201,8 +214,12 @@ export function saveCurrentProjectConfig(
       getGlobalClaudeFile(),
       createDefaultGlobalConfig,
       current => {
+        const projectKey = resolveExistingProjectConfigKey(
+          current.projects,
+          absolutePath,
+        )
         const currentProjectConfig =
-          current.projects?.[absolutePath] ?? DEFAULT_PROJECT_CONFIG
+          current.projects?.[projectKey] ?? DEFAULT_PROJECT_CONFIG
         const newProjectConfig = updater(currentProjectConfig)
         // Skip if no changes (same reference returned)
         if (newProjectConfig === currentProjectConfig) {
@@ -212,7 +229,7 @@ export function saveCurrentProjectConfig(
           ...current,
           projects: {
             ...current.projects,
-            [absolutePath]: newProjectConfig,
+            [projectKey]: newProjectConfig,
           },
         }
         return written
@@ -260,8 +277,12 @@ export function saveCurrentProjectConfig(
         logEvent('tengu_config_auth_loss_prevented', {})
         return false
       }
+      const projectKey = resolveExistingProjectConfigKey(
+        config.projects,
+        absolutePath,
+      )
       const currentProjectConfig =
-        config.projects?.[absolutePath] ?? DEFAULT_PROJECT_CONFIG
+        config.projects?.[projectKey] ?? DEFAULT_PROJECT_CONFIG
       const newProjectConfig = updater(currentProjectConfig)
       // Skip if no changes (same reference returned)
       if (newProjectConfig === currentProjectConfig) {
@@ -271,7 +292,7 @@ export function saveCurrentProjectConfig(
         ...config,
         projects: {
           ...config.projects,
-          [absolutePath]: newProjectConfig,
+          [projectKey]: newProjectConfig,
         },
       }
       saveConfig(getGlobalClaudeFile(), written, DEFAULT_GLOBAL_CONFIG)
@@ -298,9 +319,6 @@ export function shortenProjectDirForEncryptedHome(
   if (Buffer.byteLength(sanitizedName, 'utf8') <= maxBytes) {
     return sanitizedName
   }
-  const { createHash } =
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    require('crypto') as typeof import('crypto')
   const hash = createHash('sha256')
     .update(sanitizedName)
     .digest('hex')

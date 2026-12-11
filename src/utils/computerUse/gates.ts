@@ -3,11 +3,15 @@ import type { CoordinateMode, CuSubGates } from '@ant/computer-use-mcp/types'
 
 import { getDynamicConfig_CACHED_MAY_BE_STALE } from '../../services/analytics/growthbook.js'
 import { isCodeModeEnabled } from '../../services/codeMode/optIn.js'
+import { getGlobalConfig } from '../config.js'
 import { logForDebugging } from '../debug.js'
 import { isEnvTruthy } from '../envUtils.js'
 import { getBootstrapSessionHost, HostSlot } from '../sessionHost.js'
 
+export type ComputerUseAppMode = 'background' | 'foreground'
+
 export const MACOS_MIN_COMPUTER_USE_VERSION = 14
+export const MACOS_BACKGROUND_MODE_MIN_VERSION = 15
 export const SCREEN_CAPTURE_KIT_REQUIRES_MACOS_14 =
   'ScreenCaptureKit requires macOS 14.0'
 
@@ -103,9 +107,32 @@ export function getChicagoEnabled(): boolean {
   return hasRequiredSubscription() && readConfig().enabled
 }
 
+export function getDefaultComputerUseAppMode(
+  releaseStr: string = osRelease(),
+  platform: NodeJS.Platform = process.platform,
+): ComputerUseAppMode {
+  const major = getMacOSMajorVersion(releaseStr, platform)
+  return major !== null && major >= MACOS_BACKGROUND_MODE_MIN_VERSION
+    ? 'background'
+    : 'foreground'
+}
+
+/**
+ * Official 2.1.340 (#167): read the user's configured Computer Use app
+ * execution mode from GlobalConfig, falling back to background on macOS 15+
+ * and foreground otherwise.
+ */
+export function getComputerUseAppMode(): ComputerUseAppMode {
+  return getGlobalConfig().computerUseAppMode ?? getDefaultComputerUseAppMode()
+}
+
 export function getChicagoSubGates(): CuSubGates {
   const { enabled: _e, coordinateMode: _c, ...subGates } = readConfig()
-  return subGates
+  const appMode = getComputerUseAppMode()
+  return {
+    ...subGates,
+    hideBeforeAction: appMode === 'background' && subGates.hideBeforeAction,
+  }
 }
 
 // Frozen at first read per host — setup.ts builds tool descriptions and

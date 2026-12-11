@@ -20,6 +20,7 @@ import {
   extractLastJsonStringField,
   extractTypedJsonlField,
   findProjectDirs,
+  getShortenedProjectDirNameForEncryptedHome,
   isSlugCollisionCollapsedCwd,
   lastMessageAtMsFromTail,
   readHeadAndTail,
@@ -552,10 +553,12 @@ async function getStatOnlyLogsForWorktrees(
   // -code-myrepo-worktree1 before the longer, more specific prefix.
   const indexed = worktreePaths.map(wt => {
     const exact = sanitizePath(wt)
+    const shortened = getShortenedProjectDirNameForEncryptedHome(exact)
     const longPrefix = sanitizePathRaw(wt).slice(0, MAX_SANITIZED_LENGTH) + '-'
     return {
       path: wt,
       exact: caseInsensitive ? exact.toLowerCase() : exact,
+      shortened: caseInsensitive ? shortened.toLowerCase() : shortened,
       longPrefix: caseInsensitive ? longPrefix.toLowerCase() : longPrefix,
       isLong: sanitizePathRaw(wt).length > MAX_SANITIZED_LENGTH,
     }
@@ -587,10 +590,16 @@ async function getStatOnlyLogsForWorktrees(
     const dirName = caseInsensitive ? dirent.name.toLowerCase() : dirent.name
     if (seenDirs.has(dirName)) continue
 
-    for (const { path: wtPath, exact, longPrefix, isLong } of indexed) {
-      // densable p$/mar (2.1.224 #8): exact always; long-path prefix only
-      // after dirBelongsToProject content verification — never bare startsWith.
-      const exactMatch = dirName === exact
+    for (const {
+      path: wtPath,
+      exact,
+      shortened,
+      longPrefix,
+      isLong,
+    } of indexed) {
+      // densable p$/mar (2.1.224 #8) + Official 2.1.339 (#16): exact match
+      // includes both standard and <=143-byte encrypted-home shortened dir names.
+      const exactMatch = dirName === exact || dirName === shortened
       const longPrefixMatch = isLong && dirName.startsWith(longPrefix)
       if (!exactMatch && !longPrefixMatch) continue
 

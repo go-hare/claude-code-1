@@ -153,6 +153,7 @@ export class LocalGoalMetadataForwarder {
   private holdingBeforeTurnBody = false
   private lastWasNonNull = true
   private pendingGoal: GoalMetadataSnapshot | null | undefined
+  private unsubscribeGoalListener: (() => void) | null = null
 
   constructor(opts: {
     isRemoteTransport: boolean
@@ -163,7 +164,7 @@ export class LocalGoalMetadataForwarder {
     this.emit = opts.emit
     this.readCurrentGoal = opts.readCurrentGoal
     if (this.enabled) {
-      setGoalReportedListener(goal => {
+      this.unsubscribeGoalListener = setGoalReportedListener(goal => {
         if (this.holdingBeforeTurnBody) {
           this.pendingGoal = goal
         } else {
@@ -195,7 +196,8 @@ export class LocalGoalMetadataForwarder {
 
   dispose(): void {
     if (this.enabled) {
-      setGoalReportedListener(null)
+      this.unsubscribeGoalListener?.()
+      this.unsubscribeGoalListener = null
     }
   }
 

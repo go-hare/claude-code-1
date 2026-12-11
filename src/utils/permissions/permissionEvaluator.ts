@@ -85,8 +85,10 @@ import {
 } from '../../services/api/autoModeServerFallbackNotice.js'
 import { AUTO_MODE_NO_CHECK_IN_SESSION_REASON } from './autoModeState.js'
 import {
+  filterClassifierDisallowedTools,
   formatActionForClassifier,
   classifyYoloAction,
+  leavesAutoModeUnchecked,
 } from './yoloClassifier.js'
 import {
   setClassifierChecking,
@@ -1276,11 +1278,35 @@ export const evaluateToolPermission: CanUseToolFn = async (
         logForDebugging(
           `[auto-mode] classifyYoloAction called with langfuseTrace=${context.langfuseTrace ? `id=${(context.langfuseTrace as unknown as Record<string, unknown>).id ?? 'present'}` : 'null/undefined'}`,
         )
+        // Official 2.1.345 (#324): Omit CLI-self-disabled tools (e.g., PowerShell
+        // when disabled by CLI/platform) from the deny/disallowed-tools context
+        // supplied to the auto mode classifier so ordinary shell work is not
+        // falsely treated as circumvention.
+        const filteredDenyRulesForClassifier: (typeof layeredPermissionContext)['alwaysDenyRules'] =
+          {}
+        for (const [source, rules] of Object.entries(
+          layeredPermissionContext.alwaysDenyRules ?? {},
+        )) {
+          if (!rules) continue
+          const filtered = filterClassifierDisallowedTools(rules)
+          if (filtered.length > 0) {
+            filteredDenyRulesForClassifier[
+              source as keyof (typeof layeredPermissionContext)['alwaysDenyRules']
+            ] = filtered
+          }
+        }
+        const classifierPermissionContext: typeof layeredPermissionContext = {
+          ...layeredPermissionContext,
+          alwaysDenyRules: filteredDenyRulesForClassifier,
+        }
+        const classifierTools = context.options.tools.filter(
+          t => !leavesAutoModeUnchecked(t.name),
+        )
         classifierResult = await classifyYoloAction(
           classifierMessages,
           action,
-          context.options.tools,
-          layeredPermissionContext,
+          classifierTools,
+          classifierPermissionContext,
           context.abortController.signal,
           context.langfuseRootTrace ?? context.langfuseTrace,
           {

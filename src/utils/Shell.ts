@@ -472,12 +472,21 @@ const WORKTREE_GIT_TOUCHING_RE =
 const WORKTREE_LOOP_OR_SOURCE_RE =
   /(?:^|[\s;|&(])(?:for|while|until|source|\.)(?=\s)/
 
+function isPathStrictlyInsideIsolationRoot(
+  target: string,
+  normalizedRoot: string,
+): boolean {
+  if (!normalizedRoot) return false
+  if (normalizedRoot === '/') return target.startsWith('/')
+  return target === normalizedRoot || target.startsWith(`${normalizedRoot}/`)
+}
+
 /**
  * Official 2.1.345 (#314): ordinary Bash constructs like `for`/`while`/`until`
  * loops and `source`/`.` that do not invoke `git`/`scalar` or set `GIT_*`
- * redirect variables (and do not `cd` out via `..` or absolute paths outside
- * the worktree) must not be refused by `checkZRuGitRedirectCommand`'s
- * "too complex" fallback in worktree sessions and subagents.
+ * redirect variables (and do not `cd` or `source`/`.` outside the worktree)
+ * must not be refused by `checkZRuGitRedirectCommand`'s "too complex" fallback
+ * in worktree sessions and subagents.
  */
 export function isSafeWorktreeLoopOrSourceCommand(
   command: string,
@@ -489,18 +498,60 @@ export function isSafeWorktreeLoopOrSourceCommand(
   if (WORKTREE_GIT_TOUCHING_RE.test(command)) {
     return false
   }
-  const cdMatches = command.matchAll(/(?:^|[\s;|&(])cd\s+([^\s;|&)`'"]+)/g)
+  const normalizedRoot = isolationRoot.replace(/\/+$/, '') || isolationRoot
+
+  // Check every `cd` invocation (including bare `cd`, `cd ~`, `cd -`, `cd $VAR`,
+  // relative `..`, and path-boundary-checked absolute paths).
+  const cdMatches = command.matchAll(
+    /(?:^|[\s;|&(])cd(?=$|[\s;|&)`'"])(?:[ \t]+([^\s;|&)`'"]+))?/g,
+  )
   for (const m of cdMatches) {
-    const target = m[1] ?? ''
+    const rawTarget = m[1]
+    if (!rawTarget) {
+      // Bare `cd` jumps to $HOME outside isolationRoot
+      return false
+    }
+    const target = rawTarget.replace(/\/+$/, '') || rawTarget
     if (
+      target === '-' ||
+      target.startsWith('~') ||
+      target.includes('$') ||
+      target.includes('`') ||
       target === '..' ||
       target.startsWith('../') ||
       target.includes('/..') ||
-      (target.startsWith('/') && !target.startsWith(isolationRoot))
+      (target.startsWith('/') &&
+        !isPathStrictlyInsideIsolationRoot(target, normalizedRoot))
     ) {
       return false
     }
   }
+
+  // Tighten `source` / `.` check: reject bare/empty, `~`, `$`, backticks, `..`,
+  // or absolute script paths outside isolationRoot.
+  const sourceMatches = command.matchAll(
+    /(?:^|[\s;|&(])(?:source|\.)(?=$|[\s;|&)`'"])(?:[ \t]+([^\s;|&)`'"]+))?/g,
+  )
+  for (const m of sourceMatches) {
+    const rawTarget = m[1]
+    if (!rawTarget) {
+      return false
+    }
+    const target = rawTarget.replace(/\/+$/, '') || rawTarget
+    if (
+      target.startsWith('~') ||
+      target.includes('$') ||
+      target.includes('`') ||
+      target === '..' ||
+      target.startsWith('../') ||
+      target.includes('/..') ||
+      (target.startsWith('/') &&
+        !isPathStrictlyInsideIsolationRoot(target, normalizedRoot))
+    ) {
+      return false
+    }
+  }
+
   return true
 }
 

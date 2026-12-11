@@ -40,6 +40,7 @@ import {
   setSdkSupportedDialogKinds,
   type ChannelEntry,
 } from 'src/bootstrap/state.js'
+import { RemoteQuestionCardAnswerMerger } from 'src/bridge/wave345BridgeRuntime.js'
 import { installOAuthTokens } from 'src/cli/handlers/auth.js'
 import {
   noteControlResponseUnreadAtParkEnd,
@@ -127,6 +128,7 @@ import { getCwd } from 'src/utils/cwd.js'
 import { logForDebugging } from 'src/utils/debug.js'
 import {
   DEFAULT_SESSION_EFFORT,
+  getLockedEffortLevel,
   levelSessionEffort,
   resolveHostEffortFlagPatch,
   sessionEffortEquals,
@@ -269,6 +271,8 @@ export async function confirmModelWithTimeout(
 }
 
 export class HeadlessControlPlane {
+  /** Official 2.1.339 (#39): preserve partial Remote Control question card answers on typed final answer. */
+  private readonly questionCardMerger = new RemoteQuestionCardAnswerMerger()
   // Track active OAuth flows per server so we can abort a previous flow
   // when a new mcp_authenticate request arrives for the same server.
   private readonly activeOAuthFlows = new Map<string, AbortController>()
@@ -608,7 +612,45 @@ export class HeadlessControlPlane {
       },
       opts.mutableMessages,
     )
-    this.sendControlResponseSuccess(msg)
+    // Official 2.1.340 (#124): emit lockedEffortLevel on model switch response
+    // so control clients show locked effort for models that enforce a single level.
+    const lockedEffortLevel = getLockedEffortLevel(decision.model)
+    this.sendControlResponseSuccess(
+      msg,
+      lockedEffortLevel !== null
+        ? { lockedEffortLevel, locked_effort_level: lockedEffortLevel }
+        : undefined,
+    )
+  }
+
+  /** Official 2.1.339 (#39): track an open Remote Control multi-question prompt. */
+  openRemoteQuestionPrompt(params: {
+    requestId: string
+    questionIds: string[]
+    askedAt?: number
+  }): void {
+    this.questionCardMerger.openQuestionPrompt(params)
+  }
+
+  /** Official 2.1.339 (#39): record partial question-card answers selected remotely. */
+  recordRemoteQuestionCardAnswers(
+    requestId: string,
+    answers: Record<string, string>,
+  ): Record<string, string> {
+    return this.questionCardMerger.recordCardAnswers(requestId, answers)
+  }
+
+  /** Official 2.1.339 (#39): merge preserved partial card answers into a typed final answer. */
+  mergeTypedAnswerIfOpen(typedText: string) {
+    return this.questionCardMerger.mergeTypedAnswerIfOpen(typedText)
+  }
+
+  clearRemoteQuestionPrompt(requestId?: string): void {
+    this.questionCardMerger.clear(requestId)
+  }
+
+  getOpenRemoteQuestionPrompt() {
+    return this.questionCardMerger.getOpenAsk()
   }
 
   handleApplyFlagSettings(
@@ -1312,6 +1354,24 @@ export async function buildSdkInitializeResponse(
       ? 'fast_mode_disabled'
       : 'fast_mode_unavailable'
   }
+  // Official 2.1.340 (#124): expose lockedEffortLevel for models with a fixed effort level.
+  const activeModel =
+    appState.mainLoopModelForSession ??
+    options.userSpecifiedModel ??
+    getMainLoopModel()
+  const lockedEffortLevel = getLockedEffortLevel(activeModel)
+  ;(
+    initResponse as unknown as {
+      lockedEffortLevel?: string | null
+      locked_effort_level?: string | null
+    }
+  ).lockedEffortLevel = lockedEffortLevel
+  ;(
+    initResponse as unknown as {
+      lockedEffortLevel?: string | null
+      locked_effort_level?: string | null
+    }
+  ).locked_effort_level = lockedEffortLevel
   return initResponse
 }
 

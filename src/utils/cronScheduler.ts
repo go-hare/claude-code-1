@@ -476,9 +476,24 @@ export function createCronScheduler(
     }
   }
 
-  function check() {
+  let checkInFlight = false
+
+  async function check() {
+    if (checkInFlight) return
     if (isKilled?.()) return
     if (isLoading() && !assistantMode) return
+    // Official 2.1.345 (#205): await lease API before firing durable tasks so
+    // the very first cron tick can never race the lazy dynamic import.
+    if (tasks.length > 0 && scheduledTaskLeaseApi === null) {
+      checkInFlight = true
+      try {
+        await ensureScheduledTaskLeaseApi()
+      } finally {
+        checkInFlight = false
+      }
+      if (stopped || isKilled?.()) return
+      if (isLoading() && !assistantMode) return
+    }
     const now = Date.now()
     const seen = new Set<string>()
     // File-backed recurring tasks that fired this tick. Batched into one

@@ -8,6 +8,10 @@
  * - `bun(messages)` → `{messageCount, lastMessageUuid}` watermark
  */
 import { feature } from 'bun:bundle'
+import {
+  type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+  logEvent,
+} from '../../services/analytics/index.js'
 import type { Tool, ToolPermissionContext, Tools } from '../../Tool.js'
 import type { Message } from '../../types/message.js'
 import type { PermissionMode } from '../../types/permissions.js'
@@ -76,6 +80,7 @@ export class SandboxNetworkVerdictCache {
     port: number | undefined,
     watermark: { messageCount: number; lastMessageUuid: string | undefined },
     run: () => Promise<SandboxNetworkClassifierResult>,
+    onUnavailableFallback?: () => Promise<boolean>,
   ): Promise<boolean> {
     const key = `${host}:${port ?? '*'}`
     const existing = this.verdicts.get(key)
@@ -89,15 +94,31 @@ export class SandboxNetworkVerdictCache {
     }
 
     const resultPromise = run()
+    const decisionPromise = resultPromise.then(r => {
+      if ((r.unavailable || r.transcriptTooLong) && onUnavailableFallback) {
+        logEvent('tengu_auto_mode_fallback_to_ask', {
+          reason: (r.transcriptTooLong
+            ? 'transcript_too_long'
+            : 'asked_in_pane') as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+          toolName:
+            SANDBOX_NETWORK_ACCESS_TOOL_NAME as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+        })
+        return onUnavailableFallback()
+      }
+      return r.allow
+    })
     const entry: CachedVerdict = {
-      promise: resultPromise.then(r => r.allow),
+      promise: decisionPromise,
       watermark,
       reuse: undefined,
     }
     this.verdicts.set(key, entry)
     resultPromise.then(
       r => {
-        if (r.unavailable && !r.transcriptTooLong) {
+        if (
+          (r.unavailable && !r.transcriptTooLong) ||
+          ((r.unavailable || r.transcriptTooLong) && onUnavailableFallback)
+        ) {
           if (this.verdicts.get(key) === entry) this.verdicts.delete(key)
           return
         }
@@ -160,9 +181,20 @@ export function wrapSandboxAskCallbackWithPermissionMode(params: {
           new AbortController().signal,
         )
         // Official 2.1.339 (#56): When auto mode's safety check cannot run
-        // (`unavailable`) and an interactive user can answer, fall back to
-        // asking the user about the new host instead of silently denying.
-        if (result.unavailable && !ctx.shouldAvoidPermissionPrompts) {
+        // (`unavailable` or `transcriptTooLong`) and an interactive user can
+        // answer, fall back to asking the user about the new host instead of
+        // silently denying.
+        if (
+          (result.unavailable || result.transcriptTooLong) &&
+          !ctx.shouldAvoidPermissionPrompts
+        ) {
+          logEvent('tengu_auto_mode_fallback_to_ask', {
+            reason: (result.transcriptTooLong
+              ? 'transcript_too_long'
+              : 'asked_in_pane') as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+            toolName:
+              SANDBOX_NETWORK_ACCESS_TOOL_NAME as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+          })
           return params.ask(hostPattern)
         }
         return result.allow

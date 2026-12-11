@@ -676,19 +676,9 @@ export class PrintTextResults {
         text = combined.endsWith('\n') ? combined : combined + '\n'
         break
       }
-      case 'error_during_execution': {
-        const execErrors = (msg as { errors?: unknown }).errors
-        const errorLines = Array.isArray(execErrors)
-          ? execErrors.filter(
-              (e): e is string => typeof e === 'string' && e.length > 0,
-            )
-          : []
-        text =
-          errorLines.length > 0
-            ? `${errorLines.join('\n')}\n`
-            : 'Execution error'
+      case 'error_during_execution':
+        text = 'Execution error'
         break
-      }
       case 'error_max_turns':
         text = `Error: Reached max turns (${this.limits.maxTurns})`
         break

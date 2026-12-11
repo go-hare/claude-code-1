@@ -591,10 +591,13 @@ export function planCodeModeFromSession(
     ? findUnsettledAsyncReplEvals(session.messages)
     : []
 
-  if (!canRun && session.sdkUrlWorker !== true) {
+  if (!canRun) {
     if (!isResumedCodeMode) {
       return { pin: undefined, switched: false }
     }
+    // Official 2.1.339 (#4 & #60): downgrade resumed Code Mode sessions to
+    // ordinary tools (`takenOut`) when Code Mode is off instead of refusing
+    // normal CLI / REPL / headless sessions.
     const optIn = getCodeModeOptInState()
     const base = `This session was started in ${CODE_MODE_EXPERIMENTAL_NAME}`
     const resumeId =
@@ -602,111 +605,51 @@ export function planCodeModeFromSession(
         ? session.sessionId
         : undefined
     const resumeArg = resumeId ? `--resume ${resumeId}` : undefined
-    const exitPrefix = session.withinSession === true ? 'exit and ' : ''
     const envName = CODE_MODE_ENV_VAR
-
-    if (optIn.state === 'refused') {
-      const reason = codeModeRefusalReasonText(optIn.why)
-      const tail =
+    let detail: string
+    if (session.sdkUrlWorker === true) {
+      detail = `${base}, which isn't available where it runs now. It continues with the ordinary tools and stays out of ${CODE_MODE_NAME} from now on.`
+    } else if (optIn.state === 'refused') {
+      detail = `${base}, which ${codeModeRefusalReasonText(optIn.why)}. It continues with the ordinary tools and stays out of ${CODE_MODE_NAME} from now on.`
+    } else if (optIn.state === 'not_asked' && optIn.turnedOffIn === 'managed') {
+      detail = `${base}, which your organization's settings don't allow. It continues with the ordinary tools and stays out of ${CODE_MODE_NAME} from now on.`
+    } else if (
+      optIn.state === 'not_asked' &&
+      optIn.turnedOffIn === 'settings'
+    ) {
+      detail = `${base}, which ${envName} in your settings turns off. It continues with the ordinary tools and stays out of ${CODE_MODE_NAME} from now on.`
+    } else if (optIn.state === 'not_asked' && optIn.turnedOffIn === 'shell') {
+      detail = `${base}, but ${envName} in your shell turns ${CODE_MODE_NAME} off. It continues with the ordinary tools and stays out of ${CODE_MODE_NAME} from now on.`
+    } else {
+      const hint =
         resumeArg === undefined
-          ? ''
-          : optIn.why === 'declined'
-            ? ` To resume it, ${exitPrefix}${formatCodeModeCommand(1, resumeArg, 'step')} and choose Yes.`
-            : ''
-      return {
-        pin: undefined,
-        switched: false,
-        refused: `${base}, which ${reason}, so it can't be resumed.${tail}`,
-        refusedWhy: `opt_in_refused_${optIn.why}`,
-      }
+          ? ` (Set ${envName}=1 to use ${CODE_MODE_NAME}.)`
+          : ` (Run ${formatCodeModeCommand(1, resumeArg)} to use ${CODE_MODE_NAME}.)`
+      detail = `${base}, which is off in this session. It continues with the ordinary tools and stays out of ${CODE_MODE_NAME} from now on.${hint}`
     }
-    if (optIn.state === 'on') {
-      return {
-        pin: undefined,
-        switched: false,
-        refused: `${base}, which can't be turned on again until you quit Claude Code, so it can't be resumed here. To resume it, quit and ${resumeArg === undefined ? `start Claude Code again with ${envName}=1 set` : formatCodeModeCommand(1, resumeArg, 'step')}.`,
-        refusedWhy: 'opt_in_on_but_mode_unavailable',
-      }
-    }
-    if (optIn.turnedOffIn === 'managed') {
-      return {
-        pin: undefined,
-        switched: false,
-        refused: `${base}, which your organization's settings don't allow, so it can't be resumed.`,
-        refusedWhy: 'opt_in_off_managed',
-      }
-    }
-    if (optIn.turnedOffIn === 'settings') {
-      return {
-        pin: undefined,
-        switched: false,
-        refused: `${base}, which ${envName} in your settings turns off, so it can't be resumed. To resume it, remove that value (from ~/.claude/settings.json, ~/.claude.json or the file given to --settings) and set the variable to 1 in your shell or in ~/.claude/settings.json.`,
-        refusedWhy: 'opt_in_off_settings',
-      }
-    }
-    const howToResume =
-      resumeArg === undefined
-        ? `To resume it, ${exitPrefix}start Claude Code with ${envName}=1 set.`
-        : `To resume it, ${exitPrefix}${formatCodeModeCommand(1, resumeArg, 'step')}.`
-    if (optIn.turnedOffIn === 'shell') {
-      return {
-        pin: undefined,
-        switched: false,
-        refused: `${base}, but ${envName} in your shell turns ${CODE_MODE_NAME} off, so it can't be resumed.\n${howToResume}`,
-        refusedWhy: 'opt_in_off_shell',
-      }
-    }
-    if (session.headless === true) {
-      return {
-        pin: undefined,
-        switched: false,
-        refused: `${base}, which ${codeModeRefusalReasonText('entrypoint')}, so it can't be resumed here.${resumeArg === undefined ? '' : ` Resume it in the terminal: ${formatCodeModeCommand(1, resumeArg)}`}`,
-        refusedWhy: 'not_asked_headless',
-      }
-    }
-    if (session.source !== undefined && session.source !== 'store') {
-      return {
-        pin: undefined,
-        switched: false,
-        refused: `${base}, which is off, so it can't be resumed.\n${howToResume}`,
-        refusedWhy: 'not_from_store',
-      }
-    }
+    onNotice?.(detail)
     return {
-      pin: undefined,
-      switched: false,
-      refused: `${base}, which is off, so it can't be resumed.\n${howToResume}`,
-      refusedWhy: 'not_asked',
-    }
-  }
-
-  const currentlyOn = isCodeModeEnabled()
-  if (!isResumedCodeMode) {
-    if (!canRun) {
-      return { pin: undefined, switched: false }
-    }
-    onNotice?.(
-      `${CODE_MODE_NAME} is on, but this session isn't using it, so it continues with the ordinary tools. New sessions use ${CODE_MODE_NAME}.`,
-    )
-    return currentlyOn
-      ? { pin: false, switched: true }
-      : { pin: undefined, switched: false }
-  }
-  if (!canRun) {
-    const notice = `This session was started in ${CODE_MODE_EXPERIMENTAL_NAME}, which isn't available where it runs now. It continues with the ordinary tools and stays out of ${CODE_MODE_NAME} from now on.`
-    onNotice?.(notice)
-    return {
-      pin: undefined,
+      pin: false,
       switched: false,
       declined: true,
       takenOut: {
-        notice,
+        notice: detail,
         reminder: buildCodeModeTakenOutReminder(
           `${CODE_MODE_NAME} is off in this session.`,
           session.messages,
         ),
       },
     }
+  }
+
+  const currentlyOn = isCodeModeEnabled()
+  if (!isResumedCodeMode) {
+    onNotice?.(
+      `${CODE_MODE_NAME} is on, but this session isn't using it, so it continues with the ordinary tools. New sessions use ${CODE_MODE_NAME}.`,
+    )
+    return currentlyOn
+      ? { pin: false, switched: true }
+      : { pin: undefined, switched: false }
   }
   const startedEmptyNote = replStartedEmptyNote()
   return currentlyOn

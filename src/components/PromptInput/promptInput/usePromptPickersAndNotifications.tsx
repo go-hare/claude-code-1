@@ -27,9 +27,8 @@ import {
   applyFastModeOnModelSwitch,
   clearFastModeCooldown,
   getFastModeUnavailableReason,
-  isFastModeAvailable,
+  isFastModeEffectivelyActive,
   isFastModeEnabled,
-  isFastModeSupportedByModel,
   resolveFastModeAfterModelSwitch,
 } from '../../../utils/fastMode.js';
 import { isOpus1mMergeEnabled, modelDisplayString } from '../../../utils/model/model.js';
@@ -266,9 +265,7 @@ export function usePromptPickersAndNotifications({
           onSelect={handleModelSelect}
           onCancel={handleModelCancel}
           isStandaloneCommand
-          showFastModeNotice={
-            isFastModeEnabled() && isFastMode && isFastModeSupportedByModel(mainLoopModel_) && isFastModeAvailable()
-          }
+          showFastModeNotice={isFastModeEffectivelyActive(isFastMode, mainLoopModelForSession ?? mainLoopModel_)}
         />
       </Box>
     );

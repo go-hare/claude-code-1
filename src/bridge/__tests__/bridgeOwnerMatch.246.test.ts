@@ -74,9 +74,8 @@ describe('densable 2.1.246 Bkn owner + occupancy owner-match', () => {
       join(import.meta.dir, '../../interactiveHelpers.tsx'),
       'utf8',
     )
-    expect(qs).toContain(
-      'if (isBgSession() || process.env.CLAUDE_BRIDGE_REATTACH_SESSION)',
-    )
+    expect(qs).toContain('if (process.env.CLAUDE_BRIDGE_REATTACH_SESSION)')
+    expect(qs).toContain('if (isBgSession())')
   })
 
   test('Kn writes history-suppression taint on owner veto', () => {

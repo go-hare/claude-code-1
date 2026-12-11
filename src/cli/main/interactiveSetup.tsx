@@ -359,38 +359,31 @@ export async function runInteractiveSetupScreens(params: {
   }
 
   // Official 2.1.328 (`chunk@308207798.js @18373`) + 2.1.345 (#306): discover
-  // undecided Bedrock / Vertex model upgrade candidates and probe 3P fallback
-  // defaults on Bedrock / Vertex / Foundry interactive startup.
+  // undecided Bedrock / Vertex model upgrade candidates and run real 3P
+  // availability/config probing on Bedrock, Vertex, AND Foundry startup,
+  // writing `CLAUDE_CODE_3P_PROBE_WROTE_*` and applying stepped-down defaults.
   if (startupProvider === 'bedrock' || startupProvider === 'vertex' || startupProvider === 'foundry') {
     void import('../../utils/model/thirdPartyModelUpgrade.js')
       .then(async mod => {
+        const extraCandidatesByTier: Partial<Record<'opus' | 'sonnet' | 'haiku', string[]>> = {};
         if (startupProvider === 'bedrock' || startupProvider === 'vertex') {
-          const undecided = await mod.discoverUndecidedThirdPartyUpgradeCandidates(startupProvider);
+          const undecided = await mod.discoverUndecidedThirdPartyUpgradeCandidates(startupProvider, {
+            probeModel: id => mod.probeThirdPartyModelAvailability(startupProvider, id),
+          });
           if (undecided.length > 0) {
             logForDebugging(
               `[${startupProvider}-upgrade] ${undecided.length} undecided model upgrade candidate(s): ${undecided.map(c => `${c.fromKey}->${c.toKey}`).join(', ')}`,
             );
-            const fallbackResult = await mod.resolveUsable3PModelFallback({
-              candidates: undecided.map(c => c.toModelId),
-              probeModel: async id => Boolean(id),
-            });
-            if (fallbackResult.probeRefutedDocumentDefaults) {
-              logForDebugging(
-                `[${startupProvider}-probe] Refuted defaults (${fallbackResult.refutedModelIds.join(', ')}); using ${fallbackResult.modelId} (keys: ${Object.values(mod.THIRD_PARTY_PROBE_ENV_KEYS).join(', ')})`,
-              );
+            for (const c of undecided) {
+              const list = extraCandidatesByTier[c.tier] ?? [];
+              list.push(c.toModelId);
+              extraCandidatesByTier[c.tier] = list;
             }
           }
-        } else {
-          const seededModel =
-            process.env[mod.THIRD_PARTY_PROBE_ENV_KEYS.seededSonnet] ??
-            process.env[mod.THIRD_PARTY_PROBE_ENV_KEYS.seededOpus];
-          if (seededModel) {
-            await mod.resolveUsable3PModelFallback({
-              candidates: [seededModel],
-              probeModel: async id => Boolean(id),
-            });
-          }
         }
+        await mod.probeAndApplyThirdPartyTierDefaults(startupProvider, {
+          extraCandidatesByTier,
+        });
       })
       .catch(() => {});
   }

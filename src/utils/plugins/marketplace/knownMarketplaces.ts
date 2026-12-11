@@ -47,7 +47,7 @@ import {
 } from '../worktreePluginSettings.js'
 import isEqual from 'lodash-es/isEqual.js'
 import { readFileSync, realpathSync } from 'fs'
-import { join, relative, resolve, sep } from 'path'
+import { isAbsolute, join, relative, resolve, sep } from 'path'
 import { readCachedMarketplace } from './catalogParser.js'
 import {
   asKnownMarketplacesStorage,
@@ -116,11 +116,14 @@ function normalizePathForContainment(targetPath: string): string {
   }
 }
 
-function isPathInsideDir(targetPath: string, baseDir: string): boolean {
+export function isPathInsideDir(targetPath: string, baseDir: string): boolean {
   const normTarget = normalizePathForContainment(targetPath)
   const normBase = normalizePathForContainment(baseDir)
   const rel = relative(normBase, normTarget)
-  return rel === '' || (!rel.startsWith('..') && !rel.startsWith(sep))
+  return (
+    rel === '' ||
+    (!isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`))
+  )
 }
 
 function collectLocalMarketplaceRoots(

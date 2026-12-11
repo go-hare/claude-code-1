@@ -1471,10 +1471,10 @@ function parseMouseEvent(s: string): ParsedMouse | null {
  * parseKeypress still sees a lone CR/LF and names return/enter.
  */
 /**
- * Official 2.1.341 (#231): emit a literal text slice, splitting multi-char
- * strings whose exact value matches a special key name (such as "down", "up",
- * "escape", "return", "tab") into individual character keypresses so fast
- * typing or voice dictation never triggers menu/question navigation or cancel.
+ * Official 2.1.341 (#231): emit a literal text slice as a single keypress
+ * event with `name: ''` so multi-char words matching special key names (such
+ * as "up", "down", "escape", "return", "tab") are never parsed as arrow/escape
+ * keys and never trigger menu/question navigation or cancel.
  */
 function pushLiteralTextKey(keys: ParsedInput[], slice: string): void {
   const parsed = parseKeypress(slice)
@@ -1487,9 +1487,12 @@ function pushLiteralTextKey(keys: ParsedInput[], slice: string): void {
         lower,
       ))
   ) {
-    for (const ch of slice) {
-      keys.push(parseKeypress(ch))
-    }
+    keys.push({
+      ...parsed,
+      name: '',
+      sequence: slice,
+      raw: slice,
+    })
     return
   }
   keys.push(parsed)

@@ -119,7 +119,14 @@ describe('Wave 319-321 CLI / Print / Headless / SessionStorage / Recovery alignm
       "msg.request.subtype === 'set_permission_mode'",
     )
     expect(idx).toBeGreaterThan(-1)
-    const slice = controlLoopSrc.slice(idx, idx + 1600)
+    const nextBranchIdx = controlLoopSrc.indexOf(
+      "msg.request.subtype === 'set_model'",
+      idx,
+    )
+    const slice = controlLoopSrc.slice(
+      idx,
+      nextBranchIdx > idx ? nextBranchIdx : idx + 2400,
+    )
     expect(slice).toMatch(
       /streamCtx\.pendingSetModelPromise\s*=\s*streamCtx\.pendingSetModelPromise\.then\(/,
     )

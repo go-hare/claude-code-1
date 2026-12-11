@@ -378,10 +378,10 @@ describe('Official 2.1.328 UI Alignment — Worker U4 (Permissions, ModelPicker,
       await flushUi(100);
 
       const listText = ui.getText();
-      // Shortcut order: `s to use this session only` appears before `/ to search` and `Enter to set as default`
+      // Shortcut order: `s to use this session only` appears before `/ to search` and `enter to set as default`
       const sIdx = listText.indexOf('s to use this session only');
       const slashIdx = listText.indexOf('/ to search');
-      const enterIdx = listText.indexOf('Enter to set as default');
+      const enterIdx = listText.indexOf('enter to set as default');
       expect(sIdx).toBeGreaterThan(-1);
       expect(slashIdx).toBeGreaterThan(sIdx);
       expect(enterIdx).toBeGreaterThan(slashIdx);
@@ -630,7 +630,7 @@ describe('Official 2.1.328 UI Alignment — Worker U4 (Permissions, ModelPicker,
 
       const insertText = ui.getText();
       expect(insertText).toContain('-- INSERT --');
-      expect(insertText).not.toContain('Esc to cancel');
+      expect(insertText).not.toContain('esc to cancel');
 
       // First Esc exits vim INSERT -> NORMAL without cancelling
       ui.writeKey('\x1b');
@@ -638,7 +638,7 @@ describe('Official 2.1.328 UI Alignment — Worker U4 (Permissions, ModelPicker,
       expect(cancelCount).toBe(0);
       const normalText = ui.getText();
       expect(normalText).not.toContain('-- INSERT --');
-      expect(normalText).toContain('Esc to cancel');
+      expect(normalText).toContain('esc to cancel');
 
       // Second Esc cancels QuestionView
       ui.writeKey('\x1b');

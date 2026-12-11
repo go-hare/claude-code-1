@@ -343,16 +343,21 @@ function resolvePolicySettingsWithEnvMerge(): {
   const partlyApplied: string[] = []
   const skipped: string[] = []
   // Official 2.1.341 (#222): Only treat server-managed settings as active when
-  // they actually hold at least one valid setting; when server settings are
-  // empty or hold nothing valid, fall through to MDM / managed-settings.json
-  // for ALL keys (including `sandbox.failIfUnavailable`).
+  // they actually hold at least one recognized valid setting from
+  // SettingsSchema().shape (not just passthrough unknown keys); when server
+  // settings are empty or hold nothing valid, fall through to MDM /
+  // managed-settings.json for ALL keys (including `sandbox.failIfUnavailable`).
+  const settingsSchema = SettingsSchema()
+  const knownSettingKeys = new Set(Object.keys(settingsSchema.shape))
   const remoteParsedValid =
     remote && Object.keys(remote).length > 0
-      ? SettingsSchema().safeParse(remote)
+      ? settingsSchema.safeParse(remote)
       : null
   const remoteHasValidSettings = Boolean(
     remoteParsedValid?.success &&
-      Object.keys(remoteParsedValid.data).length > 0,
+      Object.entries(remoteParsedValid.data).some(
+        ([key, val]) => knownSettingKeys.has(key) && val !== undefined,
+      ),
   )
   if (remote && remoteHasValidSettings) {
     const loadStatus = getRemoteSettingsLoadStatus()

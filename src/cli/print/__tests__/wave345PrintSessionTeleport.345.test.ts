@@ -512,5 +512,134 @@ describe('Wave 2C (2.1.339–2.1.345) Print, Headless, SessionStorage & Teleport
     expect(controlPlaneSrc).toContain('reportCcrPendingActionLate')
     expect(controlLoopSrc).toContain('shouldRejectStalePermissionMode')
     expect(controlLoopSrc).toContain('reportParkedPendingActionStatus')
+    expect(controlLoopSrc).toContain('deferSessionStartHooksForRewind')
+    expect(controlLoopSrc).toContain('mergeTypedAnswerIfOpen')
+    expect(controlPlaneSrc).toContain('RemoteQuestionCardAnswerMerger')
+    expect(controlPlaneSrc).toContain('lockedEffortLevel')
+  })
+
+  test('#2/#3/#251 transcript session-owner stamping, hydration, and print-mode mismatch check', async () => {
+    const { mkdtempSync, rmSync } = await import('fs')
+    const { tmpdir } = await import('os')
+    const { randomUUID } = await import('crypto')
+    const { saveSessionOwner } = await import(
+      '../../../utils/sessionStorage/transcriptWriter.js'
+    )
+    const {
+      clearLoadedSessionOwnerForTests,
+      getLoadedSessionOwner,
+      loadTranscriptFile,
+    } = await import('../../../utils/sessionStorage/transcriptLoader.js')
+    const { enforcePrintSessionOwnerMatch } = await import(
+      '../sessionBootstrap.js'
+    )
+
+    const dir = mkdtempSync(join(tmpdir(), 'cc-owner-345-'))
+    try {
+      const sid = randomUUID()
+      const filePath = join(dir, `${sid}.jsonl`)
+      const ownerA = {
+        authKind: 'claudeai' as const,
+        accountUuid: 'acct-aaa',
+        accountEmail: 'a@example.com',
+        organizationUuid: 'org-111',
+      }
+      const ownerB = {
+        authKind: 'claudeai' as const,
+        accountUuid: 'acct-bbb',
+        accountEmail: 'b@example.com',
+        organizationUuid: 'org-222',
+      }
+      saveSessionOwner(sid, ownerA, filePath)
+      const loaded = await loadTranscriptFile(filePath)
+      expect(loaded.sessionOwners.get(sid)).toEqual(ownerA)
+      expect(getLoadedSessionOwner(sid)).toEqual(ownerA)
+
+      // Matching owner is allowed
+      const matchRes = enforcePrintSessionOwnerMatch({
+        sessionId: sid,
+        transcriptPath: filePath,
+        currentOwner: ownerA,
+      })
+      expect(matchRes.allowed).toBe(true)
+      expect(matchRes.sessionOwner).toEqual(ownerA)
+
+      // Mismatched owner is allowed with --allow-account-switch or --fork-session
+      expect(
+        enforcePrintSessionOwnerMatch({
+          sessionId: sid,
+          transcriptPath: filePath,
+          currentOwner: ownerB,
+          allowAccountSwitch: true,
+        }).allowed,
+      ).toBe(true)
+      expect(
+        enforcePrintSessionOwnerMatch({
+          sessionId: sid,
+          transcriptPath: filePath,
+          currentOwner: ownerB,
+          forkSession: true,
+        }).allowed,
+      ).toBe(true)
+    } finally {
+      clearLoadedSessionOwnerForTests()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('#16 ensureProjectDirSync/Async catches ENAMETOOLONG and falls back to <=143-byte dir', async () => {
+    const { mkdtempSync, existsSync, rmSync } = await import('fs')
+    const { tmpdir } = await import('os')
+    const {
+      ensureProjectDirAsync,
+      ensureProjectDirSync,
+      resetEncryptedHomeFallbackForTests,
+    } = await import('../../../utils/sessionStoragePortable.js')
+
+    const base = mkdtempSync(join(tmpdir(), 'cc-enametoolong-345-'))
+    try {
+      const longSlug = `-${'very-long-encrypted-home-segment-'.repeat(6)}project`
+      expect(Buffer.byteLength(longSlug, 'utf8')).toBeGreaterThan(143)
+      const target = join(base, longSlug)
+
+      const createdSync = ensureProjectDirSync(
+        target,
+        { recursive: true, mode: 0o700 },
+        ((p: string, opts?: unknown) => {
+          if (p === target) {
+            throw Object.assign(new Error('name too long'), {
+              code: 'ENAMETOOLONG',
+            })
+          }
+          const { mkdirSync } = require('fs') as typeof import('fs')
+          return mkdirSync(p, opts as Parameters<typeof mkdirSync>[1])
+        }) as unknown as typeof import('fs').mkdirSync,
+      )
+      expect(createdSync).not.toBe(target)
+      expect(
+        Buffer.byteLength(createdSync.split('/').pop() ?? '', 'utf8'),
+      ).toBeLessThanOrEqual(143)
+      expect(existsSync(createdSync)).toBe(true)
+
+      resetEncryptedHomeFallbackForTests()
+      const createdAsync = await ensureProjectDirAsync(
+        target,
+        { recursive: true, mode: 0o700 },
+        (async (p: string, opts?: unknown) => {
+          if (p === target) {
+            throw Object.assign(new Error('name too long'), {
+              code: 'ENAMETOOLONG',
+            })
+          }
+          const { mkdir } =
+            require('fs/promises') as typeof import('fs/promises')
+          return mkdir(p, opts as Parameters<typeof mkdir>[1])
+        }) as unknown as typeof import('fs/promises').mkdir,
+      )
+      expect(createdAsync).toBe(createdSync)
+    } finally {
+      resetEncryptedHomeFallbackForTests()
+      rmSync(base, { recursive: true, force: true })
+    }
   })
 })

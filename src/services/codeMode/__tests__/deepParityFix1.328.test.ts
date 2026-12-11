@@ -561,16 +561,26 @@ describe('Deep Parity Fix 1 — All 7 Verified P1 Bugs (Official 2.1.328)', () =
       alwaysAskRules: { userSettings: ['Bash'] },
       isBypassPermissionsModeAvailable: false,
     }
+    const noAskBaseCtx = {
+      ...basePermCtx,
+      alwaysAskRules: {},
+    }
     expect(
-      isSandboxAutoAllowSuspended(basePermCtx as never, {
+      isSandboxAutoAllowSuspended(noAskBaseCtx as never, {
         permissionLayers: layersWithSuspend,
       }),
     ).toBe(true)
     expect(
-      isSandboxAutoAllowSuspended(basePermCtx as never, {
+      isSandboxAutoAllowSuspended(noAskBaseCtx as never, {
         permissionLayers: [],
       }),
     ).toBe(false)
+    // Official 2.1.345 (#352): blanket Bash ask rule also suspends sandbox auto-allow
+    expect(
+      isSandboxAutoAllowSuspended(basePermCtx as never, {
+        permissionLayers: [],
+      }),
+    ).toBe(true)
 
     const s1 = spyOn(SandboxManager, 'isSandboxingEnabled').mockReturnValue(
       true,

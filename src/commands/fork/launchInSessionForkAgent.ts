@@ -11,6 +11,13 @@ import {
 } from '../../bootstrap/state.js'
 import { getSystemPrompt } from '../../constants/prompts.js'
 import { isCoordinatorMode } from '../../coordinator/coordinatorMode.js'
+import {
+  type CodeModeOptInDecision,
+  getCodeModeOptInState,
+  isCodeModeEnabled,
+  pinCodeMode,
+  settleCodeModeOptIn,
+} from '../../services/codeMode/optIn.js'
 import { logForDebugging } from '../../utils/debug.js'
 import {
   getAgentContext,
@@ -55,6 +62,24 @@ import {
 import type { SetAppState } from '../../Task.js'
 import type { LocalJSXCommandContext } from '../../types/command.js'
 import type { Message } from '../../types/message.js'
+
+/**
+ * Official 2.1.339 (#4 & #60): propagate the parent session's Code Mode opt-in
+ * and active pin state into a forked agent so background/in-session forks keep
+ * the parent's Code Mode configuration.
+ */
+export function propagateCodeModeOptInToFork(
+  parentOptIn: CodeModeOptInDecision,
+  parentCodeModeEnabled: boolean,
+): void {
+  const currentOptIn = getCodeModeOptInState()
+  if (currentOptIn.state === 'not_asked' && parentOptIn.state !== 'not_asked') {
+    settleCodeModeOptIn(parentOptIn)
+  }
+  if (isCodeModeEnabled() !== parentCodeModeEnabled) {
+    pinCodeMode(parentCodeModeEnabled)
+  }
+}
 
 export type InSessionForkLaunchResult = {
   agentId: string
@@ -246,6 +271,9 @@ export async function launchInSessionForkAgent(
       : {}),
   }
 
+  const parentCodeModeOptIn = getCodeModeOptInState()
+  const parentCodeModeEnabled = isCodeModeEnabled()
+
   const metadata = {
     prompt: directive,
     resolvedAgentModel,
@@ -255,8 +283,9 @@ export async function launchInSessionForkAgent(
     isAsync: true as const,
   }
 
-  void runWithAgentContext(asyncAgentContext, () =>
-    runAsyncAgentLifecycle({
+  void runWithAgentContext(asyncAgentContext, () => {
+    propagateCodeModeOptInToFork(parentCodeModeOptIn, parentCodeModeEnabled)
+    return runAsyncAgentLifecycle({
       taskId: agentBackgroundTask.agentId,
       abortController: agentBackgroundTask.abortController!,
       makeStream: onCacheSafeParams =>
@@ -295,8 +324,8 @@ export async function launchInSessionForkAgent(
       enableSummarization: true,
       getWorktreeResult: async () => ({}),
       onRunSettled: releaseConcurrencySlot,
-    }),
-  )
+    })
+  })
 
   return { agentId, name }
 }

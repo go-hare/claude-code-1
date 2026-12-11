@@ -473,6 +473,7 @@ export async function executeHooksOutsideREPL({
         pluginId,
         skillRoot,
         projectRoot,
+        ownProjectRoot,
         hookSource,
         isManagedHook,
       },
@@ -798,7 +799,7 @@ export async function executeHooksOutsideREPL({
           undefined,
           storageV5,
           credentials,
-          projectRoot,
+          ownProjectRoot ?? projectRoot,
         )
 
         exitedBlocking = result.status === 2 && !result.backgrounded

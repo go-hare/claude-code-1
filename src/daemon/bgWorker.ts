@@ -43,6 +43,11 @@ import {
 import { homedir } from 'os'
 import { randomBytes } from 'crypto'
 import { spawn as nodeSpawn } from 'child_process'
+import {
+  createSleepAwareElapsedTracker,
+  monotonicNowMs,
+  type SleepAwareElapsedTracker,
+} from '../utils/sleep.js'
 import { getClaudeConfigHomeDir } from '../utils/envUtils.js'
 import {
   getActiveSessionFromAls,
@@ -528,6 +533,8 @@ export interface DecModeTracker {
   feed(data: string, onSet?: (mode: number) => void): boolean
   snapshot(): number[]
   seed(modes: number[]): void
+  /** Official 2.1.341 (#230): CSI ? <mode> l restore sequence in reverse order. */
+  restoreSequence(excludeModes?: readonly number[]): string
 }
 
 export function createDecModeTracker(): DecModeTracker {
@@ -569,6 +576,14 @@ export function createDecModeTracker(): DecModeTracker {
       for (const m of modes) {
         if (TRACKED_DEC_MODES.has(m)) active.add(m)
       }
+    },
+    restoreSequence(excludeModes?: readonly number[]) {
+      const excluded = excludeModes ? new Set(excludeModes) : null
+      return [...active]
+        .filter(m => !excluded || !excluded.has(m))
+        .sort((a, b) => b - a)
+        .map(m => `\x1B[?${m}l`)
+        .join('')
     },
   }
 }
@@ -2240,11 +2255,14 @@ export class BgWorker {
   deleteJobDirOnSettle = false
   adoptedAt: number | undefined
   private lastRvHeartbeat: number | undefined
+  private rvHeartbeatTracker: SleepAwareElapsedTracker | null = null
   private stalledLogged = false
   private heldOnGatewayLogged = false
   private gatewayLostLatch = false
   private sessionIdTakenLatch = false
-  private lastCheckPidAt = Date.now()
+  private lastCheckPidAt = monotonicNowMs()
+  private checkPidClock: SleepAwareElapsedTracker =
+    createSleepAwareElapsedTracker({ maxTickJumpMs: PID_POLL_INTERVAL_MS * 3 })
   private replyChain = Promise.resolve()
   private killOutcome: string = 'killed'
   private pidPollTick = 0
@@ -2523,7 +2541,7 @@ export class BgWorker {
     w.attempt = entry.attempt
     w.procStart = entry.procStart
     w.workerReady = true
-    w.adoptedAt = Date.now()
+    w.adoptedAt = monotonicNowMs()
     w.rvSockPath = entry.rendezvousSock
     w.ptySockPath = entry.ptySock
     w.rvAuthToken = entry.rvAuth
@@ -2599,7 +2617,7 @@ export class BgWorker {
     w.unverifiedSock = entry.ptySock
     w.unverifiedPtyAuthToken = ptyAuthToken
     w.rvAuthToken = entry.rvAuth
-    w.lastInputAt = Date.now()
+    w.lastInputAt = monotonicNowMs()
     w.pidPoll = setInterval(
       (worker: BgWorker) => {
         if (worker.record.outcome || !worker.unverifiedSock) return
@@ -2649,12 +2667,12 @@ export class BgWorker {
   }
 
   write(data: string): void {
-    this.lastInputAt = Date.now()
+    this.lastInputAt = monotonicNowMs()
     this.pty?.write(data)
   }
 
   noteActivity(): void {
-    this.lastInputAt = Date.now()
+    this.lastInputAt = monotonicNowMs()
   }
 
   shiftGraceClocksForward(ms: number): void {
@@ -2816,7 +2834,7 @@ export class BgWorker {
     text: string,
     { nextTurn = false }: { nextTurn?: boolean } = {},
   ): Promise<boolean> {
-    this.lastInputAt = Date.now()
+    this.lastInputAt = monotonicNowMs()
     const state = readBgJobState(this.dispatch.short)
     const tempo = state?.tempo ?? this.record.tempo
     const blocked = tempo === 'blocked' || this.record.tempo === 'blocked'
@@ -3072,15 +3090,15 @@ export class BgWorker {
       return { retired: false, reason: 'pinned' }
     if (
       !immediateOnEmptyQuit &&
-      this.adoptedAt &&
-      Date.now() - this.adoptedAt < RECENT_ADOPT_GRACE_MS
+      this.adoptedAt !== undefined &&
+      monotonicNowMs() - this.adoptedAt < RECENT_ADOPT_GRACE_MS
     ) {
       return { retired: false, reason: 'recent-adopt' }
     }
     if (
       !immediateOnEmptyQuit &&
-      this.lastInputAt &&
-      Date.now() - this.lastInputAt < graceMs
+      this.lastInputAt !== undefined &&
+      monotonicNowMs() - this.lastInputAt < graceMs
     ) {
       return { retired: false, reason: 'recent-input' }
     }
@@ -3091,8 +3109,8 @@ export class BgWorker {
     }
     if (
       !immediateOnEmptyQuit &&
-      this.lastInputAt &&
-      Date.now() - this.lastInputAt < graceMs
+      this.lastInputAt !== undefined &&
+      monotonicNowMs() - this.lastInputAt < graceMs
     ) {
       return { retired: false, reason: 'recent-input' }
     }
@@ -3803,7 +3821,10 @@ export class BgWorker {
       this.rvSockPath ?? getRendezvousSockPath(this.dispatch.short),
       msg => {
         if (msg.type === 'heartbeat') {
-          this.lastRvHeartbeat = Date.now()
+          this.lastRvHeartbeat = monotonicNowMs()
+          this.rvHeartbeatTracker = createSleepAwareElapsedTracker({
+            maxTickJumpMs: PID_POLL_INTERVAL_MS * 3,
+          })
         } else if (msg.type === 'done') {
           this.settle(msg.outcome as string)
         } else if (msg.type === 'state') {
@@ -3858,7 +3879,10 @@ export class BgWorker {
 
   private startPidPoll(): void {
     if (this.pidPoll) return
-    this.lastCheckPidAt = Date.now()
+    this.lastCheckPidAt = monotonicNowMs()
+    this.checkPidClock = createSleepAwareElapsedTracker({
+      maxTickJumpMs: PID_POLL_INTERVAL_MS * 3,
+    })
     this.pidPoll = setInterval(
       () => void this.checkPid(true),
       PID_POLL_INTERVAL_MS,
@@ -3913,13 +3937,22 @@ export class BgWorker {
   private async checkPid(fromPoll = false): Promise<void> {
     if (this.record.outcome || !this.record.pid) return
 
-    const elapsed = Date.now() - this.lastCheckPidAt
-    this.lastCheckPidAt = Date.now()
-    const wasSuspended = elapsed > PID_POLL_INTERVAL_MS * 3
+    const nowMono = monotonicNowMs()
+    const elapsed = nowMono - this.lastCheckPidAt
+    this.lastCheckPidAt = nowMono
+    const sleptBefore = this.checkPidClock.sleptMs()
+    this.checkPidClock.sample()
+    const sleptNow = this.checkPidClock.sleptMs()
+    const wasSuspended =
+      elapsed > PID_POLL_INTERVAL_MS * 3 || sleptNow > sleptBefore
 
-    // If machine was suspended, reset heartbeat clock
+    // If machine was suspended, reset heartbeat clock so wake-from-sleep jumps
+    // never spuriously trigger stall detection (#340).
     if (wasSuspended && this.lastRvHeartbeat !== undefined) {
-      this.lastRvHeartbeat = Date.now()
+      this.lastRvHeartbeat = monotonicNowMs()
+      this.rvHeartbeatTracker = createSleepAwareElapsedTracker({
+        maxTickJumpMs: PID_POLL_INTERVAL_MS * 3,
+      })
     }
 
     // densable checkPid: kill(0) only when !pty (gold-15-kill-0).
@@ -3932,13 +3965,19 @@ export class BgWorker {
       }
     }
 
-    // Stall detection
+    // Stall detection using sleep-aware elapsed time (#340)
     const hb = this.lastRvHeartbeat
+    const activeSinceHeartbeat =
+      this.rvHeartbeatTracker !== null
+        ? this.rvHeartbeatTracker.elapsedMs()
+        : hb !== undefined
+          ? monotonicNowMs() - hb
+          : 0
     if (
       !wasSuspended &&
       !this.stalledLogged &&
       hb !== undefined &&
-      Date.now() - hb > STALLED_THRESHOLD_MS
+      activeSinceHeartbeat > STALLED_THRESHOLD_MS
     ) {
       const state = readBgJobState(this.dispatch.short)
       if (

@@ -164,6 +164,17 @@ function getHooksFromAllowedSources(): HooksSettings {
   return annotateProjectHooksWithRoot(mergedSettings.hooks ?? {})
 }
 
+/**
+ * Official 2.1.345 (#312, #373): non-enumerable per-matcher project root map
+ * so project/local hook matchers keep their declaring `$CLAUDE_PROJECT_DIR`
+ * after `/cd` without mutating enumerable properties onto `HookMatcher` objects.
+ */
+const hookMatcherProjectRootMap = new WeakMap<object, string>()
+
+export function getHookMatcherProjectRoot(matcher: object): string | undefined {
+  return hookMatcherProjectRootMap.get(matcher)
+}
+
 function annotateProjectHooksWithRoot(
   mergedHooks: HooksSettings,
 ): HooksSettings {
@@ -177,7 +188,6 @@ function annotateProjectHooksWithRoot(
   if (!currentProjectRoot) {
     return mergedHooks
   }
-  const result: HooksSettings = { ...mergedHooks }
   for (const [eventKey, matchers] of Object.entries(mergedHooks)) {
     if (!Array.isArray(matchers) || matchers.length === 0) continue
     const projList = projectHooks?.[eventKey as keyof HooksSettings] ?? []
@@ -203,10 +213,10 @@ function annotateProjectHooksWithRoot(
         }
       }
     }
-    let seenHostAsyncForSig = new Set<string>()
-    result[eventKey as keyof HooksSettings] = matchers.map(matcher => {
-      if ('projectRoot' in matcher && matcher.projectRoot) {
-        return matcher
+    const seenHostAsyncForSig = new Set<string>()
+    for (const matcher of matchers) {
+      if (hookMatcherProjectRootMap.has(matcher)) {
+        continue
       }
       const hasProjectHook = (matcher.hooks ?? []).some(
         h =>
@@ -214,7 +224,7 @@ function annotateProjectHooksWithRoot(
           projectSignatures.has(`${matcher.matcher ?? ''}\0${h.command}`),
       )
       if (!hasProjectHook) {
-        return matcher
+        continue
       }
       // If a host async hook shares the same signature and hasn't been kept
       // un-annotated yet, leave the first occurrence as host-scoped (#373).
@@ -229,15 +239,12 @@ function annotateProjectHooksWithRoot(
         )
       if (matchingHostAsyncSig) {
         seenHostAsyncForSig.add(matchingHostAsyncSig)
-        return matcher
+        continue
       }
-      return {
-        ...matcher,
-        projectRoot: currentProjectRoot,
-      }
-    }) as HooksSettings[keyof HooksSettings]
+      hookMatcherProjectRootMap.set(matcher, currentProjectRoot)
+    }
   }
-  return result
+  return mergedHooks
 }
 
 /**

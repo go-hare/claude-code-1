@@ -46,6 +46,7 @@ import {
   processSessionStartHooks,
   takeInitialUserMessage,
 } from 'src/utils/sessionStart.js'
+import { deferSessionStartHooks } from 'src/utils/hooks/hookSessionAndPromptEvents.js'
 import { sleep } from 'src/utils/sleep.js'
 import { getCwd } from 'src/utils/cwd.js'
 import { buildSdkInitializeResponse } from 'src/cli/headless/HeadlessControlPlane.js'
@@ -111,6 +112,17 @@ import {
 import { notifySessionMetadataChanged } from 'src/utils/sessionState.js'
 import type { StdoutMessage } from 'src/entrypoints/sdk/controlTypes.js'
 import { getSessionIngressAuthToken } from 'src/utils/sessionIngressAuth.js'
+
+/**
+ * Official 2.1.340 (#141b): defer SessionStart hook execution across
+ * conversation rewind/edit in headless/print mode so edited turns do not
+ * prematurely lose or duplicate overdue SessionStart hook context.
+ */
+export function deferSessionStartHooksForRewind(
+  sessionId: string = getSessionId(),
+): void {
+  deferSessionStartHooks(sessionId)
+}
 
 export async function handleRemoteAndSessionControlRequest(
   streamCtx: HeadlessStreamingContext,

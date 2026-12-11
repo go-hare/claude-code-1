@@ -69,6 +69,7 @@ export const SESSION_CHILD_STRIP_ENTRYPOINTS = [
   'claude-desktop-3p',
 ] as const
 
+import { CODE_MODE_ENV_VAR } from '../services/codeMode/constants.js'
 import { resolveBridgeCodeModePropagation } from './wave345BridgeRuntime.js'
 
 export type SessionChildEnvOpts = {
@@ -111,14 +112,14 @@ export function buildSessionChildEnv(
   const codeModeDecision = resolveBridgeCodeModePropagation({
     codeModeOptIn:
       opts.codeModeOptIn === true ||
-      parentEnv.CLAUDE_CODE_MODE_OPT_IN === '1' ||
-      parentEnv.CLAUDE_CODE_MODE_OPT_IN === 'true',
+      parentEnv[CODE_MODE_ENV_VAR] === '1' ||
+      parentEnv[CODE_MODE_ENV_VAR] === 'true',
     isRemoteControl: true,
   })
   const overrides: NodeJS.ProcessEnv = {
     CLAUDE_CODE_OAUTH_TOKEN: undefined,
     CLAUDE_CODE_ENVIRONMENT_KIND: 'bridge',
-    ...(codeModeDecision.allowed ? { CLAUDE_CODE_MODE_OPT_IN: '1' } : {}),
+    ...(codeModeDecision.allowed ? { [CODE_MODE_ENV_VAR]: '1' } : {}),
     ...(opts.sandbox ? { CLAUDE_CODE_FORCE_SANDBOX: '1' } : {}),
     CLAUDE_CODE_SESSION_ACCESS_TOKEN: opts.accessToken,
     CLAUDE_CODE_WORKER_EPOCH:

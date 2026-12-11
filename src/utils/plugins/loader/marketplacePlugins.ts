@@ -419,6 +419,7 @@ export async function loadPluginsFromMarketplaces({
             mktSource,
             marketplaceName,
             warnings,
+            fastCache,
           )
     }),
   )
@@ -592,6 +593,7 @@ async function loadPluginFromMarketplaceEntry(
   marketplaceSource?: MarketplaceSource,
   marketplaceName?: string,
   warningsOut?: PluginWarning[],
+  fastCache?: PluginLoadFastCache,
 ): Promise<LoadedPlugin | null> {
   logForDebugging(
     `Loading plugin ${entry.name} from source: ${jsonStringify(entry.source)}`,
@@ -600,9 +602,18 @@ async function loadPluginFromMarketplaceEntry(
 
   if (typeof entry.source === 'string') {
     // Relative path - resolve relative to marketplace install location
-    const marketplaceDir = (
-      await stat(marketplaceInstallLocation)
-    ).isDirectory()
+    // #240: Cache `stat(marketplaceInstallLocation).isDirectory()` in `marketplaceTree`.
+    const cachedIsDir = fastCache?.marketplaceTree.get(
+      marketplaceInstallLocation,
+    )
+    let isDir: boolean
+    if (cachedIsDir !== undefined) {
+      isDir = cachedIsDir
+    } else {
+      isDir = (await stat(marketplaceInstallLocation)).isDirectory()
+      fastCache?.marketplaceTree.set(marketplaceInstallLocation, isDir)
+    }
+    const marketplaceDir = isDir
       ? marketplaceInstallLocation
       : join(marketplaceInstallLocation, '..')
     const sourcePluginPath = join(marketplaceDir, entry.source)
@@ -832,6 +843,7 @@ async function loadPluginFromMarketplaceEntry(
       source: marketplaceSource,
       installLocation: marketplaceInstallLocation,
     },
+    fastCache,
   )
 }
 

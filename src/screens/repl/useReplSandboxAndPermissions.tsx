@@ -144,6 +144,7 @@ export function useReplSandboxAndPermissions(params: {
           return false;
         case 'classify': {
           const messagesNow = messagesRef.current;
+          const permCtxNow = store.getState().toolPermissionContext;
           return sandboxNetworkVerdictCacheRef.current.getOrClassify(
             hostPattern.host,
             hostPattern.port,
@@ -154,9 +155,12 @@ export function useReplSandboxAndPermissions(params: {
                 hostPattern.port,
                 messagesNow,
                 mergedToolsRef.current,
-                store.getState().toolPermissionContext,
+                permCtxNow,
                 new AbortController().signal,
               ),
+            !permCtxNow.shouldAvoidPermissionPrompts && !permCtxNow.denyInsteadOfPrompting
+              ? () => sandboxAsker.ask(hostPattern)
+              : undefined,
           );
         }
         case 'ask':

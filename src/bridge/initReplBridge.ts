@@ -22,11 +22,14 @@ import {
   getOriginalCwd,
   getSessionId,
 } from '../bootstrap/state.js'
+import { CODE_MODE_ENV_VAR } from '../services/codeMode/constants.js'
 import {
+  type BridgeFastModeSnapshot,
   buildBridgeFastModeSnapshot,
   RemoteControlStartupPromptGuard,
   sliceTaskOutputPage,
   type TaskOutputPageRequest,
+  type TrackedInboundBridgeMessage,
 } from './wave345BridgeRuntime.js'
 import { readWorkspaceDiffContextLines } from './buildWorkspaceDiffResponse.js'
 import { setGoalReportedListener } from '../utils/sessionState.js'
@@ -273,6 +276,26 @@ export type InitBridgeOptions = {
   onStartupConsentRequired?: (
     guard: RemoteControlStartupPromptGuard,
   ) => boolean | Promise<boolean>
+  /**
+   * Official 2.1.340 (#159): Requeue unread inbound bridge messages received
+   * within `requeue_if_interrupted_within_ms` on shutdown/teardown.
+   */
+  onRequeueUnreadMessages?: (messages: TrackedInboundBridgeMessage[]) => void
+  /**
+   * Official 2.1.339 (#5): Live task-running status lookup so `get_task_output`
+   * reports accurate `done` state and streams incremental follow chunks.
+   */
+  isTaskRunning?: (taskId: string) => boolean
+  /**
+   * Official 2.1.345 (#392): Read/write live `AppState.fastMode` over Remote
+   * Control (`initialize` + `set_fast_mode`).
+   */
+  getFastModeSnapshot?: () => BridgeFastModeSnapshot
+  onSetFastMode?: (
+    enabled: boolean,
+  ) =>
+    | { ok: true; fast_mode_state: string; fast_mode_disabled_reason?: string }
+    | { ok: false; error: string }
 }
 
 export type LocalBridgeSessionHolder = {
@@ -394,6 +417,10 @@ export async function initReplBridge(
     userConsented,
     startupPromptGuard,
     onStartupConsentRequired,
+    onRequeueUnreadMessages,
+    isTaskRunning: isTaskRunningOpt,
+    getFastModeSnapshot: getFastModeSnapshotOpt,
+    onSetFastMode: onSetFastModeOpt,
   } = options ?? {}
   const onGetWorkspaceDiff = createOnGetWorkspaceDiff(
     host,
@@ -1289,7 +1316,7 @@ export async function initReplBridge(
     handleRef = handle
     const originalTeardown = handle.teardown.bind(handle)
     // Official 2.1.339 (#40): mirror `/goal` (`active_goal`) updates over Remote Control bridge.
-    const prevGoalListener = setGoalReportedListener(goal => {
+    const unsubscribeGoalListener = setGoalReportedListener(goal => {
       if (teardownStarted) return
       handle.sendActiveGoal?.(
         goal
@@ -1348,7 +1375,8 @@ export async function initReplBridge(
     }
     handle.teardown = async opts => {
       teardownStarted = true
-      setGoalReportedListener(prevGoalListener ?? null)
+      stopAllTaskOutputFollows()
+      unsubscribeGoalListener()
       titleWriter.forget(handle.bridgeSessionId)
       await originalTeardown(opts)
     }
@@ -1423,83 +1451,164 @@ export async function initReplBridge(
   }
 
   // Official 2.1.339–2.1.345 shared v1 + v2 callbacks (#4, #5, #169, #195, #235, #338, #392)
+  const taskOutputFollowTimers = new Map<
+    string,
+    {
+      timer: ReturnType<typeof setInterval>
+      nextAfter: number
+      maxBytes?: number
+    }
+  >()
+  const stopTaskOutputFollow = (taskId: string): void => {
+    const existing = taskOutputFollowTimers.get(taskId)
+    if (existing) {
+      clearInterval(existing.timer)
+      taskOutputFollowTimers.delete(taskId)
+    }
+  }
+  const stopAllTaskOutputFollows = (): void => {
+    for (const entry of taskOutputFollowTimers.values()) {
+      clearInterval(entry.timer)
+    }
+    taskOutputFollowTimers.clear()
+  }
   const onGetTaskOutput = async (req: TaskOutputPageRequest) => {
     const { getTaskOutput } = await import('../utils/task/diskOutput.js')
     const fullOutput = await getTaskOutput(req.task_id)
-    return sliceTaskOutputPage({
+    const running = isTaskRunningOpt ? isTaskRunningOpt(req.task_id) : false
+    const page = sliceTaskOutputPage({
       taskId: req.task_id,
       fullOutput,
       after: req.after,
       maxBytes: req.max_bytes,
       follow: req.follow,
-      isTaskRunning: false,
+      isTaskRunning: running,
     })
+    if (req.follow && running && !page.done) {
+      stopTaskOutputFollow(req.task_id)
+      const state = {
+        nextAfter: page.next_after,
+        maxBytes: req.max_bytes,
+        inFlight: false,
+      }
+      const timer = setInterval(() => {
+        if (teardownStarted || state.inFlight) {
+          if (teardownStarted) stopTaskOutputFollow(req.task_id)
+          return
+        }
+        state.inFlight = true
+        void getTaskOutput(req.task_id)
+          .then(latestOutput => {
+            if (teardownStarted) {
+              stopTaskOutputFollow(req.task_id)
+              return
+            }
+            const stillRunning = isTaskRunningOpt
+              ? isTaskRunningOpt(req.task_id)
+              : false
+            const nextPage = sliceTaskOutputPage({
+              taskId: req.task_id,
+              fullOutput: latestOutput,
+              after: state.nextAfter,
+              maxBytes: state.maxBytes,
+              follow: true,
+              isTaskRunning: stillRunning,
+            })
+            state.nextAfter = nextPage.next_after
+            if (nextPage.output.length > 0 || nextPage.done) {
+              handleRef?.sendLiveTaskOutput?.(nextPage)
+            }
+            if (nextPage.done) {
+              stopTaskOutputFollow(req.task_id)
+            }
+          })
+          .catch(() => {
+            stopTaskOutputFollow(req.task_id)
+          })
+          .finally(() => {
+            state.inFlight = false
+          })
+      }, 500)
+      timer.unref?.()
+      taskOutputFollowTimers.set(req.task_id, {
+        timer,
+        nextAfter: state.nextAfter,
+        maxBytes: state.maxBytes,
+      })
+    } else if (req.follow === false || page.done) {
+      stopTaskOutputFollow(req.task_id)
+    }
+    return page
   }
   let fastModeUserEnabled: boolean | undefined
-  const getFastModeSnapshot = () => {
-    try {
-      const {
-        getFastModeState,
-        getFastModeUnavailableReason,
-        getInitialFastModeSetting,
-      } =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('../utils/fastMode.js') as typeof import('../utils/fastMode.js')
-      const activeModel =
-        getMainLoopModelOverride() ?? getInitialMainLoopModel()
-      const userEnabled =
-        fastModeUserEnabled ?? getInitialFastModeSetting(activeModel)
-      const state = getFastModeState(activeModel, userEnabled)
-      const disabledReason =
-        state === 'off'
-          ? (getFastModeUnavailableReason() ?? undefined)
-          : undefined
-      return buildBridgeFastModeSnapshot({
-        fastModeState: state,
-        fastModeDisabledReason: disabledReason,
-      })
-    } catch {
-      return buildBridgeFastModeSnapshot({ fastModeState: 'off' })
-    }
-  }
-  const onSetFastMode = (enabled: boolean) => {
-    try {
-      const {
-        getFastModeState,
-        getFastModeUnavailableReason,
-        isFastModeSupportedByModel,
-      } =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('../utils/fastMode.js') as typeof import('../utils/fastMode.js')
-      const activeModel =
-        getMainLoopModelOverride() ?? getInitialMainLoopModel()
-      if (
-        enabled &&
-        typeof isFastModeSupportedByModel === 'function' &&
-        !isFastModeSupportedByModel(activeModel)
-      ) {
-        return {
-          ok: false as const,
-          error: `Fast mode is not supported by model ${activeModel ?? 'default'}`,
+  const getFastModeSnapshot =
+    getFastModeSnapshotOpt ??
+    (() => {
+      try {
+        const {
+          getFastModeState,
+          getFastModeUnavailableReason,
+          getInitialFastModeSetting,
+        } =
+          // eslint-disable-next-line @typescript-eslint/no-require-imports
+          require('../utils/fastMode.js') as typeof import('../utils/fastMode.js')
+        const activeModel =
+          getMainLoopModelOverride() ?? getInitialMainLoopModel()
+        const userEnabled =
+          fastModeUserEnabled ?? getInitialFastModeSetting(activeModel)
+        const state = getFastModeState(activeModel, userEnabled)
+        const disabledReason =
+          state === 'off'
+            ? (getFastModeUnavailableReason() ?? undefined)
+            : undefined
+        return buildBridgeFastModeSnapshot({
+          fastModeState: state,
+          fastModeDisabledReason: disabledReason,
+        })
+      } catch {
+        return buildBridgeFastModeSnapshot({ fastModeState: 'off' })
+      }
+    })
+  const onSetFastMode =
+    onSetFastModeOpt ??
+    ((enabled: boolean) => {
+      try {
+        const {
+          getFastModeState,
+          getFastModeUnavailableReason,
+          isFastModeSupportedByModel,
+        } =
+          // eslint-disable-next-line @typescript-eslint/no-require-imports
+          require('../utils/fastMode.js') as typeof import('../utils/fastMode.js')
+        const activeModel =
+          getMainLoopModelOverride() ?? getInitialMainLoopModel()
+        if (
+          enabled &&
+          typeof isFastModeSupportedByModel === 'function' &&
+          !isFastModeSupportedByModel(activeModel)
+        ) {
+          return {
+            ok: false as const,
+            error: `Fast mode is not supported by model ${activeModel ?? 'default'}`,
+          }
         }
+        fastModeUserEnabled = enabled
+        const state = getFastModeState(activeModel, enabled)
+        const disabledReason =
+          state === 'off'
+            ? (getFastModeUnavailableReason() ?? undefined)
+            : undefined
+        return {
+          ok: true as const,
+          fast_mode_state: state,
+          ...(disabledReason
+            ? { fast_mode_disabled_reason: disabledReason }
+            : {}),
+        }
+      } catch (err) {
+        return { ok: false as const, error: errorMessage(err) }
       }
-      fastModeUserEnabled = enabled
-      const state = getFastModeState(activeModel, enabled)
-      const disabledReason =
-        state === 'off'
-          ? (getFastModeUnavailableReason() ?? undefined)
-          : undefined
-      return {
-        ok: true as const,
-        fast_mode_state: state,
-        ...(disabledReason
-          ? { fast_mode_disabled_reason: disabledReason }
-          : {}),
-      }
-    } catch (err) {
-      return { ok: false as const, error: errorMessage(err) }
-    }
-  }
+    })
   const onReadDiffContext = getToolPermissionContext
     ? async (params: {
         rootId: string
@@ -1524,7 +1633,15 @@ export async function initReplBridge(
   }
   const initialCustomTitle =
     sessionTitleUnlessHistorySuppressed(getCurrentSessionTitle) ?? undefined
-  const codeModeOptIn = isEnvTruthy(process.env.CLAUDE_CODE_MODE_OPT_IN)
+  let codeModeOptIn = isEnvTruthy(process.env[CODE_MODE_ENV_VAR])
+  try {
+    const { isCodeModeEnabled } =
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      require('../services/codeMode/optIn.js') as typeof import('../services/codeMode/optIn.js')
+    codeModeOptIn = isCodeModeEnabled()
+  } catch {
+    // Fallback to CODE_MODE_ENV_VAR check when codeMode/optIn is unavailable in minimal mocks
+  }
 
   const initialHistoryCap = getFeatureValue_CACHED_WITH_REFRESH(
     'tengu_bridge_initial_history_cap',
@@ -1630,6 +1747,7 @@ export async function initReplBridge(
         // initial history flush the same way (server already has events).
         // densable noHistoryBackfill:ie — q5o/NO_BACKFILL forces Ge skip (#5).
         onInboundMessage,
+        onRequeueUnreadMessages,
         // densable onProjectsBindingHint is consumed by headless print.ts
         // mcp_set_servers hearth-hint arm (workSecretSession.resync). Bridge
         // core's empty inject Zo?.( is DESKTOP/RC-inject disabled locally —
@@ -1793,6 +1911,7 @@ export async function initReplBridge(
       initialMessages: forceNoHistoryBackfill ? undefined : initialMessages,
       previouslyFlushedUUIDs,
       onInboundMessage,
+      onRequeueUnreadMessages,
       onPermissionResponse,
       onInterrupt,
       onStopTask,

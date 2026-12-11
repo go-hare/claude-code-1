@@ -112,8 +112,8 @@ type SessionStateHostState = {
   permissionModeListener: PermissionModeChangedListener | null
   waitingOnUserListener: WaitingOnUserChangedListener | null
   internalMetadataListener: SessionInternalMetadataChangedListener | null
-  /** Official 2.1.333 (#270): local/SSH/WSL goal metadata forwarder hook (`onGoalReported`). */
-  goalReportedListener: GoalReportedListener | null
+  /** Official 2.1.333 (#270) & 2.1.339 (#40): multi-listener goal metadata forwarders (`onGoalReported`). */
+  goalReportedListeners: Set<GoalReportedListener>
   /** Official 2.1.332 (#66): standing prompt / parked permission provider (`heldRequiresAction`). */
   heldRequiresActionProvider: HeldRequiresActionProvider | null
   workerPermissionModeRecordEnabled: boolean
@@ -149,7 +149,7 @@ const sessionStateHostSlot = new HostSlot<SessionStateHostState>(() => {
     permissionModeListener: null,
     waitingOnUserListener: null,
     internalMetadataListener: null,
-    goalReportedListener: null,
+    goalReportedListeners: new Set(),
     heldRequiresActionProvider: null,
     workerPermissionModeRecordEnabled: false,
     ultracodeActiveSent: false,
@@ -438,12 +438,24 @@ export function wipeTurnScopedMetadata(): void {
 }
 
 /**
- * Official 2.1.333 (#270 `onGoalReported`): register a forwarder for goal
- * metadata updates so local, SSH, and WSL sessions mirror active goal state
- * onto the SDK stream (`system/session_metadata`).
+ * Official 2.1.333 (#270 `onGoalReported`) & 2.1.339 (#40): register a
+ * forwarder for goal metadata updates so local, SSH, WSL, and Remote Control
+ * bridge sessions can independently mirror active goal state without
+ * clobbering one another. Returns an unsubscribe callback. Passing `null`
+ * clears all registered listeners (legacy behavior).
  */
-export function setGoalReportedListener(cb: GoalReportedListener | null): void {
-  getSessionStateHost().goalReportedListener = cb
+export function setGoalReportedListener(
+  cb: GoalReportedListener | null,
+): () => void {
+  const listeners = getSessionStateHost().goalReportedListeners
+  if (cb === null) {
+    listeners.clear()
+    return () => {}
+  }
+  listeners.add(cb)
+  return () => {
+    listeners.delete(cb)
+  }
 }
 
 /**
@@ -717,7 +729,9 @@ export function notifySessionMetadataChanged(
   // forward goal metadata updates so local/SSH/WSL Desktop hosts see active goals.
   if ('goal' in metadata) {
     hostState.hasTerminalGoalSnapshot = metadata.goal?.met === true
-    hostState.goalReportedListener?.(metadata.goal ?? null)
+    for (const listener of hostState.goalReportedListeners) {
+      listener(metadata.goal ?? null)
+    }
   }
   // densable 2.1.211 notifyMetadataChanged: stream system/task_summary so
   // non-CCR Hosts mirror external_metadata.task_summary (detail null = clear).
@@ -949,7 +963,7 @@ export function resetSessionStateForTests(): void {
   hostState.permissionModeListener = null
   hostState.waitingOnUserListener = null
   hostState.internalMetadataListener = null
-  hostState.goalReportedListener = null
+  hostState.goalReportedListeners.clear()
   hostState.heldRequiresActionProvider = null
   hostState.workerPermissionModeRecordEnabled = false
   hostState.hasPendingAction = false

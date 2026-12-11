@@ -17,7 +17,7 @@ import {
   CAPPED_DEFAULT_MAX_TOKENS,
   getModelMaxOutputTokens,
 } from '../../../utils/context.js'
-import { isEnvTruthy } from '../../../utils/envUtils.js'
+import { isEnvTruthy, parsePositiveEnvInt } from '../../../utils/envUtils.js'
 import { validateBoundedIntEnvVar } from '../../../utils/envValidation.js'
 import { errorMessage } from '../../../utils/errors.js'
 import { safeParseJSON } from '../../../utils/json.js'
@@ -233,8 +233,8 @@ export function getAPIMetadata() {
  * approaching the API's 10-minute non-streaming boundary.
  */
 export function getNonstreamingFallbackTimeoutMs(): number {
-  const override = parseInt(process.env.API_TIMEOUT_MS || '', 10)
-  if (override) return override
+  const override = parsePositiveEnvInt(process.env.API_TIMEOUT_MS)
+  if (override !== undefined) return override
   // Official REMOTE densable — shorter non-streaming timeout under CCR.
   let isRemote = isEnvTruthy(process.env.CLAUDE_CODE_REMOTE)
   try {

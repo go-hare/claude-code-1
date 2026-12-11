@@ -75,6 +75,7 @@ import {
 } from './windowsBashFastStart.js'
 import { type ChildProcessWithoutNullStreams, spawn } from 'child_process'
 import { randomUUID } from 'crypto'
+import { realpathSync } from 'fs'
 import type { HookEvent } from 'src/entrypoints/agentSdkTypes.js'
 import stripAnsi from 'strip-ansi'
 
@@ -464,9 +465,16 @@ export function buildWindowsOverlengthHookResult(
  * project root (which `/cd` can change).
  */
 export function resolveOwnProjectDir(hookProjectRoot?: string): string {
-  return hookProjectRoot && hookProjectRoot.trim() !== ''
-    ? hookProjectRoot
-    : getProjectRoot()
+  const raw =
+    hookProjectRoot && hookProjectRoot.trim() !== ''
+      ? hookProjectRoot
+      : getProjectRoot()
+  if (!raw) return raw
+  try {
+    return realpathSync(raw)
+  } catch {
+    return raw
+  }
 }
 
 export async function execCommandHook(

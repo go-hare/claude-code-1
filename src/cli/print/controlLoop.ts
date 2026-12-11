@@ -372,6 +372,10 @@ export function startControlInputLoop(
             ) {
               streamCtx.mcpStartupAbortRef.current.abort()
             }
+            const isCloudOrRemote = Boolean(
+              process.env.CLAUDE_CODE_REMOTE || streamCtx.options.sdkUrl,
+            )
+            const sendNowBackgroundedIds = new Set<string>()
             let interruptReceipt: HeadlessInterruptReceipt
             if (streamCtx.abortController) {
               const alreadyAbortedAfterSendNow =
@@ -405,9 +409,9 @@ export function startControlInputLoop(
               // Propagate kill to active foreground shell process trees AND any
               // commands moved to background by "Send now", while sparing
               // independent background agents on Esc in cloud sessions (#147).
-              const sendNowBackgroundedIds = new Set(
-                sendNowDrainLatch.consumeSendNowBackgroundedTasks(),
-              )
+              for (const taskId of sendNowDrainLatch.consumeSendNowBackgroundedTasks()) {
+                sendNowBackgroundedIds.add(taskId)
+              }
               if (
                 alreadyAbortedAfterSendNow ||
                 sendNowBackgroundedIds.size > 0
@@ -416,9 +420,6 @@ export function startControlInputLoop(
                 backgroundForegroundToolCalls(queryForegroundSession)
                 const { shouldSpareBackgroundAgentOnEsc } = await import(
                   'src/bridge/remoteInterruptHandling.js'
-                )
-                const isCloudOrRemote = Boolean(
-                  process.env.CLAUDE_CODE_REMOTE || streamCtx.options.sdkUrl,
                 )
                 const activeShellTasks = Object.values(
                   streamCtx.getAppState().tasks ?? {},
@@ -584,20 +585,33 @@ export function startControlInputLoop(
                 )
               }
             }
-            // Official 2.1.328 (`chunk@323105654.js:827500`): respect
-            // `spare_background_tasks: true` — only sweep running background
-            // subagents when not spared.
+            // Official 2.1.328 (`chunk@323105654.js:827500`) & 2.1.340 (#147):
+            // respect `spare_background_tasks: true` AND spare independent
+            // background agents on normal Esc in cloud/remote sessions (not
+            // only after "Send now").
             if (!spareBackgroundTasks) {
+              const { shouldSpareBackgroundAgentOnEsc } = await import(
+                'src/bridge/remoteInterruptHandling.js'
+              )
               // Official 2.1.328 (#593): notify the model when SDK interrupt
               // stops background subagents so it does not claim they are still running.
               const bgAgentsOnInterrupt = Object.values(
                 streamCtx.getAppState().tasks ?? {},
-              ).filter(
-                t =>
-                  t.type === 'local_agent' &&
-                  t.status === 'running' &&
-                  (!('isBackgrounded' in t) || t.isBackgrounded),
-              )
+              ).filter(t => {
+                if (
+                  t.type !== 'local_agent' ||
+                  t.status !== 'running' ||
+                  ('isBackgrounded' in t && !t.isBackgrounded)
+                ) {
+                  return false
+                }
+                return !shouldSpareBackgroundAgentOnEsc({
+                  isCloudOrRemote,
+                  isStopAll: isStopAllInterrupt,
+                  isBackgroundAgent: true,
+                  wasBackgroundedBySendNow: sendNowBackgroundedIds.has(t.id),
+                })
+              })
               if (bgAgentsOnInterrupt.length > 0) {
                 for (const agentTask of bgAgentsOnInterrupt) {
                   void stopTask(agentTask.id, {
@@ -1045,6 +1059,11 @@ export function startControlInputLoop(
               'src/utils/worktree.js'
             )
             ensureWorktreeCwdPreservedAfterRewind()
+            // Official 2.1.340 (#141b): defer SessionStart hooks across rewind/edit.
+            const { deferSessionStartHooksForRewind } = await import(
+              './remoteAndSessionControlHandlers.js'
+            )
+            deferSessionStartHooksForRewind(getSessionId())
             streamCtx.sendControlResponseSuccess(msg, {
               rewound: true,
               targetMessageUuid: cut.echoUuid,
@@ -1318,10 +1337,36 @@ export function startControlInputLoop(
           streamCtx.stopRetirementTracker.clearStopAllOnNewHumanTurn()
           streamCtx.controlPlane.clearStopAllOnNewHumanTurn()
         }
+        const rawContent = (userMsg.message as { content: ContentBlockParam[] })
+          .content
+        // Official 2.1.339 (#39): preserve partial Remote Control multi-question
+        // card answers when the user types their final answer as a plain message.
+        let mergedInputContent: ContentBlockParam[] | string = rawContent
+        if (typeof rawContent === 'string') {
+          const merged =
+            streamCtx.controlPlane.mergeTypedAnswerIfOpen(rawContent)
+          if (merged.merged) {
+            mergedInputContent = merged.formattedText
+          }
+        } else if (
+          Array.isArray(rawContent) &&
+          rawContent.length === 1 &&
+          rawContent[0]?.type === 'text' &&
+          typeof rawContent[0].text === 'string'
+        ) {
+          const merged = streamCtx.controlPlane.mergeTypedAnswerIfOpen(
+            rawContent[0].text,
+          )
+          if (merged.merged) {
+            mergedInputContent = [
+              { ...rawContent[0], text: merged.formattedText },
+            ]
+          }
+        }
         const resolvedContent = await resizeInboundImageBlocks(
           await resolveAndPrepend(
             userMsg,
-            (userMsg.message as { content: ContentBlockParam[] }).content,
+            mergedInputContent as ContentBlockParam[],
           ),
         )
         const valueWithHookContext =

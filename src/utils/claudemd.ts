@@ -91,6 +91,10 @@ import {
 } from './fsOperations.js'
 import { findCanonicalGitRoot, findGitRoot } from './git.js'
 import {
+  isMacosTccProtectedHomeSubdir,
+  shouldSkipRecursiveHomeWatch,
+} from './macosTcc.js'
+import {
   executeInstructionsLoadedHooks,
   hasInstructionsLoadedHook,
   type InstructionsLoadReason,
@@ -1433,7 +1437,9 @@ export async function processMdRules({
           resolvedEntry
         if (
           isUnsafeNetworkOrNtIncludePath(resolvedEntryPath) ||
-          isUnresolvedSymlink(resolvedEntry)
+          isUnresolvedSymlink(resolvedEntry) ||
+          (shouldSkipRecursiveHomeWatch(getOriginalCwd()) &&
+            isMacosTccProtectedHomeSubdir(resolvedEntryPath))
         ) {
           return { isFile: () => false, isDirectory: () => false }
         }
@@ -1698,10 +1704,16 @@ export const getMemoryFiles = memoizePerRootSession(
       : undefined
 
     // Process from root downward to CWD
+    const cwdIsHomeDir = shouldSkipRecursiveHomeWatch(originalCwd)
     for (const dir of dirs.reverse()) {
       // 2.1.323 #2161: Do not look up CLAUDE.md / .claude inside Linux autofs
       // map roots (such as `/home`) or `CLAUDE_CODE_AUTOMOUNT_ROOTS`.
-      if (isAutomountMapRoot(dir)) {
+      // Official 2.1.339 (#47) + 2.1.345 (#330): When cwd is `$HOME`, skip
+      // macOS TCC-protected home subdirectories (Desktop, Documents, etc.).
+      if (
+        isAutomountMapRoot(dir) ||
+        (cwdIsHomeDir && isMacosTccProtectedHomeSubdir(dir))
+      ) {
         continue
       }
       // In a nested worktree, skip checked-in files from the main repo's
@@ -1795,6 +1807,9 @@ export const getMemoryFiles = memoizePerRootSession(
     const fromInstructionDirsFlagOnly = !includeAdditionalDirsClaudeMd
     const extraIncludeExternal = includeExternal && !fromInstructionDirsFlagOnly
     for (const dir of extraDirs) {
+      if (cwdIsHomeDir && isMacosTccProtectedHomeSubdir(dir)) {
+        continue
+      }
       const boundDirRoot = canonicalizeInstructionDir(dir)
       const dirReader: MemoryFilePermissionReader | undefined =
         fromInstructionDirsFlagOnly
@@ -2190,7 +2205,11 @@ export async function getMemoryFilesForNestedDirectory(
   processedPaths: Set<string>,
   permissionReader?: MemoryFilePermissionReader,
 ): Promise<MemoryFileInfo[]> {
-  if (isDisklessActive()) {
+  if (
+    isDisklessActive() ||
+    (shouldSkipRecursiveHomeWatch(getOriginalCwd()) &&
+      isMacosTccProtectedHomeSubdir(dir))
+  ) {
     return []
   }
   const result: MemoryFileInfo[] = []

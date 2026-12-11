@@ -873,6 +873,20 @@ export async function buildYoloSystemPrompt(
   )
 
   const autoMode = resolveEffectiveAutoModeConfig()
+  const filteredAlwaysDenyRules: ToolPermissionContext['alwaysDenyRules'] = {}
+  for (const [source, rules] of Object.entries(context.alwaysDenyRules ?? {})) {
+    if (!rules) continue
+    const filtered = filterClassifierDisallowedTools(rules)
+    if (filtered.length > 0) {
+      filteredAlwaysDenyRules[
+        source as keyof ToolPermissionContext['alwaysDenyRules']
+      ] = filtered
+    }
+  }
+  const classifierContext: ToolPermissionContext = {
+    ...context,
+    alwaysDenyRules: filteredAlwaysDenyRules,
+  }
   const includeBashPromptRules = feature('BASH_CLASSIFIER')
     ? !usingExternal
     : false
@@ -880,15 +894,21 @@ export async function buildYoloSystemPrompt(
     ? !usingExternal && isPowerShellToolEnabled()
     : false
   const allowDescriptions = [
-    ...(includeBashPromptRules ? getBashPromptAllowDescriptions(context) : []),
+    ...(includeBashPromptRules
+      ? getBashPromptAllowDescriptions(classifierContext)
+      : []),
     ...(autoMode?.allow ?? []),
   ]
-  const softDenyDescriptions = [
-    ...(includeBashPromptRules ? getBashPromptDenyDescriptions(context) : []),
+  const softDenyDescriptions = filterClassifierDisallowedTools([
+    ...(includeBashPromptRules
+      ? getBashPromptDenyDescriptions(classifierContext)
+      : []),
     ...(includePowerShellGuidance ? POWERSHELL_DENY_GUIDANCE : []),
     ...(autoMode?.soft_deny ?? []),
-  ]
-  const hardDenyDescriptions = [...(autoMode?.hard_deny ?? [])]
+  ])
+  const hardDenyDescriptions = filterClassifierDisallowedTools([
+    ...(autoMode?.hard_deny ?? []),
+  ])
   const environmentDescriptions = autoMode?.environment
 
   return (systemPrompt + '\n' + HOST_CLASSIFIER_CONTEXT_GUIDANCE)

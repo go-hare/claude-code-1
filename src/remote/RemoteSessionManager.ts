@@ -1,4 +1,8 @@
 import { randomUUID } from 'crypto'
+import {
+  type BridgeFastModeState,
+  normalizeBridgeFastModeState,
+} from '../bridge/wave345BridgeRuntime.js'
 import type { SDKMessage } from '../entrypoints/agentSdkTypes.js'
 import type {
   SDKControlCancelRequest,
@@ -260,6 +264,11 @@ export type RemoteSessionCallbacks = {
     kind: RemoteResponseKind,
     reason: RemoteResponseUndeliveredReason,
   ) => void
+  /** Official 2.1.345 (#392): validated `fast_mode_state` update (`'on' | 'cooldown' | 'off'`). */
+  onFastModeStateChange?: (
+    state: BridgeFastModeState,
+    disabledReason?: string,
+  ) => void
 }
 
 function sendOptionsForKind(kind: RemoteResponseKind | null): {
@@ -323,6 +332,8 @@ export class RemoteSessionManager {
    * Reset on leftover disconnect (skip `endWorkerStart`).
    */
   private workerSeenThisConnection = false
+  /** Official 2.1.345 (#392): last validated remote fast_mode_state. */
+  private fastModeState: BridgeFastModeState | undefined
 
   constructor(
     private readonly config: RemoteSessionConfig,
@@ -659,6 +670,14 @@ export class RemoteSessionManager {
         )
       }
 
+      if (
+        response.subtype === 'success' &&
+        response.response &&
+        typeof response.response === 'object'
+      ) {
+        this.observeFastModeState(response.response as Record<string, unknown>)
+      }
+
       // densable redelivery: only request_user_dialog entries; skip already-answered
       const pendingDialogs = (
         response as {
@@ -723,8 +742,31 @@ export class RemoteSessionManager {
     }
 
     if (isSDKMessage(message)) {
+      this.observeFastModeState(message as unknown as Record<string, unknown>)
       this.callbacks.onMessage(message)
     }
+  }
+
+  /**
+   * Official 2.1.345 (#392): validate inbound `fast_mode_state` (`'on' | 'cooldown' | 'off'`)
+   * via `normalizeBridgeFastModeState`, logging and ignoring invalid values.
+   */
+  private observeFastModeState(
+    payload: Record<string, unknown> | undefined,
+  ): void {
+    if (!payload || !('fast_mode_state' in payload)) return
+    const normalized = normalizeBridgeFastModeState(payload.fast_mode_state)
+    if (!normalized) return
+    this.fastModeState = normalized
+    const disabledReason =
+      typeof payload.fast_mode_disabled_reason === 'string'
+        ? payload.fast_mode_disabled_reason
+        : undefined
+    this.callbacks.onFastModeStateChange?.(normalized, disabledReason)
+  }
+
+  getFastModeState(): BridgeFastModeState | undefined {
+    return this.fastModeState
   }
 
   /** SEA retirePermissionRequest (2.1.292 #233) — delete pending & mark retired. */
@@ -1431,15 +1473,34 @@ export class RemoteSessionManager {
   }
 
   /**
-   * Send an interrupt signal to cancel the current request on the remote session
+   * Send an interrupt signal to cancel the current request on the remote session.
+   * Official 2.1.340 (#147): normal Esc (`!opts?.stopAll && !opts?.cancelQueued`)
+   * sets `spare_background_tasks: true` so independent background agents keep
+   * running unless the user explicitly invokes Stop all tasks.
    */
-  cancelSession(): void {
-    logForDebugging('[RemoteSessionManager] Sending interrupt signal')
+  cancelSession(opts?: {
+    stopAll?: boolean
+    cancelQueued?: boolean
+    spareBackgroundTasks?: boolean
+  }): void {
+    const isStopAll = opts?.stopAll === true || opts?.cancelQueued === true
+    const spareBackgroundTasks =
+      opts?.spareBackgroundTasks !== undefined
+        ? opts.spareBackgroundTasks
+        : !isStopAll
+    const req = {
+      subtype: 'interrupt' as const,
+      ...(isStopAll ? { cancel_queued: true } : {}),
+      ...(spareBackgroundTasks ? { spare_background_tasks: true } : {}),
+    } as SDKControlRequestInner
+    logForDebugging(
+      `[RemoteSessionManager] Sending interrupt signal (spareBackgroundTasks=${spareBackgroundTasks}, stopAll=${isStopAll})`,
+    )
     this.reviveStreamForUserSend()
     if (this.client) {
-      this.client.sendControlRequest({ subtype: 'interrupt' })
+      this.client.sendControlRequest(req)
     } else {
-      this.websocket?.sendControlRequest({ subtype: 'interrupt' })
+      this.websocket?.sendControlRequest(req)
     }
   }
 

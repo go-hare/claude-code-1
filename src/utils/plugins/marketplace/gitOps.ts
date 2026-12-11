@@ -27,7 +27,9 @@ import {
   withMarketplaceCacheLock,
 } from '../marketplaceMoveRetry.js'
 import { isValidGitHubRepoSlug, type MarketplaceSource } from '../schemas.js'
+import { execFileSync } from 'child_process'
 import { existsSync, readFileSync } from 'fs'
+import { homedir } from 'os'
 import { join } from 'path'
 import {
   marketplaceJsonExistsViaV5,
@@ -426,7 +428,31 @@ export function checkGitTemplateInsteadOfFailure(
   gitUrl: string,
   env: NodeJS.ProcessEnv = process.env,
 ): string | null {
-  const templateDir = env.GIT_TEMPLATE_DIR?.trim()
+  let templateDir = env.GIT_TEMPLATE_DIR?.trim()
+  if (!templateDir) {
+    try {
+      const configured = execFileSync(
+        gitExe(),
+        ['config', '--get', 'init.templateDir'],
+        {
+          env,
+          encoding: 'utf-8',
+          timeout: 2000,
+          stdio: ['ignore', 'pipe', 'ignore'],
+        },
+      ).trim()
+      if (configured) {
+        if (configured.startsWith('~/') || configured.startsWith('~\\')) {
+          const home = env.HOME || env.USERPROFILE || homedir()
+          templateDir = join(home, configured.slice(2))
+        } else {
+          templateDir = configured
+        }
+      }
+    } catch {
+      // init.templateDir not configured or git unavailable — nothing to check
+    }
+  }
   const configCandidates: string[] = []
   if (templateDir) {
     configCandidates.push(join(templateDir, 'config'))

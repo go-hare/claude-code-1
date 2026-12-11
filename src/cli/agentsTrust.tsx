@@ -27,7 +27,6 @@ import { setSessionTrustAccepted, getSessionTrustAccepted } from '../bootstrap/s
 import { checkHasTrustDialogAccepted } from '../utils/config.js';
 import { isEnvTruthy } from '../utils/envUtils.js';
 import { isSandboxedSession } from '../utils/sessionRoleEnv.js';
-import { isBgSession } from '../utils/concurrentSessions.js';
 import { getCwd } from '../utils/cwd.js';
 import { getSettingsForSource } from '../utils/settings/settings.js';
 import { getEnabledSettingSources } from '../utils/settings/constants.js';
@@ -63,7 +62,6 @@ function sourceHasTrustSensitivePermissions(source: 'projectSettings' | 'localSe
 export function agentsWorkspaceTrustNeedsReask(): boolean {
   if (isSandboxedSession()) return false;
   if (getSessionTrustAccepted()) return false;
-  if (isBgSession()) return false;
   try {
     if (homedir() === getCwd()) return false;
   } catch {
@@ -74,9 +72,9 @@ export function agentsWorkspaceTrustNeedsReask(): boolean {
   return sourceHasTrustSensitivePermissions('projectSettings') || sourceHasTrustSensitivePermissions('localSettings');
 }
 
-/** densable NXv / 248 T() — CI is not a skip arm */
+/** Official 2.1.341 (#249): workspace trust requires checkHasTrustDialogAccepted() (no IS_DEMO or bg bypass). */
 export function agentsTrustDecision(): AgentsTrustDecision {
-  if (isEnvTruthy(process.env.IS_DEMO) || isEnvTruthy(process.env.CLAUBBIT)) {
+  if (isEnvTruthy(process.env.CLAUBBIT)) {
     return 'skip';
   }
   // densable: rp() && !DTt() → trusted
@@ -121,8 +119,7 @@ export async function ensureAgentsWorkspaceTrust(
       // densable: getCommands(cwd).catch(()=>[]) — empty commands ok for TrustDialog
       let commands: Parameters<typeof TrustDialog>[0]['commands'] = [];
       try {
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        const { getCommands } = require('../commands.js') as typeof import('../commands.js');
+        const { getCommands } = await import('../commands.js');
         commands = (await getCommands(getCwd()).catch(() => [])) as typeof commands;
       } catch {
         commands = [];

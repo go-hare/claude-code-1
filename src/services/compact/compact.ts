@@ -2073,6 +2073,16 @@ export async function compactConversation(
       void sessionTranscriptModule?.writeSessionTranscriptSegment(messages)
     }
 
+    // Official 2.1.345 (#8): clear stale subagent cache-safe request params on compaction.
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const { clearAgentRequestCacheSafeParams } =
+        require('../../utils/plugins/functionHooks/state.js') as typeof import('../../utils/plugins/functionHooks/state.js')
+      clearAgentRequestCacheSafeParams()
+    } catch {
+      // optional in isolated tests
+    }
+
     context.onCompactProgress?.({
       type: 'hooks_start',
       hookType: 'post_compact',
@@ -2813,6 +2823,16 @@ export async function partialCompactConversation(
       void sessionTranscriptModule?.writeSessionTranscriptSegment(
         messagesToSummarize,
       )
+    }
+
+    // Official 2.1.345 (#8): clear stale subagent cache-safe request params on compaction.
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const { clearAgentRequestCacheSafeParams } =
+        require('../../utils/plugins/functionHooks/state.js') as typeof import('../../utils/plugins/functionHooks/state.js')
+      clearAgentRequestCacheSafeParams()
+    } catch {
+      // optional in isolated tests
     }
 
     context.onCompactProgress?.({

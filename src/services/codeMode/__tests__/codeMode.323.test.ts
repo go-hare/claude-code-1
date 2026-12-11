@@ -116,7 +116,9 @@ describe('Wave 323 #1964: Experimental Code Mode', () => {
       replMode: true,
       sessionId: 'sess-1',
     })
-    expect(plan.refused).toContain('Code Mode')
+    expect(plan.refused).toBeUndefined()
+    expect(plan.pin).toBe(false)
+    expect(plan.takenOut?.notice).toContain('Code Mode')
 
     setEngineCheckResultForTests('passed')
     await settleCodeModeOptInAtStartup({

@@ -45,6 +45,8 @@ import {
 } from '../sessionPersistenceStatus.js'
 import {
   SKIP_PRECOMPACT_THRESHOLD,
+  ensureProjectDirAsync,
+  ensureProjectDirSync,
   extractLastJsonStringField,
   extractTypedJsonlField,
   readTranscriptForLoad,
@@ -77,7 +79,7 @@ import {
   readFile,
   stat,
 } from 'fs/promises'
-import { dirname, resolve } from 'path'
+import { basename, dirname, join, resolve } from 'path'
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
@@ -520,6 +522,10 @@ class Project implements SessionProjectHandle {
   currentSessionBridgeOwnerAccountUuid: string | undefined
   /** densable currentSessionBridgeOwnerOrganizationUuid. */
   currentSessionBridgeOwnerOrganizationUuid: string | undefined
+  /** Official 2.1.339 (#2/#3) & 2.1.341 (#251): stamped session owner identity. */
+  currentSessionOwner:
+    | import('../accountSwitch.js').SessionOwnerInfo
+    | undefined
   /** densable currentSessionHistorySuppressed — g4t / Sno. */
   currentSessionHistorySuppressed: boolean | undefined
   /** densable knownTaintedSessionIds — QJe / y4t. */
@@ -819,9 +825,22 @@ class Project implements SessionProjectHandle {
             try {
               fsAppendFileSync(filePath, content, { mode: 0o600 })
             } catch (firstErr) {
-              if (getErrnoCode(firstErr) === 'ENOENT') {
-                mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 })
-                fsAppendFileSync(filePath, content, { mode: 0o600 })
+              if (
+                getErrnoCode(firstErr) === 'ENOENT' ||
+                getErrnoCode(firstErr) === 'ENAMETOOLONG'
+              ) {
+                const actualDir = ensureProjectDirSync(dirname(filePath), {
+                  recursive: true,
+                  mode: 0o700,
+                })
+                const targetPath =
+                  actualDir === dirname(filePath)
+                    ? filePath
+                    : join(actualDir, basename(filePath))
+                if (filePath === this.sessionFile && targetPath !== filePath) {
+                  this.sessionFile = targetPath
+                }
+                fsAppendFileSync(targetPath, content, { mode: 0o600 })
               } else {
                 throw firstErr
               }
@@ -1391,6 +1410,30 @@ class Project implements SessionProjectHandle {
             }
           : {}),
       })
+    }
+    // Official 2.1.339 (#2/#3) & 2.1.341 (#251): stamp session owner metadata
+    // onto transcripts so cross-account `--resume` / `--continue` can detect
+    // owner mismatch accurately.
+    let sessionOwner = this.currentSessionOwner
+    if (!sessionOwner) {
+      try {
+        const { resolveCurrentSessionOwner } =
+          // eslint-disable-next-line @typescript-eslint/no-require-imports
+          require('./transcriptWriter.js') as typeof import('./transcriptWriter.js')
+        sessionOwner = resolveCurrentSessionOwner() ?? undefined
+        if (sessionOwner) {
+          this.currentSessionOwner = sessionOwner
+        }
+      } catch {
+        // optional in minimal test mocks
+      }
+    }
+    if (sessionOwner) {
+      entries.push({
+        type: 'session-owner',
+        sessionId,
+        sessionOwner,
+      } as unknown as Entry)
     }
 
     if (entries.length > 0) {
@@ -2428,8 +2471,18 @@ async function leftoverPye(
   try {
     await fsAppendFile(filePath, payload, { mode: 0o600 })
   } catch {
-    await mkdir(dirname(filePath), { recursive: true, mode: 0o700 })
-    await fsAppendFile(filePath, payload, { mode: 0o600 })
+    const actualDir = await ensureProjectDirAsync(dirname(filePath), {
+      recursive: true,
+      mode: 0o700,
+    })
+    const targetPath =
+      actualDir === dirname(filePath)
+        ? filePath
+        : join(actualDir, basename(filePath))
+    if (project.sessionFile === filePath && targetPath !== filePath) {
+      project.sessionFile = targetPath
+    }
+    await fsAppendFile(targetPath, payload, { mode: 0o600 })
   }
   if (seal) project.tornTailSealLanded(filePath)
   return 'direct'

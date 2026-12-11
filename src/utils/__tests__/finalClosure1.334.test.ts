@@ -129,13 +129,13 @@ describe('Final Rigorous Closure 1 (2.1.334)', () => {
       ),
     ).toBe(true)
 
-    // shared/live-sources.md matches gold 25,407-byte 2.1.337 asset (updated from 25,235 in 2.1.334)
+    // shared/live-sources.md matches gold 26,107-byte 2.1.345 asset (updated from 25,407 in 2.1.337)
     expect(
       Buffer.byteLength(
         CLAUDE_API_SKILL_FILES['shared/live-sources.md']!,
         'utf8',
       ),
-    ).toBe(25407)
+    ).toBe(26107)
 
     // Every single bundled file is valid UTF-8 (no UTF-16LE NUL bytes, no raw zstd)
     expect(CLAUDE_API_SKILL_PROMPT.includes('\x00')).toBe(false)

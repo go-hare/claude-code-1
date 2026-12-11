@@ -219,13 +219,29 @@ describe('densable 2.1.246 us() startup MCP approval', () => {
       'utf8',
     )
     const reattachIdx = qs.indexOf(
-      'if (isBgSession() || process.env.CLAUDE_BRIDGE_REATTACH_SESSION)',
+      'if (process.env.CLAUDE_BRIDGE_REATTACH_SESSION)',
     )
-    const usIdx = qs.indexOf('handleMcpjsonServerApprovals', reattachIdx)
+    const bgIdx = qs.indexOf('if (isBgSession())')
     expect(reattachIdx).toBeGreaterThan(-1)
-    expect(usIdx).toBeGreaterThan(reattachIdx)
+    expect(bgIdx).toBeGreaterThan(-1)
+    const reattachUsIdx = qs.indexOf(
+      'handleMcpjsonServerApprovals',
+      reattachIdx,
+    )
+    expect(reattachUsIdx).toBeGreaterThan(reattachIdx)
     expect(
-      qs.indexOf('return setupScreensResult(false, mcpApprovalSkipWarning)'),
-    ).toBeGreaterThan(usIdx)
+      qs.indexOf(
+        'return setupScreensResult(false, mcpApprovalSkipWarning)',
+        reattachUsIdx,
+      ),
+    ).toBeGreaterThan(reattachUsIdx)
+    const bgUsIdx = qs.indexOf('handleMcpjsonServerApprovals', bgIdx)
+    expect(bgUsIdx).toBeGreaterThan(bgIdx)
+    expect(
+      qs.indexOf(
+        'return setupScreensResult(false, mcpApprovalSkipWarning)',
+        bgUsIdx,
+      ),
+    ).toBeGreaterThan(bgUsIdx)
   })
 })

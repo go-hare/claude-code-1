@@ -97,9 +97,43 @@ async function prepareResumeContextWithPluginAgent(
   }
 }
 
+function applyGatewayResumedSessionModel(
+  result: {
+    sessionModel?: string | null
+    model?: string | null
+    messages?: MessageType[]
+  },
+  initialState: AppState | undefined,
+): void {
+  if (!initialState || !isCustomAnthropicBaseUrlProxy()) {
+    return
+  }
+  let recordedModel = result.sessionModel ?? result.model
+  if (!recordedModel && Array.isArray(result.messages)) {
+    for (let i = result.messages.length - 1; i >= 0; i--) {
+      const msg = result.messages[i]
+      if (
+        msg &&
+        msg.type === 'assistant' &&
+        'message' in msg &&
+        msg.message &&
+        typeof (msg.message as { model?: unknown }).model === 'string'
+      ) {
+        recordedModel = (msg.message as { model: string }).model
+        break
+      }
+    }
+  }
+  const preserved = resolveResumedSessionModelForGateway(recordedModel)
+  if (preserved) {
+    initialState.mainLoopModel = preserved
+  }
+}
+
 async function enforceSessionOwnerOnResume(params: {
   root: InteractiveRenderHandles['root']
   result: unknown
+  fallbackLog?: LogOption | null
   sessionId: string
   options: RootCliOptions
   isNonInteractiveSession: boolean
@@ -108,13 +142,16 @@ async function enforceSessionOwnerOnResume(params: {
   const {
     root,
     result,
+    fallbackLog,
     sessionId,
     options,
     isNonInteractiveSession,
     initialNotifications,
   } = params
-  const recordedOwner = (result as { sessionOwner?: SessionOwnerInfo })
-    .sessionOwner
+  const recordedOwner =
+    (result as { sessionOwner?: SessionOwnerInfo }).sessionOwner ??
+    (fallbackLog as { sessionOwner?: SessionOwnerInfo } | null | undefined)
+      ?.sessionOwner
   if (!recordedOwner || options.forkSession) {
     return true
   }
@@ -323,13 +360,7 @@ export async function launchContinueSession(params: {
     }
     // Official 2.1.345 (#308): Behind an ANTHROPIC_BASE_URL gateway, preserve
     // the resumed session's recorded gateway model ID verbatim.
-    if (isCustomAnthropicBaseUrlProxy()) {
-      const recordedModel = (result as { model?: string | null }).model
-      const preserved = resolveResumedSessionModelForGateway(recordedModel)
-      if (preserved && loaded.initialState) {
-        loaded.initialState.mainLoopModel = preserved
-      }
-    }
+    applyGatewayResumedSessionModel(result, loaded.initialState)
 
     maybeActivateProactive(options)
     maybeActivateBrief(options)
@@ -569,6 +600,7 @@ export async function launchResumeLikeSession(params: {
             const ownerAllowed = await enforceSessionOwnerOnResume({
               root,
               result,
+              fallbackLog: logOption,
               sessionId:
                 (result as { sessionId?: string }).sessionId ?? getSessionId(),
               options,
@@ -641,6 +673,10 @@ export async function launchResumeLikeSession(params: {
             if (processedResume.restoredAgentDef) {
               mainThreadAgentDefinition = processedResume.restoredAgentDef
             }
+            applyGatewayResumedSessionModel(
+              result,
+              processedResume.initialState,
+            )
             logEvent('tengu_session_resumed', {
               entrypoint:
                 'file' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -702,6 +738,7 @@ export async function launchResumeLikeSession(params: {
       const ownerAllowed = await enforceSessionOwnerOnResume({
         root,
         result,
+        fallbackLog: matchedLog,
         sessionId,
         options,
         isNonInteractiveSession,
@@ -775,6 +812,7 @@ export async function launchResumeLikeSession(params: {
       if (processedResume.restoredAgentDef) {
         mainThreadAgentDefinition = processedResume.restoredAgentDef
       }
+      applyGatewayResumedSessionModel(result, processedResume.initialState)
       logEvent('tengu_session_resumed', {
         entrypoint:
           'cli_flag' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,

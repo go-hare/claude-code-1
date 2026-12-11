@@ -102,8 +102,15 @@ export async function* runSingleMatchedHook({
   persistCredentials,
   getJsonInput,
 }: RunSingleMatchedHookParams): AsyncGenerator<HookResult> {
-  const { hook, pluginRoot, pluginId, skillRoot, asOwnTool, projectRoot } =
-    matchedHook
+  const {
+    hook,
+    pluginRoot,
+    pluginId,
+    skillRoot,
+    asOwnTool,
+    projectRoot,
+    ownProjectRoot,
+  } = matchedHook
   // Official 2.1.340 (#148, tengu_dynamic_flurry): prevent official
   // security-guidance plugin hooks from blocking messages to a running
   // subagent (SendMessage PreToolUse or subagent UserPromptSubmit).
@@ -610,7 +617,7 @@ export async function* runSingleMatchedHook({
       boundRequestPrompt,
       persistStorageV5,
       persistCredentials,
-      projectRoot,
+      ownProjectRoot ?? projectRoot,
     )
     cleanup?.()
     const durationMs = Date.now() - hookStartMs

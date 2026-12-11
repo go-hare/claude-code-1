@@ -478,7 +478,7 @@ describe('Wave 325 Group 3 — MCP & Code Mode', () => {
       replMode: true,
       messages,
     })
-    if (!plan.refused) {
+    if (!plan.refused && !plan.takenOut) {
       expect(plan.waitForNextPrompt).toBe(true)
     }
 

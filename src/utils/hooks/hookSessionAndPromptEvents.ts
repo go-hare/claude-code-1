@@ -935,6 +935,12 @@ export async function* executeSessionStartHooks(
     if (orphaned?.aborted) {
       return
     }
+    if (
+      (source === 'startup' || source === 'resume' || source === 'fork') &&
+      sessionStartOptions?.newPluginsOnly === undefined
+    ) {
+      resetCapturedSessionStartResultsForSession(resolvedId)
+    }
     for await (const result of executeHooks({
       hookInput,
       toolUseID: randomUUID(),
@@ -945,6 +951,9 @@ export async function* executeSessionStartHooks(
       sessionStartOptions,
       storageV5,
     })) {
+      if (source === 'startup' || source === 'resume' || source === 'fork') {
+        recordCapturedSessionStartResult(resolvedId, result)
+      }
       recordDeferredSessionStartResultIfActive(resolvedId, result)
       yield result
     }
@@ -982,6 +991,7 @@ export function invalidateSessionStartMemoryAndContextCaches(): void {
 }
 
 type DeferredSessionStartState = {
+  capturedResults: Map<string, AggregatedHookResult[]>
   deferredSessions: Set<string>
   deferredResults: Map<string, AggregatedHookResult[]>
   overdueSessionStartHooks: Map<string, AggregatedHookResult[]>
@@ -989,6 +999,7 @@ type DeferredSessionStartState = {
 
 const deferredSessionStartSlot = new HostSlot<DeferredSessionStartState>(
   () => ({
+    capturedResults: new Map(),
     deferredSessions: new Set(),
     deferredResults: new Map(),
     overdueSessionStartHooks: new Map(),
@@ -997,6 +1008,29 @@ const deferredSessionStartSlot = new HostSlot<DeferredSessionStartState>(
 
 function getDeferredSessionStartState(): DeferredSessionStartState {
   return deferredSessionStartSlot.of(getBootstrapSessionHost())
+}
+
+function resetCapturedSessionStartResultsForSession(sessionId: string): void {
+  const state = getDeferredSessionStartState()
+  state.capturedResults.delete(sessionId)
+}
+
+/**
+ * Official 2.1.340 (#141): capture `SessionStart` hook outputs unconditionally
+ * on `startup` / `resume` / `fork` so a later rewind/edit can queue them into
+ * `overdueSessionStartHooks` and re-inject them on the edited turn.
+ */
+export function recordCapturedSessionStartResult(
+  sessionId: string,
+  result: AggregatedHookResult,
+): void {
+  const state = getDeferredSessionStartState()
+  let list = state.capturedResults.get(sessionId)
+  if (!list) {
+    list = []
+    state.capturedResults.set(sessionId, list)
+  }
+  list.push(result)
 }
 
 function recordDeferredSessionStartResultIfActive(
@@ -1013,22 +1047,43 @@ function recordDeferredSessionStartResultIfActive(
   list.push(result)
 }
 
+function queueOverdueSessionStartResults(
+  state: DeferredSessionStartState,
+  sessionId: string,
+  items: readonly AggregatedHookResult[],
+): void {
+  if (items.length === 0) return
+  const existing = state.overdueSessionStartHooks.get(sessionId) ?? []
+  const merged = [...existing]
+  for (const item of items) {
+    if (!merged.includes(item)) {
+      merged.push(item)
+    }
+  }
+  state.overdueSessionStartHooks.set(sessionId, merged)
+}
+
 /**
  * Official 2.1.340 (#141): defer delivery of `SessionStart` hook outputs
- * while editing an earlier message (e.g. Desktop rewind/edit flow) so they are
- * retained and re-injected on the edited turn instead of being dropped.
+ * while editing an earlier message (e.g. Desktop/REPL/SDK rewind/edit flow) so
+ * captured SessionStart outputs are queued into `overdueSessionStartHooks` and
+ * re-injected on the edited turn instead of being dropped.
  */
 export function deferSessionStartHooks(
   sessionId: string = getSessionId(),
 ): void {
   const state = getDeferredSessionStartState()
   state.deferredSessions.add(sessionId)
+  const captured = state.capturedResults.get(sessionId)
+  if (captured && captured.length > 0) {
+    queueOverdueSessionStartResults(state, sessionId, captured)
+  }
 }
 
 /**
  * Official 2.1.340 (#141): release deferred `SessionStart` hook outputs for a
  * session, moving any retained outputs into `overdueSessionStartHooks` and
- * returning them for immediate injection into the edited turn.
+ * returning all queued outputs awaiting re-injection into the edited turn.
  */
 export function releaseDeferredSessionStartHooks(
   sessionId: string = getSessionId(),
@@ -1038,10 +1093,9 @@ export function releaseDeferredSessionStartHooks(
   const retained = state.deferredResults.get(sessionId) ?? []
   state.deferredResults.delete(sessionId)
   if (retained.length > 0) {
-    const existing = state.overdueSessionStartHooks.get(sessionId) ?? []
-    state.overdueSessionStartHooks.set(sessionId, [...existing, ...retained])
+    queueOverdueSessionStartResults(state, sessionId, retained)
   }
-  return retained
+  return [...(state.overdueSessionStartHooks.get(sessionId) ?? [])]
 }
 
 /**
@@ -1059,6 +1113,7 @@ export function consumeOverdueSessionStartHooks(
 
 export function resetDeferredSessionStartHooksForTests(): void {
   const state = getDeferredSessionStartState()
+  state.capturedResults.clear()
   state.deferredSessions.clear()
   state.deferredResults.clear()
   state.overdueSessionStartHooks.clear()

@@ -84,6 +84,7 @@ export function resolveAgentSummaryMode(opts?: {
   provider?: APIProvider
   flagValue?: { mode?: 'short' | 'full' } | null
   overrideMode?: 'short' | 'full'
+  env?: NodeJS.ProcessEnv
 }): AgentSummaryModeDecision {
   if (opts?.overrideMode !== undefined) {
     return { mode: opts.overrideMode, source: 'override' }
@@ -93,7 +94,7 @@ export function resolveAgentSummaryMode(opts?: {
   // short-notes mode so subagent status lines avoid full-transcript forks.
   if (
     SHORT_NOTES_RELEASE_PROVIDERS.has(provider) ||
-    isCustomAnthropicBaseUrlProxy()
+    isCustomAnthropicBaseUrlProxy(opts?.env)
   ) {
     return { mode: 'short', source: 'release' }
   }

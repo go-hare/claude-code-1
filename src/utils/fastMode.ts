@@ -62,6 +62,24 @@ export function isFastModeAvailable(): boolean {
   return getFastModeUnavailableReason() === null
 }
 
+/**
+ * Official 2.1.341 (#212): True only when fast mode is actually active for
+ * `activeModel` right now (enabled, available, not in cooldown, and supported
+ * by the active model).
+ */
+export function isFastModeEffectivelyActive(
+  fastMode: boolean | undefined,
+  activeModel: ModelSetting,
+): boolean {
+  return Boolean(
+    fastMode &&
+      isFastModeEnabled() &&
+      isFastModeAvailable() &&
+      !isFastModeCooldown() &&
+      isFastModeSupportedByModel(activeModel),
+  )
+}
+
 type AuthType = 'oauth' | 'api-key'
 
 function getDisabledReasonMessage(

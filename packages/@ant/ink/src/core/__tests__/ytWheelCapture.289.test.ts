@@ -64,7 +64,7 @@ describe('densable 2.1.289 Yt eo wheel capture', () => {
     expect(hit).not.toContain('export function findWheelEventTarget')
     const ink = readFileSync(join(import.meta.dir, '../ink.tsx'), 'utf8')
     expect(ink).not.toContain('findWheelEventTarget')
-    expect(ink).toContain('(hit && nodeHasWheelHandler(hit) ? hit : null)')
+    expect(ink).toContain('if (hit && nodeHasWheelHandler(hit))')
   })
 
   test('missing col/row still owns when onWheel is on the walk', () => {

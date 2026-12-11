@@ -45,7 +45,7 @@ import {
   extractFoundryUnsupportedFromError,
   recordFoundryUnsupportedCapabilities,
 } from './foundryCapabilities.js'
-import { isEnvDefinedFalsy, isEnvTruthy } from './envUtils.js'
+import { isEnvDefinedFalsy, isEnvTruthy, parseEnvInt } from './envUtils.js'
 import { isHipaaPolicy } from './midConversationSystem.js'
 import { getBootstrapSession, RootSessionSlot } from './sessionRoot.js'
 
@@ -2343,7 +2343,7 @@ export function resolveCompactThinkingStrip(
 
 export function shouldEnableThinkingByDefault(): boolean {
   if (process.env.MAX_THINKING_TOKENS) {
-    return parseInt(process.env.MAX_THINKING_TOKENS, 10) > 0
+    return parseEnvInt(process.env.MAX_THINKING_TOKENS, 0) > 0
   }
 
   const { settings } = getSettingsWithErrors()

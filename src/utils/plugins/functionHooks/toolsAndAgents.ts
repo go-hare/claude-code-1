@@ -286,6 +286,96 @@ function formatModelCompleteContentBlocks(
   return out
 }
 
+export async function resolvePrefixCacheParamsForFrom(
+  fromParam: ModelFromRef,
+): Promise<import('../../forkedAgent.js').CacheSafeParams | undefined> {
+  if (typeof fromParam.agentId === 'string' && fromParam.agentId !== '') {
+    return getAgentRequestCacheSafeParams(fromParam.agentId)
+  }
+  const { getLastCacheSafeParams } = await import('../../forkedAgent.js')
+  const heldTurn = getCurrentHeldTurnId()
+  return (
+    (heldTurn !== undefined
+      ? fhState().turnCacheSafeParams.get(heldTurn)
+      : undefined) ??
+    getLastCacheSafeParams() ??
+    undefined
+  )
+}
+
+export async function resolveModelIdForFrom(
+  fromParam: ModelFromRef,
+  prefixCacheParams?: import('../../forkedAgent.js').CacheSafeParams,
+): Promise<string> {
+  const resolvedParams =
+    prefixCacheParams ?? (await resolvePrefixCacheParamsForFrom(fromParam))
+  const directModel = (resolvedParams as { model?: unknown } | undefined)?.model
+  if (typeof directModel === 'string' && directModel !== '') {
+    return directModel
+  }
+  const ctxModel = resolvedParams?.toolUseContext?.options?.mainLoopModel
+  if (typeof ctxModel === 'string' && ctxModel !== '') {
+    return ctxModel
+  }
+  const { getMainLoopModel } = await import('../../model/model.js')
+  return getMainLoopModel()
+}
+
+export function resolveMaxTokensFromPrefix(
+  prefixCacheParams: import('../../forkedAgent.js').CacheSafeParams,
+): number | undefined {
+  const rec = prefixCacheParams as unknown as {
+    maxTokens?: unknown
+    maxOutputTokens?: unknown
+    toolUseContext?: {
+      options?: {
+        maxTokens?: unknown
+        maxOutputTokens?: unknown
+        maxOutputTokensOverride?: unknown
+      }
+    }
+  }
+  const candidates = [
+    rec.maxTokens,
+    rec.maxOutputTokens,
+    rec.toolUseContext?.options?.maxTokens,
+    rec.toolUseContext?.options?.maxOutputTokens,
+    rec.toolUseContext?.options?.maxOutputTokensOverride,
+  ]
+  for (const val of candidates) {
+    if (typeof val === 'number' && Number.isInteger(val) && val >= 1) {
+      return val
+    }
+  }
+  return undefined
+}
+
+export function applyRewrittenModelCompletePrompt(
+  initialInput: Record<string, unknown>,
+  finalInput: Record<string, unknown>,
+): Record<string, unknown> {
+  if (
+    typeof finalInput.prompt === 'string' &&
+    finalInput.prompt !== initialInput.prompt
+  ) {
+    const nextInput: Record<string, unknown> = { ...finalInput }
+    if (
+      initialInput.promptMessages !== undefined &&
+      jsonEqual(nextInput.promptMessages, initialInput.promptMessages)
+    ) {
+      delete nextInput.promptMessages
+    }
+    if (
+      initialInput.promptBlocks !== undefined &&
+      jsonEqual(nextInput.promptBlocks, initialInput.promptBlocks)
+    ) {
+      delete nextInput.promptBlocks
+    }
+    return nextInput
+  }
+  return finalInput
+}
+
 export async function runModelComplete(
   input: Record<string, unknown>,
   plugin?: string,
@@ -401,18 +491,7 @@ export async function runModelComplete(
     | undefined
   let prefixContextMessages: Record<string, unknown>[] | undefined
   if (fromParam !== undefined) {
-    const { getLastCacheSafeParams } = await import('../../forkedAgent.js')
-    const heldTurn = getCurrentHeldTurnId()
-    if (typeof fromParam.agentId === 'string' && fromParam.agentId !== '') {
-      prefixCacheParams = getAgentRequestCacheSafeParams(fromParam.agentId)
-    } else {
-      prefixCacheParams =
-        (heldTurn !== undefined
-          ? fhState().turnCacheSafeParams.get(heldTurn)
-          : undefined) ??
-        getLastCacheSafeParams() ??
-        undefined
-    }
+    prefixCacheParams = await resolvePrefixCacheParamsForFrom(fromParam)
     if (!prefixCacheParams) {
       return {
         isAnswered: false,
@@ -440,24 +519,25 @@ export async function runModelComplete(
 
     const executeWithForkHooks = async (
       forkEvent: Record<string, unknown>,
-    ): Promise<unknown> =>
-      runModelCompleteCore(
-        {
-          ...input,
-          prompt:
-            typeof forkEvent.prompt === 'string' ? forkEvent.prompt : prompt,
-          ...(forkEvent.effort !== undefined
-            ? { effort: forkEvent.effort }
-            : {}),
-        },
-        plugin,
-        opts,
-        {
-          fromParam,
-          prefixCacheParams: prefixCacheParams!,
-          prefixContextMessages: prefixContextMessages!,
-        },
-      )
+    ): Promise<unknown> => {
+      const forkPromptRewritten =
+        typeof forkEvent.prompt === 'string' && forkEvent.prompt !== prompt
+      const nextInput: Record<string, unknown> = {
+        ...input,
+        prompt:
+          typeof forkEvent.prompt === 'string' ? forkEvent.prompt : prompt,
+        ...(forkEvent.effort !== undefined ? { effort: forkEvent.effort } : {}),
+      }
+      if (forkPromptRewritten) {
+        delete nextInput.promptMessages
+        delete nextInput.promptBlocks
+      }
+      return runModelCompleteCore(nextInput, plugin, opts, {
+        fromParam,
+        prefixCacheParams: prefixCacheParams!,
+        prefixContextMessages: prefixContextMessages!,
+      })
+    }
 
     const forkPayload: Record<string, unknown> = {
       prompt,
@@ -513,14 +593,10 @@ async function runModelCompleteCore(
       ? input.model
       : undefined
   if (model === undefined && prefixState !== undefined) {
-    const paramModel = (prefixState.prefixCacheParams as { model?: unknown })
-      .model
-    if (typeof paramModel === 'string' && paramModel !== '') {
-      model = paramModel
-    } else {
-      const { getMainLoopModel } = await import('../../model/model.js')
-      model = getMainLoopModel()
-    }
+    model = await resolveModelIdForFrom(
+      prefixState.fromParam,
+      prefixState.prefixCacheParams,
+    )
   }
   if (typeof model !== 'string' || model === '') {
     hostCheck('model.complete', 'model is required', plugin)
@@ -534,8 +610,9 @@ async function runModelCompleteCore(
   }
   // densable BEe: Math.min(_4(ge).upperLimit, xVn)
   const { getModelMaxOutputTokens } = await import('../../context.js')
+  const modelLimits = getModelMaxOutputTokens(model)
   const upperLimit = Math.min(
-    getModelMaxOutputTokens(model).upperLimit,
+    modelLimits.upperLimit,
     MODEL_COMPLETE_MAX_TOKENS_CAP,
   )
   if (typeof maxTokens === 'number' && maxTokens > upperLimit) {
@@ -543,12 +620,19 @@ async function runModelCompleteCore(
       `${prefix}$.model.complete: maxTokens ${maxTokens} is past what ${model} can produce in one reply (${upperLimit})`,
     )
   }
+  const effectiveMaxTokens =
+    typeof maxTokens === 'number'
+      ? maxTokens
+      : prefixState !== undefined
+        ? (resolveMaxTokensFromPrefix(prefixState.prefixCacheParams) ??
+          modelLimits.default)
+        : undefined
   // Official 2.1.334 (`XMo` / `jhi`, #188): when `thinking: true`, default maxTokens
   // ceiling is min(16384, upperLimit) and thinking budget is gated by session/org/model/
   // maxTokens >= 2048 checks.
   const thinkingCandidateMaxTokens =
-    typeof maxTokens === 'number'
-      ? maxTokens
+    typeof effectiveMaxTokens === 'number'
+      ? effectiveMaxTokens
       : Math.min(MODEL_COMPLETE_THINKING_DEFAULT_MAX_TOKENS, upperLimit)
   const thinkingBudget =
     thinkingParam === true
@@ -564,9 +648,7 @@ async function runModelCompleteCore(
       model,
       thinkingBudget !== undefined
         ? thinkingCandidateMaxTokens
-        : typeof maxTokens === 'number'
-          ? maxTokens
-          : undefined,
+        : effectiveMaxTokens,
       upperLimit,
     )
   const maxOutputTokensOverride =
@@ -895,23 +977,50 @@ export async function* runModelStream(
   }
   // Official 2.1.334 (`kTi` / `iLo`, #187) & 2.1.345 (#8): `$.model.stream`
   // dispatches `model.complete` (and with `from`, `model.fork` beneath it).
-  // When any such hook matches, omit `onText` so the text arrives as one piece.
+  // Validate input and populate resolved conversation model before hook dispatch.
+  const streamInputError = validateModelCompleteInput({
+    model: input.model,
+    prompt: input.prompt,
+    system: input.system,
+    promptBlocks: input.promptBlocks,
+    systemBlocks: input.systemBlocks,
+    promptMessages: input.promptMessages,
+    tools: input.tools,
+    from: input.from,
+  })
+  if (streamInputError !== undefined) {
+    hostCheck('model.complete', streamInputError, plugin)
+  }
   const hadFrom = input.from !== undefined
+  let hookInput = input
+  if (hadFrom && (typeof input.model !== 'string' || input.model === '')) {
+    const resolvedModel = await resolveModelIdForFrom(
+      input.from as ModelFromRef,
+    )
+    if (resolvedModel !== '') {
+      hookInput = { ...input, model: resolvedModel }
+    }
+  }
+  // When any such hook matches, omit `onText` so the text arrives as one piece.
   const hasHook =
-    hasMatchingFunctionHook('model.complete', input) ||
-    (hadFrom && hasMatchingFunctionHook('model.fork', input))
+    hasMatchingFunctionHook('model.complete', hookInput) ||
+    (hadFrom && hasMatchingFunctionHook('model.fork', hookInput))
   const workPromise = (
     hasHook
       ? runFunctionHookChain(
           'model.complete',
-          input,
+          hookInput,
           async finalInput => {
             if ((finalInput.from !== undefined) !== hadFrom) {
               throw new Error(
                 'model.complete: a hook cannot add or drop `from` on a call',
               )
             }
-            return runModelComplete(finalInput, plugin, {
+            const effectiveInput = applyRewrittenModelCompletePrompt(
+              hookInput,
+              finalInput,
+            )
+            return runModelComplete(effectiveInput, plugin, {
               signal: streamController.signal,
             })
           },
@@ -922,7 +1031,7 @@ export async function* runModelStream(
             signal: streamController.signal,
           },
         )
-      : runModelComplete(input, plugin, {
+      : runModelComplete(hookInput, plugin, {
           signal: streamController.signal,
           onText,
         })

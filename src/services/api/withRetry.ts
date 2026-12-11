@@ -67,7 +67,12 @@ import {
   getProfileAccountOnHold,
   OAuthAccountOnHoldError,
 } from '../../utils/accountOnHold.js'
-import { getAWSRegion, isEnvTruthy } from '../../utils/envUtils.js'
+import {
+  getAWSRegion,
+  isEnvTruthy,
+  parseEnvInt,
+  parsePositiveEnvInt,
+} from '../../utils/envUtils.js'
 import { AbortError, errorMessage } from '../../utils/errors.js'
 import {
   isHostAuthTokenRefreshAvailable,
@@ -3205,8 +3210,8 @@ function getRetryAfter(error: unknown): string | null {
 function parseOptionalNonNegativeIntEnv(name: string): number | undefined {
   const raw = process.env[name]
   if (raw === undefined || raw === '') return undefined
-  const parsed = parseInt(raw, 10)
-  return !Number.isNaN(parsed) && parsed >= 0 ? parsed : undefined
+  const parsed = parseEnvInt(raw, -1)
+  return parsed >= 0 ? parsed : undefined
 }
 
 function parseBoundedIntEnv(
@@ -3217,7 +3222,7 @@ function parseBoundedIntEnv(
   const raw = process.env[name]
   if (raw === undefined || raw === '') return undefined
   if (!/^\d+$/.test(raw)) return undefined
-  const parsed = parseInt(raw, 10)
+  const parsed = parseEnvInt(raw, Number.NaN)
   if (Number.isNaN(parsed) || parsed < min || parsed > max) return undefined
   return parsed
 }
@@ -4010,11 +4015,11 @@ export function isRetryWatchdogEnabled(
 ): boolean {
   if (watchdog === undefined || watchdog === '') return false
   if (watchdog === '0' || watchdog.toLowerCase() === 'false') return false
-  const parsed = parseInt(watchdog, 10)
+  const parsed = parsePositiveEnvInt(watchdog)
   return (
-    (!Number.isNaN(parsed) && parsed > 1) ||
+    (parsed !== undefined && parsed > 1) ||
     isEnvTruthy(watchdog) ||
-    Number.isNaN(parsed) ||
+    parsed === undefined ||
     parsed === 1
   )
 }
@@ -4051,8 +4056,8 @@ export function getDefaultMaxRetries(): number {
     parsed = resolveMaxRetriesOverride()
   } catch {
     if (process.env.CLAUDE_CODE_MAX_RETRIES) {
-      const n = parseInt(process.env.CLAUDE_CODE_MAX_RETRIES, 10)
-      if (!Number.isNaN(n) && n >= 0) parsed = n
+      const n = parseEnvInt(process.env.CLAUDE_CODE_MAX_RETRIES, -1)
+      if (n >= 0) parsed = n
     }
   }
   if (parsed !== null) {
@@ -4079,11 +4084,11 @@ export function getDefaultMaxRetries(): number {
     if (watchdog === '0' || watchdog.toLowerCase() === 'false') {
       return DEFAULT_MAX_RETRIES
     }
-    const parsed = parseInt(watchdog, 10)
+    const parsed = parsePositiveEnvInt(watchdog)
     // Explicit high budgets (e.g. 300) are honored as-is; bare enable
     // flags ("1", "true", "yes") map to the official default of 300.
-    if (!Number.isNaN(parsed) && parsed > 1) return parsed
-    if (isEnvTruthy(watchdog) || Number.isNaN(parsed) || parsed === 1) {
+    if (parsed !== undefined && parsed > 1) return parsed
+    if (isEnvTruthy(watchdog) || parsed === undefined || parsed === 1) {
       return DEFAULT_RETRY_WATCHDOG_MAX
     }
   }

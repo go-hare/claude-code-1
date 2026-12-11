@@ -3,7 +3,11 @@ import { isDisklessActive, logDisklessWriteSkipped } from '../disklessGuards.js'
 import { isENOENT, isFsInaccessible } from '../errors.js'
 import { getFsImplementation } from '../fsOperations.js'
 import { isPersistenceSuppressed } from '../sessionPersistenceStatus.js'
-import { LITE_READ_BUF_SIZE } from '../sessionStoragePortable.js'
+import {
+  ensureProjectDirAsync,
+  ensureProjectDirSync,
+  LITE_READ_BUF_SIZE,
+} from '../sessionStoragePortable.js'
 import { jsonStringify } from '../slowOperations.js'
 import {
   recordTranscriptWriteFailure,
@@ -31,7 +35,7 @@ import {
   stat,
   unlink,
 } from 'fs/promises'
-import { dirname, join } from 'path'
+import { basename, dirname, join } from 'path'
 import type { FileTailWindow } from './types.js'
 import { getErrnoCode, recordTranscriptFullDiskError } from './sessionState.js'
 
@@ -355,9 +359,16 @@ export async function tryAppendRaw(
   } catch (firstErr) {
     if (isFsInaccessible(firstErr)) return false
     try {
-      await mkdir(dirname(filePath), { recursive: true, mode: 0o700 })
-      await fsAppendFile(filePath, data, { mode: 0o600 })
-      recordTranscriptWriteSuccess(filePath)
+      const actualDir = await ensureProjectDirAsync(dirname(filePath), {
+        recursive: true,
+        mode: 0o700,
+      })
+      const targetPath =
+        actualDir === dirname(filePath)
+          ? filePath
+          : join(actualDir, basename(filePath))
+      await fsAppendFile(targetPath, data, { mode: 0o600 })
+      recordTranscriptWriteSuccess(targetPath)
       return true
     } catch (secondErr) {
       if (isFsInaccessible(secondErr)) return false
@@ -416,9 +427,17 @@ export function appendEntryToFile(
     recordTranscriptWriteSuccess(fullPath)
   } catch (firstErr) {
     try {
-      fs.mkdirSync(dirname(fullPath), { mode: 0o700 })
-      fs.appendFileSync(fullPath, line, { mode: 0o600 })
-      recordTranscriptWriteSuccess(fullPath)
+      const actualDir = ensureProjectDirSync(
+        dirname(fullPath),
+        { recursive: true, mode: 0o700 },
+        (dir, opts) => fs.mkdirSync(dir, { mode: opts?.mode }),
+      )
+      const targetPath =
+        actualDir === dirname(fullPath)
+          ? fullPath
+          : join(actualDir, basename(fullPath))
+      fs.appendFileSync(targetPath, line, { mode: 0o600 })
+      recordTranscriptWriteSuccess(targetPath)
     } catch (secondErr) {
       // densable iNt — materialize/metadata path
       recordTranscriptFullDiskError(secondErr ?? firstErr, fullPath)

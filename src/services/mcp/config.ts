@@ -2125,7 +2125,30 @@ export function getMcpConfigsByScope(
       }
     }
     case 'local': {
-      const mcpServers = getCurrentProjectConfig().mcpServers
+      let mcpServers = getCurrentProjectConfig().mcpServers
+      // Official 2.1.339 (#42): when running inside a git worktree on Windows
+      // where the canonical main-checkout drive letter casing differs (e.g.
+      // `c:/repo` vs `C:/repo`), inherit the main checkout's local MCP servers.
+      if (!mcpServers || Object.keys(mcpServers).length === 0) {
+        const { findCanonicalGitRoot, normalizeGitPathForComparison } =
+          // eslint-disable-next-line @typescript-eslint/no-require-imports
+          require('../../utils/git.js') as typeof import('../../utils/git.js')
+        const canonicalRoot = findCanonicalGitRoot(getCwd())
+        const projects = getGlobalConfig().projects
+        if (canonicalRoot && projects) {
+          const targetNorm = normalizeGitPathForComparison(canonicalRoot)
+          for (const [projectKey, projCfg] of Object.entries(projects)) {
+            if (
+              projCfg?.mcpServers &&
+              Object.keys(projCfg.mcpServers).length > 0 &&
+              normalizeGitPathForComparison(projectKey) === targetNorm
+            ) {
+              mcpServers = projCfg.mcpServers
+              break
+            }
+          }
+        }
+      }
       if (!mcpServers) {
         return { servers: {}, errors: [] }
       }

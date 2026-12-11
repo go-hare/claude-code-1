@@ -1484,7 +1484,7 @@ export function validateModelCompleteInput(input: {
     typeof input?.model === 'string' ||
     (hasFrom && (input?.model === undefined || input?.model === ''))
   if (!modelOk || typeof input?.prompt !== 'string') {
-    return 'takes { model, prompt }, the prompt a string, a list of blocks, or messages (model optional with from)'
+    return 'takes { model, prompt }, the prompt a string or a list of blocks, each { text } and at most `cache: true`'
   }
   if (!(typeof input.system === 'string' || !input.system)) {
     return 'takes a system that is a string or a list of blocks, each { text } and at most `cache: true`'

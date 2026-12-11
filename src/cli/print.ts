@@ -284,6 +284,8 @@ export async function runHeadless<TState extends HeadlessAppState = AppState>(
      * not pass `--permission-mode`). pL treats missing as true.
      */
     permissionModeSuppliedOnInvocation?: boolean
+    /** Official 2.1.339 (#2/#3) & 2.1.341 (#251): allow cross-account `-p` resume. */
+    allowAccountSwitch?: boolean
   },
 ): Promise<void> {
   const getAppState = getAppStateParam as unknown as () => AppState
@@ -842,6 +844,7 @@ export async function runHeadless<TState extends HeadlessAppState = AppState>(
       sdkUrl: options.sdkUrl,
       permissionModeSuppliedOnInvocation:
         options.permissionModeSuppliedOnInvocation,
+      allowAccountSwitch: options.allowAccountSwitch,
       sessionStartHooksPromise: options.sessionStartHooksPromise,
       restoredWorkerState: structuredIO.restoredWorkerState,
       // densable hydratePrefetch from RemoteIO when --resume CCR v2

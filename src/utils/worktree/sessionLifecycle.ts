@@ -559,17 +559,17 @@ export async function cleanupWorktree(persist?: {
   try {
     const { worktreePath, worktreeBranch, hookBased } = session
     if (!hookBased) {
+      const force = persist?.force ?? false
       const keepCheck = await shouldKeepWorktreeBeforeRemoval({
         session,
         activeTasks: persist?.activeTasks,
-        force: persist?.force ?? true,
+        force,
       })
       if (
         keepCheck.keep &&
         (keepCheck.reason === 'launched_inside_worktree' ||
           keepCheck.reason === 'active_workflow_in_worktree' ||
-          (persist?.force === false &&
-            keepCheck.reason === 'uncommitted_or_saved_work'))
+          (!force && keepCheck.reason === 'uncommitted_or_saved_work'))
       ) {
         logForDebugging(
           `cleanupWorktree: kept ${worktreePath} (${keepCheck.reason})`,

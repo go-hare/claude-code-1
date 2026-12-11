@@ -86,9 +86,15 @@ import { RemoteIO } from 'src/cli/remoteIO.js'
 import {
   formatEarlierMessagesNotLoadedNotice,
   getLoadedRewindCut,
+  getLoadedSessionOwner,
   hasMissingEarlierMessages,
   type LoadedRewindCut,
 } from 'src/utils/sessionStorage/transcriptLoader.js'
+import { resolveCurrentSessionOwner } from 'src/utils/sessionStorage/transcriptWriter.js'
+import {
+  evaluateSessionOwnerMismatch,
+  type SessionOwnerInfo,
+} from 'src/utils/accountSwitch.js'
 import { enqueueSdkEvent } from 'src/utils/sdkEventQueue.js'
 import { getCoordinatorModeModule } from './featureLoaders.js'
 import { reportPrintStartupFatalToJobDir } from './startupAndAccount.js'
@@ -228,6 +234,51 @@ export type LoadInitialMessagesResult = {
   >
   /** Official 2.1.335 (#42): rewind cut metadata loaded from transcript. */
   rewindCut?: LoadedRewindCut
+  /** Official 2.1.339 (#2/#3) & 2.1.341 (#251): hydrated transcript session owner. */
+  sessionOwner?: SessionOwnerInfo
+}
+
+/**
+ * Official 2.1.339 (#2/#3) & 2.1.341 (#251): enforce cross-account resume
+ * protection on `-p --resume` / `-p --continue` using the real hydrated
+ * transcript `sessionOwner`. Returns `{ allowed: false }` after emitting the
+ * error and initiating shutdown when a cross-account resume is refused.
+ */
+export function enforcePrintSessionOwnerMatch(params: {
+  sessionId: string
+  transcriptPath?: string
+  hydratedOwner?: SessionOwnerInfo
+  allowAccountSwitch?: boolean
+  forkSession?: boolean
+  outputFormat?: string
+  currentOwner?: SessionOwnerInfo | null
+}): { allowed: boolean; sessionOwner?: SessionOwnerInfo } {
+  const sessionOwner =
+    params.hydratedOwner ??
+    getLoadedSessionOwner(params.transcriptPath) ??
+    getLoadedSessionOwner(params.sessionId)
+  if (!sessionOwner || params.forkSession) {
+    return { allowed: true, sessionOwner }
+  }
+  const currentOwner =
+    params.currentOwner !== undefined
+      ? params.currentOwner
+      : resolveCurrentSessionOwner()
+  const evalRes = evaluateSessionOwnerMismatch({
+    sessionId: params.sessionId,
+    sessionOwner,
+    currentOwner,
+    allowAccountSwitch: Boolean(params.allowAccountSwitch),
+  })
+  if (evalRes.mismatch && !evalRes.bypassed) {
+    emitLoadError(
+      `${evalRes.interactiveNotice}\n${evalRes.printGuidance}\n${evalRes.forkGuidance}`,
+      params.outputFormat,
+    )
+    gracefulShutdownSync(1)
+    return { allowed: false, sessionOwner }
+  }
+  return { allowed: true, sessionOwner }
 }
 
 function applyPrintPlanModeResume<TState extends HeadlessAppState = AppState>(
@@ -268,6 +319,8 @@ export async function loadInitialMessages<
     /** Official sdkUrl densable — enables RESUME_FROM_SESSION hydrate when empty. */
     sdkUrl?: string | undefined
     permissionModeSuppliedOnInvocation?: boolean
+    /** Official 2.1.339 (#2/#3) & 2.1.341 (#251): allow cross-account `-p` resume. */
+    allowAccountSwitch?: boolean
     sessionStartHooksPromise?: ReturnType<typeof processSessionStartHooks>
     restoredWorkerState: Promise<RestoredWorkerState>
     /** densable hydratePrefetch — [fg, sub, tip] from RemoteIO */
@@ -320,6 +373,18 @@ export async function loadInitialMessages<
       )
       continuePhase = 'processing_error'
       if (result) {
+        const ownerCheck = enforcePrintSessionOwnerMatch({
+          sessionId: result.sessionId ?? getSessionId(),
+          transcriptPath: result.fullPath,
+          hydratedOwner: (result as { sessionOwner?: SessionOwnerInfo })
+            .sessionOwner,
+          allowAccountSwitch: options.allowAccountSwitch,
+          forkSession: options.forkSession,
+          outputFormat: options.outputFormat,
+        })
+        if (!ownerCheck.allowed) {
+          return { messages: [] }
+        }
         // Match coordinator mode to the resumed session's mode.
         // When lazy require yields an incomplete namespace, still flip env so
         // tool filter / footer match the transcript (saveMode already does).
@@ -372,7 +437,12 @@ export async function loadInitialMessages<
         restoreSessionMetadata(
           options.forkSession
             ? { ...result, worktreeSession: undefined }
-            : result,
+            : {
+                ...result,
+                ...(ownerCheck.sessionOwner
+                  ? { sessionOwner: ownerCheck.sessionOwner }
+                  : {}),
+              },
         )
 
         // densable e_t(worktreeSession) + E$e: print/SDK --continue must rehydrate
@@ -456,6 +526,9 @@ export async function loadInitialMessages<
           deferredToolUse: result.deferredToolUse,
           overdueSessionStartHooks: result.overdueSessionStartHooks,
           ...(rewindCut !== undefined ? { rewindCut } : {}),
+          ...(ownerCheck.sessionOwner
+            ? { sessionOwner: ownerCheck.sessionOwner }
+            : {}),
           ...(missingEarlierMessagesNotice
             ? { missingEarlierMessagesNotice }
             : {}),
@@ -772,6 +845,22 @@ export async function loadInitialMessages<
         }
       }
 
+      // Official 2.1.339 (#2/#3) & 2.1.341 (#251): enforce cross-account resume
+      // protection using the real hydrated transcript `sessionOwner`.
+      const resumeOwnerCheck = enforcePrintSessionOwnerMatch({
+        sessionId: result.sessionId ?? parsedSessionId.sessionId,
+        transcriptPath:
+          result.fullPath ?? (parsedSessionId.jsonlFile || undefined),
+        hydratedOwner: (result as { sessionOwner?: SessionOwnerInfo })
+          .sessionOwner,
+        allowAccountSwitch: options.allowAccountSwitch,
+        forkSession: options.forkSession,
+        outputFormat: options.outputFormat,
+      })
+      if (!resumeOwnerCheck.allowed) {
+        return { messages: [] }
+      }
+
       // Handle resumeSessionAt feature
       if (options.resumeSessionAt) {
         const index = result.messages.findIndex(
@@ -841,7 +930,12 @@ export async function loadInitialMessages<
       restoreSessionMetadata(
         options.forkSession
           ? { ...result, worktreeSession: undefined }
-          : result,
+          : {
+              ...result,
+              ...(resumeOwnerCheck.sessionOwner
+                ? { sessionOwner: resumeOwnerCheck.sessionOwner }
+                : {}),
+            },
       )
 
       // densable e_t(worktreeSession) + E$e: print/SDK --resume rehydrate
@@ -908,6 +1002,9 @@ export async function loadInitialMessages<
         deferredToolUse: result.deferredToolUse,
         overdueSessionStartHooks: result.overdueSessionStartHooks,
         ...(rewindCut !== undefined ? { rewindCut } : {}),
+        ...(resumeOwnerCheck.sessionOwner
+          ? { sessionOwner: resumeOwnerCheck.sessionOwner }
+          : {}),
         ...(missingEarlierMessagesNotice
           ? { missingEarlierMessagesNotice }
           : {}),

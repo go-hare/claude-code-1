@@ -74,38 +74,16 @@ import {
  * `Music`, `Pictures`, `Trash`) when running in `$HOME` so startup never
  * triggers spurious folder-access dialogs or unbounded home directory scans.
  */
-export const MACOS_TCC_PROTECTED_HOME_SUBDIRS = new Set([
-  'Desktop',
-  'Documents',
-  'Downloads',
-  'Library',
-  'Movies',
-  'Music',
-  'Pictures',
-  'Trash',
-])
+import {
+  isMacosTccProtectedHomeSubdir,
+  MACOS_TCC_PROTECTED_HOME_SUBDIRS,
+  shouldSkipRecursiveHomeWatch,
+} from '../macosTcc.js'
 
-export function isMacosTccProtectedHomeSubdir(
-  targetPath: string,
-  home: string = homedir(),
-  platform: NodeJS.Platform = process.platform,
-): boolean {
-  if (platform !== 'darwin') return false
-  const resolvedHome = platformPath.resolve(home)
-  const resolvedTarget = platformPath.resolve(targetPath)
-  const rel = platformPath.relative(resolvedHome, resolvedTarget)
-  if (!rel || rel.startsWith('..') || platformPath.isAbsolute(rel)) {
-    return false
-  }
-  const firstSegment = rel.split(platformPath.sep)[0] ?? ''
-  return MACOS_TCC_PROTECTED_HOME_SUBDIRS.has(firstSegment)
-}
-
-export function shouldSkipRecursiveHomeWatch(
-  dirPath: string,
-  home: string = homedir(),
-): boolean {
-  return platformPath.resolve(dirPath) === platformPath.resolve(home)
+export {
+  isMacosTccProtectedHomeSubdir,
+  MACOS_TCC_PROTECTED_HOME_SUBDIRS,
+  shouldSkipRecursiveHomeWatch,
 }
 
 const FILE_STABILITY_THRESHOLD_MS = 1000

@@ -62,7 +62,7 @@ describe('Wave 316-318 Group C (src/utils & services)', () => {
       else process.env.SHELLOPTS = prev
     }
     const src = readFileSync(join(__dirname, '../Shell.ts'), 'utf8')
-    expect(src).toContain('void outputHandle.close().catch')
+    expect(src).toContain('void handleToClose.close().catch')
     expect(src).toContain('shellCommand.result = shellCommand.result.then')
   })
 

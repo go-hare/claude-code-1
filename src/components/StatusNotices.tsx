@@ -1,11 +1,13 @@
 import * as React from 'react';
 import { use } from 'react';
-import { Box, Text } from '@anthropic/ink';
+import { Box, StatusIcon, Text } from '@anthropic/ink';
 import type { AgentDefinitionsResult } from 'src/tools/AgentTool/loadAgentsDir.js';
 import { useSettings } from '../hooks/useSettings.js';
+import { useAppStateMaybeOutsideOfProvider } from '../state/AppState.js';
 import { getMemoryFiles } from '../utils/claudemd.js';
 import { getGlobalConfig } from '../utils/config.js';
 import { isEnvTruthy } from '../utils/envUtils.js';
+import { getSettingsForSource } from '../utils/settings/settings.js';
 import {
   getActiveNotices,
   selectNoticesForDisplay,
@@ -20,6 +22,102 @@ type Props = {
   showAllNotices?: boolean;
 };
 
+export type PluginInstallFailureNoticeItem = {
+  name: string;
+  error?: string;
+  isManaged: boolean;
+};
+
+const INSTALL_FAILURE_ERROR_TYPES = new Set([
+  'marketplace-not-found',
+  'plugin-not-found',
+  'plugin-not-installed',
+  'generic-error',
+]);
+
+/**
+ * Official 2.1.340 (#126): collect managed/org and background plugin install
+ * failures so StatusNotices surfaces them visibly instead of failing silently.
+ */
+export function collectPluginInstallFailures(
+  plugins:
+    | {
+        errors?: ReadonlyArray<{
+          type: string;
+          source: string;
+          plugin?: string;
+          error?: string;
+          reason?: string;
+        }>;
+        installationStatus?: {
+          marketplaces: ReadonlyArray<{
+            name: string;
+            status: string;
+            error?: string;
+          }>;
+          plugins: ReadonlyArray<{
+            id: string;
+            name: string;
+            status: string;
+            error?: string;
+          }>;
+        };
+      }
+    | undefined,
+  managedSettings?: {
+    enabledPlugins?: Record<string, unknown>;
+    extraKnownMarketplaces?: Record<string, unknown>;
+  } | null,
+): PluginInstallFailureNoticeItem[] {
+  if (!plugins) return [];
+  const managedPlugins = managedSettings?.enabledPlugins ?? {};
+  const managedMarketplaces = managedSettings?.extraKnownMarketplaces ?? {};
+  const failures: PluginInstallFailureNoticeItem[] = [];
+  const seen = new Set<string>();
+
+  for (const m of plugins.installationStatus?.marketplaces ?? []) {
+    if (m.status !== 'failed' || seen.has(m.name)) continue;
+    seen.add(m.name);
+    failures.push({
+      name: m.name,
+      error: m.error,
+      isManaged: Object.hasOwn(managedMarketplaces, m.name),
+    });
+  }
+
+  for (const p of plugins.installationStatus?.plugins ?? []) {
+    if (p.status !== 'failed') continue;
+    const key = p.id || p.name;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    failures.push({
+      name: p.name || p.id,
+      error: p.error,
+      isManaged: Object.hasOwn(managedPlugins, p.id) || Object.hasOwn(managedPlugins, p.name),
+    });
+  }
+
+  for (const err of plugins.errors ?? []) {
+    if (!INSTALL_FAILURE_ERROR_TYPES.has(err.type)) continue;
+    const marketplaceName = err.source.includes('@') ? err.source.split('@')[1] : undefined;
+    const isManaged =
+      Object.hasOwn(managedPlugins, err.source) ||
+      (err.plugin !== undefined && Object.hasOwn(managedPlugins, err.plugin)) ||
+      (marketplaceName !== undefined && Object.hasOwn(managedMarketplaces, marketplaceName));
+    if (!isManaged) continue;
+    const key = err.source || err.plugin || err.type;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    failures.push({
+      name: err.plugin || err.source,
+      error: err.error ?? err.reason,
+      isManaged: true,
+    });
+  }
+
+  return failures;
+}
+
 const SLOT_ACCENT_INDENT = 1;
 const SLOT_PLAIN_INDENT = 2;
 
@@ -30,6 +128,8 @@ const SLOT_PLAIN_INDENT = 2;
  */
 export function StatusNotices({ agentDefinitions, showAllNotices = false }: Props = {}): React.ReactNode {
   useSettings();
+  const pluginsState = useAppStateMaybeOutsideOfProvider(s => s.plugins);
+  const pluginInstallFailures = collectPluginInstallFailures(pluginsState, getSettingsForSource('policySettings'));
   const context: StatusNoticeContext = {
     config: getGlobalConfig(),
     agentDefinitions,
@@ -43,7 +143,8 @@ export function StatusNotices({ agentDefinitions, showAllNotices = false }: Prop
       ? activeNotices.filter(n => !warnings.includes(n) && n !== slot && (!suppressPromos || n.type === 'warning'))
       : [];
 
-  const hasWarnings = warnings.length > 0;
+  const hasPluginInstallFailures = pluginInstallFailures.length > 0;
+  const hasWarnings = warnings.length > 0 || hasPluginInstallFailures;
   const hasSlot = slot !== null;
   if (!hasWarnings && !hasSlot) {
     return null;
@@ -52,6 +153,17 @@ export function StatusNotices({ agentDefinitions, showAllNotices = false }: Prop
   const showAccentBar = slot?.showAccentBar?.() ?? true;
   const slotIndent = showAccentBar ? SLOT_ACCENT_INDENT : SLOT_PLAIN_INDENT;
   const slotTier = slot?.tier ?? (slot?.type === 'warning' ? 'warning' : 'info');
+  const hasManagedFailure = pluginInstallFailures.some(f => f.isManaged);
+  const failedCount = pluginInstallFailures.length;
+  const failedPreview = pluginInstallFailures
+    .slice(0, 3)
+    .map(f => f.name)
+    .join(', ');
+  const failedHeadline = hasManagedFailure
+    ? failedCount === 1
+      ? `Organization plugin failed to install (${failedPreview})`
+      : `${failedCount} organization plugins failed to install (${failedPreview}${failedCount > 3 ? ', …' : ''})`
+    : `${failedCount} ${plural(failedCount, 'plugin')} failed to install (${failedPreview}${failedCount > 3 ? ', …' : ''})`;
 
   // densable 2.1.248 #34 / 2.1.289 ka + 2.1.326 #6 — warnings column is flexDirection:"column"
   // with no outer paddingLeft; single announcement/info slot uses quote border;
@@ -62,6 +174,19 @@ export function StatusNotices({ agentDefinitions, showAllNotices = false }: Prop
         {warnings.map(notice => (
           <React.Fragment key={notice.id}>{notice.render(context)}</React.Fragment>
         ))}
+        {hasPluginInstallFailures && (
+          <Box flexDirection="row">
+            <Box width={2} flexShrink={0}>
+              <StatusIcon status="warning" />
+            </Box>
+            <Box flexGrow={1} flexShrink={1}>
+              <Text color="warning">
+                {failedHeadline}
+                <Text dimColor> · /plugin for details</Text>
+              </Text>
+            </Box>
+          </Box>
+        )}
         {slot !== null && (
           <Box flexDirection="column" marginTop={hasWarnings ? 1 : 0}>
             <Box

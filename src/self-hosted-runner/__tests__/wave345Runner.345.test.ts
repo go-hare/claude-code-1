@@ -394,9 +394,15 @@ describe('2.1.345 Self-Hosted Runner — Trust, Proxy Auth, Wrapper Env, Managed
       managedSettings: {
         env: { CLAUDE_CODE_USE_VERTEX: '1' },
       },
+      serverSystemPrompt: 'Follow enterprise runner policy.',
     })
     expect(childEnv.CLAUDE_CODE_KEEP_LAUNCH_SIGN_IN).toBe('1')
     expect(childEnv.CLAUDE_CODE_USE_VERTEX).toBe('1')
+    // #369: runner env marker + server system prompt
+    expect(childEnv.CLAUDE_CODE_SELF_HOSTED_RUNNER).toBe('1')
+    expect(childEnv.CLAUDE_CODE_RUNNER_SERVER_SYSTEM_PROMPT).toBe(
+      'Follow enterprise runner policy.',
+    )
   })
 
   test('#262 & #267 --session-args-file spills very long tool lists and expands cleanly in CLI argv', async () => {

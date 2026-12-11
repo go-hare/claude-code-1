@@ -1157,9 +1157,7 @@ export function buildBehaviorAndIntegrationsRows(n: ConfigHkeBag, agentsState: A
           {
             id: 'computerUseAppMode',
             label: 'How Claude uses the apps you allow',
-            value:
-              (globalConfig as GlobalConfig & { computerUseAppMode?: ComputerUseAppMode }).computerUseAppMode ??
-              getDefaultComputerUseAppMode(),
+            value: globalConfig.computerUseAppMode ?? getDefaultComputerUseAppMode(),
             options: ['background', 'foreground'],
             type: 'enum' as const,
             onChange(mode: string) {
@@ -1171,7 +1169,7 @@ export function buildBehaviorAndIntegrationsRows(n: ConfigHkeBag, agentsState: A
               setGlobalConfig({
                 ...getEffectiveGlobalConfig(),
                 computerUseAppMode: nextMode,
-              } as GlobalConfig);
+              });
             },
           } satisfies Setting,
         ]

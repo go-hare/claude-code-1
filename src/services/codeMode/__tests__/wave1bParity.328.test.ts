@@ -692,12 +692,15 @@ describe('Wave 1B Parity (Official 2.1.328)', () => {
     await handle.ended
   })
 
-  test('P2-#12: planCodeModeFromSession refusal references CLAUDE_CODE_EXPERIMENTAL_CODE_MODE (not CLAUDE_CODE_REPL)', () => {
+  test('P2-#12: planCodeModeFromSession downgrade notice references CLAUDE_CODE_EXPERIMENTAL_CODE_MODE (not CLAUDE_CODE_REPL)', () => {
     const plan = planCodeModeFromSession({
       replMode: true,
       sessionId: 'sess-env-check',
     })
-    expect(plan.refused).toContain('CLAUDE_CODE_EXPERIMENTAL_CODE_MODE')
-    expect(plan.refused).not.toContain('CLAUDE_CODE_REPL=')
+    expect(plan.refused).toBeUndefined()
+    expect(plan.takenOut?.notice).toContain(
+      'CLAUDE_CODE_EXPERIMENTAL_CODE_MODE',
+    )
+    expect(plan.takenOut?.notice).not.toContain('CLAUDE_CODE_REPL=')
   })
 })

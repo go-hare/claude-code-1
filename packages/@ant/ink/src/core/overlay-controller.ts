@@ -83,9 +83,25 @@ export class OverlayController {
   }
 
   followScroll(follow: FollowScroll | null): void {
+    if (!follow) {
+      return
+    }
+    if (!this.selection.anchor) {
+      if (
+        this.selection.rangeStart &&
+        this.selection.rangeStart.row >= follow.viewportTop &&
+        this.selection.rangeStart.row <= follow.viewportBottom &&
+        this.selection.rangeStart.col >= follow.viewportLeft &&
+        this.selection.rangeStart.col <= follow.viewportRight
+      ) {
+        this.selection.rangeStart = {
+          col: this.selection.rangeStart.col,
+          row: this.selection.rangeStart.row - follow.delta,
+        }
+      }
+      return
+    }
     if (
-      !follow ||
-      !this.selection.anchor ||
       this.selection.anchor.row < follow.viewportTop ||
       this.selection.anchor.row > follow.viewportBottom ||
       (this.selection.virtualAnchorCol ?? this.selection.anchor.col) <

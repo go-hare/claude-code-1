@@ -463,9 +463,12 @@ export const ExitWorktreeTool = buildTool({
         }
         // Official 2.1.326 #299: hold sandbox across worktree exit root move.
         captureSandboxRootMoveHold()
+        const taskMap = deps.tasks()
         const removed = await cleanupWorktree({
           storageV5: deps.storageV5,
           credentials: deps.credentials,
+          activeTasks: taskMap ? Object.values(taskMap) : undefined,
+          force: input.discard_changes === true,
         })
         await restoreSessionToOriginalCwd(originalCwd, projectRootIsWorktree)
 

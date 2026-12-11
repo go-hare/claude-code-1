@@ -3,7 +3,7 @@ import { CONTEXT_1M_BETA_HEADER } from '../constants/betas.js'
 import { readMergedClientData } from './clientDataUrlCore.js'
 import { isContext1mBetaRefusedForModel } from './betaRefusals.js'
 import { logForDebugging } from './debug.js'
-import { isEnvTruthy } from './envUtils.js'
+import { isEnvTruthy, parsePositiveEnvInt } from './envUtils.js'
 import {
   has1mContext,
   is1mContextDisabled,
@@ -298,11 +298,10 @@ export function getContextWindowForModel(
       if (override !== null) return override
     } catch {
       if (process.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS) {
-        const override = parseInt(
+        const override = parsePositiveEnvInt(
           process.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS,
-          10,
         )
-        if (!isNaN(override) && override > 0) return override
+        if (override !== undefined) return override
       }
     }
   }
@@ -324,8 +323,10 @@ export function getContextWindowForModel(
       }
     }
     if (process.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS) {
-      const override = parseInt(process.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS, 10)
-      if (!isNaN(override) && override > 0) return override
+      const override = parsePositiveEnvInt(
+        process.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS,
+      )
+      if (override !== undefined) return override
     }
     return is1mContextDisabled() ? MODEL_CONTEXT_WINDOW_DEFAULT : 1_000_000
   }

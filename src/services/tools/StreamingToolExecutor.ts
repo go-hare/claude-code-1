@@ -778,18 +778,6 @@ export class StreamingToolExecutor {
     if (this.discarded) {
       return 'streaming_fallback'
     }
-    if (
-      this.pausedByAskUserQuestionToolId !== null &&
-      this.pausedByAskUserQuestionToolId !== tool.id
-    ) {
-      const askIdx = this.tools.findIndex(
-        t => t.id === this.pausedByAskUserQuestionToolId,
-      )
-      const thisIdx = this.tools.indexOf(tool)
-      if (askIdx !== -1 && thisIdx > askIdx) {
-        return 'ask_user_question_paused'
-      }
-    }
     if (this.toolUseContext.abortController.signal.aborted) {
       const reasonMsg = getAbortReasonMessage(
         this.toolUseContext.abortController.signal.reason,
@@ -816,6 +804,18 @@ export class StreamingToolExecutor {
           : null
       }
       return 'user_interrupted'
+    }
+    if (
+      this.pausedByAskUserQuestionToolId !== null &&
+      this.pausedByAskUserQuestionToolId !== tool.id
+    ) {
+      const askIdx = this.tools.findIndex(
+        t => t.id === this.pausedByAskUserQuestionToolId,
+      )
+      const thisIdx = this.tools.indexOf(tool)
+      if (askIdx !== -1 && thisIdx > askIdx) {
+        return 'ask_user_question_paused'
+      }
     }
     return null
   }
@@ -904,11 +904,15 @@ export class StreamingToolExecutor {
    */
   private async executeTool(tool: TrackedTool): Promise<void> {
     tool.status = 'executing'
-    // Official 2.1.345 (#347 `park_is_ask_user_question`): once AskUserQuestion
-    // runs, mark the turn paused so every subsequent sibling tool call queued
-    // in the same assistant reply is skipped instead of running after the user
-    // answers.
+    // Official 2.1.345 (#347 `park_is_ask_user_question`): once an active
+    // (non-aborted, non-discarded) AskUserQuestion runs, mark the turn paused
+    // so every subsequent sibling tool call queued in the same assistant reply
+    // is skipped instead of running after the user answers.
+    const preRunAbortReason = this.getAbortReason(tool)
     if (
+      preRunAbortReason === null &&
+      !this.discarded &&
+      !this.toolUseContext.abortController.signal.aborted &&
       tool.block.name === 'AskUserQuestion' &&
       this.pausedByAskUserQuestionToolId === null
     ) {

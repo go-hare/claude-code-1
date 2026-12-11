@@ -753,6 +753,7 @@ export async function spawnSessionChild(
     trustWorkspace: opts.trustWorkspace,
     baseDir: opts.baseDir,
     managedSettings: opts.managedSettings,
+    serverSystemPrompt: opts.appendSystemPrompt,
   })
 
   opts.onDebug(

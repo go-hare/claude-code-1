@@ -49,6 +49,7 @@ export function AccountSwitchDialog({
       const saved = rememberApprovedAccountMove(sessionOwner, currentOwner);
       if (!saved.saved) {
         setSaveError(saved.error ?? DONT_ASK_SAVE_ERROR);
+        return;
       }
       onChoice('dont-ask-again');
       return;

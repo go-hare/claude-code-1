@@ -659,6 +659,8 @@ export type BuildSessionChildEnvOpts = {
   managedSettings?: ManagedRunnerAuthSettings
   /** Official 2.1.328 (#679): lifecycle phase controlling whether Anthropic-managed git env is active. */
   phase?: WrapperScriptPhase
+  /** Official 2.1.345 (#369): server-provided system prompt passed into child env for runner semantics. */
+  serverSystemPrompt?: string
 }
 
 /**
@@ -801,6 +803,12 @@ export function buildSessionChildEnv(
     CLAUDE_CODE_RETRY_WATCHDOG: '1',
     CLAUDE_CODE_MAX_RETRIES: '',
     CLAUDE_CODE_REMOTE_ENVIRONMENT_TYPE: 'self_hosted',
+    // Official 2.1.345 (#369): mark child as self-hosted runner so defaultAction
+    // activates `resolveRunnerSystemPromptSemantics` and preserves server prompt semantics.
+    CLAUDE_CODE_SELF_HOSTED_RUNNER: '1',
+    ...(opts.serverSystemPrompt !== undefined
+      ? { CLAUDE_CODE_RUNNER_SERVER_SYSTEM_PROMPT: opts.serverSystemPrompt }
+      : {}),
     DISABLE_AUTOUPDATER: '1',
     CLAUDE_ENABLE_STREAM_WATCHDOG: '1',
     CLAUDE_RUNNER_CLAUDE_BIN: process.execPath,

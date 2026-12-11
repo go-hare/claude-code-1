@@ -775,6 +775,12 @@ export function shiftSelection(
   maxRow: number,
   width: number,
 ): void {
+  // Official 2.1.345 (#290): keep rangeStart aligned with scrollback even when
+  // no active drag/selection exists (e.g. after a bare click) so Shift-click
+  // after scrolling anchors at the scrolled content row.
+  if (s.rangeStart) {
+    s.rangeStart = { col: s.rangeStart.col, row: s.rangeStart.row + dRow }
+  }
   if (!s.anchor || !s.focus) return
   const vAnchor = (s.virtualAnchorRow ?? s.anchor.row) + dRow
   const vFocus = (s.virtualFocusRow ?? s.focus.row) + dRow
@@ -870,6 +876,12 @@ export function shiftAnchor(
   minRow: number,
   maxRow: number,
 ): void {
+  // Official 2.1.345 (#290): shift rangeStart BEFORE early return on !s.anchor
+  // so Shift-click after a bare click + scroll anchors at the scrolled content
+  // row instead of the stale viewport row.
+  if (s.rangeStart) {
+    s.rangeStart = { col: s.rangeStart.col, row: s.rangeStart.row + dRow }
+  }
   if (!s.anchor) return
   // Official 2.1.345 (#329): reconcile scrolledOffAbove/Below against the
   // anchor's logical virtual row when scrolling during an active drag so rows
@@ -908,10 +920,6 @@ export function shiftAnchor(
   s.anchor = { col: out ? s.anchor.col : vCol, row: clamp(raw, minRow, maxRow) }
   s.virtualAnchorRow = out ? raw : undefined
   s.virtualAnchorCol = out ? vCol : undefined
-  // Also keep rangeStart aligned with scrollback when anchored.
-  if (s.rangeStart) {
-    s.rangeStart = { col: s.rangeStart.col, row: s.rangeStart.row + dRow }
-  }
   // anchorSpan not virtual-tracked (word/line extend, irrelevant to
   // keyboard-scroll round-trip) — plain clamp from current row.
   if (s.anchorSpan) {

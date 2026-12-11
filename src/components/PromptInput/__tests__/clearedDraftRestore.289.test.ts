@@ -9,12 +9,19 @@ describe('densable 2.1.289 Ctrl+C draft recover wiring', () => {
   test('useTextInput calls onHoldCleared before clearing on Ctrl+C', () => {
     const src = readFileSync(TEXT, 'utf8')
     expect(src).toContain('onHoldCleared?: () => void')
-    const start = src.indexOf('const handleCtrlC = useDoublePress')
+    const start = src.indexOf('const handleCtrlCDoublePress = useDoublePress')
     expect(start).toBeGreaterThan(0)
     const body = src.slice(start, start + 500)
     expect(body.indexOf('onHoldCleared?.()')).toBeGreaterThan(0)
     expect(body.indexOf('onHoldCleared?.()')).toBeLessThan(
       body.indexOf("onChange('')"),
+    )
+    const srStart = src.indexOf('const handleCtrlC = () =>')
+    expect(srStart).toBeGreaterThan(start)
+    const srBody = src.slice(srStart, srStart + 500)
+    expect(srBody.indexOf('onHoldCleared?.()')).toBeGreaterThan(0)
+    expect(srBody.indexOf('onHoldCleared?.()')).toBeLessThan(
+      srBody.indexOf("onChange('')"),
     )
   })
 

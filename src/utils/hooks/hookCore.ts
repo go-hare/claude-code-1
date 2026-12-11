@@ -926,6 +926,8 @@ export type MatchedHook = {
   hookSource?: string
   isManagedHook?: boolean
   projectRoot?: string
+  /** Official 2.1.345 (#312, #373): declaring project root for local/project settings hooks. */
+  ownProjectRoot?: string
   matcherIsMatchAll?: boolean
   /** densable TVt asOwnTool — plugin matcher hit the remapped own tool. */
   asOwnTool?: boolean

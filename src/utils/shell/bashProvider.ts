@@ -12,6 +12,7 @@ import {
   shouldAddStdinRedirect,
 } from '../bash/shellQuoting.js'
 import { logForDebugging } from '../debug.js'
+import { isEnvTruthy } from '../envUtils.js'
 import { getPlatform } from '../platform.js'
 import { getSessionEnvironmentScript } from '../sessionEnvironment.js'
 import { getSessionEnvVars } from '../sessionEnvVars.js'
@@ -149,7 +150,7 @@ export async function createBashShellProvider(
         process.platform === 'linux' &&
         !opts.useSandbox &&
         /(?:^|[/\\])bash$/i.test(shellPath) &&
-        process.env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB
+        isEnvTruthy(process.env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB)
       ) {
         // Official 2.1.345 (#332): when CLAUDE_CODE_SUBPROCESS_ENV_SCRUB is set
         // on Linux and no snapshot is active, ensure ~/.profile is still loaded.

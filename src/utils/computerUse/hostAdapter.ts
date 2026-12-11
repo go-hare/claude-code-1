@@ -22,6 +22,7 @@ import { createCliExecutor } from './executor.js'
 import {
   getChicagoEnabled,
   getChicagoSubGates,
+  getComputerUseAppMode,
   isMacOSComputerUseSupported,
   SCREEN_CAPTURE_KIT_REQUIRES_MACOS_14,
 } from './gates.js'
@@ -459,7 +460,9 @@ export function getComputerUseHostAdapter(): ComputerUseHostAdapter {
     logger: new DebugLogger(),
     executor: createCliExecutor({
       getMouseAnimationEnabled: () => getChicagoSubGates().mouseAnimation,
-      getHideBeforeActionEnabled: () => getChicagoSubGates().hideBeforeAction,
+      getHideBeforeActionEnabled: () =>
+        getComputerUseAppMode() === 'background' &&
+        getChicagoSubGates().hideBeforeAction,
       getAllowSystemKeyCombos: isComputerUseSystemKeyCombosGranted,
       getAllowedApps: getComputerUseAllowedApps,
       checkDwellEnabled: checkDwellEnabledMacOs,
