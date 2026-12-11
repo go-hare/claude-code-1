@@ -105,6 +105,7 @@ import {
   safeResolvePath,
 } from '../../utils/fsOperations.js'
 import { modelSupportsAutoMode, providerSupportsAutoMode } from '../betas.js'
+import { modelSupportsAutoModeClassifier } from '../model/modelFacts.js'
 import { isBgSession } from '../concurrentSessions.js'
 import { getGlobalConfig } from '../config.js'
 import { logForDebugging } from '../debug.js'
@@ -754,6 +755,7 @@ export function transitionPermissionMode(
         throw new Error('Cannot transition to auto mode: gate is not enabled')
       }
       autoModeStateModule?.setAutoModeActive(true)
+      void autoModeStateModule?.checkManagedDisableAutoModeOnEntry()
       context = stripDangerousPermissionsForAutoMode(context)
     } else if (fromUsesClassifier && !toUsesClassifier) {
       autoModeStateModule?.setAutoModeActive(false)
@@ -1902,7 +1904,12 @@ export function isAutoModeGateEnabled(): boolean {
   if (isAutoModeDisabledBySettings()) return false
   // Avoid getMainLoopModel when classifier is off (no auth / no model resolve).
   if (feature('TRANSCRIPT_CLASSIFIER')) {
-    return modelSupportsAutoMode(getMainLoopModel())
+    const mainModel = getMainLoopModel()
+    return (
+      modelSupportsAutoMode(mainModel) ||
+      (/haiku-5|sonnet-5/i.test(mainModel) &&
+        modelSupportsAutoModeClassifier(mainModel))
+    )
   }
   return false
 }
@@ -1946,7 +1953,12 @@ export function getAutoModeUnavailableReason(
   // Official t8t(vn()) — currently always true; keeps 'provider' reason live.
   if (!providerSupportsAutoMode(getAPIProvider())) return 'provider'
   if (feature('TRANSCRIPT_CLASSIFIER')) {
-    if (!modelSupportsAutoMode(model ?? getMainLoopModel())) return 'model'
+    const candidateModel = model ?? getMainLoopModel()
+    const supported =
+      modelSupportsAutoMode(candidateModel) ||
+      (/haiku-5|sonnet-5/i.test(candidateModel) &&
+        modelSupportsAutoModeClassifier(candidateModel))
+    if (!supported) return 'model'
     return null
   }
   // Classifier feature off — treat as model-unavailable for notification path.

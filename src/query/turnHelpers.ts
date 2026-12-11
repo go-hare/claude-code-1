@@ -1056,9 +1056,11 @@ export function cutToolUseIds(
   previousMessages: readonly Message[],
   keptMessages: readonly Message[],
 ): Set<string> {
+  const prev = collectActiveToolUseIds(previousMessages)
   const kept = collectActiveToolUseIds(keptMessages)
+  if (isSubsetOf(prev, kept)) return new Set()
   const cut = new Set<string>()
-  for (const id of collectActiveToolUseIds(previousMessages)) {
+  for (const id of prev) {
     if (!kept.has(id)) {
       cut.add(id)
     }

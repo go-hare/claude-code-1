@@ -15,6 +15,7 @@ import { checkHasTrustDialogAccepted, saveCurrentProjectConfig } from '../../uti
 import { getCwd } from '../../utils/cwd.js';
 import { probeProjectGrantsGated } from '../../utils/permissions/projectGrantsGate.js';
 import { settingsChangeDetector } from '../../utils/settings/changeDetector.js';
+import { MANAGED_SETTINGS_CONSENT_DEFAULTS } from '../../utils/settings/remoteSettingsState.js';
 import { getSettingsForSource } from '../../utils/settings/settings.js';
 import { gracefulShutdown, gracefulShutdownSync } from '../../utils/gracefulShutdown.js';
 import { plural } from '../../utils/stringUtils.js';
@@ -432,10 +433,11 @@ export function TrustDialog({ onDone, commands }: Props): React.ReactNode {
 
         <ConfirmSelect
           openedAt={openedAt}
+          windowMs={MANAGED_SETTINGS_CONSENT_DEFAULTS.confirmSelectArmMs}
           refuseInput={isInputRefused}
           hideIndexes
-          cancelFirst
-          focus="cancel"
+          cancelFirst={MANAGED_SETTINGS_CONSENT_DEFAULTS.cancelFirst}
+          focus={MANAGED_SETTINGS_CONSENT_DEFAULTS.initialFocus}
           disablePrintableKeybindings
           onUpFromFirstItem={hasTrustDialogAccepted ? () => {} : undefined}
           confirmLabel={ACCESSING_CONFIRM_LABEL}

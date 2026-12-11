@@ -756,6 +756,25 @@ export function useReplCancelAndQueue(params: {
     isExplicitUserCancel: false,
   })
 
+  useEffect(() => {
+    if (
+      isHoldingCodeModeBlockingDialog &&
+      toolUseConfirmQueue.length > 0 &&
+      messageQueue.getMainThreadLength() > 0
+    ) {
+      addNotification({
+        key: 'tool-permission-held-back-for-queued-message',
+        text: TOOL_PERMISSION_HELD_BACK_FOR_QUEUED_MESSAGE,
+        priority: 'low',
+      })
+    }
+  }, [
+    isHoldingCodeModeBlockingDialog,
+    toolUseConfirmQueue.length,
+    messageQueue,
+    addNotification,
+  ])
+
   useQueueProcessor({
     executeQueuedInput,
     hasActiveLocalJsxUI:

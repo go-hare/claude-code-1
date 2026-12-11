@@ -138,6 +138,7 @@ import {
 import {
   addSessionWorktree,
   assertPushTargetRepoPathNotSymlink,
+  checkResumedCommitAutoExecutedDiff,
   cleanupOutcomeBranch,
   cleanupSessionWorktrees,
   createOutcomeBranch,
@@ -2003,7 +2004,30 @@ export async function handleSession(
               signal,
             ))
           ) {
-            startPoint = `refs/remotes/origin/${primary}`
+            const candidateStartPoint = `refs/remotes/origin/${primary}`
+            if (sourceHeadCommit) {
+              const diffCheck = await checkResumedCommitAutoExecutedDiff(
+                {
+                  repoPath: canon,
+                  gitURL: src.url,
+                  authURL: src.url,
+                  onDebug,
+                  signal,
+                },
+                canon,
+                sourceHeadCommit,
+                candidateStartPoint,
+              ).catch(() => ({ safe: true, changedPaths: [] as string[] }))
+              if (!diffCheck.safe) {
+                onStatus(
+                  `[runner:warn] Refusing to reuse prior outcome branch "${primary}" on resume: auto-executed repo files changed (${diffCheck.changedPaths.join(', ')})`,
+                )
+              } else {
+                startPoint = candidateStartPoint
+              }
+            } else {
+              startPoint = candidateStartPoint
+            }
           }
         }
         await createOutcomeBranch(

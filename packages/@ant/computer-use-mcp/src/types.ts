@@ -273,6 +273,12 @@ export interface ComputerUseHostAdapter {
   getUserDeniedBundleIds?(): readonly string[]
 
   /**
+   * Official 2.1.345 (#355): timestamp of the most recent user prompt submission
+   * (on macOS, keeps apps granted within the last 24 hours usable on a new prompt).
+   */
+  getLastUserPromptAt?(): number | undefined
+
+  /**
    * JPEG decode + crop + raw pixel bytes, for the PixelCompare staleness guard.
    * Injected so this package stays Electron-free. The host implements it via
    * `nativeImage.createFromBuffer(jpeg).crop(rect).toBitmap()` — Chromium's

@@ -19,7 +19,12 @@ import { getBootstrapSessionHost, HostSlot } from '../sessionHost.js'
 import { COMPUTER_USE_MCP_SERVER_NAME } from './common.js'
 import { recheckAccessibilityWithRunLoopDrain } from './drainRunLoop.js'
 import { createCliExecutor } from './executor.js'
-import { getChicagoEnabled, getChicagoSubGates } from './gates.js'
+import {
+  getChicagoEnabled,
+  getChicagoSubGates,
+  isMacOSComputerUseSupported,
+  SCREEN_CAPTURE_KIT_REQUIRES_MACOS_14,
+} from './gates.js'
 import {
   ASSISTIVE_CONTROL_BUNDLE_IDS,
   DWELL_CONTROL_BUNDLE_ID,
@@ -464,6 +469,16 @@ export function getComputerUseHostAdapter(): ComputerUseHostAdapter {
     }),
     ensureOsPermissions: async () => {
       if (process.platform !== 'darwin') return { granted: true }
+      if (!isMacOSComputerUseSupported()) {
+        logForDebugging(
+          `[Computer Use] OS permissions unavailable: ${SCREEN_CAPTURE_KIT_REQUIRES_MACOS_14}`,
+        )
+        return {
+          granted: false,
+          accessibility: false,
+          screenRecording: false,
+        }
+      }
       const cu = requireComputerUseSwift()
       const tcc = (cu as unknown as SwiftWithTccAndWindow).tcc
       // Native Swift .node module provides tcc.checkAccessibility/checkScreenRecording.
@@ -489,6 +504,7 @@ export function getComputerUseHostAdapter(): ComputerUseHostAdapter {
     isDisabled: () => !getChicagoEnabled(),
     getSubGates: getChicagoSubGates,
     getUserDeniedBundleIds: () => readClaudeDesktopDeniedBundleIds(),
+    getLastUserPromptAt: getComputerUseLastUserPromptAt,
     // cleanup.ts always unhides at turn end — no user preference to disable it.
     getAutoUnhideEnabled: () => true,
 

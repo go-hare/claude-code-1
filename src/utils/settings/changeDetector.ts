@@ -54,6 +54,7 @@ import {
 } from './mdm/settings.js'
 import {
   clearConfigChangeGate,
+  deferExternalRefresh,
   getSettingsFilePathForSource,
   getSettingsWithErrors,
   markSettingsFileHookBlocked,
@@ -788,6 +789,17 @@ function attachWatchTargets(targets: WatchTargets, generation: number): void {
     const chokidarTargets: string[] = []
     for (const dir of dirs) {
       const normalizedDir = platformPath.normalize(dir)
+      if (isMacosTccProtectedHomeSubdir(normalizedDir)) {
+        continue
+      }
+      if (shouldSkipRecursiveHomeWatch(normalizedDir)) {
+        for (const f of settingsFiles) {
+          if (platformPath.dirname(f) === normalizedDir) {
+            chokidarTargets.push(f)
+          }
+        }
+        continue
+      }
       const narrowNames = symlinkTargetNamesByDir.get(normalizedDir)
       if (narrowNames && narrowNames.length > 0) {
         if (usesPolling) {
@@ -812,6 +824,7 @@ function attachWatchTargets(targets: WatchTargets, generation: number): void {
           testOverrides?.pollInterval ?? FILE_STABILITY_POLL_INTERVAL_MS,
       },
       ignored: (path, stats) => {
+        if (isMacosTccProtectedHomeSubdir(path)) return true
         if (stats && !stats.isFile() && !stats.isDirectory()) return true
         if (path.split(/[/\\]/).some(dir => dir === '.git')) return true
         if (!stats || stats.isDirectory()) return false
@@ -1129,6 +1142,12 @@ function watchForDirectory(dir: string): void {
     }
     if (!polling) {
       const parent = platformPath.dirname(dir)
+      if (
+        isMacosTccProtectedHomeSubdir(dir) ||
+        shouldSkipRecursiveHomeWatch(parent)
+      ) {
+        return
+      }
       if (!creationWatchers.has(parent)) {
         try {
           let nullThrottleTimer: ReturnType<typeof setTimeout> | undefined
@@ -1856,6 +1875,15 @@ function handleDelete(path: string): void {
   scheduleDeletion(source, canonical)
 }
 function applyExternalChange(source: SettingSource, path: string): void {
+  // Official 2.1.341 (#221): defer external refresh while Claude Code holds
+  // an in-progress settings.json read-modify-write so external edits are
+  // replayed cleanly after endPendingWrite() without clobbering.
+  if (deferExternalRefresh(path, () => applyExternalChange(source, path))) {
+    logForDebugging(
+      `[settings] Deferred external refresh for ${path} while pending write is in progress`,
+    )
+    return
+  }
   const lifecycle = lifecycleGeneration
   const normalizedPath = platformPath.normalize(path)
   const configChangeSource = settingSourceToConfigChangeSource(source)

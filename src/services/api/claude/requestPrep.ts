@@ -707,6 +707,10 @@ export function prepareAnthropicRequestContext(params: {
     hasChromeTools &&
     !isMcpInstructionsDeltaEnabled()
 
+  const autoModeStopProgramsInstruction = feature('TRANSCRIPT_CLASSIFIER')
+    ? autoModeStateModule?.getAutoModeStopProgramsInstruction()
+    : undefined
+
   // filter(Boolean) works by converting each element to a boolean - empty strings become false and are filtered out.
   let systemPrompt = asSystemPrompt(
     [
@@ -716,6 +720,9 @@ export function prepareAnthropicRequestContext(params: {
         hasAppendSystemPrompt: options.hasAppendSystemPrompt,
       }),
       ...params.systemPrompt,
+      ...(autoModeStopProgramsInstruction
+        ? [autoModeStopProgramsInstruction]
+        : []),
       ...(prepared.advisorModel ? [ADVISOR_TOOL_INSTRUCTIONS] : []),
       ...(injectChromeHere ? [CHROME_SEARCH_EXTRA_TOOLS_INSTRUCTIONS] : []),
     ].filter(Boolean),

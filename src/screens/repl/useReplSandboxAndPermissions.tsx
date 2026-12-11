@@ -28,7 +28,9 @@ import { isShutdownCommitted } from '../../utils/shutdownCommitted.js';
 import type { SetAppState } from '../../utils/messageQueueManager.js';
 import { applyPermissionUpdate, persistPermissionUpdate } from '../../utils/permissions/PermissionUpdate.js';
 import { createAppStatePermissionContextSetters } from '../../utils/permissions/permissionContextSetters.js';
+import { shouldReevaluateQueuedToolUnderAutoMode } from '../../utils/permissions/permissionEvaluator.js';
 import { onPermissionRecheck } from '../../utils/permissions/permissionRecheck.js';
+import { diagnoseLinuxSandboxStartupFailure } from '../../utils/sandbox/adapter/diagnostics.js';
 import type { NetworkHostPattern, SandboxAskCallback } from '../../utils/sandbox/sandbox-adapter.js';
 import {
   registerLeaderSetToolPermissionContext,
@@ -238,7 +240,9 @@ export function useReplSandboxAndPermissions(params: {
   useEffect(() => {
     if (SandboxManager.isSandboxingEnabled()) {
       SandboxManager.initialize(sandboxAskCallback).catch(err => {
-        exitForSandboxFailure(`❌ Sandbox Error: ${errorMessage(err)}`);
+        const linuxDiag = process.platform === 'linux' ? diagnoseLinuxSandboxStartupFailure() : null;
+        const detail = linuxDiag ? `${errorMessage(err)} (${linuxDiag.reason})` : errorMessage(err);
+        exitForSandboxFailure(`❌ Sandbox Error: ${detail}`);
       });
     }
   }, [sandboxAskCallback]);
@@ -251,17 +255,29 @@ export function useReplSandboxAndPermissions(params: {
 
   const setToolPermissionContext = useCallback(
     (context: ToolPermissionContext, options?: { preserveMode?: boolean }) => {
-      setAppState(prev => ({
-        ...prev,
-        toolPermissionContext: {
-          ...context,
-          mode: options?.preserveMode ? prev.toolPermissionContext.mode : context.mode,
-        },
-      }));
+      let previousMode: string | undefined;
+      setAppState(prev => {
+        previousMode = prev.toolPermissionContext.mode;
+        return {
+          ...prev,
+          toolPermissionContext: {
+            ...context,
+            mode: options?.preserveMode ? prev.toolPermissionContext.mode : context.mode,
+          },
+        };
+      });
+      const nextMode = options?.preserveMode ? previousMode : context.mode;
 
       setImmediate(setQueue => {
         setQueue(currentQueue => {
           currentQueue.forEach(item => {
+            if (previousMode !== undefined && nextMode !== undefined) {
+              shouldReevaluateQueuedToolUnderAutoMode({
+                previousMode,
+                currentMode: nextMode,
+                toolName: item.tool.name,
+              });
+            }
             void item.recheckPermission();
           });
           return currentQueue;

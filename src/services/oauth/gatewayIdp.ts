@@ -81,6 +81,8 @@ export type GatewayIdpConnection = {
   fetchedAt: number
   organizationUuid?: string
   takesPastedAddress: boolean
+  wif?: WorkforceIdentityEnvQuad
+  entra?: EntraIdFoundrySignInConfig
 }
 
 export type GatewayIdpTokenSet = {
@@ -236,15 +238,19 @@ export function buildGatewayIdpAuthorizationUrl(opts: {
  * (`firstParty`) and Amazon Bedrock proxy (`bedrock`).
  */
 export function createGatewayIdpConnection(opts: {
-  provider: 'gateway' | 'firstParty' | 'bedrock'
+  provider: 'gateway' | 'firstParty' | 'bedrock' | 'vertex' | 'foundry'
   url: string
   oidc: GatewayIdpOidcConfig
   organizationUuid?: string
   fetchedAt?: number
+  wif?: WorkforceIdentityEnvQuad
+  entra?: EntraIdFoundrySignInConfig
 }): GatewayIdpConnection {
+  const normalizedProvider: GatewayIdpProviderKind =
+    opts.provider === 'gateway' ? 'firstParty' : opts.provider
   return {
     identityProviderSignIn: true,
-    provider: opts.provider === 'bedrock' ? 'bedrock' : 'firstParty',
+    provider: normalizedProvider,
     authScheme: 'bearer',
     silentRefresh: true,
     url: opts.url,
@@ -254,6 +260,8 @@ export function createGatewayIdpConnection(opts: {
       organizationUuid: opts.organizationUuid,
     }),
     takesPastedAddress: true,
+    ...(opts.wif !== undefined && { wif: opts.wif }),
+    ...(opts.entra !== undefined && { entra: opts.entra }),
   }
 }
 
@@ -499,7 +507,12 @@ function isStoredGatewayIdpSession(
   )
     return false
   if (conn.identityProviderSignIn !== true) return false
-  if (conn.provider !== 'firstParty' && conn.provider !== 'bedrock')
+  if (
+    conn.provider !== 'firstParty' &&
+    conn.provider !== 'bedrock' &&
+    conn.provider !== 'vertex' &&
+    conn.provider !== 'foundry'
+  )
     return false
   if (typeof conn.url !== 'string' || !conn.url) return false
   if (typeof tokens.accessToken !== 'string' || !tokens.accessToken)
@@ -607,8 +620,14 @@ export function resolveConfiguredGatewayIdpConnection():
     const policy = getSettingsForSource('policySettings')
     const env = (policy?.env ?? {}) as Record<string, string | undefined>
     const bedrockProxyUrl = env.ANTHROPIC_BEDROCK_PROXY_IDP_URL?.trim()
+    const foundryBaseUrl = env.ANTHROPIC_FOUNDRY_BASE_URL?.trim()
+    const entraTenantId = env.CLAUDE_CODE_ENTRA_TENANT_ID?.trim()
+    const wifAudience =
+      env.CLAUDE_CODE_WORKFORCE_IDENTITY_AUDIENCE?.trim() ||
+      env.ANTHROPIC_VERTEX_WORKFORCE_AUDIENCE?.trim()
     const gatewayUrl =
       bedrockProxyUrl ||
+      (entraTenantId && foundryBaseUrl ? foundryBaseUrl : undefined) ||
       env.CLAUDE_CODE_ORGANIZATION_GATEWAY_IDP_URL?.trim() ||
       env.ANTHROPIC_GATEWAY_IDP_URL?.trim() ||
       policy?.forceLoginGatewayUrl?.trim()
@@ -617,7 +636,11 @@ export function resolveConfiguredGatewayIdpConnection():
     const authorizationEndpoint =
       env.CLAUDE_CODE_GATEWAY_IDP_AUTH_ENDPOINT?.trim()
     const tokenEndpoint = env.CLAUDE_CODE_GATEWAY_IDP_TOKEN_ENDPOINT?.trim()
-    if (!gatewayUrl || !clientId || (!issuer && !authorizationEndpoint)) {
+    if (
+      !gatewayUrl ||
+      !clientId ||
+      (!issuer && !authorizationEndpoint && !entraTenantId)
+    ) {
       return undefined
     }
     const bearerTokenType =
@@ -626,8 +649,15 @@ export function resolveConfiguredGatewayIdpConnection():
         : env.CLAUDE_CODE_GATEWAY_IDP_TOKEN_TYPE === 'access_token'
           ? 'access_token'
           : undefined
+    const resolvedProvider: GatewayIdpProviderKind = bedrockProxyUrl
+      ? 'bedrock'
+      : entraTenantId && foundryBaseUrl
+        ? 'foundry'
+        : wifAudience
+          ? 'vertex'
+          : 'firstParty'
     return createGatewayIdpConnection({
-      provider: bedrockProxyUrl ? 'bedrock' : 'firstParty',
+      provider: resolvedProvider,
       url: gatewayUrl,
       oidc: {
         clientId,
@@ -642,6 +672,24 @@ export function resolveConfiguredGatewayIdpConnection():
           ? { audience: env.CLAUDE_CODE_GATEWAY_IDP_AUDIENCE }
           : {}),
       },
+      ...(wifAudience
+        ? {
+            wif: {
+              audience: wifAudience,
+              stsEndpoint: env.CLAUDE_CODE_WORKFORCE_STS_ENDPOINT?.trim(),
+            },
+          }
+        : {}),
+      ...(entraTenantId && foundryBaseUrl
+        ? {
+            entra: {
+              tenantId: entraTenantId,
+              clientId,
+              foundryBaseUrl,
+              scope: env.CLAUDE_CODE_GATEWAY_IDP_SCOPES?.trim(),
+            },
+          }
+        : {}),
     })
   } catch {
     return undefined
@@ -710,9 +758,15 @@ async function discoverOidcEndpoints(
 export async function startGatewayIdpLoopbackSignIn(
   connection: GatewayIdpConnection,
 ): Promise<GatewayIdpSignInHandle> {
-  const { authorizationEndpoint, tokenEndpoint } = await discoverOidcEndpoints(
-    connection.oidc,
-  )
+  const { authorizationEndpoint, tokenEndpoint } =
+    connection.provider === 'foundry' && connection.entra
+      ? {
+          authorizationEndpoint: `https://login.microsoftonline.com/${encodeURIComponent(connection.entra.tenantId)}/oauth2/v2.0/authorize`,
+          tokenEndpoint:
+            connection.oidc.tokenEndpoint ??
+            `https://login.microsoftonline.com/${encodeURIComponent(connection.entra.tenantId)}/oauth2/v2.0/token`,
+        }
+      : await discoverOidcEndpoints(connection.oidc)
   const pkce = generateGatewayIdpPkce()
   const scopes = resolveGatewayIdpScopes(connection.oidc)
 
@@ -751,12 +805,18 @@ export async function startGatewayIdpLoopbackSignIn(
       return
     }
     if ('error' in parsed) {
+      const formattedError =
+        connection.provider === 'vertex' ||
+        connection.provider === 'foundry' ||
+        parsed.error.toLowerCase().includes('redirect')
+          ? formatWorkforceRedirectError(parsed.error)
+          : parsed.error
       res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' })
-      res.end(`Sign-in failed: ${parsed.error}`)
+      res.end(`Sign-in failed: ${formattedError}`)
       if (!settled) {
         settled = true
         closeServer()
-        rejectCode(new GatewayIdpError('callback', parsed.error))
+        rejectCode(new GatewayIdpError('callback', formattedError))
       }
       return
     }
@@ -776,16 +836,24 @@ export async function startGatewayIdpLoopbackSignIn(
     server!.listen(0, '127.0.0.1', () => resolve())
   })
   const address = server.address() as AddressInfo
-  const redirectUri = `http://127.0.0.1:${address.port}${GATEWAY_IDP_CALLBACK_PATH}`
-  const authorizationUrl = buildGatewayIdpAuthorizationUrl({
-    authorizationEndpoint,
-    clientId: connection.oidc.clientId,
-    redirectUri,
-    codeChallenge: pkce.codeChallenge,
-    state: pkce.state,
-    scopes,
-    audience: connection.oidc.audience,
-  })
+  const redirectUri = buildWorkforceIdentityCallbackUri(address.port)
+  const authorizationUrl =
+    connection.provider === 'foundry' && connection.entra
+      ? buildEntraIdFoundryAuthUrl({
+          config: connection.entra,
+          port: address.port,
+          state: pkce.state,
+          codeChallenge: pkce.codeChallenge,
+        })
+      : buildGatewayIdpAuthorizationUrl({
+          authorizationEndpoint,
+          clientId: connection.oidc.clientId,
+          redirectUri,
+          codeChallenge: pkce.codeChallenge,
+          state: pkce.state,
+          scopes,
+          audience: connection.oidc.audience,
+        })
 
   const tokens = codePromise.then(async code => {
     const body = new URLSearchParams({
@@ -831,6 +899,31 @@ export async function startGatewayIdpLoopbackSignIn(
       )
     }
     const nowMs = Date.now()
+    if (connection.provider === 'vertex' && connection.wif) {
+      const subjectToken =
+        typeof payload.id_token === 'string' && payload.id_token
+          ? payload.id_token
+          : payload.access_token
+      const sts = await exchangeWorkforceIdentityStsToken({
+        subjectToken,
+        subjectTokenType:
+          typeof payload.id_token === 'string' && payload.id_token
+            ? 'urn:ietf:params:oauth:token-type:id_token'
+            : 'urn:ietf:params:oauth:token-type:access_token',
+        wif: connection.wif,
+      })
+      return {
+        accessToken: sts.accessToken,
+        ...(typeof payload.id_token === 'string' && {
+          idToken: payload.id_token,
+        }),
+        ...(typeof payload.refresh_token === 'string' && {
+          refreshToken: payload.refresh_token,
+        }),
+        expiresAtMs: nowMs + sts.expiresInSec * 1000,
+        ...(typeof payload.scope === 'string' && { scope: payload.scope }),
+      } satisfies GatewayIdpTokenSet
+    }
     const expiresAtMs = resolveGatewayIdpTokenExpiryMs(
       connection.oidc,
       payload,

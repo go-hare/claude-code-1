@@ -341,11 +341,15 @@ export async function authLogin({
     }
     const {
       createGatewayIdpLoginController,
+      ENTRA_BROKER_LABEL,
+      FOUNDRY_BASE_URL_LABEL,
       GATEWAY_IDP_PASTE_PROMPT,
       GATEWAY_IDP_REDIRECT_HINT,
       getSshPortForwardHint,
       isSshOrHeadlessLinux,
       resolveConfiguredGatewayIdpConnection,
+      WORKFORCE_IDENTITY_AUDIENCE_LABEL,
+      WORKFORCE_IDENTITY_IDP_LABEL,
     } = await import('../../services/oauth/gatewayIdp.js')
     const connection = resolveConfiguredGatewayIdpConnection()
     if (!connection) {
@@ -372,8 +376,14 @@ export async function authLogin({
     let rl: ReturnType<typeof createInterface> | undefined
     const unsubscribe = controller.subscribe(state => {
       if (state.state === 'waiting') {
+        const providerDetail =
+          connection.provider === 'vertex' && connection.wif
+            ? `${WORKFORCE_IDENTITY_IDP_LABEL} (${WORKFORCE_IDENTITY_AUDIENCE_LABEL}: ${connection.wif.audience})\n`
+            : connection.provider === 'foundry' && connection.entra
+              ? `${FOUNDRY_BASE_URL_LABEL}: ${connection.entra.foundryBaseUrl} via ${ENTRA_BROKER_LABEL}\n`
+              : ''
         process.stdout.write(
-          `\nOpen this address to sign in to your organization's gateway:\n${state.authorizationUrl}\n\n${GATEWAY_IDP_REDIRECT_HINT}\n`,
+          `\n${providerDetail}Open this address to sign in to your organization's gateway:\n${state.authorizationUrl}\n\n${GATEWAY_IDP_REDIRECT_HINT}\n`,
         )
         const sshHint =
           state.sshHint ?? getSshPortForwardHint(state.authorizationUrl)

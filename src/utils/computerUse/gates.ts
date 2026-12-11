@@ -3,6 +3,7 @@ import type { CoordinateMode, CuSubGates } from '@ant/computer-use-mcp/types'
 
 import { getDynamicConfig_CACHED_MAY_BE_STALE } from '../../services/analytics/growthbook.js'
 import { isCodeModeEnabled } from '../../services/codeMode/optIn.js'
+import { logForDebugging } from '../debug.js'
 import { isEnvTruthy } from '../envUtils.js'
 import { getBootstrapSessionHost, HostSlot } from '../sessionHost.js'
 
@@ -79,6 +80,9 @@ function hasRequiredSubscription(): boolean {
 export function getChicagoEnabled(): boolean {
   // Official 2.1.339 (#63): Computer Use on macOS requires macOS 14.0 or later.
   if (process.platform === 'darwin' && !isMacOSComputerUseSupported()) {
+    logForDebugging(
+      `[Computer Use] disabled: ${SCREEN_CAPTURE_KIT_REQUIRES_MACOS_14}`,
+    )
     return false
   }
   // Official 2.1.328: Computer Use is disabled while Code Mode is active.

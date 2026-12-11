@@ -821,4 +821,32 @@ export function storeOAuthAccountInfo({
       // artifactAutoReact optional in isolation
     }
   }
+  // Official 2.1.340 (#168): Persist hybrid-organization-lock.json for Team /
+  // Enterprise claude.ai sign-ins so expired OAuth never falls back silently
+  // to saved Console API-key billing.
+  if (
+    organizationUuid &&
+    (process.env.NODE_ENV !== 'test' || Boolean(process.env.CLAUDE_CONFIG_DIR))
+  ) {
+    try {
+      const { getSubscriptionType } =
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        require('../../utils/auth.js') as typeof import('../../utils/auth.js')
+      const subType = getSubscriptionType()
+      if (subType === 'team' || subType === 'enterprise') {
+        const { writeHybridOrganizationLock } =
+          // eslint-disable-next-line @typescript-eslint/no-require-imports
+          require('../../utils/auth/hybridOrgLock.js') as typeof import('../../utils/auth/hybridOrgLock.js')
+        writeHybridOrganizationLock({
+          organizationUuid,
+          organizationName: displayName,
+          subscriptionType: subType,
+          accountUuid,
+          lockedAtMs: Date.now(),
+        })
+      }
+    } catch {
+      // best-effort lock persistence
+    }
+  }
 }

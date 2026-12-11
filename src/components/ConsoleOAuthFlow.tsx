@@ -35,12 +35,16 @@ import { clearOpenAIClientCache } from '../services/api/openai/client.js';
 import { OAuthService } from '../services/oauth/index.js';
 import {
   createGatewayIdpLoginController,
+  ENTRA_BROKER_LABEL,
+  FOUNDRY_BASE_URL_LABEL,
   GATEWAY_IDP_PASTE_PROMPT,
   GATEWAY_IDP_REDIRECT_HINT,
   type GatewayIdpConnection,
   type GatewayIdpLoginController,
   type GatewayIdpLoginState,
   resolveConfiguredGatewayIdpConnection,
+  WORKFORCE_IDENTITY_AUDIENCE_LABEL,
+  WORKFORCE_IDENTITY_IDP_LABEL,
 } from '../services/oauth/gatewayIdp.js';
 import { getOauthAccountInfo, validateForceLoginOrg } from '../utils/auth.js';
 import {
@@ -987,9 +991,25 @@ function GatewayIdpConnectStep({
     );
   }
   if (idpState.state === 'waiting') {
+    const providerTitle =
+      connection.provider === 'vertex'
+        ? `Sign in with ${WORKFORCE_IDENTITY_IDP_LABEL}`
+        : connection.provider === 'foundry'
+          ? `Sign in to ${FOUNDRY_BASE_URL_LABEL}`
+          : "Sign in with your organization's identity provider";
     return (
       <Box flexDirection="column" gap={1} marginTop={1}>
-        <Text bold>Sign in with your organization&apos;s identity provider</Text>
+        <Text bold>{providerTitle}</Text>
+        {connection.provider === 'vertex' && connection.wif ? (
+          <Text dimColor>
+            {WORKFORCE_IDENTITY_AUDIENCE_LABEL}: {connection.wif.audience}
+          </Text>
+        ) : null}
+        {connection.provider === 'foundry' && connection.entra ? (
+          <Text dimColor>
+            {FOUNDRY_BASE_URL_LABEL}: {connection.entra.foundryBaseUrl} ({ENTRA_BROKER_LABEL})
+          </Text>
+        ) : null}
         <Link url={idpState.authorizationUrl} />
         <Text dimColor>{GATEWAY_IDP_REDIRECT_HINT}</Text>
         {idpState.sshHint ? <Text dimColor>{idpState.sshHint}</Text> : null}

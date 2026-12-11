@@ -24,6 +24,7 @@ import {
 } from '../bootstrap/state.js'
 import {
   buildBridgeFastModeSnapshot,
+  RemoteControlStartupPromptGuard,
   sliceTaskOutputPage,
   type TaskOutputPageRequest,
 } from './wave345BridgeRuntime.js'
@@ -107,6 +108,7 @@ import {
   isBridgeEnabledBlocking,
   isCseShimEnabled,
   isEnvLessBridgeEnabled,
+  resolveRemoteControlStartupConsent,
 } from './bridgeEnabled.js'
 import {
   archiveBridgeSession,
@@ -115,7 +117,11 @@ import {
 } from './createSession.js'
 import { createTitleWriteScheduler } from './titleWriteScheduler.js'
 import { getPersistedBridgeSession } from './bridgeSessionMeta.js'
-import { HOST_ACCOUNT_CHANGED_HINT } from './hostSignedOut.js'
+import {
+  classifyAccountIdentityChange,
+  HELD_REPLY_ACCOUNT_CHANGED,
+  HOST_ACCOUNT_CHANGED_HINT,
+} from './hostSignedOut.js'
 import { logBridgeSkip } from './debugUtils.js'
 import { checkEnvLessBridgeMinVersion } from './envLessBridgeConfig.js'
 import { getPollIntervalConfig } from './pollConfig.js'
@@ -255,6 +261,18 @@ export type InitBridgeOptions = {
    * #1860: Provide slash commands to deduplicate and advertise on `initialize`.
    */
   getInitializeCommands?: () => readonly import('./bridgeMessaging.js').BridgeSlashCommandInput[]
+  /**
+   * Official 2.1.339 (#54) & 2.1.340 (#134): Remote Control autostart consent
+   * gating and startup prompt/typeahead isolation.
+   */
+  autostart?: boolean
+  userRemoteControlAtStartup?: boolean
+  hasUserConsentDecision?: boolean
+  userConsented?: boolean
+  startupPromptGuard?: RemoteControlStartupPromptGuard
+  onStartupConsentRequired?: (
+    guard: RemoteControlStartupPromptGuard,
+  ) => boolean | Promise<boolean>
 }
 
 export type LocalBridgeSessionHolder = {
@@ -370,6 +388,12 @@ export async function initReplBridge(
     getToolPermissionContext,
     workspaceDiffComputeBudget,
     getInitializeCommands,
+    autostart,
+    userRemoteControlAtStartup,
+    hasUserConsentDecision,
+    userConsented,
+    startupPromptGuard,
+    onStartupConsentRequired,
   } = options ?? {}
   const onGetWorkspaceDiff = createOnGetWorkspaceDiff(
     host,
@@ -675,6 +699,44 @@ export async function initReplBridge(
     return null
   }
 
+  // Official 2.1.339 (#54) & 2.1.340 (#134): Resolve startup autostart consent
+  // (managed policy auto-starts silently; default asks in terminal while
+  // isolating startup typeahead via RemoteControlStartupPromptGuard).
+  if (autostart) {
+    const consent = resolveRemoteControlStartupConsent({
+      userRemoteControlAtStartup,
+      hasUserConsentDecision,
+      userConsented,
+    })
+    if (consent.mode === 'disabled') {
+      logBridgeSkip(
+        'autostart_disabled',
+        `[bridge:repl] Skipping: Remote Control autostart disabled (${consent.reason})`,
+      )
+      return null
+    }
+    if (consent.shouldPromptInTerminal) {
+      const promptGuard =
+        startupPromptGuard ?? new RemoteControlStartupPromptGuard()
+      promptGuard.openPrompt()
+      let accepted = false
+      try {
+        accepted = onStartupConsentRequired
+          ? Boolean(await onStartupConsentRequired(promptGuard))
+          : false
+      } finally {
+        promptGuard.closePrompt()
+      }
+      if (!accepted) {
+        logBridgeSkip(
+          'autostart_consent_required',
+          '[bridge:repl] Skipping: Remote Control terminal startup consent required or declined',
+        )
+        return null
+      }
+    }
+  }
+
   // 1b. Minimum version check — deferred to after the v1/v2 branch below,
   // since each implementation has its own floor (tengu_bridge_min_version
   // for v1, tengu_bridge_repl_v2_config.min_version for v2).
@@ -692,10 +754,18 @@ export async function initReplBridge(
   // host-directed ln; do not invent watcher internals here.
   if (expectedAccount) {
     const live = getOauthAccountInfoFromDisk()
-    if (!oauthAccountsMatch(live, expectedAccount)) {
+    const identityChange = classifyAccountIdentityChange(expectedAccount, live)
+    if (
+      identityChange === 'identity_changed' ||
+      !oauthAccountsMatch(live, expectedAccount)
+    ) {
+      const detailSuffix =
+        identityChange === 'identity_changed'
+          ? ` [${HELD_REPLY_ACCOUNT_CHANGED}]`
+          : ''
       logBridgeSkip(
         'revive_identity_recheck_failed',
-        '[bridge:repl] Skipping: revive identity re-check failed (store changed or unreadable since the watcher validated)',
+        `[bridge:repl] Skipping: revive identity re-check failed (store changed or unreadable since the watcher validated)${detailSuffix}`,
       )
       onStateChange?.('failed', HOST_ACCOUNT_CHANGED_HINT, 'terminal')
       return null
@@ -1518,10 +1588,17 @@ export async function initReplBridge(
     if (hostTargetOwner) {
       // densable Jn: We() fresh store read, not the getGlobalConfig cache.
       const live = getOauthAccountInfoFromDisk()
-      if (!oauthAccountsMatch(live, hostTargetOwner)) {
+      const identityChange = classifyAccountIdentityChange(
+        hostTargetOwner,
+        live,
+      )
+      if (
+        identityChange === 'identity_changed' ||
+        !oauthAccountsMatch(live, hostTargetOwner)
+      ) {
         logBridgeSkip(
           'host_target_owner_recheck_failed',
-          '[bridge:repl] Skipping: the login changed (or became unreadable) between adjudicating this conversation\u2019s owner and connecting \u2014 not attaching it to the host\u2019s session.',
+          `[bridge:repl] Skipping: the login changed (${identityChange === 'identity_changed' ? HELD_REPLY_ACCOUNT_CHANGED : 'or became unreadable'}) between adjudicating this conversation\u2019s owner and connecting \u2014 not attaching it to the host\u2019s session.`,
         )
         onStateChange?.('failed', HOST_ACCOUNT_CHANGED_HINT)
         return null

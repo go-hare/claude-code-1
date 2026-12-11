@@ -141,16 +141,32 @@ export function startControlInputLoop(
     // before the stdin loop starts draining. unexpectedResponseCallback is
     // already wired, so a matching control_response can enqueue the orphan.
     if (streamCtx.parkedPermissionResumePlan) {
+      const parkedPlan = streamCtx.parkedPermissionResumePlan
+      const parkWaitStartedAt = Date.now()
       try {
         const { waitForParkedPermissionAnswer } =
           // eslint-disable-next-line @typescript-eslint/no-require-imports
           require('../../utils/userDialog.js') as typeof import('../../utils/userDialog.js')
-        await waitForParkedPermissionAnswer({
-          waitMs: streamCtx.parkedPermissionResumePlan.waitMs,
+        const outcome = await waitForParkedPermissionAnswer({
+          waitMs: parkedPlan.waitMs,
           // Never resolves from the answer side here — the wait is purely a
           // grace window so late control_response can hit the callback above.
           answer: new Promise<null>(() => {}),
         })
+        if (outcome === null) {
+          streamCtx.controlPlane.reportParkedPendingActionStatus({
+            kind: 'unread_at_park_end',
+            requestId: parkedPlan.parked.request_id,
+            toolUseId: parkedPlan.parked.tool_use_id,
+          })
+        } else {
+          streamCtx.controlPlane.reportParkedPendingActionStatus({
+            kind: 'reported_late',
+            requestId: parkedPlan.parked.request_id,
+            toolUseId: parkedPlan.parked.tool_use_id,
+            waitMs: Math.max(0, Date.now() - parkWaitStartedAt),
+          })
+        }
       } catch {
         // densable optional
       }
@@ -785,8 +801,25 @@ export function startControlInputLoop(
             // newly selected model instead of refusing auto mode on the old one.
             const m = msg.request // for typescript (TODO: use readonly types to avoid this)
             const reqId = msg.request_id
+            const modeSource: 'user' | 'worker_metadata' | 'default' =
+              req.source === 'worker_metadata' || req.source === 'default'
+                ? req.source
+                : 'user'
             deferControlLifecycleUntilDone(() => {
               const runSetPermissionMode = () => {
+                if (
+                  streamCtx.controlPlane.shouldRejectStalePermissionMode(
+                    m.mode,
+                    modeSource,
+                  )
+                ) {
+                  const pinnedMode =
+                    streamCtx.getAppState().toolPermissionContext.mode
+                  streamCtx.sendControlResponseSuccess(msg, {
+                    mode: pinnedMode,
+                  })
+                  return
+                }
                 let appliedMode: string | undefined
                 streamCtx.setAppState(prev => {
                   const nextCtx = handleSetPermissionMode(
@@ -804,7 +837,9 @@ export function startControlInputLoop(
                 if (appliedMode !== undefined) {
                   // Official 2.1.345 (#336): pin user-chosen permission mode so
                   // stale defaults or worker metadata cannot overwrite it.
-                  streamCtx.controlPlane.pinUserPermissionMode(appliedMode)
+                  if (modeSource === 'user') {
+                    streamCtx.controlPlane.pinUserPermissionMode(appliedMode)
+                  }
                   void streamCtx.hostEngine.setPermissionMode(appliedMode)
                 }
               }

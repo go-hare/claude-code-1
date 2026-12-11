@@ -34,6 +34,10 @@ import { getPlatform } from './platform.js'
 import { detectCloudModelConfigWarnings } from './model/providers.js'
 import { getRipgrepStatus } from './ripgrep.js'
 import { SandboxManager } from './sandbox/sandbox-adapter.js'
+import {
+  diagnoseLinuxSandboxStartupFailure,
+  resolveSandboxRuntimeOnPath,
+} from './sandbox/adapter/diagnostics.js'
 import { detectOtelMissingEndpointNotices } from './status.js'
 import { getManagedFilePath } from './settings/managedPath.js'
 import { CUSTOMIZATION_SURFACES } from './settings/types.js'
@@ -721,6 +725,28 @@ export async function getDoctorDiagnostic(): Promise<DiagnosticInfo> {
           ? 'Use [1m] consistently across ANTHROPIC_MODEL and ANTHROPIC_DEFAULT_*_MODEL settings, or omit it from all of them.'
           : 'Update AWS_REGION / CLOUD_ML_REGION / VERTEX_REGION_CLAUDE_* or choose a model supported in your configured region.',
     })
+  }
+
+  // Official 2.1.341 (#243) & 2.1.345 (#356): Linux/WSL sandbox startup failure
+  // diagnostics and `@anthropic-ai/sandbox-runtime` (srt) PATH check.
+  if (SandboxManager.isSandboxEnabledInSettings()) {
+    const currentPlatform = getPlatform()
+    if (currentPlatform === 'linux' || currentPlatform === 'wsl') {
+      const linuxDiag = diagnoseLinuxSandboxStartupFailure()
+      if (linuxDiag) {
+        warnings.push({
+          issue: linuxDiag.reason,
+          fix: 'Install bubblewrap/socat or check AppArmor/SELinux/user-namespace settings, then run /sandbox.',
+        })
+      }
+    }
+    const runtimeProbe = resolveSandboxRuntimeOnPath()
+    if (!runtimeProbe.found && runtimeProbe.guidance) {
+      warnings.push({
+        issue: '@anthropic-ai/sandbox-runtime (srt) was not found on PATH',
+        fix: runtimeProbe.guidance,
+      })
+    }
   }
 
   // Official 2.1.345 (#357): List invalid managed `sandbox` setting values in `claude doctor`.

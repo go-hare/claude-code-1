@@ -872,25 +872,53 @@ export async function openAgentsViaLeftArrow(
         return
       }
       const { submitDispatch } = await import('../../daemon/bgManager.js')
-      const { CLAUDE_BG_CARRIED_PROMPTS_SHA256_ENV, hashCarriedPrompts } =
-        await import('../../daemon/bgWorker.js')
-      const carriedAgentsJson =
-        options?.checkpoint?.agents && options.checkpoint.agents.length > 0
-          ? JSON.stringify({
-              kind: 'background_handoff',
-              moveRunning: options.checkpoint.agents.map(a => {
-                const entry =
-                  a && typeof a === 'object'
-                    ? (a as { agentId?: string; description?: string })
-                    : {}
-                return {
-                  agentId: entry.agentId ?? '',
-                  description: entry.description,
-                  staysForBackgroundAgentAfterReply: true,
-                }
-              }),
-              endedAgents: [],
-            })
+      const {
+        CLAUDE_BG_CARRIED_PROMPTS_SHA256_ENV,
+        formatCronCarryNote,
+        hashCarriedPrompts,
+      } = await import('../../daemon/bgWorker.js')
+      let carriedAgentsJson: string | undefined
+      if (options?.checkpoint?.agents && options.checkpoint.agents.length > 0) {
+        const { buildBackgroundHandoffState } = await import(
+          '../../tasks/LocalAgentTask/LocalAgentTask.js'
+        )
+        const handoffTasks: Record<
+          string,
+          {
+            id: string
+            type: 'local_agent'
+            status: 'running' | 'completed' | 'failed' | 'killed'
+            description: string
+            isBackgrounded: boolean
+          }
+        > = {}
+        for (const a of options.checkpoint.agents) {
+          const entry =
+            a && typeof a === 'object'
+              ? (a as {
+                  agentId?: string
+                  id?: string
+                  description?: string
+                  status?: 'running' | 'completed' | 'failed' | 'killed'
+                })
+              : {}
+          const id = entry.agentId ?? entry.id ?? ''
+          if (!id) continue
+          handoffTasks[id] = {
+            id,
+            type: 'local_agent',
+            status: entry.status ?? 'running',
+            description: entry.description ?? '',
+            isBackgrounded: true,
+          }
+        }
+        carriedAgentsJson = JSON.stringify(
+          buildBackgroundHandoffState(handoffTasks),
+        )
+      }
+      const cronCarryNote =
+        options?.checkpoint?.cron && options.checkpoint.cron.length > 0
+          ? formatCronCarryNote(options.checkpoint.cron)
           : undefined
       await submitDispatch({
         intent: seed.intent ?? '',
@@ -915,6 +943,9 @@ export async function openAgentsViaLeftArrow(
             : {}),
           ...(carriedAgentsJson
             ? { CLAUDE_BG_BACKGROUND_HANDOFF: carriedAgentsJson }
+            : {}),
+          ...(cronCarryNote
+            ? { CLAUDE_BG_CRON_CARRY_NOTE: cronCarryNote }
             : {}),
         },
         // densable yNo: ...c?.replyOnResume?["--reply-on-resume"]:[]

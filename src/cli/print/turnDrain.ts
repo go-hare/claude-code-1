@@ -142,6 +142,7 @@ import { runWithWorkload } from 'src/utils/workloadContext.js'
 import uniqBy from 'lodash-es/uniqBy.js'
 import { pollEventDeclaredFromCommands } from 'src/utils/processUserInput/artStamps.js'
 import {
+  formatSafeguardModelFallbackEvent,
   resolvePrintSystemPrompt,
   serializePrintWireMessage,
   hasAutoModeNoCheckDenial,
@@ -1276,13 +1277,62 @@ export async function runDrainCommandQueue(
                       message?: { content?: unknown }
                     },
                   )
-                  streamCtx.output.enqueue(
-                    serializePrintWireMessage(
-                      message as unknown as Record<string, unknown>,
-                      streamCtx.wireRetractedTracker,
-                      autoModeWireOpts,
-                    ) as unknown as StdoutMessage,
+                  const wireMsg = serializePrintWireMessage(
+                    message as unknown as Record<string, unknown>,
+                    streamCtx.wireRetractedTracker,
+                    autoModeWireOpts,
                   )
+                  // Official 2.1.341 (#236): emit canonical safeguard model
+                  // fallback frame and mirror it over Remote Control bridge.
+                  if (
+                    wireMsg.type === 'system' &&
+                    (wireMsg.subtype === 'model_fallback' ||
+                      wireMsg.subtype === 'model_refusal_no_fallback' ||
+                      wireMsg.subtype === 'model_consent_fallback')
+                  ) {
+                    const fallbackFrame = formatSafeguardModelFallbackEvent({
+                      subtype: wireMsg.subtype,
+                      originalModel:
+                        typeof wireMsg.original_model === 'string'
+                          ? wireMsg.original_model
+                          : '',
+                      fallbackModel:
+                        typeof wireMsg.fallback_model === 'string'
+                          ? wireMsg.fallback_model
+                          : undefined,
+                      safeguardFallbackByCategory:
+                        typeof wireMsg.safeguard_fallback_by_category ===
+                        'string'
+                          ? wireMsg.safeguard_fallback_by_category
+                          : undefined,
+                      reason:
+                        typeof wireMsg.reason === 'string'
+                          ? wireMsg.reason
+                          : undefined,
+                      sessionId:
+                        typeof wireMsg.session_id === 'string'
+                          ? wireMsg.session_id
+                          : '',
+                      uuid:
+                        typeof wireMsg.uuid === 'string' ? wireMsg.uuid : '',
+                    })
+                    streamCtx.bridgeHandle?.sendModelFallback?.({
+                      kind: fallbackFrame.subtype,
+                      originalModel: fallbackFrame.original_model,
+                      fallbackModel: fallbackFrame.fallback_model,
+                      safeguardFallbackByCategory:
+                        fallbackFrame.safeguard_fallback_by_category,
+                      reason: fallbackFrame.reason,
+                    })
+                    streamCtx.output.enqueue({
+                      ...wireMsg,
+                      ...fallbackFrame,
+                    } as unknown as StdoutMessage)
+                  } else {
+                    streamCtx.output.enqueue(
+                      wireMsg as unknown as StdoutMessage,
+                    )
+                  }
                 }
               }
             },

@@ -47,6 +47,7 @@ import {
   type DeferredClose,
   disposeTransportClose,
   evaluateEpochStaleRecoveryBudget,
+  evaluateClockSkewAwareRemint,
   evaluateRecoverableCloseBudgets,
   classifyProactiveRemintResult,
   formatCloseCause,
@@ -143,8 +144,12 @@ import { logBridgeSkip } from './debugUtils.js'
 import { logForDebugging } from '../utils/debug.js'
 import { logForDiagnosticsNoPII } from '../utils/diagLogs.js'
 import {
+  classifyAccountIdentityChange,
   classifyMissingOAuthToken,
   formatSignedOutStoppingLog,
+  HELD_REPLY_ACCOUNT_CHANGED,
+  HOST_ACCOUNT_CHANGED_HINT,
+  hostHintForTeardownReason,
   SIGNED_OUT_CLI_HINT,
   teardownReasonForMissingOAuth,
 } from './hostSignedOut.js'
@@ -659,7 +664,8 @@ export async function initEnvLessBridgeCore(
   const inboundRequeueTracker = new InboundBridgeRequeueTracker()
   const accountIdentityWatcher = new BridgeAccountIdentityWatcher()
   const titleSyncCoordinator = new BridgeTitleSyncCoordinator()
-  accountIdentityWatcher.recordInitialIdentity(getAccountIdentity?.())
+  const initialAccountIdentity = getAccountIdentity?.()
+  accountIdentityWatcher.recordInitialIdentity(initialAccountIdentity)
   titleSyncCoordinator.seedFromTail(initialCustomTitle ?? title)
   const codeModeDecision = resolveBridgeCodeModePropagation({
     codeModeOptIn: Boolean(codeModeOptIn),
@@ -1416,14 +1422,30 @@ export async function initEnvLessBridgeCore(
         onInboundMessage
           ? msg => {
               // Official 2.1.340 (#169): stop active RC immediately if machine switched accounts.
-              const acctCheck = accountIdentityWatcher.checkCurrentIdentity(
-                getAccountIdentity?.(),
-              )
-              if (acctCheck.changed) {
+              const currentIdentity = getAccountIdentity?.()
+              const acctCheck =
+                accountIdentityWatcher.checkCurrentIdentity(currentIdentity)
+              const identityClassification = initialAccountIdentity
+                ? classifyAccountIdentityChange(
+                    initialAccountIdentity,
+                    currentIdentity,
+                  )
+                : undefined
+              if (
+                acctCheck.changed ||
+                identityClassification === 'identity_changed'
+              ) {
+                const lockReason = acctCheck.changed
+                  ? acctCheck.remoteControlLockReason
+                  : HELD_REPLY_ACCOUNT_CHANGED
+                const reason = acctCheck.changed
+                  ? acctCheck.reason
+                  : teardownReasonForMissingOAuth('identity_changed')
                 logForDebugging(
-                  `[remote-bridge] Account switched (${acctCheck.remoteControlLockReason}) — stopping Remote Control`,
+                  `[remote-bridge] Account switched (${lockReason}) — stopping Remote Control`,
                 )
-                void teardown({ reason: acctCheck.reason })
+                onStateChange?.('failed', HOST_ACCOUNT_CHANGED_HINT)
+                void teardown({ reason })
                 return
               }
               transientRefusalAttempts = 0
@@ -1710,12 +1732,20 @@ export async function initEnvLessBridgeCore(
     // Official 2.1.341 (#234) & 2.1.345 (#337): single transient 403/401 refusal
     // (including when local clock is ahead) retries via 401 remint recovery
     // instead of immediately terminating the Remote Control session.
+    const remintDecision = evaluateClockSkewAwareRemint({
+      status: code,
+      attempt: transientRefusalAttempts,
+      hasRefreshHandler: Boolean(onAuth401),
+      clockSkewCorrected: sharedBridgeClockSkew.clockSkewCorrected,
+      clockSkewMs: sharedBridgeClockSkew.clockSkewMs,
+    })
     if (
+      remintDecision.shouldRemint &&
       shouldRetryTransientBridgeRefusal({
         status: code,
         attempt: transientRefusalAttempts,
         hasRefreshHandler: Boolean(onAuth401),
-        clockSkewCorrected: sharedBridgeClockSkew.clockSkewCorrected,
+        clockSkewCorrected: remintDecision.clockSkewCorrected,
       })
     ) {
       transientRefusalAttempts++
@@ -1919,16 +1949,26 @@ export async function initEnvLessBridgeCore(
 
       let oauthToken = getAccessToken() ?? staleBefore
       if (!oauthToken) {
-        // densable 2.1.238 #26 — missing Claude.ai OAuth → signed_out, not remint.
-        const classified = classifyMissingOAuthToken()
-        if (classified === 'signed_out') {
+        // densable 2.1.238 #26 & 2.1.340 #169 — missing Claude.ai OAuth or
+        // switched account → signed_out / identity_changed, not remint.
+        const classified =
+          classifyAccountIdentityChange(
+            initialAccountIdentity,
+            getAccountIdentity?.(),
+          ) ?? classifyMissingOAuthToken()
+        if (classified === 'signed_out' || classified === 'identity_changed') {
           const reason = teardownReasonForMissingOAuth(classified)
           const envKind = process.env.CLAUDE_CODE_ENVIRONMENT_KIND ?? 'unknown'
           logForDebugging(formatSignedOutStoppingLog(envKind, reason))
           logForDiagnosticsNoPII('info', 'bridge_repl_v2_signed_out')
           if (!tornDown) {
             void teardown({ reason })
-            onStateChange?.('failed', SIGNED_OUT_CLI_HINT)
+            onStateChange?.(
+              'failed',
+              classified === 'signed_out'
+                ? SIGNED_OUT_CLI_HINT
+                : hostHintForTeardownReason(reason),
+            )
           }
           return
         }
@@ -2995,8 +3035,27 @@ export async function initEnvLessBridgeCore(
     },
     checkAccountIdentityChange(current) {
       const result = accountIdentityWatcher.checkCurrentIdentity(current)
-      if (result.changed) {
-        void teardown({ reason: result.reason })
+      const classified = initialAccountIdentity
+        ? classifyAccountIdentityChange(initialAccountIdentity, current)
+        : undefined
+      if (result.changed || classified === 'identity_changed') {
+        const reason = result.changed
+          ? result.reason
+          : teardownReasonForMissingOAuth('identity_changed')
+        onStateChange?.('failed', HOST_ACCOUNT_CHANGED_HINT)
+        void teardown({ reason })
+        if (!result.changed) {
+          return {
+            changed: true,
+            reason: 'host_account_changed',
+            remoteControlLockReason: HELD_REPLY_ACCOUNT_CHANGED,
+            initialAccount:
+              initialAccountIdentity?.accountUuid ??
+              initialAccountIdentity?.emailAddress ??
+              '',
+            currentAccount: current?.accountUuid ?? current?.emailAddress ?? '',
+          }
+        }
       }
       return result
     },

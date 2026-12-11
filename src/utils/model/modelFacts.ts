@@ -56,6 +56,7 @@ export type ModelFacts = {
     capsEffortWhenDisabled: boolean
   }
   acceptsTemperature: boolean
+  supportsAutoModeClassifier?: boolean
 }
 
 /** densable `UZn` @188233452 */
@@ -219,6 +220,7 @@ export function getModelFacts(
       capsEffortWhenDisabled: modelClampsEffortWhenThinkingDisabled(model),
     },
     acceptsTemperature: acceptsTemperatureFor(canonical),
+    supportsAutoModeClassifier: modelSupportsAutoModeClassifier(model),
   }
 }
 

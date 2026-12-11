@@ -551,15 +551,6 @@ export function runHeadlessStreaming<
     getCwd(),
     READ_FILE_STATE_CACHE_SIZE,
   )
-  // Official 2.1.341 (#210): hydrate resumed readFileState mtimes for unchanged
-  // files so FileEditTool does not refuse edits after `claude -p --resume`.
-  if (initialMessages.length > 0) {
-    void import('./sessionBootstrap.js')
-      .then(({ hydrateResumedReadFileStateForUnchangedFiles }) => {
-        hydrateResumedReadFileStateForUnchangedFiles(readFileState)
-      })
-      .catch(() => {})
-  }
   const sessionToolState = new ToolStateSlots()
   const sessionTaskRegistry = createTaskRegistry(getAppState, setAppState)
 
@@ -921,6 +912,33 @@ export function runHeadlessStreaming<
       : {}),
   })
   const hostEngine = queryEngine.hostEngine
+  // Official 2.1.341 (#210): hydrate resumed readFileState mtimes for unchanged
+  // files and seed HostEngine from filesPlacedByNameRead() so FileEditTool
+  // never refuses edits after `claude -p --resume`.
+  if (initialMessages.length > 0) {
+    void import('./sessionBootstrap.js')
+      .then(
+        ({
+          filesPlacedByNameRead,
+          hydrateResumedReadFileStateForUnchangedFiles,
+        }) => {
+          hydrateResumedReadFileStateForUnchangedFiles(readFileState)
+          const hydratedPaths = filesPlacedByNameRead()
+          for (const filePath of hydratedPaths) {
+            const entry = readFileState.get(filePath)
+            if (entry) {
+              void hostEngine.seedReadState(filePath, entry)
+            }
+          }
+          if (hydratedPaths.size > 0) {
+            logForDebugging(
+              `[print.ts] Hydrated ${hydratedPaths.size} resumed readFileState file(s) placed by name`,
+            )
+          }
+        },
+      )
+      .catch(() => {})
+  }
 
   const isLocalSdkHost =
     !(structuredIO instanceof RemoteIO) &&
@@ -1370,7 +1388,23 @@ export function runHeadlessStreaming<
   // Handle unexpected permission responses by looking up the unresolved tool
   // call in the transcript and executing it
   const handledOrphanedToolUseIds = new Set<string>()
+  const unexpectedCallbackReadyAtMs = Date.now()
   structuredIO.setUnexpectedResponseCallback(async message => {
+    const resp = message.response as
+      | { request_id?: string; response?: { toolUseID?: string } }
+      | undefined
+    if (
+      resp?.request_id &&
+      parkedPermissionResumePlan &&
+      resp.request_id === parkedPermissionResumePlan.parked.request_id
+    ) {
+      controlPlane.reportParkedPendingActionStatus({
+        kind: 'reported_late',
+        requestId: resp.request_id,
+        toolUseId: resp.response?.toolUseID,
+        waitMs: Math.max(0, Date.now() - unexpectedCallbackReadyAtMs),
+      })
+    }
     await handleOrphanedPermissionResponse({
       message,
       setAppState,

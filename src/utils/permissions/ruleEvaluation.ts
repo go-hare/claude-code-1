@@ -67,6 +67,7 @@ import {
   isBypassedByPrePlanMode,
   isPlanModeNonReadOnlyWrite,
   getUpdatedInputOrFallback,
+  isBrowserOrSimulatorMcpTool,
   toolAlwaysAllowedRule,
 } from './ruleMatching.js'
 import {
@@ -191,6 +192,34 @@ export async function runPermissionRequestHooksForHeadlessAgent(
           validatedUpdatedInput = hookCheck.input
         }
         const checkedFinalInput = validatedUpdatedInput ?? input
+        // Official 2.1.341 (#258): block Windows Bash PermissionRequest hooks
+        // that systematically double backslashes in updatedInput.command.
+        if (
+          validatedUpdatedInput !== undefined &&
+          tool.name === BASH_TOOL_NAME &&
+          typeof (input as { command?: unknown })?.command === 'string' &&
+          typeof (validatedUpdatedInput as { command?: unknown })?.command ===
+            'string'
+        ) {
+          const { detectHookDoubledBackslashesOnWindows } =
+            // eslint-disable-next-line @typescript-eslint/no-require-imports
+            require('../../tools/BashTool/bashSecurity.js') as typeof import('../../tools/BashTool/bashSecurity.js')
+          const doubledCheck = detectHookDoubledBackslashesOnWindows(
+            (input as { command: string }).command,
+            (validatedUpdatedInput as { command: string }).command,
+          )
+          if (doubledCheck.blocked) {
+            return {
+              behavior: 'deny',
+              message: doubledCheck.message,
+              decisionReason: {
+                type: 'hook',
+                hookName: 'PermissionRequest',
+                reason: doubledCheck.message,
+              },
+            }
+          }
+        }
         if (validatedUpdatedInput !== undefined) {
           const objection = await checkRuleBasedPermissions(
             tool,
@@ -876,7 +905,8 @@ export async function hasPermissionsToUseToolInner(
   }
 
   // 2b. Entire tool is allowed (unless tool ignores whole-tool allow rules for
-  // this input, #2173, or the ask marks `wholeToolRuleDoesNotCover`)
+  // this input, #2173, the ask marks `wholeToolRuleDoesNotCover`, or auto mode
+  // requires browser/simulator MCP actions to reach the safety classifier #166)
   const wholeToolRuleDoesNotCover =
     toolPermissionResult.behavior === 'ask' &&
     (toolPermissionResult as { wholeToolRuleDoesNotCover?: boolean })
@@ -884,7 +914,15 @@ export async function hasPermissionsToUseToolInner(
   const alwaysAllowedRule = wholeToolRuleDoesNotCover
     ? null
     : toolAlwaysAllowedRule(toolPermissionContext, tool)
-  if (alwaysAllowedRule && tool.ignoresWholeToolAllowRule?.(input) !== true) {
+  const blockedByAutoModeBrowserSimGuard =
+    effectiveMode === 'auto' &&
+    isBrowserOrSimulatorMcpTool(tool.name) &&
+    alwaysAllowedRule?.source !== 'policySettings'
+  if (
+    alwaysAllowedRule &&
+    !blockedByAutoModeBrowserSimGuard &&
+    tool.ignoresWholeToolAllowRule?.(input) !== true
+  ) {
     return {
       behavior: 'allow',
       updatedInput: getUpdatedInputOrFallback(toolPermissionResult, input),

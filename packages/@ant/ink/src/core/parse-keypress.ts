@@ -6,7 +6,10 @@
  */
 import { Buffer } from 'buffer'
 import { StringDecoder } from 'string_decoder'
-import { SPECIAL_KEY_NAMES } from './events/keyboard-event.js'
+import {
+  isNamedSpecialKey,
+  SPECIAL_KEY_NAMES,
+} from './events/keyboard-event.js'
 import { familyFromTerm } from './terminalCapabilities.js'
 import { attacherCaps } from './termio/osc.js'
 import { FOCUS_IN, FOCUS_OUT, PASTE_END, PASTE_START } from './termio/csi.js'
@@ -1474,13 +1477,22 @@ function parseMouseEvent(s: string): ParsedMouse | null {
  * typing or voice dictation never triggers menu/question navigation or cancel.
  */
 function pushLiteralTextKey(keys: ParsedInput[], slice: string): void {
-  if (slice.length > 1 && SPECIAL_KEY_NAMES.has(slice.toLowerCase())) {
+  const parsed = parseKeypress(slice)
+  const lower = slice.toLowerCase()
+  if (
+    slice.length > 1 &&
+    (SPECIAL_KEY_NAMES.has(lower) ||
+      isNamedSpecialKey(
+        { key: parsed.sequence ?? '', name: parsed.name ?? '' },
+        lower,
+      ))
+  ) {
     for (const ch of slice) {
       keys.push(parseKeypress(ch))
     }
     return
   }
-  keys.push(parseKeypress(slice))
+  keys.push(parsed)
 }
 
 function emitParsedTextKeys(keys: ParsedInput[], text: string): void {

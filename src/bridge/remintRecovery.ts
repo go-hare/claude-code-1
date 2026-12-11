@@ -555,6 +555,17 @@ export function disposeTransportClose(input: {
   leakCeilingMs?: number
   nowMs?: number
   isRecoverable?: (code: number) => boolean
+  /**
+   * Official 2.1.341 (#234) & 2.1.345 (#337): optional clock-skew-aware remint
+   * context for transient 401/403 refusals.
+   */
+  clockSkewAware?: {
+    attempt: number
+    hasRefreshHandler: boolean
+    serverDateHeader?: string | null
+    clockSkewCorrected?: boolean
+    clockSkewMs?: number
+  }
 }): CloseDisposition {
   if (input.tornDown) return 'ignore'
   if (input.staleTransport) return 'ignore'
@@ -570,6 +581,20 @@ export function disposeTransportClose(input: {
   const recoverable =
     input.isRecoverable ?? ((c: number) => isRecoverableCloseCode(c))
   if (input.code !== undefined && recoverable(input.code)) return 'recover'
+  if (
+    input.clockSkewAware &&
+    evaluateClockSkewAwareRemint({
+      status: input.code,
+      serverDateHeader: input.clockSkewAware.serverDateHeader,
+      attempt: input.clockSkewAware.attempt,
+      hasRefreshHandler: input.clockSkewAware.hasRefreshHandler,
+      localNowMs: input.nowMs,
+      clockSkewCorrected: input.clockSkewAware.clockSkewCorrected,
+      clockSkewMs: input.clockSkewAware.clockSkewMs,
+    }).shouldRemint
+  ) {
+    return 'recover'
+  }
   return 'fail'
 }
 
@@ -770,6 +795,8 @@ export function evaluateClockSkewAwareRemint(params: {
   attempt: number
   hasRefreshHandler: boolean
   localNowMs?: number
+  clockSkewCorrected?: boolean
+  clockSkewMs?: number
 }): {
   shouldRemint: boolean
   clockSkewMs: number
@@ -779,10 +806,15 @@ export function evaluateClockSkewAwareRemint(params: {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     require('./wave345BridgeRuntime.js') as typeof import('./wave345BridgeRuntime.js')
   const tracker = new BridgeClockSkewTracker()
-  const skew = tracker.observeServerDateHeader(
-    params.serverDateHeader,
-    params.localNowMs,
-  )
+  const skew = params.serverDateHeader
+    ? tracker.observeServerDateHeader(
+        params.serverDateHeader,
+        params.localNowMs,
+      )
+    : {
+        offsetMs: params.clockSkewMs ?? 0,
+        clockSkewCorrected: params.clockSkewCorrected === true,
+      }
   const shouldRemint = shouldRetryTransientBridgeRefusal({
     status: params.status,
     attempt: params.attempt,

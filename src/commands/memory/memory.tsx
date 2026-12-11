@@ -7,6 +7,7 @@ import { MemoryFileSelector } from '../../components/memory/MemoryFileSelector.j
 import { getRelativeMemoryPath } from '../../components/memory/MemoryUpdateNotification.js';
 import type { LocalJSXCommandCall } from '../../types/command.js';
 import { expireUserContextReadAhead } from '../../context.js';
+import { MEMORY_PAUSED_THIS_SESSION_MESSAGE, setAutoMemoryOffThisSession } from '../../memdir/paths.js';
 import { clearMemoryFileCaches, getMemoryFiles } from '../../utils/claudemd.js';
 import { openFileInExternalEditor } from '../../utils/editor.js';
 import { getClaudeConfigHomeDir } from '../../utils/envUtils.js';
@@ -131,7 +132,20 @@ function MemoryCommand({
   );
 }
 
-export const call: LocalJSXCommandCall = async onDone => {
+export const call: LocalJSXCommandCall = async (onDone, _context, args) => {
+  const trimmedArgs = args?.trim().toLowerCase();
+  if (trimmedArgs === 'off' || trimmedArgs === 'pause') {
+    setAutoMemoryOffThisSession(true);
+    expireUserContextReadAhead();
+    onDone(MEMORY_PAUSED_THIS_SESSION_MESSAGE, { display: 'system' });
+    return null;
+  }
+  if (trimmedArgs === 'on' || trimmedArgs === 'resume') {
+    setAutoMemoryOffThisSession(false);
+    expireUserContextReadAhead();
+    onDone('Auto-memory resumed for this session.', { display: 'system' });
+    return null;
+  }
   clearMemoryFileCaches();
   // Official 2.1.336 #198 (`chunk-dmpfsyh3.js@33095` `Eld`): expire any
   // pre-turn userContext read-ahead when `/memory` reloads memory files.

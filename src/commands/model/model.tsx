@@ -221,6 +221,14 @@ export async function saveModelWithConfigSetHook(
   previousModel: string | null | undefined,
   persistFn: (finalModel: string | null) => void = finalModel => {
     updateSettingsForSource('userSettings', { model: finalModel ?? undefined });
+    try {
+      const { replaceInitialModelSettingLayer } =
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        require('../../utils/model/orgDefaultModel.js') as typeof import('../../utils/model/orgDefaultModel.js');
+      replaceInitialModelSettingLayer(finalModel ? 'userSettings' : null);
+    } catch {
+      // optional in isolated tests
+    }
   },
   signal?: AbortSignal,
 ): Promise<SaveModelHookResult> {

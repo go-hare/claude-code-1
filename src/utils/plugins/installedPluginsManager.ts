@@ -1067,6 +1067,8 @@ export type InstalledPluginWriteMetadata = InstalledPlugin & {
   sourceCommand?: string
   sourceProducerPath?: string
   previousProducerPaths?: string[]
+  /** Official 2.1.340 (#170) — third-party marketplace listing snapshot at install time */
+  pinnedListing?: PluginInstallationEntry['pinnedListing']
 }
 
 export function addInstalledPlugin(
@@ -1093,6 +1095,9 @@ export function addInstalledPlugin(
     }),
     ...(metadata.previousProducerPaths !== undefined && {
       previousProducerPaths: metadata.previousProducerPaths,
+    }),
+    ...(metadata.pinnedListing !== undefined && {
+      pinnedListing: metadata.pinnedListing,
     }),
   }
 

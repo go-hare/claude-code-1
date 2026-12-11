@@ -185,7 +185,7 @@ describe('ModelPicker search overlay gating, Config Model deferEffortApply/rever
       // Official 2.1.334 #419: >25 models starts in search mode; type 'o' to filter
       stdin.write('o');
       await sleep(60);
-      expect(readScreenText(stdout)).toContain('Esc to clear');
+      expect(readScreenText(stdout)).toContain('esc to clear');
 
       stdin.write('\x1b[Z');
       await sleep(60);

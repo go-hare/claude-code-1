@@ -26,6 +26,7 @@ import {
   formatSafeguardModelFallbackEvent,
   PrintTextResults,
   resolveBuiltInCommandErrorResult,
+  serializePrintWireMessage,
 } from '../outputFormatting.js'
 import {
   filesPlacedByNameRead,
@@ -468,5 +469,48 @@ describe('Wave 2C (2.1.339–2.1.345) Print, Headless, SessionStorage & Teleport
         env: {},
       }),
     ).toBe(false)
+  })
+
+  test('All print/headless Wave 2C runtime helpers (#210, #228, #236, #336) are wired into production callers', () => {
+    // Behavioral check: serializePrintWireMessage formats safeguard model fallback frames
+    const serialized = serializePrintWireMessage({
+      type: 'system',
+      subtype: 'model_consent_fallback',
+      originalModel: 'claude-opus-4-6',
+      fallbackModel: 'claude-sonnet-4-6',
+      safeguardFallbackByCategory: 'cyber',
+      reason: 'safeguard_fallback',
+      sessionId: 'sess-wire',
+      uuid: 'uuid-wire-1',
+    }) as Record<string, unknown>
+    expect(serialized.original_model).toBe('claude-opus-4-6')
+    expect(serialized.fallback_model).toBe('claude-sonnet-4-6')
+    expect(serialized.safeguard_fallback_by_category).toBe('cyber')
+    expect(serialized.session_id).toBe('sess-wire')
+
+    const turnDrainSrc = readFileSync(
+      join(import.meta.dir, '../turnDrain.ts'),
+      'utf8',
+    )
+    const streamingSrc = readFileSync(
+      join(import.meta.dir, '../streamingSession.ts'),
+      'utf8',
+    )
+    const controlPlaneSrc = readFileSync(
+      join(import.meta.dir, '../../headless/HeadlessControlPlane.ts'),
+      'utf8',
+    )
+    const controlLoopSrc = readFileSync(
+      join(import.meta.dir, '../controlLoop.ts'),
+      'utf8',
+    )
+    expect(turnDrainSrc).toContain('formatSafeguardModelFallbackEvent')
+    expect(streamingSrc).toContain('filesPlacedByNameRead')
+    expect(controlPlaneSrc).toContain('PermissionModePinTracker')
+    expect(controlPlaneSrc).not.toContain('private _startupModePinned')
+    expect(controlPlaneSrc).toContain('noteControlResponseUnreadAtParkEnd')
+    expect(controlPlaneSrc).toContain('reportCcrPendingActionLate')
+    expect(controlLoopSrc).toContain('shouldRejectStalePermissionMode')
+    expect(controlLoopSrc).toContain('reportParkedPendingActionStatus')
   })
 })

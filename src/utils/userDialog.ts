@@ -5,6 +5,7 @@
  * denser in structuredIO / print; this densifies pure helpers.
  */
 
+import { CLASSIFIER_BILLING_NOTICE_ACK_PROMPT } from '../services/api/autoModeServerFallbackNotice.js'
 import type { RequiresActionDetails } from './sessionState.js'
 import { resolveUserDialogTimeoutMsOrDefault } from './residualMsEnvGates.js'
 
@@ -18,8 +19,7 @@ export const DEFAULT_DIALOG_ACTION_DESCRIPTIONS: Readonly<
   refusal_fallback_prompt: 'choose: retry on fallback model or edit prompt',
   fable_overage_consent_prompt:
     'choose: continue Fable 5 on usage credits or switch models',
-  auto_mode_server_fallback:
-    'acknowledge the classifier billing notice (Enter continues in auto mode)',
+  auto_mode_server_fallback: CLASSIFIER_BILLING_NOTICE_ACK_PROMPT,
   auto_mode_outside_reads:
     'choose: keep allowing reads outside the working directories, or block them',
 }

@@ -11,7 +11,10 @@ import {
   stripAnthropicManagedGitEnv,
   type WrapperScriptPhase,
 } from '../utils/agentProxy/ghShim.js'
-import { sessionChildProxyEnvOverlay } from './egressProxyAuth.js'
+import {
+  RUNNER_WRAPPER_REQUIRED_ENV_VARS,
+  sessionChildProxyEnvOverlay,
+} from './egressProxyAuth.js'
 
 /** Official 2.1.345 (#262, #267) — threshold above which bulky CLI args spill to --session-args-file */
 export const SESSION_ARGS_FILE_THRESHOLD_BYTES = 32_768
@@ -895,6 +898,11 @@ export function buildSessionChildEnv(
           ? 'Continue from where you left off. This session moved to a new runner; files you created earlier may no longer exist, so verify the working directory state before relying on prior edits. If the result of a tool call above starts with "[Tool call interrupted", the runner that ran it stopped or lost its connection before the call\'s result was recorded. The call may have had nothing to do with that, or it may have caused it, for example by using too much memory. Before you run it again, check what it did and whether it could have brought the runner down; if it could, do the work another way.'
           : 'Continue from where you left off. This session moved to a new runner; files you created earlier may no longer exist, so verify the working directory state before relying on prior edits.'
         : undefined,
+  }
+  for (const key of RUNNER_WRAPPER_REQUIRED_ENV_VARS) {
+    if (env[key] === undefined && mergedBaseEnv[key] !== undefined) {
+      env[key] = mergedBaseEnv[key]
+    }
   }
   return env
 }

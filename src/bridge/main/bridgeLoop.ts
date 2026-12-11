@@ -128,13 +128,25 @@ export async function runBridgeLoop(
     const { BridgeAccountIdentityWatcher } = await import(
       '../wave345BridgeRuntime.js'
     )
-    const { HOST_ACCOUNT_CHANGED_HINT } = await import('../hostSignedOut.js')
+    const {
+      HOST_ACCOUNT_CHANGED_HINT,
+      HELD_REPLY_ACCOUNT_CHANGED,
+      classifyAccountIdentityChange,
+    } = await import('../hostSignedOut.js')
     const { getOauthAccountInfoFromDisk } = await import(
       '../../utils/auth.js'
     ).catch(() => ({ getOauthAccountInfoFromDisk: () => null }))
     const accountIdentityWatcher = new BridgeAccountIdentityWatcher()
+    let initialAcct:
+      | {
+          accountUuid?: string
+          organizationUuid?: string
+          emailAddress?: string
+        }
+      | null
+      | undefined
     try {
-      const initialAcct = getOauthAccountInfoFromDisk()
+      initialAcct = getOauthAccountInfoFromDisk()
       accountIdentityWatcher.recordInitialIdentity(initialAcct)
     } catch {
       // non-fatal when auth storage unavailable
@@ -558,11 +570,17 @@ export async function runBridgeLoop(
         const currentAcct = getOauthAccountInfoFromDisk()
         const acctCheck =
           accountIdentityWatcher.checkCurrentIdentity(currentAcct)
-        if (acctCheck.changed) {
+        const identityChange = initialAcct
+          ? classifyAccountIdentityChange(initialAcct, currentAcct)
+          : undefined
+        if (acctCheck.changed || identityChange === 'identity_changed') {
+          const lockReason = acctCheck.changed
+            ? acctCheck.remoteControlLockReason
+            : HELD_REPLY_ACCOUNT_CHANGED
           logger.logError(HOST_ACCOUNT_CHANGED_HINT)
           logger.updateFailedStatus(HOST_ACCOUNT_CHANGED_HINT)
           logForDebugging(
-            `[bridge:poll] Account switched (${acctCheck.remoteControlLockReason}) — stopping Remote Control`,
+            `[bridge:poll] Account switched (${lockReason}) — stopping Remote Control`,
           )
           ctx.fatalExit = true
           controller.abort()

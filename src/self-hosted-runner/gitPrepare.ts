@@ -28,7 +28,10 @@ import {
   sep,
 } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { buildSessionTokenFileReloadSnippet } from './gitConfigure.js'
+import {
+  buildSessionTokenFileReloadSnippet,
+  isValidGitObjectId,
+} from './gitConfigure.js'
 import { isSafeGitRevision, isSafeGitUrl } from './orchestrator.js'
 import { withTimeoutMs } from './runnerUtils.js'
 import {
@@ -1993,13 +1996,17 @@ export async function fetchAndCheckout(
   const o = ref || 'HEAD'
   const i = ['fetch', ...fetchDepthArgs(repoExisted), '--progress']
   if (!ref) i.push('--no-tags')
-  i.push('origin', o)
+  const fetchTarget =
+    skipReset && !isValidGitObjectId(o)
+      ? buildWorktreeFetchRefspec(o, basename(ctx.repoPath) || 'default')
+      : o
+  i.push('origin', fetchTarget)
   let s = ''
   if (!skipReset && deltaResetEnabled()) {
     s = await runGitPrepare(ctx, ctx.repoPath, ['rev-parse', 'HEAD^{commit}'])
       .then(c => c.trim())
       .catch(() => '')
-    if (!/^[0-9a-f]{40,64}$/.test(s)) s = ''
+    if (!isValidGitObjectId(s)) s = ''
   }
   let empty = false
   const l = await fetchWithRetry(
@@ -2279,6 +2286,16 @@ export async function prepareOneRepo(opts: {
   const _ = await withGitPhase(g, 'ensureRepository', () =>
     ensureRepository(g, t),
   )
+  if (_) {
+    const startRefs = await inspectSessionStartGitRefs(g, g.repoPath).catch(
+      () => undefined,
+    )
+    if (startRefs) {
+      a(
+        `[byoc:git] Session start git state: version=${startRefs.gitVersion} head=${startRefs.symbolicHead ?? '(detached)'} refs=${startRefs.refs.length}`,
+      )
+    }
+  }
   if (i) {
     await fetchAndCheckout(g, r.ref, s ?? false, _)
   } else if (_ && !r.ref) {
@@ -2577,7 +2594,7 @@ export async function sanitizeCanonicalGitState(
         flag: 'wx',
         mode: 0o644,
       })
-    } else if (!validRef && !/^[0-9a-f]{40}([0-9a-f]{24})?\n?$/.test(u)) {
+    } else if (!validRef && !isValidGitObjectId(u)) {
       await rm(l, { force: true })
     }
     await writeFile(join(n, 'config'), s, { mode: 0o644 })

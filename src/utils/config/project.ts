@@ -51,8 +51,10 @@ export function getProjectConfigEntryForPath(
   pathKey: string,
 ): ProjectConfig | undefined {
   if (!projects) return undefined
-  const exact = projects[pathKey]
-  if (exact !== undefined) return exact
+  for (const candidate of getProjectDirCandidateNamesForLookup(pathKey)) {
+    const match = projects[candidate]
+    if (match !== undefined) return match
+  }
   if (isWindowsStylePathKey(pathKey)) {
     const targetNorm = normalizeWindowsProjectLookupKey(pathKey)
     for (const [k, v] of Object.entries(projects)) {

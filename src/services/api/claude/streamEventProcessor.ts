@@ -68,6 +68,7 @@ import {
 import { FallbackTriggeredError } from '../withRetry.js'
 import {
   consumePendingReplacedImagesErrorMessage,
+  formatMediaStrippedSystemNotice,
   recordMediaItemCapSuccess,
 } from './apiErrorAdaptation.js'
 import { lastAssistantMessageId } from './messageParams.js'
@@ -425,6 +426,15 @@ export async function* processStreamEvent(deps: {
         consumePendingReplacedImagesErrorMessage(adaptation)
       if (replacedImagesErr) {
         yield replacedImagesErr
+      }
+      if (adaptation.pendingMediaStrippedNotice !== undefined) {
+        const mediaNoticeText = formatMediaStrippedSystemNotice(
+          adaptation.pendingMediaStrippedNotice,
+        )
+        adaptation.pendingMediaStrippedNotice = undefined
+        if (mediaNoticeText !== null) {
+          yield createSystemMessage(mediaNoticeText, 'warning')
+        }
       }
       runtime.partialMessage = part.message
       // Official 2.1.328 `Kys` (`chunk@294254613.js:3439150`): latch

@@ -2350,6 +2350,9 @@ const WINDOWS_MUTATING_BASH_CMD_RE =
 const WINDOWS_LNK_OR_SYSFILE_RE =
   /(?:^|[\s"'/\\=])(?:[^"'/\\\s]+\.lnk|desktop\.ini|thumbs\.db)(?:$|[\s"';&|])/i
 
+const WINDOWS_LINK_COMPLEX_CMD_RE =
+  /\$\(|`|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|\b(?:eval|xargs)\b/
+
 export function validateWindowsGitBashLinkWrite(
   context: ValidationContext,
   platform: NodeJS.Platform = process.platform,
@@ -2369,6 +2372,18 @@ export function validateWindowsGitBashLinkWrite(
       decisionReason: {
         type: 'safetyCheck',
         reason: WINDOWS_GIT_BASH_LINK_ASK_MESSAGE,
+        classifierApprovable: false,
+      },
+    }
+  }
+  if (WINDOWS_LINK_COMPLEX_CMD_RE.test(cmd)) {
+    logEvent('tengu_bash_git_bash_link', {})
+    return {
+      behavior: 'ask',
+      message: WINDOWS_GIT_BASH_LINK_COMPLEX_MESSAGE,
+      decisionReason: {
+        type: 'safetyCheck',
+        reason: WINDOWS_GIT_BASH_LINK_COMPLEX_MESSAGE,
         classifierApprovable: false,
       },
     }

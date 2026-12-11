@@ -78,7 +78,12 @@ import {
   getTotalCacheCreationInputTokens,
   addToTurnClassifierDuration,
 } from '../../bootstrap/state.js'
-import { promptAutoModeServerFallbackNotice } from '../../services/api/autoModeServerFallbackNotice.js'
+import {
+  CLASSIFIER_BILLING_NOTICE_CANCELLED,
+  CLASSIFIER_BILLING_NOTICE_HELD,
+  promptAutoModeServerFallbackNotice,
+} from '../../services/api/autoModeServerFallbackNotice.js'
+import { AUTO_MODE_NO_CHECK_IN_SESSION_REASON } from './autoModeState.js'
 import {
   formatActionForClassifier,
   classifyYoloAction,
@@ -1231,6 +1236,9 @@ export const evaluateToolPermission: CanUseToolFn = async (
       if (isThirdPartyServerClassifierRefused()) {
         const notice = await promptAutoModeServerFallbackNotice(context)
         if (notice === 'interrupt') {
+          const reasonText = context.abortController.signal.aborted
+            ? CLASSIFIER_BILLING_NOTICE_CANCELLED
+            : CLASSIFIER_BILLING_NOTICE_HELD
           if (!context.abortController.signal.aborted) {
             context.abortController.abort()
           }
@@ -1239,9 +1247,9 @@ export const evaluateToolPermission: CanUseToolFn = async (
             decisionReason: {
               type: 'classifier',
               classifier: 'auto-mode',
-              reason: 'Cancelled at the classifier billing notice',
+              reason: CLASSIFIER_BILLING_NOTICE_CANCELLED,
             },
-            message: 'Cancelled at the classifier billing notice',
+            message: reasonText,
           }
         }
       }
@@ -1728,7 +1736,7 @@ export const evaluateToolPermission: CanUseToolFn = async (
           }
           logForDebugging(
             classifierResult.retryAfterMs === undefined
-              ? "auto mode's safety check cannot judge this call in this session, and nobody can be asked to approve it here"
+              ? `${AUTO_MODE_NO_CHECK_IN_SESSION_REASON}, and nobody can be asked to approve it here`
               : 'Auto mode classifier told to wait by the API, denying (fail closed)',
             { level: 'warn' },
           )

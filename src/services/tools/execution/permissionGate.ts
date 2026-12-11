@@ -39,6 +39,10 @@ import {
   SUBAGENT_REJECT_MESSAGE,
   SUBAGENT_REJECT_MESSAGE_WITH_REASON_PREFIX,
 } from '../../../utils/messages.js'
+import {
+  CLASSIFIER_BILLING_NOTICE_CANCELLED,
+  CLASSIFIER_BILLING_NOTICE_HELD,
+} from '../../api/autoModeServerFallbackNotice.js'
 import { AUTO_MODE_UNAVAILABLE_STOP_REASON } from '../../../utils/permissions/autoModeUnavailable.js'
 import type { PermissionDecision } from '../../../utils/permissions/PermissionResult.js'
 import { isDisklessLaunch } from '../../../utils/sessionHost.js'
@@ -59,8 +63,8 @@ import type {
 } from './types.js'
 
 /** Official 2.1.328 `o_o` / `s_o` / `obr` / `M$t` decision reason literals. */
-const AUTO_MODE_BILLING_CANCEL_REASON =
-  'Cancelled at the classifier billing notice'
+const AUTO_MODE_BILLING_CANCEL_REASON = CLASSIFIER_BILLING_NOTICE_CANCELLED
+const AUTO_MODE_BILLING_HELD_REASON = CLASSIFIER_BILLING_NOTICE_HELD
 const AUTO_MODE_LEAVE_OFFER_STOP_REASON =
   'Stopped at the offer to leave auto mode'
 const HELD_BACK_FOR_QUEUED_MESSAGE_REASON =
@@ -105,6 +109,7 @@ export function deriveToolDenialKind(
   if (
     reason.type === 'other' &&
     (reason.reason === AUTO_MODE_BILLING_CANCEL_REASON ||
+      reason.reason === AUTO_MODE_BILLING_HELD_REASON ||
       reason.reason === AUTO_MODE_LEAVE_OFFER_STOP_REASON)
   ) {
     return 'user-rejected'

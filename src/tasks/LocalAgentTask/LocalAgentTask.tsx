@@ -1388,9 +1388,11 @@ export function queuePendingMessage(
         isMeta: msg.isMeta ?? false,
         ...(shownAs !== undefined ? { shownAs } : {}),
       };
+  let taskFound = false;
   let isRunningBackgrounded = false;
   let waitingNoticeRecipientToClear: string | undefined;
   updateTaskState<LocalAgentTaskState>(taskId, setAppState, task => {
+    taskFound = true;
     isRunningBackgrounded = task.status === 'running' && task.isBackgrounded === true;
     if (task.waitingNoticeRecipient !== undefined) {
       waitingNoticeRecipientToClear = task.waitingNoticeRecipient;
@@ -1403,6 +1405,14 @@ export function queuePendingMessage(
       pendingMessages: [...task.pendingMessages, entry],
     };
   });
+
+  if (!taskFound) {
+    const activeHandoff = getActiveBackgroundHandoffState();
+    if (activeHandoff) {
+      const textMsg = typeof entry.text === 'string' ? entry.text : JSON.stringify(entry.text);
+      deliverMessageToHandedOffSubagent(activeHandoff, taskId, textMsg);
+    }
+  }
 
   // Official 2.1.327 (#427): clear any deduped waiting-notice recipient when a
   // new message is queued to the agent so the next waiting notice wakes the
@@ -2118,6 +2128,7 @@ export function killAsyncAgent(
     };
   });
   if (killed) {
+    recordBackgroundHandoffAgentEnded(taskId);
     // densable zA still stamps spawnedSubagent.killed even with
     // lifecycleNotStarted (that flag only skips task_kill_missing_loop_entry).
     if (wasCompletedStatus) {
@@ -2728,6 +2739,7 @@ export function completeAgentTask(result: AgentToolResult, registry: TaskRegistr
     if (hasPendingMessages) {
       strandedAgentResume.emit(taskId);
     }
+    recordBackgroundHandoffAgentEnded(taskId);
   }
   // Notification + densable BRt owner tB: AgentTool via enqueueAgentNotification
 }
@@ -2770,6 +2782,7 @@ export function failAgentTask(taskId: string, error: string, registry: TaskRegis
     };
   });
   if (failed) {
+    recordBackgroundHandoffAgentEnded(taskId);
     unregisterCleanupFn?.();
     spawnedSubagentToFail?.failed();
     registry.updateTranscript?.(taskId, tr =>
@@ -3823,12 +3836,57 @@ export type BackgroundHandoffState = {
   endedAgents: BackgroundHandoffSubagentEntry[];
 };
 
-export function staysForBackgroundAgentAfterReply(task: TaskState): boolean {
+let cachedHandoffEnvRaw: string | undefined;
+let activeBackgroundHandoff: BackgroundHandoffState | undefined;
+
+function getActiveBackgroundHandoffState(): BackgroundHandoffState | undefined {
+  const raw = process.env.CLAUDE_BG_BACKGROUND_HANDOFF;
+  if (!raw) {
+    cachedHandoffEnvRaw = undefined;
+    activeBackgroundHandoff = undefined;
+    return undefined;
+  }
+  if (raw !== cachedHandoffEnvRaw) {
+    cachedHandoffEnvRaw = raw;
+    try {
+      const parsed = JSON.parse(raw) as Partial<BackgroundHandoffState> | null;
+      if (
+        parsed &&
+        parsed.kind === 'background_handoff' &&
+        Array.isArray(parsed.moveRunning) &&
+        Array.isArray(parsed.endedAgents)
+      ) {
+        activeBackgroundHandoff = {
+          kind: 'background_handoff',
+          moveRunning: parsed.moveRunning,
+          endedAgents: parsed.endedAgents,
+        };
+      } else {
+        activeBackgroundHandoff = undefined;
+      }
+    } catch {
+      activeBackgroundHandoff = undefined;
+    }
+  }
+  return activeBackgroundHandoff;
+}
+
+function recordBackgroundHandoffAgentEnded(agentId: string): void {
+  const handoff = getActiveBackgroundHandoffState();
+  if (!handoff) return;
+  activeBackgroundHandoff = noteAgentsEnded(handoff, [agentId]);
+}
+
+type BackgroundHandoffTaskInput = TaskState | (Partial<LocalAgentTaskState> & { id: string; type: 'local_agent' });
+
+export function staysForBackgroundAgentAfterReply(task: BackgroundHandoffTaskInput): boolean {
   if (!isLocalAgentTask(task)) return false;
   return task.status === 'running' || task.status === 'completed' || task.isBackgrounded === true;
 }
 
-export function buildBackgroundHandoffState(tasks: Readonly<Record<string, TaskState>>): BackgroundHandoffState {
+export function buildBackgroundHandoffState(
+  tasks: Readonly<Record<string, BackgroundHandoffTaskInput>>,
+): BackgroundHandoffState {
   const moveRunning: BackgroundHandoffSubagentEntry[] = [];
   const endedAgents: BackgroundHandoffSubagentEntry[] = [];
   for (const task of Object.values(tasks)) {

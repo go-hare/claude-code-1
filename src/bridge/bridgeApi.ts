@@ -34,6 +34,7 @@ import {
   sharedBridgeClockSkew,
   shouldRetryTransientBridgeRefusal,
 } from './wave345BridgeRuntime.js'
+import { evaluateClockSkewAwareRemint } from './remintRecovery.js'
 
 /** Official 2.1.328 `wIn` (`chunk@292186245.js @579`). */
 export const BRIDGE_FOLDER_ALREADY_SERVED = 'bridge_folder_already_served'
@@ -689,14 +690,25 @@ export function createBridgeApiClient(deps: BridgeApiDeps): BridgeApiClientV2 {
     // Official 2.1.341 (#234) & 2.1.345 (#337): retry a single transient
     // 401/403 refusal (including when local clock is ahead of server clock)
     // after refreshing OAuth credentials instead of immediately dropping RC.
+    const rawDateHeader = response.headers?.date ?? response.headers?.Date
+    const clockSkewRemint = evaluateClockSkewAwareRemint({
+      status: response.status,
+      serverDateHeader:
+        typeof rawDateHeader === 'string' ? rawDateHeader : undefined,
+      attempt: 0,
+      hasRefreshHandler: Boolean(deps.onAuth401),
+      clockSkewCorrected: sharedBridgeClockSkew.clockSkewCorrected,
+      clockSkewMs: sharedBridgeClockSkew.clockSkewMs,
+    })
     const shouldRetry =
       response.status === 401 ||
       (response.status === 403 &&
+        clockSkewRemint.shouldRemint &&
         shouldRetryTransientBridgeRefusal({
           status: 403,
           attempt: 0,
           hasRefreshHandler: Boolean(deps.onAuth401),
-          clockSkewCorrected: sharedBridgeClockSkew.clockSkewCorrected,
+          clockSkewCorrected: clockSkewRemint.clockSkewCorrected,
         }))
 
     if (!shouldRetry) {

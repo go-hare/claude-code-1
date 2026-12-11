@@ -425,7 +425,7 @@ export function PermissionPrompt<T extends string>({
   const handlePermissionKeyDown = useCallback(
     (event: KeyboardEvent) => {
       if (isDisabled || inFeedbackInputMode || event.ctrl || event.meta || event.superKey) return;
-      if (isMultiCharTextEvent(event) || CJK_IME_TEXT_RE.test(event.key)) {
+      if ((isMultiCharTextEvent(event) || event.key.length === 1) && shouldForwardPermissionTextToComposer(event.key)) {
         event.preventDefault();
         forwardTextToComposerDraft(event.key);
       }

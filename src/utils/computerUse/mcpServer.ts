@@ -17,6 +17,7 @@ import {
   ensureComputerUseSessionHostResolver,
   getComputerUseHostAdapter,
 } from './hostAdapter.js'
+import { setComputerUsePostLoginCallback } from './setup.js'
 
 const APP_ENUM_TIMEOUT_MS = 1000
 
@@ -73,14 +74,27 @@ export async function createComputerUseMcpServerForCli(): Promise<
   const coordinateMode = getChicagoCoordinateMode()
   const server = createComputerUseMcpServer(adapter, coordinateMode)
 
-  const installedAppNames = adapter.isDisabled()
+  let installedAppNames = adapter.isDisabled()
     ? undefined
     : await tryGetInstalledAppNames()
-  const tools = buildComputerUseTools(
+  let tools = buildComputerUseTools(
     adapter.executor.capabilities,
     coordinateMode,
     installedAppNames,
   )
+  setComputerUsePostLoginCallback(() => {
+    void tryGetInstalledAppNames().then(names => {
+      installedAppNames = names
+      tools = buildComputerUseTools(
+        adapter.executor.capabilities,
+        getChicagoCoordinateMode(),
+        installedAppNames,
+      )
+      logForDebugging(
+        `[Computer Use MCP] Refreshed ${tools.length} tools after credentials change`,
+      )
+    })
+  })
   server.setRequestHandler('tools/list', async () =>
     adapter.isDisabled() ? { tools: [] } : { tools },
   )

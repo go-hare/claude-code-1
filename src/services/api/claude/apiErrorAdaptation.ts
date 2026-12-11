@@ -178,13 +178,6 @@ export function stripLatestRejectedMediaBlock(
     if (kind === 'both') return t === 'image' || t === 'document'
     return t === kind
   }
-  const placeholder = (block: unknown) => {
-    const t = (block as { type?: string }).type
-    return {
-      type: 'text' as const,
-      text: `[${t === 'document' ? 'PDF document' : 'Image'} omitted: rejected by API]`,
-    }
-  }
 
   for (let mi = messages.length - 1; mi >= 0; mi--) {
     const msg = messages[mi]
@@ -222,8 +215,10 @@ export function stripLatestRejectedMediaBlock(
       const block = content[ci]
       if (matchesKind(block)) {
         recordRejectedMediaBlock(block)
-        const nextContent = [...content]
-        nextContent[ci] = placeholder(block)
+        const nextContent = preserveValidImagesWhenStripping(
+          content as ReadonlyArray<{ type?: string; source?: unknown }>,
+          new Set([ci]),
+        )
         const nextMessages = [...messages]
         nextMessages[mi] = withReplacedContent(nextContent)
         return { messages: nextMessages, removed: true }
@@ -239,8 +234,10 @@ export function stripLatestRejectedMediaBlock(
           const nested = trContent[ni]
           if (matchesKind(nested)) {
             recordRejectedMediaBlock(nested)
-            const nextTrContent = [...trContent]
-            nextTrContent[ni] = placeholder(nested)
+            const nextTrContent = preserveValidImagesWhenStripping(
+              trContent as ReadonlyArray<{ type?: string; source?: unknown }>,
+              new Set([ni]),
+            )
             const nextContent = [...content]
             nextContent[ci] = { ...block, content: nextTrContent }
             const nextMessages = [...messages]
@@ -941,6 +938,19 @@ export function createApiErrorAdapter(deps: {
           if (effectiveNestedIdx !== undefined) {
             state.targetedMediaStripCounts.set(pairKey, priorNestedCount + 1)
           }
+          const prevNotice = state.pendingMediaStrippedNotice ?? {
+            refusedImages: 0,
+            withdrawnImages: 0,
+            refusedDocuments: 0,
+          }
+          state.pendingMediaStrippedNotice = {
+            ...prevNotice,
+            refusedImages:
+              prevNotice.refusedImages + (mediaLoc.kind === 'image' ? 1 : 0),
+            refusedDocuments:
+              prevNotice.refusedDocuments +
+              (mediaLoc.kind === 'document' ? 1 : 0),
+          }
           const locDesc =
             effectiveNestedIdx !== undefined
               ? `${pairKey}.tool_result.content.${effectiveNestedIdx}`
@@ -977,6 +987,19 @@ export function createApiErrorAdapter(deps: {
             state.midConvFallback = () =>
               stripLatestRejectedMediaBlock(prevFallback(), fallbackKind)
                 .messages
+          }
+          const prevNotice = state.pendingMediaStrippedNotice ?? {
+            refusedImages: 0,
+            withdrawnImages: 0,
+            refusedDocuments: 0,
+          }
+          state.pendingMediaStrippedNotice = {
+            ...prevNotice,
+            refusedImages:
+              prevNotice.refusedImages + (fallbackKind !== 'document' ? 1 : 0),
+            refusedDocuments:
+              prevNotice.refusedDocuments +
+              (fallbackKind === 'document' ? 1 : 0),
           }
           logForDebugging(
             `[media-strip] Removed latest rejected ${fallbackKind} block and retrying`,

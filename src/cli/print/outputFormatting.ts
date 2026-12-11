@@ -359,6 +359,45 @@ export function serializePrintWireMessage<T extends Record<string, unknown>>(
   if (out.type === 'result') {
     out = enforceAutoModeNoCheckResultFailure(out, opts)
   }
+  if (
+    out.type === 'system' &&
+    (out.subtype === 'model_fallback' ||
+      out.subtype === 'model_refusal_no_fallback' ||
+      out.subtype === 'model_consent_fallback')
+  ) {
+    const formatted = formatSafeguardModelFallbackEvent({
+      subtype: out.subtype,
+      originalModel:
+        typeof out.original_model === 'string'
+          ? out.original_model
+          : typeof out.originalModel === 'string'
+            ? out.originalModel
+            : '',
+      fallbackModel:
+        typeof out.fallback_model === 'string'
+          ? out.fallback_model
+          : typeof out.fallbackModel === 'string'
+            ? out.fallbackModel
+            : undefined,
+      safeguardFallbackByCategory:
+        typeof out.safeguard_fallback_by_category === 'string'
+          ? out.safeguard_fallback_by_category
+          : typeof out.safeguardFallbackByCategory === 'string'
+            ? out.safeguardFallbackByCategory
+            : typeof out.api_refusal_category === 'string'
+              ? out.api_refusal_category
+              : undefined,
+      reason: typeof out.reason === 'string' ? out.reason : undefined,
+      sessionId:
+        typeof out.session_id === 'string'
+          ? out.session_id
+          : typeof out.sessionId === 'string'
+            ? out.sessionId
+            : '',
+      uuid: typeof out.uuid === 'string' ? out.uuid : '',
+    })
+    out = { ...out, ...formatted }
+  }
   const rawRetracted = Array.isArray(out.retractedWireUuids)
     ? (out.retractedWireUuids as readonly string[])
     : Array.isArray(out.retractedMessageUuids)

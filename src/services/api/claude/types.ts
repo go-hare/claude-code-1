@@ -131,6 +131,17 @@ export class OutputFilteredStreamRetryError extends Error {
   }
 }
 
+/** Official 2.1.339 (#50): retryable Vertex/Foundry mid-stream server error. */
+export class MidStreamServerErrorRetryError extends Error {
+  readonly delayMs: number
+
+  constructor(delayMs: number) {
+    super('Mid-stream server error retry')
+    this.name = 'MidStreamServerErrorRetryError'
+    this.delayMs = delayMs
+  }
+}
+
 /** Official Hqn — block types that suppress synthetic content_block_stop (#121). */
 export const SUPPRESS_ABANDONED_BLOCK_STOP_TYPES = new Set([
   'tool_use',
@@ -454,6 +465,12 @@ export type ApiRequestAdaptationState = {
     reason: string
     replacedImages: ReplacedImagesRecord
   }
+  /** Official 2.1.341 (#203) + 2.1.345 (#310): pending media-stripped counts for visible system notice. */
+  pendingMediaStrippedNotice?: {
+    refusedImages: number
+    withdrawnImages: number
+    refusedDocuments: number
+  }
   /** Official 2.1.334 (#433): notify ReplayedThinkingProbe when response streaming begins. */
   onReplayedThinkingReplyBegun?: () => void
 }
@@ -502,6 +519,7 @@ export type QueryModelRuntimeState = {
   thinkingOnlyWatchdogRetryCount: number
   thinkingOnlyStaleRetryCount: number
   outputFilteredRetryCount: number
+  midStreamServerErrorRetryCount?: number
   confirmPendingMaxTokensCeiling: (() => void) | undefined
 }
 

@@ -32,6 +32,7 @@ import { logForDebugging } from '../../utils/debug.js'
 import { pdSessionEffort } from '../../utils/effort.js'
 import { runWithCwdOverride } from '../../utils/cwd.js'
 import { getBootstrapSessionHost, HostSlot } from '../../utils/sessionHost.js'
+import { createSleepAwareElapsedTracker } from '../../utils/sleep.js'
 import {
   createAgentWorktree,
   hasWorktreeChanges,
@@ -411,10 +412,8 @@ export async function waitUntilUsageLimitReset(
   const initialWall = nowMs()
   let remainingMs = Math.max(0, resetsAtMs - initialWall)
   if (remainingMs === 0) return !signal.aborted
-  let lastMono =
-    typeof performance !== 'undefined' && typeof performance.now === 'function'
-      ? performance.now()
-      : initialWall
+  const elapsedTracker = createSleepAwareElapsedTracker({ nowWall: nowMs })
+  let prevActiveElapsed = 0
   while (remainingMs > 0) {
     // Segment sleeps exceeding 32-bit signed int max to avoid setTimeout overflow.
     const chunkMs = Math.min(remainingMs, MAX_SETTIMEOUT_MS)
@@ -432,19 +431,15 @@ export async function waitUntilUsageLimitReset(
     })
     if (!completed || signal.aborted) return false
     const curWall = nowMs()
-    const curMono =
-      typeof performance !== 'undefined' &&
-      typeof performance.now === 'function'
-        ? performance.now()
-        : curWall
-    const monoElapsed = Math.max(0, curMono - lastMono)
-    lastMono = curMono
+    const curActiveElapsed = elapsedTracker.sample()
+    const activeElapsed = Math.max(0, curActiveElapsed - prevActiveElapsed)
+    prevActiveElapsed = curActiveElapsed
     const nextRemaining = Math.max(0, resetsAtMs - curWall)
     // Official 2.1.345 (#340): handle wake-from-sleep cleanly without negative
     // underflow or spurious failure when wall clock jumps past reset.
     remainingMs = Math.max(
       0,
-      Math.min(remainingMs - Math.max(chunkMs, monoElapsed), nextRemaining),
+      Math.min(remainingMs - Math.max(chunkMs, activeElapsed), nextRemaining),
     )
   }
   return !signal.aborted

@@ -49,6 +49,13 @@ import {
   shouldRetryTransientBridgeRefusal,
 } from './wave345BridgeRuntime.js'
 import {
+  classifyAccountIdentityChange,
+  HELD_REPLY_ACCOUNT_CHANGED,
+  HOST_ACCOUNT_CHANGED_HINT,
+  teardownReasonForMissingOAuth,
+} from './hostSignedOut.js'
+import { evaluateClockSkewAwareRemint } from './remintRecovery.js'
+import {
   clearBridgeSessionMeta,
   saveBridgeSessionMeta,
 } from './bridgeSessionMeta.js'
@@ -599,7 +606,8 @@ export async function initBridgeCore(
   const inboundRequeueTracker = new InboundBridgeRequeueTracker()
   const accountIdentityWatcher = new BridgeAccountIdentityWatcher()
   const titleSyncCoordinator = new BridgeTitleSyncCoordinator()
-  accountIdentityWatcher.recordInitialIdentity(getAccountIdentity?.())
+  const initialAccountIdentity = getAccountIdentity?.()
+  accountIdentityWatcher.recordInitialIdentity(initialAccountIdentity)
   titleSyncCoordinator.seedFromTail(initialCustomTitle ?? title)
   const codeModeDecision = resolveBridgeCodeModePropagation({
     codeModeOptIn: Boolean(codeModeOptIn),
@@ -1829,14 +1837,30 @@ export async function initBridgeCore(
             onInboundMessage
               ? msg => {
                   // Official 2.1.340 (#169): stop active RC immediately if machine switched accounts.
-                  const acctCheck = accountIdentityWatcher.checkCurrentIdentity(
-                    getAccountIdentity?.(),
-                  )
-                  if (acctCheck.changed) {
+                  const currentIdentity = getAccountIdentity?.()
+                  const acctCheck =
+                    accountIdentityWatcher.checkCurrentIdentity(currentIdentity)
+                  const identityClassification = initialAccountIdentity
+                    ? classifyAccountIdentityChange(
+                        initialAccountIdentity,
+                        currentIdentity,
+                      )
+                    : undefined
+                  if (
+                    acctCheck.changed ||
+                    identityClassification === 'identity_changed'
+                  ) {
+                    const lockReason = acctCheck.changed
+                      ? acctCheck.remoteControlLockReason
+                      : HELD_REPLY_ACCOUNT_CHANGED
+                    const reason = acctCheck.changed
+                      ? acctCheck.reason
+                      : teardownReasonForMissingOAuth('identity_changed')
                     logForDebugging(
-                      `[bridge:repl] Account switched (${acctCheck.remoteControlLockReason}) — stopping Remote Control`,
+                      `[bridge:repl] Account switched (${lockReason}) — stopping Remote Control`,
                     )
-                    void doTeardownImpl?.({ reason: acctCheck.reason })
+                    onStateChange?.('failed', HOST_ACCOUNT_CHANGED_HINT)
+                    void doTeardownImpl?.({ reason })
                     return
                   }
                   transientRefusalAttempts = 0
@@ -1958,12 +1982,20 @@ export async function initBridgeCore(
           // Official 2.1.341 (#234) & 2.1.345 (#337): do not end the RC
           // session on a single transient 401/403 refusal (especially when the
           // local clock is ahead); attempt OAuth refresh + reconnect first.
+          const remintDecision = evaluateClockSkewAwareRemint({
+            status: closeCode,
+            attempt: transientRefusalAttempts,
+            hasRefreshHandler: Boolean(onAuth401),
+            clockSkewCorrected: sharedBridgeClockSkew.clockSkewCorrected,
+            clockSkewMs: sharedBridgeClockSkew.clockSkewMs,
+          })
           if (
+            remintDecision.shouldRemint &&
             shouldRetryTransientBridgeRefusal({
               status: closeCode,
               attempt: transientRefusalAttempts,
               hasRefreshHandler: Boolean(onAuth401),
-              clockSkewCorrected: sharedBridgeClockSkew.clockSkewCorrected,
+              clockSkewCorrected: remintDecision.clockSkewCorrected,
             })
           ) {
             transientRefusalAttempts++
@@ -2758,8 +2790,27 @@ export async function initBridgeCore(
     },
     checkAccountIdentityChange(current) {
       const result = accountIdentityWatcher.checkCurrentIdentity(current)
-      if (result.changed) {
-        void doTeardownImpl?.({ reason: result.reason })
+      const classified = initialAccountIdentity
+        ? classifyAccountIdentityChange(initialAccountIdentity, current)
+        : undefined
+      if (result.changed || classified === 'identity_changed') {
+        const reason = result.changed
+          ? result.reason
+          : teardownReasonForMissingOAuth('identity_changed')
+        onStateChange?.('failed', HOST_ACCOUNT_CHANGED_HINT)
+        void doTeardownImpl?.({ reason })
+        if (!result.changed) {
+          return {
+            changed: true,
+            reason: 'host_account_changed',
+            remoteControlLockReason: HELD_REPLY_ACCOUNT_CHANGED,
+            initialAccount:
+              initialAccountIdentity?.accountUuid ??
+              initialAccountIdentity?.emailAddress ??
+              '',
+            currentAccount: current?.accountUuid ?? current?.emailAddress ?? '',
+          }
+        }
       }
       return result
     },

@@ -353,9 +353,9 @@ describe('Wave 327-328 Permissions, Sandbox, Files & SecretScanner', () => {
       gatewayHost: undefined,
     })
     const joined = notice.paragraphs.join('\n')
-    expect(joined).toContain('An upcoming release removes this fallback.')
+    expect(joined).toContain("Auto mode's built-in safety check ends soon.")
     expect(joined).toContain(
-      'In sessions like this one, each checked action will then be asked about or denied.',
+      "If that check has ended for your organization, you'll be asked to approve those actions instead.",
     )
   })
 

@@ -1351,6 +1351,11 @@ export async function startBgManager(opts?: {
       ),
     )
     let retiredCount = retireResults.filter(Boolean).length
+    if (retiredCount > 0) {
+      log(
+        `bg: retired ${retiredCount} settled worker(s) (hold window=${getBgRetireHoldHours(agentsViewOpen)}h, lowMem=${lowMem})`,
+      )
+    }
 
     if (lowMem && retiredCount === 0 && isLowMem()) {
       const shedResults = await Promise.all(

@@ -79,9 +79,9 @@ export function SessionBackgroundHint({
       return;
     }
     const state = appStateStore.getState();
-    const hasEarlyCalls = listForegroundToolCalls(queryForegroundSession).length > 0;
-    const hasTasks = hasForegroundTasks(state);
-    if (hasEarlyCalls || hasTasks) {
+    if (hasImmediateForegroundWork(state, queryForegroundSession)) {
+      const hasEarlyCalls = listForegroundToolCalls(queryForegroundSession).length > 0;
+      const hasTasks = hasForegroundTasks(state);
       // Official 2.1.339 (#24): background immediate foregroundCalls (first seconds
       // of a command) as well as already-registered foreground tasks.
       if (hasEarlyCalls) {
@@ -107,11 +107,10 @@ export function SessionBackgroundHint({
   // #24 (2.1.339): also stay active while `isLoading` so a foreground shell
   // command in its first seconds (registered in `foregroundCalls` before
   // AppState.tasks) can be backgrounded immediately with Ctrl+B.
-  const hasForeground = useAppState(hasForegroundTasks);
-  const hasEarlyForegroundCalls = listForegroundToolCalls(queryForegroundSession).length > 0;
+  const hasForeground = useAppState(state => hasImmediateForegroundWork(state, queryForegroundSession));
   useKeybinding('task:background', handleBackground, {
     context: 'Task',
-    isActive: !suppressInFullscreenTranscript && (hasForeground || hasEarlyForegroundCalls || isLoading),
+    isActive: !suppressInFullscreenTranscript && (hasForeground || isLoading),
   });
 
   // Get the configured shortcut for task:background
@@ -119,7 +118,7 @@ export function SessionBackgroundHint({
   // In tmux, ctrl+b is the prefix key, so users need to press it twice to send ctrl+b
   const shortcut = env.terminal === 'tmux' && baseShortcut === 'ctrl+b' ? 'ctrl+b ctrl+b' : baseShortcut;
 
-  if (!isLoading || !showSessionHint || suppressInFullscreenTranscript) {
+  if (!isLoading || !showSessionHint || suppressInFullscreenTranscript || hasForeground) {
     return null;
   }
 

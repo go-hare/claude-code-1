@@ -33,7 +33,10 @@ import {
   classifyAccountIdentityChange,
   HELD_REPLY_ACCOUNT_CHANGED,
 } from '../hostSignedOut.js'
-import { evaluateClockSkewAwareRemint } from '../remintRecovery.js'
+import {
+  disposeTransportClose,
+  evaluateClockSkewAwareRemint,
+} from '../remintRecovery.js'
 import type { ReplBridgeTransport } from '../replBridgeTransport.js'
 import { buildSessionChildEnv } from '../sessionChildEnv.js'
 import {
@@ -707,6 +710,9 @@ describe('Wave 2C (2.1.339–2.1.345) Bridge & Remote Control v1+v2 parity', () 
       'sharedTranscriptUploadBarrier',
       'buildBridgeCostMetadata',
       'shouldRetryTransientBridgeRefusal',
+      'evaluateClockSkewAwareRemint',
+      'classifyAccountIdentityChange',
+      'HELD_REPLY_ACCOUNT_CHANGED',
       'BridgeTitleSyncCoordinator',
       'buildModelFallbackBridgeFrame',
       'buildLiveTaskOutputBridgeFrame',
@@ -717,5 +723,35 @@ describe('Wave 2C (2.1.339–2.1.345) Bridge & Remote Control v1+v2 parity', () 
       expect(v1Src).toContain(token)
       expect(v2Src).toContain(token)
     }
+
+    // Also verify autostart consent, startup prompt guard, account identity change,
+    // and clock-skew remint are wired in initReplBridge, bridgeLoop, and remintRecovery.
+    const initSrc = readFileSync(
+      join(import.meta.dir, '../initReplBridge.ts'),
+      'utf8',
+    )
+    const loopSrc = readFileSync(
+      join(import.meta.dir, '../main/bridgeLoop.ts'),
+      'utf8',
+    )
+    expect(initSrc).toContain('resolveRemoteControlStartupConsent')
+    expect(initSrc).toContain('RemoteControlStartupPromptGuard')
+    expect(initSrc).toContain('classifyAccountIdentityChange')
+    expect(initSrc).toContain('HELD_REPLY_ACCOUNT_CHANGED')
+    expect(loopSrc).toContain('classifyAccountIdentityChange')
+    expect(loopSrc).toContain('HELD_REPLY_ACCOUNT_CHANGED')
+
+    // Behavioral check: disposeTransportClose routes transient 403 via clock-skew remint
+    expect(
+      disposeTransportClose({
+        authRecoveryInFlight: false,
+        code: 403,
+        clockSkewAware: {
+          attempt: 0,
+          hasRefreshHandler: true,
+          clockSkewCorrected: true,
+        },
+      }),
+    ).toBe('recover')
   })
 })

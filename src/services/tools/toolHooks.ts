@@ -1595,6 +1595,70 @@ export async function* runPreToolUseHooks(
             continue
           }
           result.updatedInput = checked.input
+          // Official 2.1.339 (#7): warn once per session when a PreToolUse hook
+          // edits tool input under auto mode on direct/gateway sessions.
+          if (applies) {
+            try {
+              const { maybeWarnHookUpdatedInputUnderAutoMode } =
+                // eslint-disable-next-line @typescript-eslint/no-require-imports
+                require('../../utils/permissions/autoModeState.js') as typeof import('../../utils/permissions/autoModeState.js')
+              const { getAPIProvider } =
+                // eslint-disable-next-line @typescript-eslint/no-require-imports
+                require('../../utils/model/providers.js') as typeof import('../../utils/model/providers.js')
+              const currentMode =
+                toolUseContext.getAppState().toolPermissionContext.mode
+              const retirementWarning = maybeWarnHookUpdatedInputUnderAutoMode({
+                mode: currentMode,
+                provider: getAPIProvider(),
+                hasUpdatedInput: true,
+              })
+              if (retirementWarning) {
+                logForDebugging(`[auto-mode] ${retirementWarning}`, {
+                  level: 'warn',
+                })
+                toolUseContext.addNotification?.({
+                  key: 'auto-mode-hook-updated-input',
+                  text: retirementWarning,
+                  priority: 'medium',
+                  color: 'warning',
+                })
+              }
+            } catch {
+              // optional in isolated tests
+            }
+          }
+          // Official 2.1.341 (#258): block Windows Bash PreToolUse hooks that
+          // systematically double backslashes in updatedInput.command.
+          if (
+            applies &&
+            tool.name === 'Bash' &&
+            typeof (processedInput as { command?: unknown })?.command ===
+              'string' &&
+            typeof (checked.input as { command?: unknown })?.command ===
+              'string'
+          ) {
+            const { detectHookDoubledBackslashesOnWindows } =
+              // eslint-disable-next-line @typescript-eslint/no-require-imports
+              require('../../tools/BashTool/bashSecurity.js') as typeof import('../../tools/BashTool/bashSecurity.js')
+            const doubledCheck = detectHookDoubledBackslashesOnWindows(
+              (processedInput as { command: string }).command,
+              (checked.input as { command: string }).command,
+            )
+            if (doubledCheck.blocked) {
+              const denyResult = buildHookRewriteDeny(
+                tool,
+                'PreToolUse',
+                result.hookSource,
+                doubledCheck.message,
+              )
+              deniedPermissionResult = denyResult
+              yield {
+                type: 'hookPermissionResult',
+                hookPermissionResult: denyResult,
+              }
+              continue
+            }
+          }
         }
         // densable kVn: block Account Memory MCP input rewrite via ere/tre
         const accountMemoryBlocked =

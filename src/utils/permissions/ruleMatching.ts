@@ -1322,3 +1322,16 @@ export function getUpdatedInputOrFallback(
       : undefined) ?? fallback
   )
 }
+
+/**
+ * Official 2.1.340 (#166): Identify browser and simulator MCP server actions
+ * (e.g. Playwright clicks/navigation, iOS/Android simulator MCP tools) that
+ * must NOT short-circuit via user allow rules ahead of the auto-mode safety
+ * classifier.
+ */
+const BROWSER_OR_SIMULATOR_MCP_RE =
+  /^mcp__(?:[^_]*?(?:playwright|puppeteer|browser|chrome|selenium|cypress|webdriver|ios[-_]?sim|android[-_]?sim|simulator|emulator|mobile|appium|xcuitest|idb)[^_]*?)__/i
+
+export function isBrowserOrSimulatorMcpTool(toolName: string): boolean {
+  return BROWSER_OR_SIMULATOR_MCP_RE.test(toolName)
+}

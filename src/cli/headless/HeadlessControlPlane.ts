@@ -41,6 +41,11 @@ import {
   type ChannelEntry,
 } from 'src/bootstrap/state.js'
 import { installOAuthTokens } from 'src/cli/handlers/auth.js'
+import {
+  noteControlResponseUnreadAtParkEnd,
+  PermissionModePinTracker,
+  reportCcrPendingActionLate,
+} from '../print/wave337PrintRuntime.js'
 import type { StructuredIO } from 'src/cli/structuredIO.js'
 import {
   type Command,
@@ -293,12 +298,11 @@ export class HeadlessControlPlane {
   private releaseConnectedClientWiring: (() => void) | null = null
 
   // Official 2.1.339–2.1.345 (#37, #39, #45, #159, #228, #336):
-  // stop-all latch, permission mode pin, question card answer merger, and
-  // unread inbound message requeue tracking.
+  // stop-all latch, permission mode pin (delegated to PermissionModePinTracker),
+  // question card answer merger, and unread inbound message requeue tracking.
   private _wasLastTurnStopped = false
   private _stopAllLatched = false
-  private _startupModePinned = false
-  private _userChosenPermissionMode: string | undefined
+  private readonly permissionModePinTracker = new PermissionModePinTracker()
 
   get wasLastTurnStopped(): boolean {
     return this._wasLastTurnStopped
@@ -319,19 +323,16 @@ export class HeadlessControlPlane {
   }
 
   pinUserPermissionMode(mode: string): void {
-    this._startupModePinned = true
-    this._userChosenPermissionMode = mode
+    this.permissionModePinTracker.pinUserChosenMode(mode)
   }
 
   shouldRejectStalePermissionMode(
     incomingMode: string,
     source: 'user' | 'worker_metadata' | 'default',
   ): boolean {
-    if (source === 'user') return false
-    return (
-      this._startupModePinned &&
-      this._userChosenPermissionMode !== undefined &&
-      incomingMode !== this._userChosenPermissionMode
+    return this.permissionModePinTracker.shouldRejectStaleModeOverwrite(
+      incomingMode,
+      source,
     )
   }
 
@@ -344,13 +345,15 @@ export class HeadlessControlPlane {
     waitMs?: number
   }): void {
     if (params.kind === 'reported_late') {
-      logEvent('tengu_ccr_pending_action_reported_late', {
-        wait_ms: params.waitMs ?? 0,
+      reportCcrPendingActionLate({
+        requestId: params.requestId,
+        toolName: params.toolName,
+        waitMs: params.waitMs ?? 0,
       })
     } else {
-      logEvent('tengu_pending_action_republished', {
-        reason:
-          'control_response_unread_at_park_end' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+      noteControlResponseUnreadAtParkEnd({
+        requestId: params.requestId,
+        toolUseId: params.toolUseId,
       })
     }
   }

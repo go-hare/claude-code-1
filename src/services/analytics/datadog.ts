@@ -688,10 +688,12 @@ async function shutdownDatadogHostState(
     ownerSession !== undefined &&
     getActiveSessionFromAls() !== ownerSession
   ) {
-    await runWithSession(ownerSession, () => flushLogs(state))
+    await awaitTelemetryFlushNonBlocking(
+      runWithSession(ownerSession, () => flushLogs(state)),
+    )
     return
   }
-  await flushLogs(state)
+  await awaitTelemetryFlushNonBlocking(flushLogs(state))
 }
 
 /**

@@ -25,6 +25,7 @@ import {
   type ActiveSpeculationState,
   handleSpeculationAccept,
 } from '../../services/PromptSuggestion/speculation.js'
+import { PromptSubmissionDeduplicator } from '../../services/api/claude/requestPrep.js'
 import type { AppStateStore } from '../../state/AppStateStore.js'
 import type { SetToolJSXFn } from '../../Tool.js'
 import type { CommandResultDisplay } from '../../types/command.js'
@@ -254,6 +255,7 @@ export class SubmitController {
   readonly #turnController: TurnController
   readonly #messageQueue: MessageQueueInstance
   readonly #queryGuard: QueryGuard
+  readonly #promptDeduplicator = new PromptSubmissionDeduplicator()
   #submitDepth = 0
   #disposed = false
   readonly #unregisterHistoryExitCleanup: () => void
@@ -1089,7 +1091,18 @@ export class SubmitController {
     deps: ExecuteQueuedInputDeps,
   ): Promise<void> {
     if (this.#disposed) return
-    const firstEditable = queuedCommands.find(isQueuedCommandEditable)
+    const uniqueQueuedCommands = queuedCommands.filter(cmd => {
+      const claim = this.#promptDeduplicator.tryClaim(cmd.uuid)
+      if (!claim.allowed) {
+        logForDebugging(
+          `[SubmitController] Dropped duplicate queued prompt submission (uuid=${claim.sentAsUuid})`,
+        )
+        return false
+      }
+      return true
+    })
+    if (uniqueQueuedCommands.length === 0) return
+    const firstEditable = uniqueQueuedCommands.find(isQueuedCommandEditable)
     const consumeLive =
       firstEditable !== undefined &&
       firstEditable.ideSelection === undefined &&
@@ -1130,7 +1143,7 @@ export class SubmitController {
       canUseTool: deps.canUseTool,
       addNotification: deps.addNotification,
       setMessages: deps.setMessages,
-      queuedCommands,
+      queuedCommands: uniqueQueuedCommands,
       onPromptHandedBack: deps.restoreIdeSelectionConsumedBy,
       onInputChange: deps.setInputValue,
       getCurrentInput: deps.getCurrentInput,
@@ -1152,11 +1165,6 @@ export class SubmitController {
       return false
     }
 
-    if (!this.#queryGuard.reserve()) {
-      return false
-    }
-    const reservedGeneration = this.#queryGuard.generation
-
     const queuedCommand =
       typeof input === 'string'
         ? ({
@@ -1165,6 +1173,19 @@ export class SubmitController {
             isMeta: options?.isMeta ? true : undefined,
           } satisfies QueuedCommand)
         : input
+
+    const dedupClaim = this.#promptDeduplicator.tryClaim(queuedCommand.uuid)
+    if (!dedupClaim.allowed) {
+      logForDebugging(
+        `[SubmitController] Dropped duplicate incoming prompt submission (uuid=${dedupClaim.sentAsUuid})`,
+      )
+      return false
+    }
+
+    if (!this.#queryGuard.reserve()) {
+      return false
+    }
+    const reservedGeneration = this.#queryGuard.generation
 
     const releaseReservationIfOwned = (): void => {
       if (this.#queryGuard.generation === reservedGeneration) {

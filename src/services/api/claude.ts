@@ -160,6 +160,7 @@ import {
 import {
   type ApiRequestAdaptationState,
   type HaikuOptions,
+  MidStreamServerErrorRetryError,
   type Options,
   OutputFilteredStreamRetryError,
   type QueryModelRuntimeState,
@@ -487,6 +488,7 @@ async function* queryModel(
     thinkingOnlyWatchdogRetryCount: 0,
     thinkingOnlyStaleRetryCount: 0,
     outputFilteredRetryCount: 0,
+    midStreamServerErrorRetryCount: 0,
     confirmPendingMaxTokensCeiling: undefined,
   }
 
@@ -1200,6 +1202,15 @@ async function* queryModel(
         continue
       }
       if (streamAttemptError instanceof OutputFilteredStreamRetryError) {
+        if (signal.aborted) {
+          return
+        }
+        continue
+      }
+      if (streamAttemptError instanceof MidStreamServerErrorRetryError) {
+        if (streamAttemptError.delayMs > 0) {
+          await sleep(streamAttemptError.delayMs, signal)
+        }
         if (signal.aborted) {
           return
         }

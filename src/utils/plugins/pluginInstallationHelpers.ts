@@ -50,6 +50,7 @@ import {
   addInstalledPlugin,
   getGitCommitSha,
   loadInstalledPluginsV2,
+  snapshotThirdPartyMarketplaceListing,
 } from './installedPluginsManager.js'
 import { getManagedPluginNames } from './managedPlugins.js'
 import {
@@ -617,6 +618,13 @@ export async function cacheAndRegisterPlugin(
       ? mergePreviousProducerPaths(existingEntry, producerPath)
       : undefined
 
+  const parsedPlugin = parsePluginId(pluginId)
+  const pinnedListing = snapshotThirdPartyMarketplaceListing(
+    parsedPlugin?.marketplace,
+    entry as Record<string, unknown>,
+    version,
+  )
+
   // Add to both V1 and V2 installed_plugins files with correct scope
   addInstalledPlugin(
     pluginId,
@@ -632,6 +640,7 @@ export async function cacheAndRegisterPlugin(
         previousProducerPaths.length > 0 && {
           previousProducerPaths,
         }),
+      ...(pinnedListing !== undefined && { pinnedListing }),
     },
     scope,
     projectPath,

@@ -4293,12 +4293,22 @@ export async function handleToolCall(
     rawOverrides.grantFlagTimestamps !== undefined
   const prunedOverrides: ComputerUseOverrides = shouldPruneGrants
     ? (() => {
-        const pruned = pruneExpiredComputerUseGrants({
-          allowedApps: rawOverrides.allowedApps,
-          grantFlags: rawOverrides.grantFlags,
-          grantFlagTimestamps: rawOverrides.grantFlagTimestamps,
-          lastComputerUseAt: rawOverrides.lastComputerUseAt,
-        })
+        const lastUserPromptAt = adapter.getLastUserPromptAt?.()
+        const hasNewUserPrompt =
+          lastUserPromptAt !== undefined &&
+          (rawOverrides.lastComputerUseAt === undefined ||
+            lastUserPromptAt > rawOverrides.lastComputerUseAt)
+        const pruned = pruneExpiredComputerUseGrants(
+          {
+            allowedApps: rawOverrides.allowedApps,
+            grantFlags: rawOverrides.grantFlags,
+            grantFlagTimestamps: rawOverrides.grantFlagTimestamps,
+            lastComputerUseAt: rawOverrides.lastComputerUseAt,
+          },
+          undefined,
+          undefined,
+          hasNewUserPrompt ? { onNewUserPrompt: true } : undefined,
+        )
         return {
           ...rawOverrides,
           allowedApps: pruned.allowedApps,

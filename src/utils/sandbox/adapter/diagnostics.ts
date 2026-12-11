@@ -711,6 +711,12 @@ export function getSandboxUnavailableReason(): string | undefined {
   const deps = checkDependencies()
   if (deps.errors.length > 0) {
     const platform = getPlatform()
+    if (platform === 'linux' || platform === 'wsl') {
+      const linuxDiag = diagnoseLinuxSandboxStartupFailure()
+      if (linuxDiag) {
+        return linuxDiag.reason
+      }
+    }
     const hint =
       platform === 'macos'
         ? 'run /sandbox or /doctor for details'

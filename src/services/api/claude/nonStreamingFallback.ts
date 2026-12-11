@@ -92,8 +92,17 @@ import {
   STREAM_NETWORK_DOWN_CODES,
   STREAM_STALE_CONNECTION_CODES,
 } from './requestParams.js'
-import { closeAbandonedStreamEnvelope } from './streamEventProcessor.js'
-import { wrapMidStreamTlsErrorAsTruncated } from './streamResumption.js'
+import {
+  annotatePartialAssistantMessageKeepOnError,
+  closeAbandonedStreamEnvelope,
+  shouldKeepPartialAssistantReplyOnDisconnect,
+} from './streamEventProcessor.js'
+import {
+  computeMidStreamServerErrorRetryDelayMs,
+  logStreamingErrorEventRetry,
+  shouldRetryVertexOrFoundryMidStreamServerError,
+  wrapMidStreamTlsErrorAsTruncated,
+} from './streamResumption.js'
 import {
   buildCutShortErrorForNonStreamingResponse,
   runWithActiveModelRedirectTracking,
@@ -101,6 +110,7 @@ import {
 import {
   AdvisorRejectionError,
   type ApiRequestAdaptationState,
+  MidStreamServerErrorRetryError,
   type Options,
   OUTPUT_FILTERED_RETRY_CAP,
   OutputFilteredStreamRetryError,
@@ -703,6 +713,50 @@ export async function* handleStreamingError(deps: {
     )
   }
 
+  // Official 2.1.339 (#50): On Vertex and Foundry, retry mid-stream server
+  // errors in `claude -p` or subagents with exponential backoff.
+  {
+    const apiErrStatus =
+      streamingError instanceof APIError ? streamingError.status : undefined
+    const isServerErrorEvent =
+      streamingError instanceof APIError &&
+      (streamingError as { type?: string }).type === 'api_error'
+    const currentProvider = getAPIProvider()
+    const currentMidStreamAttempt = runtime.midStreamServerErrorRetryCount ?? 0
+    if (
+      shouldRetryVertexOrFoundryMidStreamServerError({
+        provider: currentProvider,
+        isNonInteractiveOrSubagent: Boolean(
+          options.isNonInteractiveSession || options.agentId,
+        ),
+        attempt: currentMidStreamAttempt,
+        status: apiErrStatus,
+        isServerErrorEvent,
+      })
+    ) {
+      const delayMs = computeMidStreamServerErrorRetryDelayMs(
+        currentMidStreamAttempt,
+      )
+      runtime.midStreamServerErrorRetryCount = currentMidStreamAttempt + 1
+      logStreamingErrorEventRetry({
+        provider: currentProvider,
+        attempt: runtime.midStreamServerErrorRetryCount,
+        delayMs,
+        errorKind: isServerErrorEvent
+          ? 'api_error'
+          : apiErrStatus !== undefined
+            ? `http_${apiErrStatus}`
+            : undefined,
+      })
+      yield* closeAbandonedStreamEnvelope(attempt.envelope, {
+        responseUnfinished: true,
+      })
+      releaseStreamResources()
+      clearStreamIdleTimers()
+      throw new MidStreamServerErrorRetryError(delayMs)
+    }
+  }
+
   // densable 2.1.219 #7 — mid-stream partial finalize:
   // When assistant content was already yielded and the stream dies via
   // watchdog / stale-or-network connection / server api_error, keep the
@@ -891,12 +945,26 @@ export async function* handleStreamingError(deps: {
       }
 
       const synthesizedStop = hasToolUse ? 'tool_use' : 'end_turn'
-      for (const msg of runtime.newMessages) {
+      const hasOutput = hasNonThinkingOutput || hasYieldedContent
+      const keepPartialReply = shouldKeepPartialAssistantReplyOnDisconnect({
+        hasShownText: hasOutput,
+        streamCompleted: false,
+      })
+      for (let i = 0; i < runtime.newMessages.length; i++) {
+        const msg = runtime.newMessages[i]!
         if (msg.message && msg.message.stop_reason == null) {
           msg.message.stop_reason = synthesizedStop
         }
+        if (keepPartialReply) {
+          runtime.newMessages[i] = annotatePartialAssistantMessageKeepOnError(
+            msg,
+            hasOutput,
+          )
+        }
       }
-      const hasOutput = hasNonThinkingOutput || hasYieldedContent
+      if (keepPartialReply) {
+        options.onMessageDelta?.(runtime.newMessages)
+      }
       logForDebugging(
         attempt.streamIdleAborted
           ? `Stream idle timeout after ${runtime.newMessages.length} block(s) yielded — finalizing partial response`
@@ -1261,6 +1329,9 @@ export async function* handleRetryError(deps: {
     throw errorFromRetry
   }
   if (errorFromRetry instanceof OutputFilteredStreamRetryError) {
+    throw errorFromRetry
+  }
+  if (errorFromRetry instanceof MidStreamServerErrorRetryError) {
     throw errorFromRetry
   }
   if (errorFromRetry instanceof AdvisorRejectionError) {
