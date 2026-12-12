@@ -590,8 +590,10 @@ export function createQueryEngineHostControlPlane<
     streamInput: source =>
       deps.defaultAlsScope.runInScope(() => rawHostEngine.streamInput(source)),
     close: () => deps.defaultAlsScope.runInScope(() => rawHostEngine.close()),
-    interrupt: reason =>
-      deps.defaultAlsScope.runInScope(() => rawHostEngine.interrupt(reason)),
+    interrupt: (reason, source) =>
+      deps.defaultAlsScope.runInScope(() =>
+        rawHostEngine.interrupt(reason, source),
+      ),
     setModel: model =>
       deps.defaultAlsScope.runInScope(() => rawHostEngine.setModel(model)),
     setPermissionMode: mode =>

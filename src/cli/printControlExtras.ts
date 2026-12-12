@@ -1948,7 +1948,14 @@ export type PrintControlExtraDeps = {
     target_message_uuid?: string
     title?: string
     messages?: unknown
-  }) => Promise<string>
+  }) => Promise<
+    | string
+    | {
+        sessionId: string
+        targetMessageUuid?: string
+        prefillText?: string
+      }
+  >
 }
 
 /**
@@ -2549,7 +2556,7 @@ export function dispatchPrintControlExtra(
         return
       }
       try {
-        const sessionId = await deps.createForkSession({
+        const created = await deps.createForkSession({
           sdkUrl,
           ...(parsed.target_message_uuid !== undefined && {
             target_message_uuid: parsed.target_message_uuid,
@@ -2559,8 +2566,33 @@ export function dispatchPrintControlExtra(
             messages: deps.getMessages(),
           }),
         })
-        deps.sendSuccess({ forked: true, sessionId })
-      } catch {
+        if (typeof created === 'string') {
+          deps.sendSuccess({ forked: true, sessionId: created })
+        } else {
+          deps.sendSuccess({
+            forked: true,
+            sessionId: created.sessionId,
+            ...(created.targetMessageUuid !== undefined && {
+              targetMessageUuid: created.targetMessageUuid,
+            }),
+            ...(created.prefillText !== undefined && {
+              prefillText: created.prefillText,
+            }),
+          })
+        }
+      } catch (err: unknown) {
+        if (
+          err instanceof Error &&
+          'forkReason' in err &&
+          typeof (err as { forkReason?: unknown }).forkReason === 'string'
+        ) {
+          deps.sendSuccess({
+            forked: false,
+            error: err.message,
+            reason: (err as { forkReason: string }).forkReason,
+          })
+          return
+        }
         deps.sendSuccess({ ...FORK_UNSUPPORTED_RESPONSE })
       }
     })

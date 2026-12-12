@@ -12,6 +12,7 @@ import {
 import { tryParseShellCommand } from 'src/utils/bash/shellQuote.js'
 import { resolve as resolvePath } from 'path'
 import { getCwd } from 'src/utils/cwd.js'
+import { isEnvTruthy } from 'src/utils/envUtils.js'
 import { AbortError } from 'src/utils/errors.js'
 import { expandTilde } from 'src/utils/permissions/pathValidation.js'
 import {
@@ -29,7 +30,11 @@ import type {
   PermissionResult,
 } from 'src/utils/permissions/PermissionResult.js'
 import type { PermissionRule } from 'src/utils/permissions/PermissionRule.js'
-import { createPermissionRequestMessage } from 'src/utils/permissions/permissions.js'
+import { permissionRuleValueFromString } from 'src/utils/permissions/permissionRuleParser.js'
+import {
+  createPermissionRequestMessage,
+  getRuleByContentsForToolName,
+} from 'src/utils/permissions/permissions.js'
 import { SandboxManager } from 'src/utils/sandbox/sandbox-adapter.js'
 import {
   checkPathConstraints,
@@ -853,6 +858,507 @@ function checkSubcommandsDenyOnly(
   return null
 }
 
+const MAX_REDIRECT_DENY_PASSES = 16
+
+function hasPolicyBashDenyRule(
+  toolPermissionContext: ToolPermissionContext,
+): boolean {
+  const policyRules = toolPermissionContext.alwaysDenyRules.policySettings ?? []
+  return policyRules.some(
+    rule => permissionRuleValueFromString(rule).toolName === BASH_TOOL_NAME,
+  )
+}
+
+function isRedirectDenyRecheckSkipped(
+  toolPermissionContext: ToolPermissionContext,
+): boolean {
+  return (
+    isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_REDIRECT_DENY_RECHECK) &&
+    !hasPolicyBashDenyRule(toolPermissionContext)
+  )
+}
+
+function rewriteDenyMessageForOriginalCommand(
+  denyResult: PermissionResult,
+  originalCommand: string,
+): PermissionResult {
+  if (denyResult.behavior !== 'deny') return denyResult
+  const prefix = `Permission to use ${BASH_TOOL_NAME} with command `
+  if (!denyResult.message.startsWith(prefix)) return denyResult
+  return {
+    ...denyResult,
+    message: `${prefix}${originalCommand} has been denied.`,
+  }
+}
+
+function blankByteSpansPreservingNewlines(
+  source: string,
+  spans: readonly [number, number][],
+): string {
+  if (spans.length === 0) return source
+  const buf = Buffer.from(source)
+  let changed = false
+  for (const [rawStart, rawEnd] of spans) {
+    const start = Math.max(0, Math.min(rawStart, buf.length))
+    const end = Math.max(start, Math.min(rawEnd, buf.length))
+    for (let i = start; i < end; i++) {
+      if (buf[i] !== 0x0a && buf[i] !== 0x20) {
+        buf[i] = 0x20
+        changed = true
+      }
+    }
+  }
+  return changed ? buf.toString() : source
+}
+
+/**
+ * Official 2.1.337 `gxn` / `ujr`: blank AST redirection spans (`file_redirect`,
+ * `herestring_redirect`, `heredoc_redirect` + heredoc bodies) for a single pass.
+ */
+function blankAstRedirectionSpansOnce(command: string, astRoot: Node): string {
+  const spans: Array<[number, number]> = []
+  const stack: Node[] = [astRoot]
+  while (stack.length > 0) {
+    const node = stack.pop()!
+    if (node.type === 'file_redirect' || node.type === 'herestring_redirect') {
+      const opIdx = node.children.findIndex(
+        c => c.type !== 'file_descriptor' && c.type !== 'variable_name',
+      )
+      if (opIdx >= 0) {
+        const opNode = node.children[opIdx]
+        const endChildIdx = opNode?.type.endsWith('&-') ? opIdx + 1 : opIdx + 2
+        const endIndex =
+          node.children[endChildIdx - 1]?.endIndex ?? node.endIndex
+        spans.push([node.startIndex, endIndex])
+      } else {
+        spans.push([node.startIndex, node.endIndex])
+      }
+      continue
+    }
+    if (node.type === 'heredoc_redirect') {
+      const opIdx = node.children.findIndex(
+        c => c.type === '<<' || c.type === '<<-',
+      )
+      if (opIdx >= 0) {
+        const startEnd =
+          node.children[opIdx + 1]?.endIndex ??
+          node.children[opIdx]?.endIndex ??
+          node.endIndex
+        spans.push([node.startIndex, startEnd])
+        for (const ch of node.children) {
+          if (ch.type === 'heredoc_body' || ch.type === 'heredoc_end') {
+            spans.push([ch.startIndex, ch.endIndex])
+          }
+        }
+      } else {
+        spans.push([node.startIndex, node.endIndex])
+      }
+      continue
+    }
+    for (const ch of node.children) {
+      if (ch) stack.push(ch)
+    }
+  }
+  return blankByteSpansPreservingNewlines(command, spans)
+}
+
+function isRedirectPrefixBoundary(command: string, idx: number): boolean {
+  if (idx <= 0) return true
+  const prev = command[idx - 1]!
+  return /[\s;&|(){}]/.test(prev)
+}
+
+function findOptionalFdPrefixStart(command: string, opStart: number): number {
+  let k = opStart - 1
+  while (k >= 0 && command[k]! >= '0' && command[k]! <= '9') {
+    k--
+  }
+  if (k + 1 < opStart && isRedirectPrefixBoundary(command, k + 1)) {
+    return k + 1
+  }
+  if (opStart > 2 && command[opStart - 1] === '}') {
+    let braceIdx = opStart - 2
+    while (braceIdx >= 0 && /[A-Za-z0-9_]/.test(command[braceIdx]!)) {
+      braceIdx--
+    }
+    if (
+      braceIdx >= 0 &&
+      command[braceIdx] === '{' &&
+      /^\{[A-Za-z_][A-Za-z0-9_]*\}$/.test(command.slice(braceIdx, opStart)) &&
+      isRedirectPrefixBoundary(command, braceIdx)
+    ) {
+      return braceIdx
+    }
+  }
+  return opStart
+}
+
+function consumeShellRedirectWord(
+  command: string,
+  start: number,
+): { end: number; unquoted: string } {
+  let pos = start
+  let unquoted = ''
+  while (pos < command.length) {
+    const ch = command[pos]!
+    if (ch === "'") {
+      pos++
+      while (pos < command.length && command[pos] !== "'") {
+        unquoted += command[pos]!
+        pos++
+      }
+      if (pos < command.length) pos++
+      continue
+    }
+    if (ch === '"') {
+      pos++
+      while (pos < command.length && command[pos] !== '"') {
+        if (command[pos] === '\\' && pos + 1 < command.length) {
+          const next = command[pos + 1]!
+          if (
+            next === '"' ||
+            next === '\\' ||
+            next === '$' ||
+            next === '`' ||
+            next === '\n'
+          ) {
+            unquoted += next
+            pos += 2
+            continue
+          }
+        }
+        unquoted += command[pos]!
+        pos++
+      }
+      if (pos < command.length) pos++
+      continue
+    }
+    if (ch === '\\') {
+      if (pos + 1 < command.length) {
+        unquoted += command[pos + 1]!
+        pos += 2
+      } else {
+        pos++
+      }
+      continue
+    }
+    if (/[\s;&|()<>]/.test(ch)) {
+      break
+    }
+    unquoted += ch
+    pos++
+  }
+  return { end: pos, unquoted }
+}
+
+/**
+ * Quote-aware shell redirection blanker used when tree-sitter AST is
+ * unavailable. Blanks unquoted input/output/herestring/heredoc redirection
+ * spans (including heredoc bodies so heredoc data never becomes a fake command)
+ * while leaving single-quoted, double-quoted, backslash-escaped, and process
+ * substitution (`<(` / `>(`) syntax intact.
+ * @internal exported for unit tests
+ */
+export function blankShellRedirectionSpansOnce(command: string): string {
+  const chars = command.split('')
+  let changed = false
+  let inSingle = false
+  let inDouble = false
+  const pendingHeredocs: Array<{ delim: string; stripTabs: boolean }> = []
+
+  const blankRange = (start: number, end: number): void => {
+    for (let p = start; p < end; p++) {
+      if (chars[p] !== '\n' && chars[p] !== ' ') {
+        chars[p] = ' '
+        changed = true
+      }
+    }
+  }
+
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!
+
+    if (inSingle) {
+      if (ch === "'") inSingle = false
+      continue
+    }
+
+    if (inDouble) {
+      if (ch === '\\' && i + 1 < command.length) {
+        i++
+        continue
+      }
+      if (ch === '"') inDouble = false
+      continue
+    }
+
+    if (ch === '\\') {
+      if (i + 1 < command.length) i++
+      continue
+    }
+
+    if (ch === "'") {
+      inSingle = true
+      continue
+    }
+
+    if (ch === '"') {
+      inDouble = true
+      continue
+    }
+
+    if (ch === '#' && isRedirectPrefixBoundary(command, i)) {
+      while (i + 1 < command.length && command[i + 1] !== '\n') {
+        i++
+      }
+      continue
+    }
+
+    if (ch === '\n') {
+      if (pendingHeredocs.length > 0) {
+        let pos = i + 1
+        for (const hd of pendingHeredocs) {
+          while (pos < command.length) {
+            const nlIdx = command.indexOf('\n', pos)
+            const lineEnd = nlIdx === -1 ? command.length : nlIdx
+            const rawLine = command.slice(pos, lineEnd)
+            const normalizedLine = hd.stripTabs
+              ? rawLine.replace(/^\t+/, '')
+              : rawLine
+            blankRange(pos, lineEnd)
+            pos = nlIdx === -1 ? command.length : nlIdx + 1
+            if (normalizedLine === hd.delim) {
+              break
+            }
+          }
+        }
+        pendingHeredocs.length = 0
+        i = pos - 1
+      }
+      continue
+    }
+
+    if ((ch === '<' || ch === '>') && command[i + 1] === '(') {
+      i++
+      continue
+    }
+
+    let redirStart = i
+    let opLen = 0
+    let kind: 'file' | 'dup' | 'herestring' | 'heredoc' | null = null
+    let stripTabs = false
+
+    if (
+      ch === '&' &&
+      command[i + 1] === '>' &&
+      (i === 0 ||
+        (command[i - 1] !== '&' &&
+          command[i - 1] !== '>' &&
+          command[i - 1] !== '<'))
+    ) {
+      opLen = command[i + 2] === '>' ? 3 : 2
+      kind = 'file'
+    } else if (ch === '<' || ch === '>') {
+      redirStart = findOptionalFdPrefixStart(command, i)
+      if (command.startsWith('<<<', i)) {
+        opLen = 3
+        kind = 'herestring'
+      } else if (command.startsWith('<<-', i)) {
+        opLen = 3
+        kind = 'heredoc'
+        stripTabs = true
+      } else if (command.startsWith('<<', i)) {
+        opLen = 2
+        kind = 'heredoc'
+      } else if (
+        command.startsWith('>>', i) ||
+        command.startsWith('>|', i) ||
+        command.startsWith('<>', i)
+      ) {
+        opLen = 2
+        kind = 'file'
+      } else if (command.startsWith('>&', i) || command.startsWith('<&', i)) {
+        opLen = 2
+        kind = 'dup'
+      } else {
+        opLen = 1
+        kind = 'file'
+      }
+    }
+
+    if (kind === null) continue
+
+    let pos = i + opLen
+    if (kind === 'dup' && command[pos] === '-') {
+      pos++
+      blankRange(redirStart, pos)
+      i = pos - 1
+      continue
+    }
+
+    while (
+      pos < command.length &&
+      (command[pos] === ' ' || command[pos] === '\t')
+    ) {
+      pos++
+    }
+    const { end, unquoted } = consumeShellRedirectWord(command, pos)
+    if (end > pos) {
+      blankRange(redirStart, end)
+      if (kind === 'heredoc' && unquoted.length > 0) {
+        pendingHeredocs.push({ delim: unquoted, stripTabs })
+      }
+      i = end - 1
+    } else {
+      blankRange(redirStart, i + opLen)
+      i = i + opLen - 1
+    }
+  }
+
+  return changed ? chars.join('') : command
+}
+
+function evaluateBashDenyOnlyForStrippedCommand(
+  strippedCommand: string,
+  originalInput: BashToolInput,
+  toolPermissionContext: ToolPermissionContext,
+  astRoot?: Node | null,
+): PermissionResult | null {
+  const strippedInput: BashToolInput = {
+    ...originalInput,
+    command: strippedCommand,
+  }
+  const exactRes = bashToolCheckExactMatchPermission(
+    strippedInput,
+    toolPermissionContext,
+  )
+  if (exactRes.behavior === 'deny') {
+    return rewriteDenyMessageForOriginalCommand(exactRes, originalInput.command)
+  }
+  const fullDeny = matchingRulesForInput(
+    strippedInput,
+    toolPermissionContext,
+    'prefix',
+  ).matchingDenyRules[0]
+  if (fullDeny !== undefined) {
+    return {
+      behavior: 'deny',
+      message: `Permission to use ${BASH_TOOL_NAME} with command ${originalInput.command} has been denied.`,
+      decisionReason: { type: 'rule', rule: fullDeny },
+    }
+  }
+  const subDeny = checkSubcommandsDenyOnly(
+    strippedInput,
+    toolPermissionContext,
+    astRoot,
+  )
+  if (subDeny !== null) {
+    return rewriteDenyMessageForOriginalCommand(subDeny, originalInput.command)
+  }
+  return null
+}
+
+function checkRedirectStrippedDenyRulesSync(
+  input: BashToolInput,
+  toolPermissionContext: ToolPermissionContext,
+): PermissionResult | null {
+  if (
+    !/[<>]/.test(input.command) ||
+    getRuleByContentsForToolName(toolPermissionContext, BASH_TOOL_NAME, 'deny')
+      .size === 0 ||
+    isRedirectDenyRecheckSkipped(toolPermissionContext)
+  ) {
+    return null
+  }
+  let current = input.command
+  for (let pass = 0; pass < MAX_REDIRECT_DENY_PASSES; pass++) {
+    const next = blankShellRedirectionSpansOnce(current)
+    if (next === current) break
+    current = next
+    const denied = evaluateBashDenyOnlyForStrippedCommand(
+      current,
+      input,
+      toolPermissionContext,
+    )
+    if (denied !== null) {
+      return denied
+    }
+  }
+  return null
+}
+
+/**
+ * Official 2.1.337 `ujr` — whenever a Bash permission check did not return
+ * `deny`, the command contains `<` or `>`, and Bash deny rules exist,
+ * iteratively blank redirection spans (up to 16 passes, using tree-sitter AST
+ * when available and quote-aware shell scanning otherwise) and re-evaluate
+ * Bash deny rules so leading/embedded redirections can never bypass deny rules.
+ */
+export async function recheckRedirectDenyRules(
+  result: PermissionResult,
+  input: BashToolInput,
+  context: ToolUseContext,
+): Promise<PermissionResult> {
+  const toolPermissionContext = context.getAppState().toolPermissionContext
+  if (
+    result.behavior === 'deny' ||
+    !/[<>]/.test(input.command) ||
+    getRuleByContentsForToolName(toolPermissionContext, BASH_TOOL_NAME, 'deny')
+      .size === 0 ||
+    isRedirectDenyRecheckSkipped(toolPermissionContext)
+  ) {
+    return result
+  }
+
+  let current = input.command
+  for (let pass = 0; pass < MAX_REDIRECT_DENY_PASSES; pass++) {
+    const astRoot = await parseCommandRaw(current)
+    let next: string
+    if (astRoot !== null && astRoot !== PARSE_ABORTED) {
+      next = blankAstRedirectionSpansOnce(current, astRoot)
+    } else {
+      next = blankShellRedirectionSpansOnce(current)
+    }
+    if (next === current) break
+    current = next
+
+    let nextAstRoot: Node | null = null
+    if (astRoot !== null && astRoot !== PARSE_ABORTED) {
+      const reparsed = await parseCommandRaw(current)
+      if (reparsed !== null && reparsed !== PARSE_ABORTED) {
+        nextAstRoot = reparsed
+      }
+    }
+
+    const denied = evaluateBashDenyOnlyForStrippedCommand(
+      current,
+      input,
+      toolPermissionContext,
+      nextAstRoot,
+    )
+    if (denied !== null) {
+      const isDangerousRemoval =
+        result.decisionReason?.type === 'safetyCheck' &&
+        result.decisionReason.circuitBreaker === 'dangerousRemoval'
+      if (isDangerousRemoval) {
+        return {
+          ...denied,
+          decisionReason: {
+            type: 'subcommandResults',
+            reasons: new Map([
+              [input.command, denied],
+              [`${input.command} (removal)`, result],
+            ]),
+          },
+        }
+      }
+      return denied
+    }
+  }
+
+  return result
+}
+
 /**
  * Enforce full-command, subcommand, and path-constraint `deny` rules BEFORE
  * any early `ask` gate (`emptyVarRm`, `shellDashC`, `eutPeel`, `awk`,
@@ -881,6 +1387,13 @@ export function checkPreGateDenyRules(
   const subDeny = checkSubcommandsDenyOnly(input, toolPermissionContext)
   if (subDeny !== null) {
     return subDeny
+  }
+  const redirectDeny = checkRedirectStrippedDenyRulesSync(
+    input,
+    toolPermissionContext,
+  )
+  if (redirectDeny !== null) {
+    return redirectDeny
   }
   const pathResult = checkPathConstraints(
     input,

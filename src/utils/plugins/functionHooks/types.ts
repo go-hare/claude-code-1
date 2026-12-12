@@ -1096,3 +1096,137 @@ export interface FunctionHooksWorkerClientLike {
   pullStream(id: number): void
   stop(): Promise<number>
 }
+
+// ---------------------------------------------------------------------------
+// Official 2.1.337 Mod SDK types (P0-12)
+// ---------------------------------------------------------------------------
+
+export type SessionMachineInfo = {
+  sysname: string
+  release: string
+  machine: string
+  packageManagers: string[]
+  runtimes: string[]
+}
+
+export type AgentLimits = {
+  concurrent: number
+  depth: number
+  isBackgroundEnabled: boolean
+}
+
+export type PromptPaintResult = {
+  isPainted: boolean
+  text: string
+  cursor: number
+}
+
+export type UiPlacedRow = {
+  type: 'system'
+  subtype: 'placed'
+  plugin: string
+  id: string
+  content: ''
+  persist: false
+  timestamp: string
+  uuid: string
+}
+
+export type UiPlaceResult =
+  | { isPlaced: true; requestId: string }
+  | { isPlaced: false; requestId?: string; reason: string }
+
+export type UiBrowseResult =
+  | { isOpened: true; isTimedOut?: true }
+  | { isOpened: false; reason: 'refused' | 'elsewhere' | 'no-browser' }
+
+export type TurnBackgroundResult = {
+  moved: number
+  isDisabled?: true
+}
+
+export type FeedbackUnavailableResult = {
+  status: 'unavailable'
+  reason: string
+}
+
+export type FeedbackHost = {
+  draftProblem?: (input: Record<string, unknown>) => string | undefined
+  feedbackReview: (
+    input: Record<string, unknown>,
+    plugin: string,
+  ) => Promise<unknown>
+  feedbackDraft: (
+    input: Record<string, unknown>,
+    plugin: string,
+  ) => Promise<unknown>
+  feedbackDiscard: (
+    draftId: string,
+    plugin: string,
+  ) => Promise<{ isFound: boolean }>
+}
+
+export type DecisionAskHandler = (
+  input: Record<string, unknown>,
+  context: { plugin: string; signal?: AbortSignal },
+) => Promise<unknown>
+
+export type TurnBackgroundHandler = () => number
+
+export type VcsChange = {
+  path: string
+  state: 'modified' | 'added' | 'deleted' | 'untracked' | 'conflict'
+}
+
+export type VcsWorkingCopy = {
+  vcs: string
+  root: string
+  mainRoot: string | null
+  revision: string | null
+  branch: string | null
+  defaultBranch: string | null
+  remote: string | null
+}
+
+export type VcsDiffFile = {
+  path: string
+  renamedFrom: string | null
+  added: number
+  removed: number
+  isBinary: boolean
+  isUntracked: boolean
+  patch?: string
+}
+
+export type VcsDiffResult =
+  | { base: string; files: readonly VcsDiffFile[]; unknown?: undefined }
+  | { unknown: string | null; base?: undefined; files?: undefined }
+
+export type VcsIsolateResult =
+  | {
+      path: string
+      vcs: string
+      branch?: string
+      revision?: string
+      deny?: undefined
+    }
+  | { deny: string; path?: undefined; vcs?: undefined }
+
+export type VcsListedCopy = {
+  path: string
+  vcs: string
+  branch?: string
+}
+
+export type VcsStatusResult =
+  | {
+      changes: readonly VcsChange[]
+      unpublished: number
+      revision?: string
+      unknown?: undefined
+    }
+  | { unknown: string; changes?: undefined; unpublished?: undefined }
+
+export type VcsReleaseResult =
+  | { isReleased: true; note?: string; kept?: undefined }
+  | { kept: string; isReleased?: undefined; note?: undefined }

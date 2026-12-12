@@ -76,6 +76,11 @@ export type VoiceStreamConnection = {
 }
 
 // The voice_stream endpoint returns transcript chunks and endpoint markers.
+type VoiceStreamTranscriptInterim = {
+  type: 'TranscriptInterim'
+  data: string
+}
+
 type VoiceStreamTranscriptText = {
   type: 'TranscriptText'
   data: string
@@ -92,6 +97,7 @@ type VoiceStreamTranscriptError = {
 }
 
 type VoiceStreamMessage =
+  | VoiceStreamTranscriptInterim
   | VoiceStreamTranscriptText
   | VoiceStreamTranscriptEndpoint
   | VoiceStreamTranscriptError
@@ -251,6 +257,8 @@ export async function connectVoiceStream(
   // Set to true once CloseStream has been sent (or the ws is closed).
   // After this, further audio sends are dropped.
   let finalized = false
+  // Set to true when close() is explicitly called by the client.
+  let closedByClient = false
   // Set to true when finalize() is first called, to prevent double-fire.
   let finalizing = false
   // Set when the HTTP upgrade was rejected (unexpected-response). The
@@ -357,13 +365,25 @@ export async function connectVoiceStream(
     },
     close(): void {
       finalized = true
+      closedByClient = true
       if (keepaliveTimer) {
         clearInterval(keepaliveTimer)
         keepaliveTimer = null
       }
       connected = false
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.close()
+      if (
+        ws.readyState === WebSocket.OPEN ||
+        ws.readyState === WebSocket.CONNECTING
+      ) {
+        try {
+          ws.close()
+        } catch {
+          try {
+            ws.terminate()
+          } catch {
+            // ignore teardown error on already-closing socket
+          }
+        }
       }
     },
     isConnected(): boolean {
@@ -372,6 +392,18 @@ export async function connectVoiceStream(
   }
 
   ws.on('open', () => {
+    if (finalized) {
+      logForDebugging(
+        '[voice_stream] WebSocket opened after close/finalize; closing without starting keepalive',
+      )
+      if (
+        ws.readyState === WebSocket.OPEN ||
+        ws.readyState === WebSocket.CONNECTING
+      ) {
+        ws.close()
+      }
+      return
+    }
     logForDebugging('[voice_stream] WebSocket connected')
     connected = true
 
@@ -399,12 +431,19 @@ export async function connectVoiceStream(
     callbacks.onReady(connection)
   })
 
-  // Track the last TranscriptText so that when TranscriptEndpoint arrives
-  // we can emit it as the final transcript.  The server sometimes sends
-  // multiple non-cumulative TranscriptText messages without endpoints
-  // between them; the TranscriptText handler auto-finalizes previous
-  // segments when it detects the text has changed non-cumulatively.
+  // Track the last TranscriptText / TranscriptInterim so that when
+  // TranscriptEndpoint arrives we can emit it as the final transcript.
   let lastTranscriptText = ''
+
+  function promoteInterim(reason: string): void {
+    if (!lastTranscriptText) return
+    logForDebugging(
+      `[voice_stream] Promoting unreported interim to final (${reason})`,
+    )
+    const finalText = lastTranscriptText
+    lastTranscriptText = ''
+    callbacks.onTranscript(finalText, true)
+  }
 
   ws.on('message', (raw: Buffer | string) => {
     const text = raw.toString()
@@ -419,9 +458,10 @@ export async function connectVoiceStream(
     }
 
     switch (msg.type) {
+      case 'TranscriptInterim':
       case 'TranscriptText': {
         const transcript = msg.data
-        logForDebugging(`[voice_stream] TranscriptText: "${transcript ?? ''}"`)
+        logForDebugging(`[voice_stream] ${msg.type}: "${transcript ?? ''}"`)
         // Data arrived after CloseStream — disarm the no-data timer so
         // a slow-but-real flush isn't cut off. Only disarm once finalized
         // (CloseStream sent); pre-CloseStream data racing the deferred
@@ -494,6 +534,7 @@ export async function connectVoiceStream(
         const desc =
           msg.description ?? msg.error_code ?? 'unknown transcription error'
         logForDebugging(`[voice_stream] TranscriptError: ${desc}`)
+        promoteInterim('TranscriptError')
         if (!finalizing) {
           callbacks.onError(desc)
         }
@@ -502,6 +543,7 @@ export async function connectVoiceStream(
       case 'error': {
         const errorDetail = msg.message ?? jsonStringify(msg)
         logForDebugging(`[voice_stream] Server error: ${errorDetail}`)
+        promoteInterim('server error')
         if (!finalizing) {
           callbacks.onError(errorDetail)
         }
@@ -524,14 +566,7 @@ export async function connectVoiceStream(
     }
     // If the server closed the connection before sending TranscriptEndpoint,
     // promote the last interim transcript to final so no text is lost.
-    if (lastTranscriptText) {
-      logForDebugging(
-        '[voice_stream] Promoting unreported interim transcript to final on close',
-      )
-      const finalText = lastTranscriptText
-      lastTranscriptText = ''
-      callbacks.onTranscript(finalText, true)
-    }
+    promoteInterim('ws close')
     // During finalize, suppress onError — the session already delivered
     // whatever it had. useVoice's onError path wipes accumulatedRef,
     // which would destroy the transcript before the finalize .then()
@@ -539,7 +574,13 @@ export async function connectVoiceStream(
     // at finalize() entry, never cleared, so it stays accurate after the
     // fast path or a timer already resolved.
     resolveFinalize?.('ws_close')
-    if (!finalizing && !upgradeRejected && code !== 1000 && code !== 1005) {
+    if (
+      !finalizing &&
+      !closedByClient &&
+      !upgradeRejected &&
+      code !== 1000 &&
+      code !== 1005
+    ) {
       callbacks.onError(
         `Connection closed: code ${String(code)}${reasonStr ? ` — ${reasonStr}` : ''}`,
       )
@@ -585,9 +626,12 @@ export async function connectVoiceStream(
   })
 
   ws.on('error', (err: Error) => {
-    logError(err)
+    if (!closedByClient) {
+      logError(err)
+    }
     logForDebugging(`[voice_stream] WebSocket error: ${err.message}`)
-    if (!finalizing) {
+    promoteInterim('ws error')
+    if (!finalizing && !closedByClient) {
       callbacks.onError(`Voice stream connection error: ${err.message}`)
     }
   })

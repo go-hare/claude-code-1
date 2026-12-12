@@ -2083,9 +2083,11 @@ export const FUNCTION_HOOK_EVENTS = [
   'ui.ask',
   'agent.offer',
   'agent.spawn',
+  'agent.call',
   'agent.report',
   'prompt.submit',
   'prompt.fill',
+  'prompt.paint',
   'prompt.suggest',
   'prompt.edit',
   'prompt.change',
@@ -2105,6 +2107,12 @@ export const FUNCTION_HOOK_EVENTS = [
   'telemetry.mark',
   'skill.prompt',
   'attribution.text',
+  'vcs.detect',
+  'vcs.diff',
+  'vcs.isolate',
+  'vcs.list',
+  'vcs.status',
+  'vcs.release',
   'session.start',
   'session.receive',
   'session.append',
@@ -2117,6 +2125,8 @@ export const FUNCTION_HOOK_EVENTS = [
   'session.stop',
   'session.state',
   'session.info',
+  'session.machine',
+  'session.redact',
   'session.awake',
   'session.waitUntil',
   'session.end',
@@ -2148,15 +2158,21 @@ export const FUNCTION_HOOK_EVENTS = [
   'session.usage',
   'session.version',
   'turn.abort',
+  'turn.background',
   'prompt.read',
   'prompt.media',
   'flag.value',
+  'decision.ask',
+  'feedback.review',
+  'feedback.draft',
+  'feedback.discard',
   'tool.list',
   'tool.register',
   'command.list',
   'command.register',
   'config.list',
   'agent.list',
+  'agent.limits',
   'agent.register',
   'registration.dispose',
   'ui.toast',
@@ -2169,10 +2185,12 @@ export const FUNCTION_HOOK_EVENTS = [
   'ui.open',
   'ui.close',
   'ui.panes',
+  'ui.place',
   'theme.set',
   'theme.clear',
   'ui.selection',
   'ui.copy',
+  'ui.browse',
   'ui.view',
   'ui.blit',
   'fs.read',
@@ -2198,6 +2216,7 @@ export const FUNCTION_HOOK_EVENTS = [
   'http.stream',
   'process.run',
   'process.spawn',
+  'process.hookEnv',
   'process.open',
   'process.send',
   'process.end',
@@ -2207,7 +2226,122 @@ export const FUNCTION_HOOK_EVENTS = [
   'settings.read',
   'env.get',
   'env.set',
+  'wasm.compile',
 ] as const
+
+/** Official `$Oe` — max wasm module bytes accepted by `$.wasm.compile` (64 MiB). */
+export const WASM_BYTE_LIMIT = 67_108_864
+
+/** Official `$qn` — max text length accepted by `$.session.redact`. */
+export const SESSION_REDACT_MAX_CHARS = 100_000
+
+/** Official `SBt` — max placed rows per plugin for `$.ui.place`. */
+export const UI_PLACED_ROWS_CAP = 500
+
+/**
+ * Official `eo` (`chunk-xnahrsve.js`): inspect a WebAssembly binary's import
+ * (id 2) and memory (id 5) sections and reject modules declaring shared memory
+ * (limits flag bit 1 / `0x02`). Returns a refusal reason string or `undefined`.
+ */
+export function validateWasmNoSharedMemory(
+  bytes: Uint8Array,
+): string | undefined {
+  if (
+    bytes.length < 8 ||
+    bytes[0] !== 0x00 ||
+    bytes[1] !== 0x61 ||
+    bytes[2] !== 0x73 ||
+    bytes[3] !== 0x6d
+  ) {
+    return undefined
+  }
+  const UNREADABLE =
+    "the module's imports or memories are encoded in a way this build does not read, so it cannot be told to hold no shared memory"
+  const SHARED_REFUSAL =
+    'the module declares a shared memory, which no hooks module may hold'
+  const REF_TYPES = new Set([99, 100])
+  const state = { bytes, at: 8 }
+  class WasmReadError extends Error {}
+  const readByte = (): number => {
+    const value = state.bytes[state.at]
+    if (value === undefined) throw new WasmReadError()
+    state.at += 1
+    return value
+  }
+  const readUleb = (): number => {
+    let total = 0
+    for (let i = 0; i < 10; i += 1) {
+      const b = readByte()
+      total += (b % 128) * 128 ** i
+      if (b < 128) return total
+    }
+    throw new WasmReadError()
+  }
+  const skipName = (): void => {
+    const len = readUleb()
+    state.at += len
+  }
+  const readValType = (): void => {
+    const b = readByte()
+    const isBasic = b >= 123 && b <= 127
+    const isHeap = b >= 105 && b <= 116
+    if (REF_TYPES.has(b)) readUleb()
+    else if (!isBasic && !isHeap) throw new WasmReadError()
+  }
+  const readLimitsIsShared = (): boolean => {
+    const flags = readByte()
+    if (flags > 7) throw new WasmReadError()
+    readUleb()
+    if ((flags & 1) !== 0) readUleb()
+    return (flags & 2) !== 0
+  }
+  const readImportIsShared = (): boolean => {
+    skipName()
+    skipName()
+    const kind = readByte()
+    switch (kind) {
+      case 0:
+        readUleb()
+        return false
+      case 1:
+        readValType()
+        return readLimitsIsShared()
+      case 2:
+        return readLimitsIsShared()
+      case 3:
+        readValType()
+        if (readByte() > 1) throw new WasmReadError()
+        return false
+      case 4:
+        if (readByte() !== 0) throw new WasmReadError()
+        readUleb()
+        return false
+      default:
+        throw new WasmReadError()
+    }
+  }
+  try {
+    while (state.at < bytes.length) {
+      const sectionId = readByte()
+      const sectionEnd = readUleb() + state.at
+      const isImport = sectionId === 2
+      if (isImport || sectionId === 5) {
+        const count = readUleb()
+        for (let i = 0; i < count; i += 1) {
+          if (isImport ? readImportIsShared() : readLimitsIsShared()) {
+            return SHARED_REFUSAL
+          }
+        }
+        if (state.at !== sectionEnd) return UNREADABLE
+      }
+      state.at = sectionEnd
+    }
+  } catch (err) {
+    if (err instanceof WasmReadError) return UNREADABLE
+    throw err
+  }
+  return state.at === bytes.length ? undefined : UNREADABLE
+}
 
 const KNOWN_EVENTS = new Set<string>([
   ...HOOK_EVENTS.map(event => `classic.${event}`),

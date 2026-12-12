@@ -1072,7 +1072,7 @@ export function saveGlobalConfig(
         }
         const next: GlobalConfig = {
           ...config,
-          projects: removeProjectHistory(current.projects),
+          projects: removeProjectHistory(config.projects),
         }
         // #1669: skip rewriting ~/.claude.json when serialized content is unchanged
         if (jsonStringify(next) === jsonStringify(current)) {
@@ -1168,7 +1168,7 @@ export function saveGlobalConfig(
         }
         next = {
           ...config,
-          projects: removeProjectHistory(currentConfig.projects),
+          projects: removeProjectHistory(config.projects),
         }
         if (jsonStringify(next) === jsonStringify(currentConfig)) {
           hostState.fallbackReadFoundNoFile = false

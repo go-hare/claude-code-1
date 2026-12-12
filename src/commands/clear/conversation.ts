@@ -652,8 +652,14 @@ export async function clearConversation({
     taskRegistry.resetWebSearchCalls()
   }
 
-  // Clear plan slug cache so a new plan file is used after /clear
+  // Clear plan slug cache so a new plan file is used after /clear, and
+  // invalidate all recorded teammate plan digests so stale approvals cannot
+  // carry across a conversation boundary (Official 2.1.331/2.1.337 `pnl`).
   clearAllPlanSlugs()
+  const { invalidateAllShownPlanDigests } = await import(
+    '../../utils/teammateMailbox.js'
+  )
+  invalidateAllShownPlanDigests()
 
   // densable 2.1.243 #31: keep /rename title for the new session; still wipe
   // tag / agent / mode so they don't leak. Mode/worktree are re-saved below.

@@ -415,11 +415,14 @@ export function processHookJSONOutput({
       case 'Setup':
         result.additionalContext = json.hookSpecificOutput.additionalContext
         break
-      case 'PreModelSwitch':
+      case 'PreModelSwitch': {
+        const alreadyBlocked = json.decision === 'block'
         if (json.hookSpecificOutput.permissionDecision) {
           switch (json.hookSpecificOutput.permissionDecision) {
             case 'allow':
-              result.permissionBehavior = 'allow'
+              if (!alreadyBlocked) {
+                result.permissionBehavior = 'allow'
+              }
               break
             case 'deny':
               result.permissionBehavior = 'deny'
@@ -432,15 +435,25 @@ export function processHookJSONOutput({
               }
               break
             case 'ask':
-              result.permissionBehavior = 'ask'
+              if (!alreadyBlocked) {
+                result.permissionBehavior = 'ask'
+              }
               break
           }
         }
-        if (json.hookSpecificOutput.permissionDecisionReason !== undefined) {
+        const downgradedFromBlock =
+          alreadyBlocked &&
+          json.hookSpecificOutput.permissionDecision !== undefined &&
+          json.hookSpecificOutput.permissionDecision !== 'deny'
+        if (
+          !downgradedFromBlock &&
+          json.hookSpecificOutput.permissionDecisionReason !== undefined
+        ) {
           result.hookPermissionDecisionReason =
             json.hookSpecificOutput.permissionDecisionReason
         }
         break
+      }
       case 'PostModelSwitch':
         result.additionalContext = json.hookSpecificOutput.additionalContext
         break
@@ -473,23 +486,32 @@ export function processHookJSONOutput({
       case 'PermissionDenied':
         result.retry = json.hookSpecificOutput.retry
         break
-      case 'PermissionRequest':
-        // Extract the permission request decision
+      case 'PermissionRequest': {
+        const alreadyBlocked = json.decision === 'block'
+        // Extract the permission request decision, but never allow
+        // hookSpecificOutput.decision to downgrade top-level `decision: 'block'`.
         if (json.hookSpecificOutput.decision) {
-          result.permissionRequestResult = json.hookSpecificOutput.decision
-          // Also update permissionBehavior for consistency
-          result.permissionBehavior =
-            json.hookSpecificOutput.decision.behavior === 'allow'
-              ? 'allow'
-              : 'deny'
-          if (
-            json.hookSpecificOutput.decision.behavior === 'allow' &&
-            json.hookSpecificOutput.decision.updatedInput
-          ) {
-            result.updatedInput = json.hookSpecificOutput.decision.updatedInput
+          const isDowngradeFromBlock =
+            alreadyBlocked &&
+            json.hookSpecificOutput.decision.behavior !== 'deny'
+          if (!isDowngradeFromBlock) {
+            result.permissionRequestResult = json.hookSpecificOutput.decision
+            // Also update permissionBehavior for consistency
+            result.permissionBehavior =
+              json.hookSpecificOutput.decision.behavior === 'allow'
+                ? 'allow'
+                : 'deny'
+            if (
+              json.hookSpecificOutput.decision.behavior === 'allow' &&
+              json.hookSpecificOutput.decision.updatedInput
+            ) {
+              result.updatedInput =
+                json.hookSpecificOutput.decision.updatedInput
+            }
           }
         }
         break
+      }
       case 'Elicitation':
         if (json.hookSpecificOutput.action) {
           result.elicitationResponse = {

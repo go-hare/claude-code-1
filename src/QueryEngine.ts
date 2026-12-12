@@ -250,10 +250,21 @@ export class QueryEngine {
             setMainLoopModelOverride(latch.previousOverride)
           }
           clearRefusalFallbackModelLatch('model_pick')
-          // R1-M2: Clear any main-loop model override and inline flag-settings
-          // `model` key so `set_model({ model: null })` genuinely resets to the
-          // default model instead of falling through to a prior flag model.
-          setMainLoopModelOverride(undefined)
+          const normalizedModel =
+            typeof intent.model === 'string' && intent.model.trim().length > 0
+              ? intent.model.trim()
+              : undefined
+          const isExplicitDefault = normalizedModel?.toLowerCase() === 'default'
+          // Sync bootstrap mainLoopModelOverride & AppState.mainLoopModelForSession:
+          // non-null models propagate to both; reset (`null`/`undefined`/whitespace)
+          // or `'default'` clears the override instead of wiping non-null picks.
+          if (normalizedModel === undefined || isExplicitDefault) {
+            setMainLoopModelOverride(undefined)
+          } else {
+            setMainLoopModelOverride(normalizedModel)
+          }
+          // Strip stale inline flag-settings `model` key so explicit `set_model`
+          // (including reset via `null`) never falls back to a prior flag model.
           const existingFlagSettings = getFlagSettingsInline()
           if (
             existingFlagSettings &&
@@ -264,8 +275,17 @@ export class QueryEngine {
             setFlagSettingsInline(restFlagSettings)
             settingsChangeDetector.notifyChange('flagSettings')
           }
-          this.config.userSpecifiedModel = intent.model ?? undefined
+          this.config.userSpecifiedModel = normalizedModel
           this.setModelSupersededFlagModel = true
+          const nextSessionModel =
+            normalizedModel === undefined || isExplicitDefault
+              ? null
+              : normalizedModel
+          this.config.setAppState(prev =>
+            prev.mainLoopModelForSession === nextSessionModel
+              ? prev
+              : { ...prev, mainLoopModelForSession: nextSessionModel },
+          )
         } else if (intent.type === 'set_max_thinking_tokens') {
           if (
             intent.max_thinking_tokens === null ||
@@ -402,6 +422,12 @@ export class QueryEngine {
     if (hasModelKey) {
       clearRefusalFallbackModelLatch('model_pick')
       setMainLoopModelOverride(desiredModelOverride)
+      const nextSessionModel = desiredModelOverride ?? null
+      this.config.setAppState(prev =>
+        prev.mainLoopModelForSession === nextSessionModel
+          ? prev
+          : { ...prev, mainLoopModelForSession: nextSessionModel },
+      )
     }
     if (!unchanged || modelOverrideChanged) {
       settingsChangeDetector.notifyChange('flagSettings')

@@ -54,6 +54,26 @@ import {
   validateUiNotifyInput,
   waitClockMs,
 } from './constants.js'
+import {
+  runAgentCall,
+  runAgentLimits,
+  runDecisionAsk,
+  runFeedbackOp,
+  runProcessHookEnv,
+  runPromptPaint,
+  runSessionMachine,
+  runSessionRedact,
+  runTurnBackground,
+  runUiBrowse,
+  runUiPlace,
+  runVcsDetect,
+  runVcsDiff,
+  runVcsIsolate,
+  runVcsList,
+  runVcsRelease,
+  runVcsStatus,
+  runWasmCompile,
+} from './extraOps337.js'
 import { notifyDrawingReadersOfKeys } from './faultRender.js'
 import { dispatchTelemetryLog, runFunctionHookChain } from './hookChain.js'
 import {
@@ -1628,6 +1648,64 @@ async function handleHostOpInner(
   }
   if (op === 'turn.abort') {
     return runTurnAbort(rec ?? {}, plugin)
+  }
+  if (op === 'turn.background') {
+    return runTurnBackground(rec ?? {}, plugin)
+  }
+  if (op === 'session.machine') {
+    return runSessionMachine()
+  }
+  if (op === 'session.redact') {
+    return runSessionRedact(rec ?? {}, plugin)
+  }
+  if (op === 'prompt.paint') {
+    return runPromptPaint(rec ?? {}, plugin)
+  }
+  if (op === 'agent.call') {
+    return runAgentCall(rec ?? {}, plugin)
+  }
+  if (op === 'agent.limits') {
+    return runAgentLimits()
+  }
+  if (op === 'ui.place') {
+    return runUiPlace(rec ?? {}, plugin)
+  }
+  if (op === 'ui.browse') {
+    return runUiBrowse(rec ?? {}, plugin)
+  }
+  if (op === 'process.hookEnv') {
+    return runProcessHookEnv(plugin)
+  }
+  if (op === 'wasm.compile') {
+    return runWasmCompile(rec ?? {}, plugin)
+  }
+  if (op === 'vcs.detect') {
+    return runVcsDetect(rec ?? {}, plugin)
+  }
+  if (op === 'vcs.diff') {
+    return runVcsDiff(rec ?? {}, plugin)
+  }
+  if (op === 'vcs.isolate') {
+    return runVcsIsolate(rec ?? {}, plugin)
+  }
+  if (op === 'vcs.list') {
+    return runVcsList(rec ?? {}, plugin)
+  }
+  if (op === 'vcs.status') {
+    return runVcsStatus(rec ?? {}, plugin)
+  }
+  if (op === 'vcs.release') {
+    return runVcsRelease(rec ?? {}, plugin)
+  }
+  if (op === 'decision.ask') {
+    return runDecisionAsk(rec ?? {}, plugin)
+  }
+  if (
+    op === 'feedback.review' ||
+    op === 'feedback.draft' ||
+    op === 'feedback.discard'
+  ) {
+    return runFeedbackOp(op, rec ?? {}, plugin)
   }
   if (op === 'prompt.submit') {
     const text = rec?.text

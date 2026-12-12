@@ -17,7 +17,6 @@ import {
 import { isEnvTruthy } from '../../utils/envUtils.js'
 import { feature } from 'bun:bundle'
 import {
-  getFlagSettingsInline,
   getIsRemoteMode,
   getOriginalCwd,
   getRegisteredHooks,
@@ -57,8 +56,8 @@ import omit from 'lodash-es/omit.js'
 import {
   reregisterChannelHandlerAfterReconnect,
   handleChannelEnable,
-  validateApplyFlagSettingsPatch,
 } from 'src/cli/headless/HeadlessControlPlane.js'
+import type { Message } from 'src/types/message.js'
 import { parseMcpPermissionModeOverride } from 'src/utils/permissions/mcpPermissionMode.js'
 import { logForDebugging } from 'src/utils/debug.js'
 import {
@@ -659,24 +658,15 @@ export async function handleMcpAndWorkspaceControlRequest(
         settings: Record<string, unknown>
       }
     }
-    const existingInline = (getFlagSettingsInline() ?? {}) as Record<
-      string,
-      unknown
-    >
-    const patchValidation = validateApplyFlagSettingsPatch(
-      existingInline,
-      applyMsg.request.settings,
-    )
     streamCtx.controlPlane.handleApplyFlagSettings(applyMsg, {
       setActiveUserSpecifiedModel: model => {
         streamCtx.activeUserSpecifiedModel = model
-        streamCtx.queryEngine.setModel(model)
       },
       injectModelSwitchBreadcrumbs: streamCtx.injectModelSwitchBreadcrumbs,
+      onValidatedSettings: settings => {
+        void streamCtx.hostEngine.applyFlagSettings(settings)
+      },
     })
-    if (patchValidation.ok) {
-      void streamCtx.hostEngine.applyFlagSettings(applyMsg.request.settings)
-    }
   } else if (req.subtype === 'get_memory_dialog') {
     streamCtx.sendControlResponseError(
       msg,
@@ -1098,41 +1088,20 @@ export async function handleMcpAndWorkspaceControlRequest(
       isCloudHosted: () =>
         process.env.CLAUDE_CODE_ENVIRONMENT_KIND !== undefined ||
         isEnvTruthy(process.env.CLAUDE_CODE_REMOTE),
-      createForkSession: async input => {
-        const { createBridgeSession } = await import(
-          'src/bridge/createSession.js'
-        )
-        const { detectCurrentRepositoryWithHost } = await import(
-          'src/utils/detectRepository.js'
-        )
-        const { getBranch, getDefaultBranch } = await import('src/utils/git.js')
-        const repo = await detectCurrentRepositoryWithHost()
-        const gitRepoUrl = repo
-          ? `https://${repo.host}/${repo.owner}/${repo.name}`
-          : null
-        const branch =
-          (await getBranch()) || (await getDefaultBranch()) || 'main'
-        const environmentId =
-          streamCtx.bridgeHandle?.environmentId ??
-          process.env.CLAUDE_CODE_ENVIRONMENT_ID
-        if (!environmentId) {
-          throw new Error('unsupported')
-        }
-        const sessionId = await createBridgeSession({
-          environmentId,
+      createForkSession: async input =>
+        createHeadlessForkSession({
+          sdkUrl: input.sdkUrl,
+          targetMessageUuid: input.target_message_uuid,
           title: input.title,
-          events: [],
-          gitRepoUrl,
-          branch,
+          messages: Array.isArray(input.messages)
+            ? (input.messages as readonly Message[])
+            : streamCtx.mutableMessages,
+          environmentId:
+            streamCtx.bridgeHandle?.environmentId ||
+            process.env.CLAUDE_CODE_ENVIRONMENT_ID,
           signal:
             streamCtx.abortController?.signal ?? new AbortController().signal,
-          baseUrl: input.sdkUrl,
-        })
-        if (!sessionId) {
-          throw new Error('unsupported')
-        }
-        return sessionId
-      },
+        }),
       // densable VLe → LFn analog: snapshot ToolUseContext, else print
       // locals so first-turn proceed can still call launchRemoteReview.
       getToolUseContext: () => {
@@ -1310,4 +1279,358 @@ export async function handleMcpAndWorkspaceControlRequest(
     return false
   }
   return true
+}
+
+const CODE_SESSION_URL_RE = /^(.*)\/v1\/code\/sessions\/([^/?#]+)$/
+const FORK_HISTORY_BATCH_SIZE = 100
+
+export class ForkConversationError extends Error {
+  readonly forkReason: string
+  constructor(message: string, forkReason: string) {
+    super(message)
+    this.name = 'ForkConversationError'
+    this.forkReason = forkReason
+  }
+}
+
+/**
+ * Resolve an HTTP(S) API base URL from `sdkUrl` (which may be a v1 WebSocket
+ * ingress URL like `wss://api.anthropic.com/v1/session_ingress/ws/session_1`
+ * or a v2 session URL like `https://api.anthropic.com/v1/code/sessions/cse_1`).
+ */
+export function resolveForkApiBaseUrl(
+  sdkUrl: string | undefined,
+  fallbackBaseUrl?: string,
+): string {
+  if (sdkUrl) {
+    const trimmed = sdkUrl.trim()
+    const v2Match = CODE_SESSION_URL_RE.exec(trimmed)
+    if (v2Match?.[1]) {
+      return v2Match[1].replace(/\/+$/, '')
+    }
+    try {
+      const parsed = new URL(trimmed)
+      const protocol =
+        parsed.protocol === 'wss:'
+          ? 'https:'
+          : parsed.protocol === 'ws:'
+            ? 'http:'
+            : parsed.protocol
+      if (protocol === 'https:' || protocol === 'http:') {
+        return `${protocol}//${parsed.host}`
+      }
+    } catch {
+      // Fall through to fallback base URL
+    }
+  }
+  return (fallbackBaseUrl ?? '').replace(/\/+$/, '')
+}
+
+function extractUserPrefillText(message: Message): string | undefined {
+  if (message.type !== 'user') return undefined
+  const content = message.message?.content
+  if (typeof content === 'string') {
+    return content.length > 0 ? content : undefined
+  }
+  if (Array.isArray(content)) {
+    const parts: string[] = []
+    for (const block of content) {
+      if (
+        typeof block === 'object' &&
+        block !== null &&
+        'type' in block &&
+        block.type === 'text' &&
+        'text' in block &&
+        typeof block.text === 'string'
+      ) {
+        parts.push(block.text)
+      }
+    }
+    const joined = parts.join('\n')
+    return joined.length > 0 ? joined : undefined
+  }
+  return undefined
+}
+
+function hasToolResultBlock(message: Message | undefined): boolean {
+  if (!message || message.type !== 'user') return false
+  const content = message.message?.content
+  return (
+    Array.isArray(content) &&
+    content.some(
+      block =>
+        typeof block === 'object' &&
+        block !== null &&
+        'type' in block &&
+        block.type === 'tool_result',
+    )
+  )
+}
+
+function splitsToolCallAt(
+  messages: readonly Message[],
+  cutEnd: number,
+): boolean {
+  if (hasToolResultBlock(messages[cutEnd])) {
+    return true
+  }
+  const openToolUseIds = new Set<string>()
+  for (let i = 0; i < cutEnd; i++) {
+    const msg = messages[i]
+    if (msg?.type !== 'assistant') continue
+    const content = msg.message?.content
+    if (!Array.isArray(content)) continue
+    for (const block of content) {
+      if (
+        typeof block === 'object' &&
+        block !== null &&
+        'type' in block &&
+        block.type === 'tool_use' &&
+        'id' in block &&
+        typeof block.id === 'string'
+      ) {
+        openToolUseIds.add(block.id)
+      }
+    }
+  }
+  if (openToolUseIds.size === 0) return false
+  for (let i = cutEnd; i < messages.length; i++) {
+    const msg = messages[i]
+    if (msg?.type !== 'user') continue
+    const content = msg.message?.content
+    if (!Array.isArray(content)) continue
+    for (const block of content) {
+      if (
+        typeof block === 'object' &&
+        block !== null &&
+        'type' in block &&
+        block.type === 'tool_result' &&
+        'tool_use_id' in block &&
+        typeof block.tool_use_id === 'string' &&
+        openToolUseIds.has(block.tool_use_id)
+      ) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+export type ForkMessageSliceResult =
+  | {
+      ok: true
+      messages: Message[]
+      targetMessageUuid?: string
+      prefillText?: string
+    }
+  | {
+      ok: false
+      error: string
+      reason: 'target_not_found' | 'target_splits_tool_call'
+    }
+
+/**
+ * Official 2.1.337 `DQ` + `s1t` + `vXt` analog: slice conversation history for
+ * `fork_conversation`, rejecting missing targets or cuts that split a
+ * `tool_use` / `tool_result` pair.
+ */
+export function sliceMessagesForFork(
+  messages: readonly Message[],
+  targetMessageUuid?: string,
+): ForkMessageSliceResult {
+  if (targetMessageUuid === undefined) {
+    return { ok: true, messages: messages.slice() }
+  }
+  let targetIndex = -1
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i]
+    if (msg && 'uuid' in msg && msg.uuid === targetMessageUuid) {
+      targetIndex = i
+    }
+  }
+  if (targetIndex < 0) {
+    return {
+      ok: false,
+      error: 'target not found',
+      reason: 'target_not_found',
+    }
+  }
+  const target = messages[targetIndex]!
+  const cutEnd = target.type === 'user' ? targetIndex : targetIndex + 1
+  if (
+    (target.type === 'user' && hasToolResultBlock(target)) ||
+    splitsToolCallAt(messages, cutEnd)
+  ) {
+    return {
+      ok: false,
+      error: 'target splits a tool call',
+      reason: 'target_splits_tool_call',
+    }
+  }
+  const prefillText =
+    target.type === 'user' ? extractUserPrefillText(target) : undefined
+  return {
+    ok: true,
+    messages: messages.slice(0, cutEnd),
+    targetMessageUuid:
+      'uuid' in target && typeof target.uuid === 'string'
+        ? target.uuid
+        : targetMessageUuid,
+    ...(prefillText !== undefined ? { prefillText } : {}),
+  }
+}
+
+export async function createHeadlessForkSession(params: {
+  sdkUrl: string
+  targetMessageUuid?: string
+  title?: string
+  messages: readonly Message[]
+  environmentId?: string
+  signal: AbortSignal
+  getAccessToken?: () => string | undefined
+}): Promise<{
+  sessionId: string
+  targetMessageUuid?: string
+  prefillText?: string
+}> {
+  const sliced = sliceMessagesForFork(params.messages, params.targetMessageUuid)
+  if (!sliced.ok) {
+    throw new ForkConversationError(sliced.error, sliced.reason)
+  }
+
+  const [
+    { getBridgeAccessToken, getBridgeBaseUrl },
+    { isEligibleBridgeMessage },
+    { toSDKMessages },
+  ] = await Promise.all([
+    import('src/bridge/bridgeConfig.js'),
+    import('src/bridge/bridgeMessaging.js'),
+    import('src/utils/messages/mappers.js'),
+  ])
+
+  const apiBaseUrl = resolveForkApiBaseUrl(params.sdkUrl, getBridgeBaseUrl())
+  const getAccessToken = params.getAccessToken ?? getBridgeAccessToken
+  const eligible = sliced.messages.filter(isEligibleBridgeMessage)
+  const sdkMessages = toSDKMessages(eligible)
+  const envId = params.environmentId?.trim() || undefined
+
+  if (envId) {
+    const [{ createBridgeSession }, { detectCurrentRepositoryWithHost }, git] =
+      await Promise.all([
+        import('src/bridge/createSession.js'),
+        import('src/utils/detectRepository.js'),
+        import('src/utils/git.js'),
+      ])
+    const repo = await detectCurrentRepositoryWithHost()
+    const gitRepoUrl = repo
+      ? `https://${repo.host}/${repo.owner}/${repo.name}`
+      : null
+    const branch =
+      (await git.getBranch()) || (await git.getDefaultBranch()) || 'main'
+    const sessionId = await createBridgeSession({
+      environmentId: envId,
+      title: params.title,
+      events: sdkMessages.map(data => ({ type: 'event' as const, data })),
+      gitRepoUrl,
+      branch,
+      signal: params.signal,
+      baseUrl: apiBaseUrl,
+      getAccessToken,
+    })
+    if (!sessionId) {
+      throw new ForkConversationError('fork failed', 'fork_failed')
+    }
+    return {
+      sessionId,
+      ...(sliced.targetMessageUuid !== undefined && {
+        targetMessageUuid: sliced.targetMessageUuid,
+      }),
+      ...(sliced.prefillText !== undefined && {
+        prefillText: sliced.prefillText,
+      }),
+    }
+  }
+
+  // v2 env-less bridge path (no `environmentId`): create a code session via
+  // POST /v1/code/sessions and upload sliced display history via
+  // POST /v1/code/sessions/{id}/events (matching official 2.1.337 `fTi`).
+  const accessToken = getAccessToken()
+  if (!accessToken) {
+    throw new ForkConversationError('fork failed', 'fork_failed')
+  }
+  const [
+    { createCodeSession },
+    { archiveBridgeSession },
+    { getOAuthHeaders },
+    { default: axios },
+  ] = await Promise.all([
+    import('src/bridge/codeSessionApi.js'),
+    import('src/bridge/createSession.js'),
+    import('src/utils/teleport/api.js'),
+    import('axios'),
+  ])
+
+  const created = await createCodeSession(
+    apiBaseUrl,
+    accessToken,
+    params.title ?? 'Forked session',
+    15_000,
+  )
+  if (typeof created !== 'string') {
+    throw new ForkConversationError('fork failed', 'fork_failed')
+  }
+
+  if (sdkMessages.length > 0) {
+    const eventsUrl = `${apiBaseUrl}/v1/code/sessions/${created}/events`
+    const headers = {
+      ...getOAuthHeaders(accessToken),
+      'anthropic-beta': 'ccr-byoc-2025-07-29',
+    }
+    try {
+      for (let i = 0; i < sdkMessages.length; i += FORK_HISTORY_BATCH_SIZE) {
+        const batch = sdkMessages.slice(i, i + FORK_HISTORY_BATCH_SIZE)
+        const payloadEvents = batch.map(m => ({
+          payload: { ...m, session_id: created, historical: true },
+          historical: true,
+        }))
+        const response = await axios.post(
+          eventsUrl,
+          { events: payloadEvents },
+          {
+            headers,
+            timeout: 60_000,
+            maxRedirects: 0,
+            signal: params.signal,
+            validateStatus: s => s < 500,
+          },
+        )
+        if (response.status !== 200 && response.status !== 201) {
+          await archiveBridgeSession(created, {
+            baseUrl: apiBaseUrl,
+            getAccessToken,
+          }).catch(() => {})
+          throw new ForkConversationError('fork failed', 'fork_failed')
+        }
+      }
+    } catch (err) {
+      if (err instanceof ForkConversationError) {
+        throw err
+      }
+      await archiveBridgeSession(created, {
+        baseUrl: apiBaseUrl,
+        getAccessToken,
+      }).catch(() => {})
+      throw new ForkConversationError('fork failed', 'fork_failed')
+    }
+  }
+
+  return {
+    sessionId: created,
+    ...(sliced.targetMessageUuid !== undefined && {
+      targetMessageUuid: sliced.targetMessageUuid,
+    }),
+    ...(sliced.prefillText !== undefined && {
+      prefillText: sliced.prefillText,
+    }),
+  }
 }

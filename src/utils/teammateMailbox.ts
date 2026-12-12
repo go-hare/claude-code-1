@@ -501,9 +501,17 @@ type PendingShutdownRequestEntry = {
   used: boolean
 }
 
+export type PendingPlanApprovalEntry = {
+  requestId: string
+  answered: boolean
+  planDigest?: string
+}
+
 type HostMailboxState = {
   pendingShutdownRequests: Map<string, PendingShutdownRequestEntry>
   shownPlanDigests: Map<string, string | null>
+  pendingPlanApproval: PendingPlanApprovalEntry | null
+  pendingPlanApprovalsByTaskId: Map<string, PendingPlanApprovalEntry>
   spentLeadMessageIds: Set<string>
   leadSessionEpochStartMs: number
   leadEntryKeys: Map<string, KeyObject>
@@ -527,6 +535,8 @@ function getHostMailboxState(): HostMailboxState {
     state = {
       pendingShutdownRequests: new Map(),
       shownPlanDigests: new Map(),
+      pendingPlanApproval: null,
+      pendingPlanApprovalsByTaskId: new Map(),
       spentLeadMessageIds: new Set(),
       leadSessionEpochStartMs: Date.now(),
       leadEntryKeys: new Map(),
@@ -2038,6 +2048,61 @@ export function clearShownPlanDigests(): void {
   getHostMailboxState().shownPlanDigests.clear()
 }
 
+/**
+ * Official 2.1.337 (`Do().teamPermissions.pendingPlanApproval` / in-process
+ * task binding): read the active pending plan approval binding entry.
+ */
+export function getPendingPlanApproval(
+  taskId?: string,
+): PendingPlanApprovalEntry | undefined {
+  const state = getHostMailboxState()
+  if (taskId !== undefined) {
+    return state.pendingPlanApprovalsByTaskId.get(taskId)
+  }
+  return state.pendingPlanApproval ?? undefined
+}
+
+/**
+ * Record or clear the active pending plan approval request binding (requestId
+ * and optional SHA-256 planDigest) for a pane or in-process teammate.
+ */
+export function setPendingPlanApproval(
+  entry: PendingPlanApprovalEntry | null,
+  taskId?: string,
+): void {
+  const state = getHostMailboxState()
+  if (taskId !== undefined) {
+    if (entry === null) {
+      state.pendingPlanApprovalsByTaskId.delete(taskId)
+    } else {
+      state.pendingPlanApprovalsByTaskId.set(taskId, { ...entry })
+    }
+    return
+  }
+  state.pendingPlanApproval = entry ? { ...entry } : null
+}
+
+/** Mark the active pending plan approval entry as answered to block replay. */
+export function markPendingPlanApprovalAnswered(taskId?: string): void {
+  const state = getHostMailboxState()
+  if (taskId !== undefined) {
+    const existing = state.pendingPlanApprovalsByTaskId.get(taskId)
+    if (existing) {
+      state.pendingPlanApprovalsByTaskId.set(taskId, {
+        ...existing,
+        answered: true,
+      })
+    }
+    return
+  }
+  if (state.pendingPlanApproval) {
+    state.pendingPlanApproval = {
+      ...state.pendingPlanApproval,
+      answered: true,
+    }
+  }
+}
+
 export type PlanApprovalBindingResult =
   | 'bound'
   | 'unbound'
@@ -3072,4 +3137,26 @@ export function isVerifiedPlanApprovalResponse(
 ): PlanApprovalResponseMessage | null {
   if (message.provenance === 'forged') return null
   return isPlanApprovalResponse(message.text)
+}
+
+/**
+ * Returns the parsed `permission_response` payload only if the message is not
+ * classified as `forged`.
+ */
+export function isVerifiedPermissionResponse(
+  message: TeammateMessage,
+): PermissionResponseMessage | null {
+  if (message.provenance === 'forged') return null
+  return isPermissionResponse(message.text)
+}
+
+/**
+ * Returns the parsed `mode_set_request` payload only if the message is not
+ * classified as `forged`.
+ */
+export function isVerifiedModeSetRequest(
+  message: TeammateMessage,
+): ModeSetRequestMessage | null {
+  if (message.provenance === 'forged') return null
+  return isModeSetRequest(message.text)
 }

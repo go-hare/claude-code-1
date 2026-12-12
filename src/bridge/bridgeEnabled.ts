@@ -588,7 +588,9 @@ export function getCloudSessionsDisabledReason(
 
 /**
  * Runtime check for the env-less (v2) REPL bridge path.
- * Returns true when the GrowthBook flag `tengu_bridge_repl_v2` is enabled.
+ * Defaults to true (aligned with official 2.1.337 where REPL bridge uses the
+ * env-less v2 core unconditionally), while still respecting an explicit
+ * GrowthBook override `tengu_bridge_repl_v2: false` to opt out to legacy v1.
  *
  * This gates which implementation initReplBridge uses — NOT whether bridge
  * is available at all (see isBridgeEnabled above). Daemon/print paths stay
@@ -596,7 +598,7 @@ export function getCloudSessionsDisabledReason(
  */
 export function isEnvLessBridgeEnabled(): boolean {
   return feature('BRIDGE_MODE')
-    ? getFeatureValue_CACHED_MAY_BE_STALE('tengu_bridge_repl_v2', false)
+    ? getFeatureValue_CACHED_MAY_BE_STALE('tengu_bridge_repl_v2', true)
     : false
 }
 

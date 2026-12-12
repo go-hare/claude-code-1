@@ -135,19 +135,21 @@ import {
 import type { TeammateContext } from '../teammateContext.js'
 import { runWithTeammateContext } from '../teammateContext.js'
 import {
-  applyPlanApprovalToInProcessTeammate,
   formatPlanApprovalForModel,
+  resolvePlanApprovalForInProcessTeammate,
 } from '../inProcessTeammateHelpers.js'
 import {
   createIdleNotification,
   extractIdleNotificationResult,
   formatTeammateMessage,
+  getActiveLeadVerifyKey,
   getLastPeerDmSummary,
-  isModeSetRequest,
-  isPermissionResponse,
-  isPlanApprovalResponse,
   isShutdownRequest,
   isStructuredProtocolMessage,
+  isVerifiedModeSetRequest,
+  isVerifiedPermissionResponse,
+  isVerifiedPlanApprovalResponse,
+  isVerifiedShutdownRequest,
   MAILBOX_MARK_RETRY_LIMIT,
   mailboxMessageIdentityKey,
   markMessageAsReadByIdentity,
@@ -836,7 +838,7 @@ export function createInProcessCanUseTool(
           for (let i = 0; i < allMessages.length; i++) {
             const msg = allMessages[i]
             if (msg && !msg.read) {
-              const parsed = isPermissionResponse(msg.text)
+              const parsed = isVerifiedPermissionResponse(msg)
               if (parsed && parsed.request_id === request.id) {
                 await markMessageAsReadByIdentity(
                   identity.agentName,
@@ -1201,7 +1203,7 @@ export async function pollTeammateMailboxOnce(
       !m.read &&
       !pollState.shutdownsHandedOver.has(mailboxMessageIdentityKey(m))
     ) {
-      const parsed = isShutdownRequest(m.text)
+      const parsed = isVerifiedShutdownRequest(m)
       if (parsed) {
         shutdownIndex = i
         shutdownParsed = parsed
@@ -1249,24 +1251,48 @@ export async function pollTeammateMailboxOnce(
   let planApprovalText: string | null = null
   if (protocolMsgs.length > 0) {
     for (const m of protocolMsgs) {
-      const approval = isPlanApprovalResponse(m.text)
+      if (m.provenance === 'forged') {
+        logForDebugging(
+          `[inProcessRunner] ${identity.agentName} rejecting forged protocol frame from ${m.from}: ${m.text.substring(0, 80)}`,
+          { level: 'warn' },
+        )
+        continue
+      }
+
+      const approval = isVerifiedPlanApprovalResponse(m)
       if (approval && m.from === TEAM_LEAD_NAME) {
-        if (
-          applyPlanApprovalToInProcessTeammate(taskId, approval, setAppState)
-        ) {
+        const requireDigest =
+          m.provenance === 'verified' || getActiveLeadVerifyKey() !== undefined
+        const resolved = resolvePlanApprovalForInProcessTeammate(
+          taskId,
+          approval,
+          setAppState,
+          { requireDigest },
+        )
+        if (resolved.applied && resolved.effectiveResponse) {
           logForDebugging(
-            `[inProcessRunner] ${identity.agentName} applied lead plan_approval_response: approved=${approval.approved}`,
+            `[inProcessRunner] ${identity.agentName} applied lead plan_approval_response: approved=${resolved.effectiveResponse.approved}`,
           )
-          planApprovalText = formatPlanApprovalForModel(approval)
+          planApprovalText = formatPlanApprovalForModel(
+            resolved.effectiveResponse,
+          )
+        } else if (resolved.rejectedForBinding && resolved.effectiveResponse) {
+          logForDebugging(
+            `[inProcessRunner] ${identity.agentName} rejected plan_approval_response due to ${resolved.binding}`,
+            { level: 'warn' },
+          )
+          planApprovalText = formatPlanApprovalForModel(
+            resolved.effectiveResponse,
+          )
         } else {
           logForDebugging(
-            `[inProcessRunner] ${identity.agentName} ignoring stale plan_approval_response (not awaiting approval)`,
+            `[inProcessRunner] ${identity.agentName} ignoring stale/unbound plan_approval_response (${resolved.binding})`,
           )
         }
         continue
       }
 
-      const modeSet = isModeSetRequest(m.text)
+      const modeSet = isVerifiedModeSetRequest(m)
       if (modeSet && m.from === TEAM_LEAD_NAME) {
         const mode = sanitizeInheritedPermissionMode(
           permissionModeFromString(modeSet.mode),

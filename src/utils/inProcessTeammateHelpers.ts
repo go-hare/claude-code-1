@@ -20,9 +20,15 @@ import { logForDebugging } from './debug.js'
 import { sanitizeInheritedPermissionMode } from './permissions/permissionSetup.js'
 import { updateTaskState } from './task/framework.js'
 import {
+  getPendingPlanApproval,
   isPermissionResponse,
   isSandboxPermissionResponse,
+  markPendingPlanApprovalAnswered,
+  type PendingPlanApprovalEntry,
+  type PlanApprovalBindingResult,
   type PlanApprovalResponseMessage,
+  setPendingPlanApproval,
+  verifyPlanApprovalBinding,
 } from './teammateMailbox.js'
 import { setMemberMode } from './swarm/teamHelpers.js'
 
@@ -56,12 +62,26 @@ export function findInProcessTeammateTaskId(
  * @param taskId - Task ID of the in-process teammate
  * @param setAppState - AppState setter
  * @param awaiting - Whether teammate is awaiting plan approval
+ * @param pending - Optional requestId/planDigest binding for official 2.1.337 verification
  */
 export function setAwaitingPlanApproval(
   taskId: string,
   setAppState: SetAppState,
   awaiting: boolean,
+  pending?: { requestId: string; planDigest?: string },
 ): void {
+  if (awaiting && pending) {
+    setPendingPlanApproval(
+      {
+        requestId: pending.requestId,
+        answered: false,
+        planDigest: pending.planDigest,
+      },
+      taskId,
+    )
+  } else if (!awaiting) {
+    setPendingPlanApproval(null, taskId)
+  }
   updateTaskState<InProcessTeammateTaskState>(taskId, setAppState, task => ({
     ...task,
     awaitingPlanApproval: awaiting,
@@ -83,20 +103,80 @@ export function formatPlanApprovalForModel(
   return `[Plan Rejected] ${response.feedback || 'Please revise your plan'}`
 }
 
+export type ResolvedInProcessPlanApproval = {
+  applied: boolean
+  rejectedForBinding: boolean
+  binding: PlanApprovalBindingResult
+  effectiveResponse?: PlanApprovalResponseMessage
+}
+
 /**
- * densable mFu — apply lead plan_approval_response to an in-process teammate.
- *
- * Only acts when the task is still awaitingPlanApproval (stale replies ignored).
- * On approve: clear awaiting, set task.permissionMode via Urs sanitize, persist
- * member mode. On reject: clear awaiting only.
- *
- * @returns true if the response was applied (caller should inject Ejr text)
+ * Official 2.1.337 `g7l` — verify `plan_approval_response` binding (`requestId`
+ * + optional `planDigest`) before applying lead plan approval to an in-process
+ * teammate. On `mismatch` or `plan_digest_mismatch`, clears the wait and
+ * resolves as a rejection without exiting plan mode.
  */
-export function applyPlanApprovalToInProcessTeammate(
+export function resolvePlanApprovalForInProcessTeammate(
   taskId: string,
   response: PlanApprovalResponseMessage,
   setAppState: SetAppState,
-): boolean {
+  opts?: {
+    pending?: PendingPlanApprovalEntry
+    requireDigest?: boolean
+  },
+): ResolvedInProcessPlanApproval {
+  const pending = opts?.pending ?? getPendingPlanApproval(taskId)
+  const requireDigest = opts?.requireDigest ?? false
+  const binding = verifyPlanApprovalBinding(pending, response, requireDigest)
+
+  if (binding === 'already_answered') {
+    logForDebugging(
+      `[inProcessTeammate] Ignoring duplicate plan_approval_response ${response.requestId} (already answered)`,
+    )
+    return { applied: false, rejectedForBinding: false, binding }
+  }
+
+  if (binding === 'unbound' && requireDigest) {
+    logForDebugging(
+      `[inProcessTeammate] Refusing unbound plan_approval_response ${response.requestId} (digest binding required)`,
+      { level: 'warn' },
+    )
+    return { applied: false, rejectedForBinding: false, binding }
+  }
+
+  if (binding === 'mismatch' || binding === 'plan_digest_mismatch') {
+    let wasAwaiting = false
+    updateTaskState<InProcessTeammateTaskState>(taskId, setAppState, prev => {
+      if (!prev.awaitingPlanApproval) {
+        return prev
+      }
+      wasAwaiting = true
+      return { ...prev, awaitingPlanApproval: false }
+    })
+    if (!wasAwaiting) {
+      return { applied: false, rejectedForBinding: false, binding }
+    }
+    markPendingPlanApprovalAnswered(taskId)
+    setPendingPlanApproval(null, taskId)
+    logForDebugging(
+      `[inProcessTeammate] Plan approval response ${response.requestId} failed binding verification (${binding}); resolving as rejection`,
+      { level: 'warn' },
+    )
+    return {
+      applied: false,
+      rejectedForBinding: true,
+      binding,
+      effectiveResponse: {
+        ...response,
+        approved: false,
+        feedback:
+          binding === 'plan_digest_mismatch'
+            ? 'Plan approval digest did not match the submitted plan; please resubmit your plan.'
+            : 'Plan approval did not match the pending plan request; please resubmit your plan.',
+      },
+    }
+  }
+
   let applied = false
   let appliedMode: PermissionMode | undefined
   let teamName: string | undefined
@@ -123,7 +203,12 @@ export function applyPlanApprovalToInProcessTeammate(
   })
 
   if (!applied) {
-    return false
+    return { applied: false, rejectedForBinding: false, binding }
+  }
+
+  if (pending) {
+    markPendingPlanApprovalAnswered(taskId)
+    setPendingPlanApproval(null, taskId)
   }
 
   if (response.approved && appliedMode && teamName && agentName) {
@@ -135,7 +220,39 @@ export function applyPlanApprovalToInProcessTeammate(
       appliedMode ? ` mode=${appliedMode}` : ''
     }`,
   )
-  return true
+  return {
+    applied: true,
+    rejectedForBinding: false,
+    binding,
+    effectiveResponse: response,
+  }
+}
+
+/**
+ * densable mFu — apply lead plan_approval_response to an in-process teammate.
+ *
+ * Only acts when the task is still awaitingPlanApproval (stale replies ignored)
+ * and `verifyPlanApprovalBinding` succeeds.
+ * On approve: clear awaiting, set task.permissionMode via Urs sanitize, persist
+ * member mode. On reject: clear awaiting only.
+ *
+ * @returns true if the response was applied (caller should inject Ejr text)
+ */
+export function applyPlanApprovalToInProcessTeammate(
+  taskId: string,
+  response: PlanApprovalResponseMessage,
+  setAppState: SetAppState,
+  opts?: {
+    pending?: PendingPlanApprovalEntry
+    requireDigest?: boolean
+  },
+): boolean {
+  return resolvePlanApprovalForInProcessTeammate(
+    taskId,
+    response,
+    setAppState,
+    opts,
+  ).applied
 }
 
 /**

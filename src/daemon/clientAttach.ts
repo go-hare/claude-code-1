@@ -254,6 +254,8 @@ export function attachSocketErrorMsg(err: unknown): string {
 export interface AttachResult {
   outcome: AttachOutcome
   msg?: string
+  /** True when detached via daemon APC detach sequence (`\x1B_cc-daemon-detach\x1B\\`). */
+  viaApc?: boolean
 }
 
 export interface AttachOptions {
@@ -481,7 +483,11 @@ export async function attachToSession(
     signalHandlers.clear()
   }
 
-  function finish(outcome: AttachOutcome, msg?: string): void {
+  function finish(
+    outcome: AttachOutcome,
+    msg?: string,
+    viaApc?: boolean,
+  ): void {
     if (done) return
     done = true
 
@@ -497,6 +503,11 @@ export async function attachToSession(
     detachMachine.dispose()
 
     socket?.destroy()
+    const result: AttachResult = {
+      outcome,
+      msg,
+      ...(viaApc ? { viaApc: true } : {}),
+    }
     // Official 2.1.326 #340: if the user explicitly quit an empty conversation
     // (Ctrl+C×2, Ctrl+D×2, or `/exit`), ask the daemon to retire it immediately
     // with `empty-quit` instead of leaving it alive for the 5-minute idle grace.
@@ -505,11 +516,11 @@ export async function attachToSession(
       (outcome === 'disconnected' && emptyQuitTracker.sawSignal())
     ) {
       void notifyEmptyConversationQuit(short).finally(() => {
-        resolveResult({ outcome, msg })
+        resolveResult(result)
       })
       return
     }
-    resolveResult({ outcome, msg })
+    resolveResult(result)
   }
 
   const emptyQuitTracker = createEmptyQuitInputTracker()
@@ -639,7 +650,7 @@ export async function attachToSession(
         }
       }
       pendingDetach = Buffer.alloc(0)
-      return finish('detached', msg)
+      return finish('detached', msg, true)
     }
 
     // Check for partial detach sequence at end

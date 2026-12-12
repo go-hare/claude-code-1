@@ -749,6 +749,13 @@ export class HeadlessControlPlane {
         requestedArg: string,
         resolvedModel: string,
       ) => void
+      /**
+       * Optional single-owner sink (e.g. `hostEngine.applyFlagSettings`) that
+       * applies the validated inline flagSettings, `mainLoopModelOverride`,
+       * `flagSettings` change notification, and effort/ultracode patch once
+       * instead of duplicating them in both ControlPlane and QueryEngine.
+       */
+      onValidatedSettings?: (settings: Record<string, unknown>) => void
     },
   ): void {
     // Snapshot the current model and viewMode before applying — we need to
@@ -774,26 +781,33 @@ export class HeadlessControlPlane {
       this.sendControlResponseError(msg, validation.error)
       return
     }
-    setFlagSettingsInline(validation.merged)
+    if (opts.onValidatedSettings) {
+      // Single-owner application: let HostEngine/QueryEngine apply inline flag
+      // settings, model override, single `flagSettings` notification, and
+      // effort/ultracode patch so state is never double-applied or clobbered.
+      opts.onValidatedSettings(incoming)
+    } else {
+      setFlagSettingsInline(validation.merged)
 
-    // densable 211 review: apply model override BEFORE notifyChange so
-    // applySettingsChange (settings → AppState effort/ultracode sync)
-    // resolves ultracode wire against the post-switch model via
-    // getMainLoopModel(), not the pre-packet model. Direct
-    // resolveHostEffortFlagPatch below still finalizes AppState.
-    // Override has higher priority than the settings cascade in
-    // getUserSpecifiedModelSetting() (matching set_model).
-    if ('model' in incoming) {
-      if (incoming.model != null) {
-        setMainLoopModelOverride(String(incoming.model))
-      } else {
-        setMainLoopModelOverride(undefined)
+      // densable 211 review: apply model override BEFORE notifyChange so
+      // applySettingsChange (settings → AppState effort/ultracode sync)
+      // resolves ultracode wire against the post-switch model via
+      // getMainLoopModel(), not the pre-packet model. Direct
+      // resolveHostEffortFlagPatch below still finalizes AppState.
+      // Override has higher priority than the settings cascade in
+      // getUserSpecifiedModelSetting() (matching set_model).
+      if ('model' in incoming) {
+        if (incoming.model != null) {
+          setMainLoopModelOverride(String(incoming.model))
+        } else {
+          setMainLoopModelOverride(undefined)
+        }
       }
-    }
 
-    // Route through notifyChange so fanOut() resets the settings cache
-    // before listeners run.
-    settingsChangeDetector.notifyChange('flagSettings')
+      // Route through notifyChange so fanOut() resets the settings cache
+      // before listeners run.
+      settingsChangeDetector.notifyChange('flagSettings')
+    }
 
     // Official 2.1.335 (#53, `chunk-p4hhz1mn.js` `if ("viewMode" in e) hAo()`):
     // notify viewMode listeners so cloud `apply_flag_settings` persists
@@ -806,10 +820,18 @@ export class HeadlessControlPlane {
       })
     }
 
-    // If the model changed, inject breadcrumbs so the model sees the
-    // mid-conversation switch, and notify metadata listeners (CCR).
+    // If the model changed (or was explicitly cleared via `model: null`), keep
+    // `activeUserSpecifiedModel` consistent with `QueryEngine.config.userSpecifiedModel`,
+    // inject breadcrumbs on effective switches, and notify metadata listeners (CCR).
     const newModel = getMainLoopModel()
-    if (newModel !== prevModel) {
+    const clearedModel = 'model' in incoming && incoming.model == null
+    if (clearedModel) {
+      opts.setActiveUserSpecifiedModel(undefined)
+      if (newModel !== prevModel) {
+        notifySessionMetadataChanged({ model: newModel })
+        opts.injectModelSwitchBreadcrumbs('default', newModel)
+      }
+    } else if (newModel !== prevModel) {
       opts.setActiveUserSpecifiedModel(newModel)
       const modelArg = incoming.model ? String(incoming.model) : 'default'
       notifySessionMetadataChanged({ model: newModel })
@@ -829,46 +851,50 @@ export class HeadlessControlPlane {
         hasUltracode: 'ultracode' in incoming,
       })
       effortNotes = patch.notes
-      if (
-        patch.clearEffort ||
-        patch.effortValue !== undefined ||
-        patch.ultracode !== undefined
-      ) {
-        this.deps.setAppState(prev => {
-          let next = prev
-          if (patch.clearEffort) {
-            if (
-              !sessionEffortEquals(next.sessionEffort, DEFAULT_SESSION_EFFORT)
-            ) {
-              next = {
-                ...next,
-                sessionEffort: DEFAULT_SESSION_EFFORT,
-                settingsEffortTable:
-                  teSettingsEffortTable() ?? next.settingsEffortTable,
+      if (!opts.onValidatedSettings) {
+        if (
+          patch.clearEffort ||
+          patch.effortValue !== undefined ||
+          patch.ultracode !== undefined
+        ) {
+          this.deps.setAppState(prev => {
+            let next = prev
+            if (patch.clearEffort) {
+              if (
+                !sessionEffortEquals(next.sessionEffort, DEFAULT_SESSION_EFFORT)
+              ) {
+                next = {
+                  ...next,
+                  sessionEffort: DEFAULT_SESSION_EFFORT,
+                  settingsEffortTable:
+                    teSettingsEffortTable() ?? next.settingsEffortTable,
+                }
               }
             }
-          }
-          if (patch.effortValue !== undefined) {
-            const targetSessionEffort = levelSessionEffort(patch.effortValue)
-            if (!sessionEffortEquals(next.sessionEffort, targetSessionEffort)) {
-              next = {
-                ...next,
-                sessionEffort: targetSessionEffort,
-                settingsEffortTable:
-                  teSettingsEffortTable() ?? next.settingsEffortTable,
+            if (patch.effortValue !== undefined) {
+              const targetSessionEffort = levelSessionEffort(patch.effortValue)
+              if (
+                !sessionEffortEquals(next.sessionEffort, targetSessionEffort)
+              ) {
+                next = {
+                  ...next,
+                  sessionEffort: targetSessionEffort,
+                  settingsEffortTable:
+                    teSettingsEffortTable() ?? next.settingsEffortTable,
+                }
               }
             }
-          }
-          if (patch.ultracode !== undefined) {
-            if (next.ultracode !== patch.ultracode) {
-              next = { ...next, ultracode: patch.ultracode }
+            if (patch.ultracode !== undefined) {
+              if (next.ultracode !== patch.ultracode) {
+                next = { ...next, ultracode: patch.ultracode }
+              }
             }
-          }
-          return next
-        })
-      }
-      if (patch.unpin) {
-        unpinAllEffortLaunchPins()
+            return next
+          })
+        }
+        if (patch.unpin) {
+          unpinAllEffortLaunchPins()
+        }
       }
     }
 

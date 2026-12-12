@@ -1,6 +1,14 @@
 // ---------------------------------------------------------------------------
 // #78: Exclude `enabledPlugins` from dangerous managed settings consent check
+// Official 2.1.337 `TW` / `nl` (chunk-0tke9r7c.js) + `Qpc`/`lAl` (chunk-3kxn882a.js)
 // ---------------------------------------------------------------------------
+
+import {
+  DANGEROUS_SANDBOX_SHELL_KEYS,
+  type DangerousSandboxQeProjection,
+  extractSandboxShellSettingValue,
+  projectDangerousSandboxQeSettings,
+} from '../sandbox/dangerousSandboxQe.js'
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -10,6 +18,7 @@ export type DangerousManagedSettingsSummary = {
   shellSettings: string[]
   envVars: string[]
   sandboxSettings: string[]
+  sandboxProjections: Record<string, DangerousSandboxQeProjection>
   isolationSettings: string[]
   hasHooks: boolean
   payloadSlots: string[]
@@ -25,12 +34,13 @@ const DANGEROUS_SHELL_KEYS = [
   'otelHeadersHelper',
 ] as const
 
-const DANGEROUS_SANDBOX_KEYS = ['sandbox'] as const
 const DANGEROUS_ISOLATION_KEYS = ['isolation', 'worktree'] as const
 
 /**
  * #78 (gold `TW` in chunk-0tke9r7c.js): extracts only dangerous managed
- * settings that warrant user approval. `enabledPlugins` is explicitly excluded.
+ * settings that warrant user approval. `enabledPlugins` is explicitly excluded,
+ * and `sandbox` is projected through fine-grained `Qpc` weakening keys + `lAl`
+ * executable overrides rather than a coarse top-level `sandbox` flag.
  */
 export function extractDangerousManagedSettings(
   settings: Record<string, unknown> | null | undefined,
@@ -39,6 +49,7 @@ export function extractDangerousManagedSettings(
     shellSettings: [],
     envVars: [],
     sandboxSettings: [],
+    sandboxProjections: {},
     isolationSettings: [],
     hasHooks: false,
     payloadSlots: [],
@@ -56,8 +67,15 @@ export function extractDangerousManagedSettings(
   if (isPlainRecord(settings.env) && Object.keys(settings.env).length > 0) {
     summary.envVars.push(...Object.keys(settings.env))
   }
-  for (const key of DANGEROUS_SANDBOX_KEYS) {
-    if (settings[key] !== undefined) summary.sandboxSettings.push(key)
+  if (isPlainRecord(settings.sandbox)) {
+    for (const shellKey of DANGEROUS_SANDBOX_SHELL_KEYS) {
+      if (extractSandboxShellSettingValue(settings.sandbox[shellKey])) {
+        summary.shellSettings.push(`sandbox.${shellKey}`)
+      }
+    }
+    const projected = projectDangerousSandboxQeSettings(settings.sandbox)
+    summary.sandboxProjections = projected
+    summary.sandboxSettings.push(...Object.keys(projected))
   }
   for (const key of DANGEROUS_ISOLATION_KEYS) {
     if (settings[key] !== undefined) summary.isolationSettings.push(key)

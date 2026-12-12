@@ -21,6 +21,7 @@ import {
   UI_ASK_MIN_OPTIONS,
   UI_ASK_NO_ANSWER_CAP,
   UPDATE_TRIES_MAX,
+  WASM_BYTE_LIMIT,
   _t,
   clockMs,
   cloneIn,
@@ -36,6 +37,7 @@ import {
   sessionSendPayload,
   storeJsonValue,
   suppressedRemovedMessage,
+  validateWasmNoSharedMemory,
 } from './constants.js'
 import { runFunctionHookChain } from './hookChain.js'
 import { handleHostOp } from './hostOp.js'
@@ -57,7 +59,11 @@ import type {
   StateAtomRef,
 } from './types.js'
 import { fillWithheldUiResolveTable, makeUiResolveTable } from './uiResolve.js'
-import { blitPayload, uiRenderArgCheck } from './uiValidation.js'
+import {
+  blitPayload,
+  uiRenderArgCheck,
+  validatePromptDecorations,
+} from './uiValidation.js'
 
 /**
  * Official 2.1.334 (`Sd`, #171): attach worker-side idempotent `dispose()`
@@ -89,6 +95,39 @@ function engineAgent(
 ): Record<string, unknown> {
   return {
     list: () => hostOp(environmentId, 'agent.list', [{}]),
+    limits: () => hostOp(environmentId, 'agent.limits', [{}]),
+    call: async (input: unknown, opts?: unknown) => {
+      const rec = isEventRecord(opts) ? opts : undefined
+      const signal = rec?.signal
+      if (signal !== undefined && !isAbortSignal(signal)) {
+        throw new Error(
+          `${plugin}: $.agent.call options.signal must be an AbortSignal`,
+        )
+      }
+      const isAborted = (): boolean => signal?.aborted === true
+      if (isAborted()) {
+        return { deny: 'aborted' }
+      }
+      try {
+        const res = await (signal !== undefined && isEventRecord(input)
+          ? hostOpWithSignal(environmentId, 'agent.call', input, signal)
+          : hostOp(environmentId, 'agent.call', [input]))
+        if (
+          isAborted() &&
+          (!isEventRecord(res) ||
+            res.deny !== undefined ||
+            res.isError === true)
+        ) {
+          return { deny: 'aborted' }
+        }
+        return res
+      } catch (err) {
+        if (isAborted()) {
+          return { deny: 'aborted' }
+        }
+        throw err
+      }
+    },
     register: (input: unknown) => {
       const picked = pickAgentRegister(input)
       const name = picked?.name
@@ -457,31 +496,196 @@ function Sg(plugin: string, environmentId: string): Record<string, unknown> {
       })
     },
     read: () => hostOp(environmentId, 'prompt.read', [{}]),
+    media: (input: unknown) => hostOp(environmentId, 'prompt.media', [input]),
     fill: (input: unknown) =>
       promptFillPayload(input, plugin).then(payload =>
         hostOp(environmentId, 'prompt.fill', [payload]),
       ),
+    paint: (input: unknown) => {
+      const rec = isEventRecord(input) ? input : undefined
+      const text = rec?.text
+      const decorations = rec?.decorations
+      if (!Array.isArray(decorations)) {
+        return Promise.reject(
+          new Error(
+            `${plugin}: $.prompt.paint takes { decorations } (an array of { start, end } runs)`,
+          ),
+        )
+      }
+      if (
+        typeof text !== 'string' &&
+        !(text === undefined && decorations.length === 0)
+      ) {
+        return Promise.reject(
+          new Error(
+            `${plugin}: $.prompt.paint takes { text } (a string, the draft the runs were computed for)`,
+          ),
+        )
+      }
+      const decErr = validatePromptDecorations(decorations)
+      if (decErr !== undefined) {
+        return Promise.reject(new Error(`${plugin}: $.prompt.paint ${decErr}`))
+      }
+      return hostOp(environmentId, 'prompt.paint', [
+        {
+          ...(typeof text === 'string' ? { text } : {}),
+          decorations,
+        },
+      ])
+    },
     suggest: (input: unknown) =>
       _t(input, plugin, 'prompt.suggest').then(text =>
         hostOp(environmentId, 'prompt.suggest', [{ text }]),
       ),
+    compose: (input?: unknown) =>
+      input === undefined || isEventRecord(input)
+        ? hostOp(environmentId, 'prompt.compose', [
+            input === undefined ? {} : { ...input },
+          ])
+        : Promise.reject(
+            new Error(
+              `${plugin}: $.prompt.compose takes the facts to compose for ({ tools, traits, ... }), or nothing`,
+            ),
+          ),
   }
 }
 
-/** densable `Gg` — `$.turn.abort`. */
+/** densable `Gg` / `Ld` — `$.turn.{abort, background}`. */
 function Gg(plugin: string, environmentId: string): Record<string, unknown> {
+  const turnOp = (op: 'turn.abort' | 'turn.background') => (input: unknown) => {
+    const turnId = isEventRecord(input) ? input.turnId : undefined
+    if (typeof turnId !== 'string' || turnId === '') {
+      return Promise.reject(
+        new Error(
+          `${plugin}: $.${op} takes { turnId } (the id turn.start carried)`,
+        ),
+      )
+    }
+    return hostOp(environmentId, op, [{ turnId }])
+  }
   return {
-    abort: (input: unknown) => {
-      const turnId = isEventRecord(input) ? input.turnId : undefined
-      if (typeof turnId !== 'string' || turnId === '') {
-        return Promise.reject(
-          new Error(
-            `${plugin}: $.turn.abort takes { turnId } (the id turn.start carried)`,
-          ),
+    abort: turnOp('turn.abort'),
+    background: turnOp('turn.background'),
+  }
+}
+
+/** Official `rl` (`chunk-xnahrsve.js`) — `$.vcs`. */
+function engineVcs(environmentId: string): Record<string, unknown> {
+  return {
+    detect: (input: unknown) =>
+      hostOp(environmentId, 'vcs.detect', [
+        { path: isEventRecord(input) ? input.path : undefined },
+      ]),
+    diff: (input: unknown) => {
+      const rec = isEventRecord(input) ? input : {}
+      return hostOp(environmentId, 'vcs.diff', [
+        {
+          path: rec.path,
+          vcs: rec.vcs,
+          base: rec.base,
+          ...(rec.paths !== undefined && { paths: rec.paths }),
+          ...(rec.isStatOnly !== undefined && { isStatOnly: rec.isStatOnly }),
+        },
+      ])
+    },
+    isolate: (input: unknown) => hostOp(environmentId, 'vcs.isolate', [input]),
+    list: (input: unknown) => hostOp(environmentId, 'vcs.list', [input]),
+    status: (input: unknown) => hostOp(environmentId, 'vcs.status', [input]),
+    release: (input: unknown) => hostOp(environmentId, 'vcs.release', [input]),
+  }
+}
+
+/** Official `il` + `VHo` (`chunk-xnahrsve.js`) — `$.wasm`. */
+function engineWasm(
+  plugin: string,
+  environmentId: string,
+): Record<string, unknown> {
+  return {
+    compile: async (source: unknown): Promise<WebAssembly.Module> => {
+      let payload: Record<string, unknown>
+      if (typeof source === 'string') {
+        payload = { path: source }
+      } else if (source instanceof ArrayBuffer) {
+        if (source.byteLength > WASM_BYTE_LIMIT) {
+          throw new RangeError(
+            `${plugin}: $.wasm.compile takes at most ${WASM_BYTE_LIMIT} bytes`,
+          )
+        }
+        payload = { bytes: new Uint8Array(source.slice(0)) }
+      } else if (ArrayBuffer.isView(source)) {
+        if (source.byteLength > WASM_BYTE_LIMIT) {
+          throw new RangeError(
+            `${plugin}: $.wasm.compile takes at most ${WASM_BYTE_LIMIT} bytes`,
+          )
+        }
+        const copy = new Uint8Array(source.byteLength)
+        copy.set(
+          new Uint8Array(source.buffer, source.byteOffset, source.byteLength),
+        )
+        payload = { bytes: copy }
+      } else {
+        throw new TypeError(
+          `${plugin}: $.wasm.compile takes a literal path, or bytes as an ArrayBuffer or a view of one`,
         )
       }
-      return hostOp(environmentId, 'turn.abort', [{ turnId }])
+      const raw = await hostOp(environmentId, 'wasm.compile', [payload])
+      const rawBytes = isEventRecord(raw) ? raw.bytes : undefined
+      let bytes: Uint8Array
+      if (rawBytes instanceof Uint8Array) {
+        bytes = rawBytes
+      } else if (ArrayBuffer.isView(rawBytes)) {
+        bytes = new Uint8Array(
+          rawBytes.buffer,
+          rawBytes.byteOffset,
+          rawBytes.byteLength,
+        )
+      } else if (rawBytes instanceof ArrayBuffer) {
+        bytes = new Uint8Array(rawBytes)
+      } else {
+        throw new Error(`${plugin}: $.wasm.compile: host returned no bytes`)
+      }
+      const sharedErr = validateWasmNoSharedMemory(bytes)
+      if (sharedErr !== undefined) {
+        throw new Error(`${plugin}: $.wasm.compile: ${sharedErr}`)
+      }
+      const owned = new Uint8Array(bytes.byteLength)
+      owned.set(bytes)
+      return WebAssembly.compile(owned)
     },
+  }
+}
+
+/** Official `eu` (`chunk-xnahrsve.js`) — `$.decision`. */
+function engineDecision(environmentId: string): Record<string, unknown> {
+  return {
+    ask: (input: unknown, opts?: unknown) => {
+      const payload = isEventRecord(input) ? { ...input } : {}
+      const signal =
+        isEventRecord(opts) && isAbortSignal(opts.signal)
+          ? opts.signal
+          : undefined
+      return signal !== undefined
+        ? hostOpWithSignal(environmentId, 'decision.ask', payload, signal)
+        : hostOp(environmentId, 'decision.ask', [payload])
+    },
+  }
+}
+
+/** Official `ou` (`chunk-xnahrsve.js`) — `$.feedback`. */
+function engineFeedback(environmentId: string): Record<string, unknown> {
+  return {
+    review: (input: unknown) =>
+      hostOp(environmentId, 'feedback.review', [
+        isEventRecord(input) ? { ...input } : {},
+      ]),
+    draft: (input: unknown) =>
+      hostOp(environmentId, 'feedback.draft', [
+        isEventRecord(input) ? { ...input } : {},
+      ]),
+    discard: (input: unknown) =>
+      hostOp(environmentId, 'feedback.discard', [
+        isEventRecord(input) ? { ...input } : {},
+      ]),
   }
 }
 
@@ -999,6 +1203,10 @@ export function pluginEngine(
         ])
       },
       panes: () => hostOp(environmentId, 'ui.panes', [{}]),
+      place: (input: unknown) =>
+        hostOp(environmentId, 'ui.place', [
+          { id: isEventRecord(input) ? input.id : undefined },
+        ]),
       // densable 2.1.289: selection:()=>t("ui.selection",{})
       async selection() {
         const raw = await hostOp(environmentId, 'ui.selection', [{}])
@@ -1032,6 +1240,15 @@ export function pluginEngine(
           },
         ])
       },
+      browse(input: unknown) {
+        const rec = isEventRecord(input) ? input : {}
+        return hostOp(environmentId, 'ui.browse', [{ url: rec.url }])
+      },
+      view(input?: unknown) {
+        return hostOp(environmentId, 'ui.view', [
+          isEventRecord(input) ? { ...input } : {},
+        ])
+      },
     },
     theme: {
       set(attributes: unknown) {
@@ -1062,6 +1279,7 @@ export function pluginEngine(
       surface: () => hostOp(environmentId, 'session.surface', [{}]),
       surfaces: () => hostOp(environmentId, 'session.surfaces', [{}]),
       authorize: () => hostOp(environmentId, 'session.authorize', [{}]),
+      identity: () => hostOp(environmentId, 'session.identity', [{}]),
       usage: (input?: unknown) => {
         const rec = isEventRecord(input) ? input : undefined
         const extra = rec
@@ -1091,6 +1309,9 @@ export function pluginEngine(
         ])
       },
       info: () => hostOp(environmentId, 'session.info', [{}]),
+      machine: () => hostOp(environmentId, 'session.machine', [{}]),
+      redact: (text: unknown) =>
+        hostOp(environmentId, 'session.redact', [{ text }]),
       awake: (isHeld: unknown) =>
         hostOp(environmentId, 'session.awake', [{ isHeld }]),
       append: (input: unknown) => {
@@ -1335,6 +1556,7 @@ export function pluginEngine(
         hostOp(environmentId, 'process.signal', [input]),
       close: (input: unknown) =>
         hostOp(environmentId, 'process.close', [input]),
+      hookEnv: () => hostOp(environmentId, 'process.hookEnv', [{}]),
     },
     mcp: {
       call: (server: unknown, tool: unknown, callArgs: unknown = {}) =>
@@ -1445,6 +1667,10 @@ export function pluginEngine(
     },
     settings: engineSettings(mod.name, environmentId),
     env: hostTable('env', ['get', 'set'], environmentId),
+    vcs: engineVcs(environmentId),
+    wasm: engineWasm(mod.name, environmentId),
+    decision: engineDecision(environmentId),
+    feedback: engineFeedback(environmentId),
     uiLog,
   }
 }

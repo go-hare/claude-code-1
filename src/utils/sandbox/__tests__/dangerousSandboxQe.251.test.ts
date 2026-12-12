@@ -16,6 +16,7 @@ describe('densable 2.1.251 #66 dangerousSandboxQe', () => {
   test('qe list matches SEA gold order', () => {
     expect([...DANGEROUS_SANDBOX_QE_KEYS]).toEqual([
       'allowAppleEvents',
+      'allowNestedUserNamespaces',
       'credentials',
       'enableWeakerNestedSandbox',
       'enableWeakerNetworkIsolation',

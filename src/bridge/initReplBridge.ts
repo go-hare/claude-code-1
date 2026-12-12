@@ -317,6 +317,41 @@ function oauthAccountsMatch(
   )
 }
 
+/**
+ * Official 2.1.337 `Jn(ln)` — host-directed target on a recorded conversation:
+ * re-verify live OAuth account directly from disk immediately before connecting
+ * (not the cached `getGlobalConfig` view). Shared by both v2 (env-less) and
+ * explicit-v1 fallback paths so neither branch can bypass the account recheck.
+ */
+export function verifyHostTargetOwnerBeforeConnect(params: {
+  hostTargetOwner:
+    | { accountUuid?: string; organizationUuid?: string }
+    | undefined
+  readDiskAccount?: typeof getOauthAccountInfoFromDisk
+  onStateChange?: InitBridgeOptions['onStateChange']
+}): boolean {
+  const { hostTargetOwner, onStateChange } = params
+  if (!hostTargetOwner) return true
+  // densable Jn: We() fresh store read, not the getGlobalConfig cache.
+  const live = (params.readDiskAccount ?? getOauthAccountInfoFromDisk)()
+  const identityChange = classifyAccountIdentityChange(hostTargetOwner, live)
+  if (
+    identityChange === 'identity_changed' ||
+    !oauthAccountsMatch(live, hostTargetOwner)
+  ) {
+    logBridgeSkip(
+      'host_target_owner_recheck_failed',
+      `[bridge:repl] Skipping: the login changed (${identityChange === 'identity_changed' ? HELD_REPLY_ACCOUNT_CHANGED : 'or became unreadable'}) between adjudicating this conversation\u2019s owner and connecting \u2014 not attaching it to the host\u2019s session.`,
+    )
+    onStateChange?.('failed', HOST_ACCOUNT_CHANGED_HINT)
+    return false
+  }
+  logForDebugging(
+    '[bridge:repl] Host-directed target on a recorded conversation: owner re-verified immediately before connecting',
+  )
+  return true
+}
+
 /** densable Qe / zS — `Ms().project?.sessionFile??null`. */
 function getProjectSessionFile(): string | null {
   return getProject().sessionFile ?? null
@@ -1713,27 +1748,13 @@ export async function initReplBridge(
     )
     // densable Jn(ln): host-directed target on a recorded conversation —
     // re-verify Fe immediately before Yr. Do not invent jn/revive recheck.
-    if (hostTargetOwner) {
-      // densable Jn: We() fresh store read, not the getGlobalConfig cache.
-      const live = getOauthAccountInfoFromDisk()
-      const identityChange = classifyAccountIdentityChange(
+    if (
+      !verifyHostTargetOwnerBeforeConnect({
         hostTargetOwner,
-        live,
-      )
-      if (
-        identityChange === 'identity_changed' ||
-        !oauthAccountsMatch(live, hostTargetOwner)
-      ) {
-        logBridgeSkip(
-          'host_target_owner_recheck_failed',
-          `[bridge:repl] Skipping: the login changed (${identityChange === 'identity_changed' ? HELD_REPLY_ACCOUNT_CHANGED : 'or became unreadable'}) between adjudicating this conversation\u2019s owner and connecting \u2014 not attaching it to the host\u2019s session.`,
-        )
-        onStateChange?.('failed', HOST_ACCOUNT_CHANGED_HINT)
-        return null
-      }
-      logForDebugging(
-        '[bridge:repl] Host-directed target on a recorded conversation: owner re-verified immediately before connecting',
-      )
+        onStateChange,
+      })
+    ) {
+      return null
     }
     // densable `if(Zn)Ye("tengu_bridge_restored_pointer_takeover",{})` — after
     // Jn, immediately before Yr. Do not invent env-based / v1 emit.
@@ -1836,12 +1857,24 @@ export async function initReplBridge(
   }
 
   // ── v1 path: env-based (register/poll/ack/heartbeat) ──────────────────
-  // Not used for reattach (see forceEnvLessReattach above).
+  // Reached only when v2 is explicitly opted out (`tengu_bridge_repl_v2: false`)
+  // or `perpetual: true` (KAIROS assistant-mode pointer).
 
   const versionError = checkBridgeMinVersion()
   if (versionError) {
     logBridgeSkip('version_too_old', `[bridge:repl] Skipping: ${versionError}`)
     onStateChange?.('failed', 'run `claude update` to upgrade')
+    return null
+  }
+
+  // Run the same fresh-disk hostTargetOwner account-identity recheck as v2 so
+  // forcing legacy v1 or perpetual mode can never bypass the login-change guard.
+  if (
+    !verifyHostTargetOwnerBeforeConnect({
+      hostTargetOwner,
+      onStateChange,
+    })
+  ) {
     return null
   }
 

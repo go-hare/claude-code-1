@@ -56,20 +56,25 @@ import {
 } from '../utils/teammate.js'
 import { isInProcessTeammate } from '../utils/teammateContext.js'
 import {
-  formatTeammateMessages,
-  isModeSetRequest,
-  isPermissionRequest,
-  isPermissionResponse,
   computePlanDigest,
+  formatTeammateMessages,
+  getActiveLeadVerifyKey,
+  getPendingPlanApproval,
+  isPermissionRequest,
   isPlanApprovalRequest,
-  recordShownPlanDigest,
-  isPlanApprovalResponse,
   isSandboxPermissionRequest,
   isSandboxPermissionResponse,
   isShutdownApproved,
+  isVerifiedModeSetRequest,
+  isVerifiedPermissionResponse,
+  isVerifiedPlanApprovalResponse,
+  isVerifiedShutdownRequest,
   markMessagesAsRead,
+  markPendingPlanApprovalAnswered,
   readUnreadMessages,
+  recordShownPlanDigest,
   type TeammateMessage,
+  verifyPlanApprovalBinding,
   writeToMailbox,
 } from '../utils/teammateMailbox.js'
 import { classifyInboxProtocolMessages } from './inboxPollerProtocol.js'
@@ -181,7 +186,14 @@ export function useInboxPoller({
     const handledPlanApprovals = new Set<TeammateMessage>()
     if (isTeammate() && isPlanModeRequired()) {
       for (const msg of unread) {
-        const approvalResponse = isPlanApprovalResponse(msg.text)
+        if (msg.provenance === 'forged') {
+          logForDebugging(
+            '[InboxPoller] Not applying a plan approval response that claims to be from the team lead but could not be verified',
+            { level: 'warn' },
+          )
+          continue
+        }
+        const approvalResponse = isVerifiedPlanApprovalResponse(msg)
         if (!approvalResponse) continue
         if (msg.from !== 'team-lead') {
           logForDebugging(
@@ -192,6 +204,38 @@ export function useInboxPoller({
         if (store.getState().toolPermissionContext.mode !== 'plan') {
           logForDebugging(
             '[InboxPoller] Ignoring plan approval response while not in plan mode',
+          )
+          continue
+        }
+        const pendingPlan = getPendingPlanApproval()
+        const requireDigest =
+          msg.provenance === 'verified' ||
+          getActiveLeadVerifyKey() !== undefined
+        const binding = verifyPlanApprovalBinding(
+          pendingPlan,
+          approvalResponse,
+          requireDigest,
+        )
+        if (binding === 'already_answered') {
+          logForDebugging(
+            `[InboxPoller] Ignoring plan approval response ${approvalResponse.requestId}: pending request was already answered`,
+          )
+          continue
+        }
+        if (binding === 'unbound' && requireDigest) {
+          logForDebugging(
+            `[InboxPoller] Refusing unbound plan approval response ${approvalResponse.requestId} (digest binding required)`,
+            { level: 'warn' },
+          )
+          continue
+        }
+        if (pendingPlan) {
+          markPendingPlanApprovalAnswered()
+        }
+        if (binding === 'mismatch' || binding === 'plan_digest_mismatch') {
+          logForDebugging(
+            `[InboxPoller] Plan approval response ${approvalResponse.requestId} failed binding check (${binding}); refusing to exit plan mode`,
+            { level: 'warn' },
           )
           continue
         }
@@ -414,7 +458,7 @@ export function useInboxPoller({
       )
 
       for (const m of permissionResponses) {
-        const parsed = isPermissionResponse(m.text)
+        const parsed = isVerifiedPermissionResponse(m)
         if (!parsed) continue
 
         if (hasPermissionCallback(parsed.request_id)) {
@@ -572,6 +616,7 @@ export function useInboxPoller({
       )
 
       for (const m of sandboxPermissionResponses) {
+        if (m.provenance === 'forged') continue
         const parsed = isSandboxPermissionResponse(m.text)
         if (!parsed) continue
 
@@ -614,10 +659,10 @@ export function useInboxPoller({
           continue
         }
 
-        const parsed = isModeSetRequest(m.text)
+        const parsed = isVerifiedModeSetRequest(m)
         if (!parsed) {
           logForDebugging(
-            `[InboxPoller] Failed to parse mode set request: ${m.text.substring(0, 100)}`,
+            `[InboxPoller] Failed to verify or parse mode set request: ${m.text.substring(0, 100)}`,
           )
           continue
         }
@@ -714,9 +759,16 @@ export function useInboxPoller({
         `[InboxPoller] Found ${shutdownRequests.length} shutdown request(s)`,
       )
 
-      // Pass through shutdown requests - the UI component will render them nicely
+      // Pass through verified shutdown requests - the UI component will render them nicely
       // and the model will receive instructions via the tool prompt documentation
       for (const m of shutdownRequests) {
+        if (!isVerifiedShutdownRequest(m)) {
+          logForDebugging(
+            `[InboxPoller] Ignoring forged shutdown request from ${m.from}`,
+            { level: 'warn' },
+          )
+          continue
+        }
         regularMessages.push(m)
       }
     }

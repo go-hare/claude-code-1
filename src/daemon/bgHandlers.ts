@@ -9,7 +9,7 @@
 import { feature } from 'bun:bundle'
 import { randomUUID } from 'crypto'
 import { unlink } from 'fs/promises'
-import { join } from 'path'
+import { basename, join } from 'path'
 import { backgroundServiceLabel } from '../bridge/remoteControlServers.js'
 import type { AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS } from '../services/analytics/index.js'
 import { logEventAsync } from '../services/analytics/index.js'
@@ -21,7 +21,7 @@ import {
   type SessionEntry,
 } from '../utils/bgSessionHelpers.js'
 import { tryProcessCwd } from '../utils/cachePaths.js'
-import { getClaudeConfigHomeDir } from '../utils/envUtils.js'
+import { getClaudeConfigHomeDir, isEnvTruthy } from '../utils/envUtils.js'
 import { isProcessRunning } from '../utils/genericProcessUtils.js'
 import { rewriteAddDirForBgWorktree } from '../utils/permissions/permissionSetup.js'
 import { openAgentsViewOnDetach } from './bg/agentsViewOpener.js'
@@ -34,6 +34,7 @@ import {
 } from './bg/argv.js'
 import { selectEngine } from './bg/engines/index.js'
 import {
+  APC_ERROR_CODE_RE,
   type DetachAttachResult,
   formatBgHints,
   shouldOpenAgentsViewOnDetach,
@@ -351,15 +352,63 @@ export async function logsHandler(
 }
 
 /**
- * `claude daemon attach <target>` — attach to a background session.
+ * `claude attach <id|name>` / `claude daemon attach <id|name>` — attach to a
+ * background session.
  *
- * Engine-aware: tmux sessions use tmux attach, detached sessions use log tail.
+ * Aligned with official 2.1.337 (`zHc` / `Be` / `Ne` / `bt`):
+ *   1. Resolve target by ID prefix OR session name across daemon bg jobs FIRST
+ *      (own-session guard, daemon ensure, transient-restart retry, `ENOJOB`/exited-job
+ *      wake fallback, and reconnect loop via `clientAttach.ts:attachToSession`).
+ *   2. Only fall back to legacy `listLiveSessions()` (`tmux`/`detached`) when no
+ *      matching daemon bg job exists.
  */
-export async function attachHandler(target: string | undefined): Promise<void> {
-  const sessions = await listLiveSessions()
+export async function attachHandler(
+  target: string | undefined,
+  deps?: AttachHandlerDeps,
+): Promise<void> {
+  const out = deps?.writeStdout ?? (s => process.stdout.write(s))
+  const errOut = deps?.writeStderr ?? (s => process.stderr.write(s))
 
+  if (target === '--help' || target === '-h') {
+    out(`Usage: ${ATTACH_USAGE}\n\n  ${ATTACH_DESCRIPTION}\n`)
+    process.exitCode = 0
+    return
+  }
+  if (target?.startsWith('-')) {
+    errOut(`unknown option '${target}'\nUsage: ${ATTACH_USAGE}\n`)
+    process.exitCode = 1
+    return
+  }
+
+  // 1. No target given: check live daemon bg jobs first, then fall back to
+  //    legacy tmux/detached sessions.
   if (!target) {
-    // Find bg sessions (tmux or detached)
+    const listJobs =
+      deps?.listAllJobs ??
+      (async () => {
+        const { listAllJobs } = await import('./jobState.js')
+        return listAllJobs()
+      })
+    const { isTerminalState } = await import('./jobState.js')
+    const allJobs = await listJobs().catch(() => [])
+    const liveJobs = allJobs.filter(
+      j => JOB_SHORT_ID_RE.test(j.short) && !isTerminalState(j.state),
+    )
+    if (liveJobs.length === 1) {
+      await attachDaemonBgJob(liveJobs[0]!.short, false, deps)
+      return
+    }
+    if (liveJobs.length > 1) {
+      out('Multiple background sessions. Specify one:\n')
+      for (const j of liveJobs) {
+        const label = j.state.name ? `${j.state.name} (${j.short})` : j.short
+        out(`  ${label}  state=${j.state.state}\n`)
+      }
+      return
+    }
+
+    const legacyList = deps?.listLegacySessions ?? listLiveSessions
+    const sessions = await legacyList()
     const bgSessions = sessions.filter(
       s => s.tmuxSessionName || s.engine === 'detached',
     )
@@ -370,30 +419,759 @@ export async function attachHandler(target: string | undefined): Promise<void> {
       return
     }
     if (bgSessions.length === 1) {
-      target = bgSessions[0]!.sessionId
-    } else {
-      console.log('Multiple background sessions. Specify one:')
-      for (const s of bgSessions) {
-        const label = s.name ? `${s.name} (${s.sessionId})` : s.sessionId
-        const engineType = resolveSessionEngine(s)
-        console.log(`  ${label}  PID=${s.pid}  engine=${engineType}`)
-      }
+      await attachLegacySessionEntry(bgSessions[0]!, deps)
       return
     }
+    console.log('Multiple background sessions. Specify one:')
+    for (const s of bgSessions) {
+      const label = s.name ? `${s.name} (${s.sessionId})` : s.sessionId
+      const engineType = resolveSessionEngine(s)
+      console.log(`  ${label}  PID=${s.pid}  engine=${engineType}`)
+    }
+    return
   }
 
-  const session = findSession(sessions, target)
-  if (!session) {
-    console.error(`Session not found: ${target}`)
+  // 2. Target provided: resolve daemon bg job by ID prefix or session name first.
+  const daemonResolution = await resolveDaemonBgJobForAttach(target, deps)
+  if (daemonResolution.kind === 'matched') {
+    if (daemonResolution.nameLines) {
+      errOut(daemonResolution.nameLines)
+    }
+    await attachDaemonBgJob(
+      daemonResolution.short,
+      daemonResolution.byName,
+      deps,
+    )
+    return
+  }
+  if (daemonResolution.kind === 'ambiguous') {
+    errOut(
+      `'${target}' matches more than one session: ${daemonResolution.matches.join(', ')}\n`,
+    )
+    await logAttachBad('ambiguous')
+    process.exitCode = 1
+    return
+  }
+  if (daemonResolution.kind === 'name_conflict') {
+    errOut(daemonResolution.message)
+    await logAttachBad('ambiguous')
     process.exitCode = 1
     return
   }
 
+  // 3. No matching daemon bg job — fall back to legacy tmux/detached sessions.
+  const legacyList = deps?.listLegacySessions ?? listLiveSessions
+  const sessions = await legacyList()
+  const session = findSession(sessions, target)
+  if (session) {
+    await attachLegacySessionEntry(session, deps)
+    return
+  }
+
+  const trimmedLower = target.trim().toLowerCase()
+  const hexHint =
+    !JOB_SHORT_ID_RE.test(trimmedLower) && HEX_PREFIX_RE.test(trimmedLower)
+      ? 'Text that can be the start of an id is not read as a name. Use more of the name.\n'
+      : ''
+  errOut(
+    `No session matching '${target}'. Run 'claude agents' to list running sessions.\n${hexHint}`,
+  )
+  await logAttachBad('no_match')
+  process.exitCode = 1
+}
+
+const CLI_BG_ATTACH =
+  'cli_bg_attach' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS
+const ATTACH_USAGE = 'claude attach <id|name>'
+const ATTACH_DESCRIPTION = `Open the background session in this terminal. \u2190 returns to agent view, Ctrl+Z drops back to your shell. The session keeps running either way. ${NAME_HINT}`
+/** Official `Lfo` */
+const ATTACH_TRANSIENT_ERR_RE = /ERESPAWNING|ESTARTING/
+/** Official `Mfo` */
+const ATTACH_SOCKET_TRANSIENT_RE =
+  /\bE(?:NOENT|CONNREFUSED|CONNRESET)\b|control socket closed/
+/** Official `$fo` */
+const ATTACH_STALLED_RE = /ESTALLED|EUNVERIFIED|EHOSTDEAD/
+/** Official `_in` */
+const ATTACH_KICKED_PREFIX_RE = /^EKICKED:\s*/
+/** Official `jn` (60s) */
+const ATTACH_TRANSIENT_MAX_MS = 60_000
+/** Official `Kn` (2s) */
+const ATTACH_TRANSIENT_STATUS_DELAY_MS = 2_000
+/** Official `RGt` */
+const TERMINAL_HOST_DIED_DETAIL =
+  'terminal host process died \u2014 press Enter to restart'
+/** Official `hin` */
+const TERMINAL_HOST_DIED_MSG =
+  "This session's terminal host process died (the conversation is saved)"
+/** Official `gin` */
+const TERMINAL_HOST_DIED_EXEC_MSG =
+  "This command's terminal host process died \u2014 its output is gone and the command was not run again"
+/** Official `yJn` */
+const NO_RESPONSE_MSG = "Session isn't responding"
+/** Official `Yn` */
+const ENOJOB_PROBE_MSG =
+  'ENOJOB: probe found no handle \u2014 worker retired or settled'
+const MAX_ATTACH_RECONNECT_ATTEMPTS = 5
+
+export type AttachHandlerDeps = {
+  resolvePrefix?: (
+    prefix: string,
+  ) => Promise<
+    | { ok: true; short: string }
+    | { ok: false; kind: 'none' | 'ambiguous'; matches: string[] }
+  >
+  listAllJobs?: () => Promise<
+    Array<{ short: string; state: import('./jobState.js').BgJobState }>
+  >
+  readBgJobState?: (short: string) => import('./jobState.js').BgJobState | null
+  ensureDaemon?: (opts: {
+    forceTransient?: boolean
+    mayPromptInstall?: boolean
+  }) => Promise<{ ok: boolean; reason?: string }>
+  probeJobAlive?: (
+    short: string,
+  ) => Promise<{ alive: boolean; present: boolean; daemonUp: boolean }>
+  attachToSession?: (
+    short: string,
+  ) => Promise<import('./clientAttach.js').AttachResult>
+  wakeJob?: (
+    short: string,
+  ) => Promise<import('./forceRespawnJob.js').ForceRespawnResult>
+  listLegacySessions?: () => Promise<SessionEntry[]>
+  attachLegacySession?: (
+    session: SessionEntry,
+  ) => Promise<DetachAttachResult | undefined>
+  openAgentsView?: () => Promise<void>
+  writeStdout?: (s: string) => void
+  writeStderr?: (s: string) => void
+  sleepMs?: (ms: number) => Promise<void>
+  maxTransientWaitMs?: number
+  env?: NodeJS.ProcessEnv
+  stdinIsTTY?: boolean
+  stdoutIsTTY?: boolean
+  stderrIsTTY?: boolean
+}
+
+/**
+ * Official 2.1.337 `bt(e)` (`chunk-axvh6h4t.js@64059`): prevent a background
+ * session's own non-TTY subcommand from attaching to itself.
+ */
+export function isOwnDaemonJob(
+  short: string,
+  env: NodeJS.ProcessEnv = process.env,
+  stdinIsTTY: boolean = process.stdin.isTTY === true,
+): boolean {
+  if (stdinIsTTY) return false
+  const isChildSession =
+    isEnvTruthy(env.CLAUDE_CODE_CHILD_SESSION) || isEnvTruthy(env.CLAUDECODE)
+  const jobDir = env.CLAUDE_JOB_DIR
+  return isChildSession && jobDir !== undefined && basename(jobDir) === short
+}
+
+async function logAttachBad(
+  errorCode: string,
+  extra?: Record<string, string | number | boolean>,
+): Promise<void> {
+  await logEventAsync('tengu_feature_bad', {
+    feature_name: CLI_BG_ATTACH,
+    error_code:
+      errorCode as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+    ...extra,
+  }).catch(() => {})
+}
+
+async function logAttachOk(
+  extra?: Record<string, string | number | boolean>,
+): Promise<void> {
+  await logEventAsync('tengu_feature_ok', {
+    feature_name: CLI_BG_ATTACH,
+    ...extra,
+  }).catch(() => {})
+}
+
+type DaemonAttachResolution =
+  | { kind: 'matched'; short: string; byName: boolean; nameLines: string }
+  | { kind: 'ambiguous'; matches: string[] }
+  | { kind: 'name_conflict'; message: string }
+  | { kind: 'none' }
+
+/**
+ * Official 2.1.337 `Be` for `claude attach <id|name>` — resolve by 8-hex ID
+ * prefix first, then by session name across daemon bg jobs.
+ */
+async function resolveDaemonBgJobForAttach(
+  target: string,
+  deps?: AttachHandlerDeps,
+): Promise<DaemonAttachResolution> {
+  const resolvePrefix =
+    deps?.resolvePrefix ??
+    (async p => {
+      const { resolveJobShortByPrefix } = await import('./deleteJob.js')
+      return resolveJobShortByPrefix(p)
+    })
+
+  const resolved = await resolvePrefix(target)
+  if (resolved.ok) {
+    return {
+      kind: 'matched',
+      short: resolved.short,
+      byName: false,
+      nameLines: '',
+    }
+  }
+  if (resolved.kind === 'ambiguous') {
+    return { kind: 'ambiguous', matches: resolved.matches }
+  }
+
+  const trimmedLower = target.trim().toLowerCase()
+  const canTryName = !HEX_PREFIX_RE.test(trimmedLower)
+  if (!canTryName) {
+    return { kind: 'none' }
+  }
+
+  const { isBhSettled, isTerminalState, listAllJobs } = await import(
+    './jobState.js'
+  )
+  const jobs = await (deps?.listAllJobs
+    ? deps.listAllJobs()
+    : listAllJobs()
+  ).catch(() => [])
+  const ranked = jobs
+    .filter(j => JOB_SHORT_ID_RE.test(j.short))
+    .map(j => ({
+      id: j.short,
+      state: j.state,
+      rank: rankJobNameMatch(j.state, trimmedLower),
+    }))
+    .filter(j => j.rank !== 0)
+
+  if (ranked.length === 0) {
+    return { kind: 'none' }
+  }
+
+  const hasNameMatch = ranked.some(j => j.rank === 2 || j.rank === 3)
+  const isFinished = (s: (typeof ranked)[number]['state']) =>
+    isTerminalState(s) && !(s.state === 'done' && isBhSettled(s))
+  const candidates = ranked.filter(j => j.rank !== 1 || !isFinished(j.state))
+  if (candidates.length === 1 && hasNameMatch) {
+    const { id, state } = candidates[0]!
+    const others = ranked
+      .filter(j => j.id !== id)
+      .sort((a, b) => {
+        const at = a.state.firstTerminalAt ?? ''
+        const bt = b.state.firstTerminalAt ?? ''
+        if (at !== bt) return at < bt ? 1 : -1
+        return a.id < b.id ? -1 : 1
+      })
+    const shown = others
+      .slice(0, MAX_TASK_TEXT_NOTES)
+      .map(
+        j =>
+          `  ${j.id}  ${sanitizeJobPreview(j.state.name || (j.state as { displayIntent?: string }).displayIntent || j.state.intent)}\n`,
+      )
+    const more = others.length - shown.length
+    const extra =
+      others.length > 0
+        ? `The task text of ${others.length} finished ${others.length === 1 ? 'session' : 'sessions'} has '${sanitizeJobPreview(target)}' too:\n${shown.join('')}${more > 0 ? `  \u2026 and ${more} more\n` : ''}`
+        : ''
+    const nameLines = `Session ${id} \u00b7 ${sanitizeJobPreview(state.name ?? '')}\n${extra}`
+    return { kind: 'matched', short: id, byName: true, nameLines }
+  }
+
+  const sorted = ranked
+    .slice()
+    .sort(
+      (a, b) =>
+        Number(a.rank === 1) - Number(b.rank === 1) || (a.id < b.id ? -1 : 1),
+    )
+  const shown = sorted
+    .slice(0, MAX_NAME_MATCHES)
+    .map(
+      ({ id, state, rank }) =>
+        `  ${id}  ${sanitizeJobPreview(state.name || (state as { displayIntent?: string }).displayIntent || state.intent)}${hasNameMatch && rank === 1 ? '  (task text)' : ''}\n`,
+    )
+  const more = ranked.length - shown.length
+  const preview = sanitizeJobPreview(target)
+  const header = hasNameMatch
+    ? `${ranked.length} sessions match '${preview}'`
+    : `No session name matches '${preview}'.\nThe task text of ${ranked.length} ${ranked.length === 1 ? 'session' : 'sessions'} has it`
+  const footer = !hasNameMatch
+    ? 'Use the id, or a session name.'
+    : ranked.some(j => j.rank === 2)
+      ? 'Use more of the name, or the id.'
+      : 'Use the id.'
+  return {
+    kind: 'name_conflict',
+    message: `${header}:\n${shown.join('')}${more > 0 ? `  \u2026 and ${more} more\n` : ''}${footer}\n`,
+  }
+}
+
+function formatAttachTransientStatus(msg: string): string {
+  if (msg.includes('ERESPAWNING')) {
+    if (msg.includes('updated Claude Code') || /upgrad/i.test(msg)) {
+      return 'Agent is updating to the new Claude Code\u2026'
+    }
+    if (msg.includes('stalled')) {
+      return 'Session not responding \u2014 restarting it\u2026'
+    }
+    if (msg.includes('legacy')) {
+      return 'Restarting session so you can attach\u2026'
+    }
+    return 'Session is restarting\u2026'
+  }
+  if (msg.includes('ESTARTING')) {
+    return `${backgroundServiceLabel()} is starting\u2026`
+  }
+  return `${backgroundServiceLabel()} is restarting\u2026`
+}
+
+/**
+ * Official 2.1.337 `Ne` — retry `attachToSession` across transient daemon /
+ * worker restarts (`ERESPAWNING`, `ESTARTING`, or control socket ENOENT/ECONNREFUSED).
+ */
+async function attachWithTransientRetry(
+  short: string,
+  deps?: AttachHandlerDeps,
+): Promise<{
+  result: import('./clientAttach.js').AttachResult
+  waitedMs: number
+  unavailableReason?: string
+}> {
+  const doAttach =
+    deps?.attachToSession ??
+    (async s => {
+      const { attachToSession } = await import('./clientAttach.js')
+      return attachToSession(s)
+    })
+  const ensureDaemon =
+    deps?.ensureDaemon ??
+    (async o => {
+      const { ensureDaemonRunning } = await import('./installPrompt.js')
+      return ensureDaemonRunning(o)
+    })
+  const sleep =
+    deps?.sleepMs ?? (ms => new Promise<void>(r => setTimeout(r, ms)))
+  const errOut = deps?.writeStderr ?? (s => process.stderr.write(s))
+  const isStderrTTY = deps?.stderrIsTTY ?? process.stderr.isTTY === true
+  const maxWaitMs = deps?.maxTransientWaitMs ?? ATTACH_TRANSIENT_MAX_MS
+
+  let shownLine = false
+  let lastStatus = ''
+  const showStatus = (text: string, elapsedMs: number) => {
+    const secs = Math.round(elapsedMs / 1000)
+    const label = secs >= 5 ? `${text} (${secs}s)` : text
+    if (isStderrTTY) {
+      errOut(`\r\x1B[2K${label}`)
+      shownLine = true
+    } else if (text !== lastStatus) {
+      errOut(`${label}\n`)
+    }
+    lastStatus = text
+  }
+  const clearStatus = () => {
+    if (shownLine) {
+      errOut('\r\x1B[2K')
+      shownLine = false
+    }
+  }
+
+  let result = await doAttach(short)
+  let waitedMs = 0
+  try {
+    for (let attempt = 0; waitedMs < maxWaitMs; attempt++) {
+      const msg = result.msg
+      const isRespawnOrStarting =
+        msg !== undefined && ATTACH_TRANSIENT_ERR_RE.test(msg)
+      const isSocketTransient =
+        !isRespawnOrStarting &&
+        result.outcome === 'error' &&
+        msg !== undefined &&
+        ATTACH_SOCKET_TRANSIENT_RE.test(msg) &&
+        !APC_ERROR_CODE_RE.test(msg)
+      if (msg === undefined || (!isRespawnOrStarting && !isSocketTransient)) {
+        break
+      }
+      if (isSocketTransient) {
+        const daemon = await ensureDaemon({
+          forceTransient: true,
+          mayPromptInstall: false,
+        })
+        if (!daemon.ok) {
+          return {
+            result,
+            waitedMs,
+            unavailableReason: daemon.reason ?? 'not running',
+          }
+        }
+      }
+      const delay = Math.min(2000, 250 * 2 ** attempt)
+      if (
+        msg.includes('ERESPAWNING') ||
+        waitedMs + delay > ATTACH_TRANSIENT_STATUS_DELAY_MS
+      ) {
+        showStatus(formatAttachTransientStatus(msg), waitedMs)
+      }
+      await sleep(delay)
+      waitedMs += delay
+      clearStatus()
+      result = await doAttach(short)
+    }
+  } finally {
+    clearStatus()
+  }
+
+  return { result, waitedMs }
+}
+
+/**
+ * Official 2.1.337 `zHc` — attach to a daemon-managed background job.
+ */
+async function attachDaemonBgJob(
+  initialShort: string,
+  byName: boolean,
+  deps?: AttachHandlerDeps,
+): Promise<void> {
+  const errOut = deps?.writeStderr ?? (s => process.stderr.write(s))
+  const env = deps?.env ?? process.env
+  const stdinIsTTY = deps?.stdinIsTTY ?? process.stdin.isTTY === true
+  const stdoutIsTTY = deps?.stdoutIsTTY ?? process.stdout.isTTY === true
+  const ensureDaemon =
+    deps?.ensureDaemon ??
+    (async o => {
+      const { ensureDaemonRunning } = await import('./installPrompt.js')
+      return ensureDaemonRunning(o)
+    })
+  const probeAlive =
+    deps?.probeJobAlive ??
+    (async s => {
+      const { probeJobAlive } = await import('./xyrRespawn.js')
+      return probeJobAlive(s)
+    })
+  const readState =
+    deps?.readBgJobState ??
+    (s => {
+      const { readBgJobState } =
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        require('./jobState.js') as typeof import('./jobState.js')
+      return readBgJobState(s)
+    })
+  const wakeJob =
+    deps?.wakeJob ??
+    (async s => {
+      const { forceRespawnJob } = await import('./forceRespawnJob.js')
+      return forceRespawnJob(s)
+    })
+  const openAgentsView = deps?.openAgentsView ?? openAgentsViewOnDetach
+  const { isExecJob } = await import('./jobState.js')
+
+  let short = initialShort
+  let waitedTransientMs = 0
+  const meta = (): Record<string, string | number | boolean> | undefined =>
+    waitedTransientMs > 0 || byName
+      ? {
+          ...(waitedTransientMs > 0
+            ? { waited_transient_ms: waitedTransientMs }
+            : {}),
+          ...(byName ? { by_name: true } : {}),
+        }
+      : undefined
+
+  const failUnavailable = async (prefix: string, reason: string) => {
+    await logAttachBad('daemon_unavailable', meta())
+    errOut(
+      `${prefix} \u2014 ${backgroundServiceLabel()} is unavailable (${reason})${respawnStatusHint()}\n`,
+    )
+    process.exitCode = 1
+  }
+
+  const failOwnSession = async () => {
+    await logAttachBad('own_session', meta())
+    errOut(
+      `Session ${short} can't be opened from one of its own commands. Open it from a terminal, or run \`claude logs ${short}\` to read its output.\n`,
+    )
+    process.exitCode = 1
+  }
+
+  if (isOwnDaemonJob(short, env, stdinIsTTY)) {
+    await failOwnSession()
+    return
+  }
+
+  const daemon = await ensureDaemon({
+    forceTransient: true,
+    mayPromptInstall: false,
+  })
+  if (!daemon.ok) {
+    await failUnavailable("Couldn't attach", daemon.reason ?? 'not running')
+    return
+  }
+
+  let attachResult: import('./clientAttach.js').AttachResult
+  const initialProbe = await probeAlive(short).catch(() => ({
+    alive: false,
+    present: true,
+    daemonUp: false,
+  }))
+  if (initialProbe.daemonUp && !initialProbe.present) {
+    attachResult = { outcome: 'error', msg: ENOJOB_PROBE_MSG }
+  } else {
+    const attempt = await attachWithTransientRetry(short, deps)
+    attachResult = attempt.result
+    waitedTransientMs += attempt.waitedMs
+    if (attempt.unavailableReason !== undefined) {
+      await failUnavailable("Couldn't attach", attempt.unavailableReason)
+      return
+    }
+  }
+
+  // Official `zHc` ENOJOB fallback: handle crash-loop fail state, name-only
+  // guard, or wake/respawn an exited/settled session by ID.
+  if (
+    attachResult.outcome === 'error' &&
+    attachResult.msg?.includes('ENOJOB')
+  ) {
+    const state = readState(short)
+    const isExec = state !== null && isExecJob(state)
+    const reapedWhileUnattended =
+      state?.state === 'failed' &&
+      !isExec &&
+      (state.reapedMidWorkAt !== undefined ||
+        state.reapedUnsettledAt !== undefined)
+    const terminalHostDied =
+      state?.state === 'failed' &&
+      !isExec &&
+      state.detail === TERMINAL_HOST_DIED_DETAIL
+
+    if (
+      state?.state === 'failed' &&
+      !reapedWhileUnattended &&
+      !terminalHostDied
+    ) {
+      await logAttachBad('wake_failed_state', meta())
+      errOut(
+        `Session ${short} can't start \u2014 ${sanitizeDaemonControlError(state.detail) || 'it crashed repeatedly'}\n`,
+      )
+      process.exitCode = 1
+      return
+    }
+
+    if (byName) {
+      await logAttachBad('wake_needs_id', meta())
+      errOut(
+        `The background service has no process for session ${short}.\nA name opens only a running session. Use the id: \`claude attach ${short}\`\n`,
+      )
+      process.exitCode = 1
+      return
+    }
+
+    if (reapedWhileUnattended) {
+      errOut(
+        `Session ${short} was interrupted while unattended \u2014 resuming it\u2026\n`,
+      )
+    } else if (terminalHostDied) {
+      errOut(
+        `Session ${short}'s terminal host died \u2014 restarting it on a fresh one\u2026\n`,
+      )
+    } else if (state?.deadEpochReapedAt !== undefined && !isExec) {
+      errOut(
+        `Session ${short} ended while the background service was off; looking for its saved conversation to resume\u2026\n`,
+      )
+    } else {
+      errOut(`Waking session ${short}\u2026\n`)
+    }
+
+    const woken = await wakeJob(short).catch(
+      (err): import('./forceRespawnJob.js').ForceRespawnResult => ({
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      }),
+    )
+    if (woken.ok || ('alive' in woken && woken.alive)) {
+      if (woken.ok && woken.short && woken.short !== short) {
+        errOut(`Session moved to ${woken.short}\n`)
+        short = woken.short
+        if (isOwnDaemonJob(short, env, stdinIsTTY)) {
+          await failOwnSession()
+          return
+        }
+      }
+      const retryAttempt = await attachWithTransientRetry(short, deps)
+      attachResult = retryAttempt.result
+      waitedTransientMs += retryAttempt.waitedMs
+      if (retryAttempt.unavailableReason !== undefined) {
+        await failUnavailable("Couldn't attach", retryAttempt.unavailableReason)
+        return
+      }
+    } else {
+      await logAttachBad(
+        reapedWhileUnattended ? 'wake_after_reap_failed' : 'wake_failed',
+        meta(),
+      )
+      const wakeErr = 'error' in woken ? woken.error : 'respawn failed'
+      errOut(
+        reapedWhileUnattended
+          ? `Couldn't resume ${short} after the interruption \u2014 ${wakeErr}\n`
+          : `Couldn't wake ${short} \u2014 ${wakeErr}\n`,
+      )
+      process.exitCode = 1
+      return
+    }
+  }
+
+  // Reconnect loop if the socket dropped while the daemon worker is still present.
+  let reconnectAttempts = 0
+  while (
+    attachResult.outcome === 'disconnected' &&
+    reconnectAttempts < MAX_ATTACH_RECONNECT_ATTEMPTS
+  ) {
+    reconnectAttempts++
+    const recheckDaemon = await ensureDaemon({
+      forceTransient: true,
+      mayPromptInstall: false,
+    })
+    if (!recheckDaemon.ok) {
+      await failUnavailable(
+        `Couldn't reconnect to ${short}`,
+        recheckDaemon.reason ?? 'not running',
+      )
+      return
+    }
+    const probe = await probeAlive(short).catch(() => ({
+      alive: false,
+      present: false,
+      daemonUp: true,
+    }))
+    if (probe.daemonUp && !probe.present) {
+      break
+    }
+    errOut(`Reconnecting to ${short}\u2026\n`)
+    const reconnect = await attachWithTransientRetry(short, deps)
+    attachResult = reconnect.result
+    waitedTransientMs += reconnect.waitedMs
+    if (reconnect.unavailableReason !== undefined) {
+      await failUnavailable(
+        `Couldn't reconnect to ${short}`,
+        reconnect.unavailableReason,
+      )
+      return
+    }
+    if (
+      attachResult.outcome === 'error' &&
+      attachResult.msg?.includes('ENOJOB')
+    ) {
+      attachResult = { outcome: 'disconnected' }
+      break
+    }
+  }
+
+  if (
+    attachResult.outcome === 'detached' &&
+    attachResult.msg &&
+    (ATTACH_STALLED_RE.test(attachResult.msg) ||
+      ATTACH_TRANSIENT_ERR_RE.test(attachResult.msg))
+  ) {
+    await logAttachBad(
+      ATTACH_STALLED_RE.test(attachResult.msg)
+        ? 'stalled'
+        : 'transient_exhausted',
+      meta(),
+    )
+    errOut(
+      `${attachResult.msg.replace(/^E(STALLED|RESPAWNING|STARTING|UNVERIFIED|HOSTDEAD):\s*/, '')}\n`,
+    )
+    process.exitCode = 1
+    return
+  }
+
+  if (shouldOpenAgentsViewOnDetach(attachResult, stdoutIsTTY, stdinIsTTY)) {
+    await logAttachOk(meta())
+    process.env.CLAUDE_AGENTS_SELECT = short
+    await openAgentsView()
+    process.exitCode = 0
+    return
+  }
+
+  if (attachResult.outcome === 'detached' && attachResult.msg) {
+    errOut(`${attachResult.msg.replace(ATTACH_KICKED_PREFIX_RE, '')}\n`)
+  }
+
+  if (attachResult.outcome === 'disconnected') {
+    const finalState = readState(short)
+    if (
+      finalState?.state === 'failed' &&
+      finalState.detail === TERMINAL_HOST_DIED_DETAIL
+    ) {
+      errOut(
+        `Session ${short}'s terminal host died \u2014 run \`claude attach ${short}\` again to restart it on a fresh host.\n`,
+      )
+    } else if (finalState?.state === 'done') {
+      errOut(
+        `Session ${short} has exited \u2014 run \`claude attach ${short}\` to resume it.\n`,
+      )
+    } else {
+      const detail =
+        finalState?.state === 'failed' && finalState.detail
+          ? ` (${sanitizeDaemonControlError(finalState.detail)})`
+          : ''
+      errOut(`Session ${short} has exited${detail}.\n`)
+    }
+  }
+
+  if (attachResult.outcome === 'error') {
+    const isHostDead = attachResult.msg?.startsWith('EHOSTDEAD:') ?? false
+    const isNoResponse = attachResult.msg?.startsWith('ENORESPONSE:') ?? false
+    const finalState = isHostDead || isNoResponse ? readState(short) : null
+    const isExec = finalState !== null && isExecJob(finalState)
+    const friendly = isHostDead
+      ? isExec
+        ? `${TERMINAL_HOST_DIED_EXEC_MSG}.`
+        : `${TERMINAL_HOST_DIED_MSG} \u2014 run \`claude attach ${short}\` again to restart it on a fresh host.`
+      : isNoResponse
+        ? isExec
+          ? `${NO_RESPONSE_MSG} \u2014 \`claude stop ${short}\` stops it (it runs a shell command, which is not run again for you).`
+          : `${NO_RESPONSE_MSG} \u2014 \`claude stop ${short}\`, then \`claude attach ${short}\` restarts it (the conversation is saved).`
+        : attachResult.msg?.includes('ERESPAWNING')
+          ? 'Session is restarting after an update \u2014 try again in a moment.'
+          : attachResult.msg &&
+              (ATTACH_SOCKET_TRANSIENT_RE.test(attachResult.msg) ||
+                /ESTARTING/.test(attachResult.msg))
+            ? `${backgroundServiceLabel()} is restarting \u2014 try again in a moment.`
+            : (attachResult.msg ?? 'unknown')
+    errOut(`Couldn't attach to ${short} \u2014 ${friendly}\n`)
+    await logAttachBad(
+      isHostDead
+        ? 'host_dead'
+        : isNoResponse
+          ? 'no_response'
+          : 'transient_exhausted',
+      meta(),
+    )
+    process.exitCode = 1
+    return
+  }
+
+  await logAttachOk(meta())
+  process.exitCode = 0
+}
+
+/**
+ * Legacy tmux / detached session attach path (fallback when no daemon bg job
+ * matches the target).
+ */
+async function attachLegacySessionEntry(
+  session: SessionEntry,
+  deps?: AttachHandlerDeps,
+): Promise<void> {
+  const stdoutIsTTY = deps?.stdoutIsTTY ?? process.stdout.isTTY === true
+  const stdinIsTTY = deps?.stdinIsTTY ?? process.stdin.isTTY === true
+  const openAgentsView = deps?.openAgentsView ?? openAgentsViewOnDetach
   const engineType = resolveSessionEngine(session)
 
   try {
     let attachResult: DetachAttachResult | undefined
-    if (engineType === 'tmux') {
+    if (deps?.attachLegacySession) {
+      attachResult = await deps.attachLegacySession(session)
+    } else if (engineType === 'tmux') {
       const { TmuxEngine } = await import('./bg/engines/tmux.js')
       const tmux = new TmuxEngine()
       if (!(await tmux.available())) {
@@ -414,14 +1192,10 @@ export async function attachHandler(target: string | undefined): Promise<void> {
     // CLAUDE_AGENTS_SELECT so the detached session is pre-selected.
     if (
       attachResult &&
-      shouldOpenAgentsViewOnDetach(
-        attachResult,
-        process.stdout.isTTY === true,
-        process.stdin.isTTY === true,
-      )
+      shouldOpenAgentsViewOnDetach(attachResult, stdoutIsTTY, stdinIsTTY)
     ) {
       process.env.CLAUDE_AGENTS_SELECT = session.sessionId
-      await openAgentsViewOnDetach()
+      await openAgentsView()
     }
   } catch (e) {
     console.error(e instanceof Error ? e.message : String(e))

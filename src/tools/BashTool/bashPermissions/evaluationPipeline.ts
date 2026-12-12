@@ -113,6 +113,7 @@ import {
   hasLegacyStdinCodeInterpreter,
   hasNonSandboxOverridableAsk,
   isNonSandboxOverridableAsk,
+  recheckRedirectDenyRules,
 } from './securityGates.js'
 
 // DCE cliff: Bun's feature() evaluator has a per-function complexity budget.
@@ -240,10 +241,18 @@ export async function bashToolHasPermission(
       return abortTooLong
     }
   }
-  const result = upgradeUnanalyzableAskForOutsideReads(
-    applyAssignedVariableGate(input.command, innerResult, astCapture.astResult),
+  const result = await recheckRedirectDenyRules(
+    upgradeUnanalyzableAskForOutsideReads(
+      applyAssignedVariableGate(
+        input.command,
+        innerResult,
+        astCapture.astResult,
+      ),
+      input,
+      context.getAppState().toolPermissionContext,
+    ),
     input,
-    context.getAppState().toolPermissionContext,
+    context,
   )
   return enforceDangerouslyDisableSandboxAsk(
     input,

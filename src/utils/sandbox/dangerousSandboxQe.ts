@@ -8,9 +8,10 @@
  * live outside this module.
  */
 
-/** densable qe — exact order from SEA */
+/** Official 2.1.337 `Qpc` (chunk-3kxn882a.js) — exact order from SEA */
 export const DANGEROUS_SANDBOX_QE_KEYS = [
   'allowAppleEvents',
+  'allowNestedUserNamespaces',
   'credentials',
   'enableWeakerNestedSandbox',
   'enableWeakerNetworkIsolation',
@@ -24,6 +25,46 @@ export const DANGEROUS_SANDBOX_QE_KEYS = [
 ] as const
 
 export type DangerousSandboxQeKey = (typeof DANGEROUS_SANDBOX_QE_KEYS)[number]
+
+/** Official 2.1.337 `lAl` (chunk-3kxn882a.js) — sandbox executable override keys routed to shellSettings */
+export const DANGEROUS_SANDBOX_SHELL_KEYS = [
+  'bwrapPath',
+  'ripgrep',
+  'socatPath',
+] as const
+
+export type DangerousSandboxShellKey =
+  (typeof DANGEROUS_SANDBOX_SHELL_KEYS)[number]
+
+export type DangerousSandboxQeProjection = {
+  value: unknown
+  enabled?: unknown
+  enabledPlatforms?: unknown
+  allowedDomains?: string[]
+}
+
+/**
+ * Official 2.1.337 `hm` (chunk-0tke9r7c.js): extract non-empty command/path
+ * string from a sandbox shell override (`bwrapPath`, `ripgrep`, `socatPath`).
+ */
+export function extractSandboxShellSettingValue(
+  value: unknown,
+): string | undefined {
+  if (typeof value === 'string') return value || undefined
+  if (
+    value === null ||
+    typeof value !== 'object' ||
+    !('command' in value) ||
+    typeof (value as { command?: unknown }).command !== 'string' ||
+    !(value as { command: string }).command
+  ) {
+    return undefined
+  }
+  const cmd = (value as { command: string }).command
+  const rawArgs = (value as { args?: unknown }).args
+  const args = Array.isArray(rawArgs) ? rawArgs.map(String) : []
+  return JSON.stringify([cmd, ...args])
+}
 
 /**
  * densable no — qe keys that also attach `network.allowedDomains` on the
@@ -118,39 +159,18 @@ export function isDangerousSandboxQeValueSet(
  */
 export function projectDangerousSandboxQeSettings(
   sandbox: Record<string, unknown> | null | undefined,
-): Record<
-  string,
-  {
-    value: unknown
-    enabled?: unknown
-    enabledPlatforms?: unknown
-    allowedDomains?: string[]
-  }
-> {
+): Record<string, DangerousSandboxQeProjection> {
   if (sandbox === null || typeof sandbox !== 'object') return {}
   const enabled = getSandboxNestedValue(sandbox, 'enabled')
   const enabledPlatforms = getSandboxNestedValue(sandbox, 'enabledPlatforms')
   const allowedDomains = sandboxAllowedDomainsProjection(
     getSandboxNestedValue(sandbox, 'network.allowedDomains'),
   )
-  const out: Record<
-    string,
-    {
-      value: unknown
-      enabled?: unknown
-      enabledPlatforms?: unknown
-      allowedDomains?: string[]
-    }
-  > = {}
+  const out: Record<string, DangerousSandboxQeProjection> = {}
   for (const key of DANGEROUS_SANDBOX_QE_KEYS) {
     const value = getSandboxNestedValue(sandbox, key)
     if (!isDangerousSandboxQeValueSet(key, value)) continue
-    const entry: {
-      value: unknown
-      enabled?: unknown
-      enabledPlatforms?: unknown
-      allowedDomains?: string[]
-    } = { value }
+    const entry: DangerousSandboxQeProjection = { value }
     if (enabled !== undefined) entry.enabled = enabled
     if (enabledPlatforms !== undefined)
       entry.enabledPlatforms = enabledPlatforms
