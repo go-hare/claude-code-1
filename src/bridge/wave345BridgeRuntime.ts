@@ -30,6 +30,7 @@ import {
   logEvent,
 } from '../services/analytics/index.js'
 import { logForDebugging } from '../utils/debug.js'
+import { getBootstrapSessionHost, HostSlot } from '../utils/sessionHost.js'
 
 function meta(
   s: string,
@@ -879,24 +880,60 @@ export class BridgeAccountIdentityWatcher {
 // #194: Transcript upload ack barrier for Open in Terminal & `/teleport`
 // ---------------------------------------------------------------------------
 
+export const MAX_ACCEPTED_TRANSCRIPT_SESSIONS = 512
+
+type TranscriptUploadWaiter = {
+  accept: () => void
+  cancel: () => void
+}
+
 export class TranscriptUploadAckBarrier {
+  private readonly maxAcceptedSessionIds: number
   private acceptedSessionIds = new Set<string>()
-  private waiters = new Map<string, Array<() => void>>()
+  private waiters = new Map<string, Array<TranscriptUploadWaiter>>()
+
+  constructor(maxAcceptedSessionIds = MAX_ACCEPTED_TRANSCRIPT_SESSIONS) {
+    this.maxAcceptedSessionIds = Math.max(1, maxAcceptedSessionIds)
+  }
 
   noteTranscriptUploadAccepted(sessionId: string): void {
     if (!sessionId) return
+    // Maintain insertion order as LRU and evict oldest entries when bounded cap is exceeded.
+    if (this.acceptedSessionIds.has(sessionId)) {
+      this.acceptedSessionIds.delete(sessionId)
+    }
     this.acceptedSessionIds.add(sessionId)
+    while (this.acceptedSessionIds.size > this.maxAcceptedSessionIds) {
+      const oldest = this.acceptedSessionIds.values().next().value
+      if (oldest === undefined) break
+      this.acceptedSessionIds.delete(oldest)
+    }
     const list = this.waiters.get(sessionId)
     if (list) {
       this.waiters.delete(sessionId)
-      for (const resolve of list) {
-        resolve()
+      for (const waiter of list) {
+        waiter.accept()
       }
     }
   }
 
   transcriptUploadAccepted(sessionId: string): boolean {
     return this.acceptedSessionIds.has(sessionId)
+  }
+
+  pendingWaiterCount(sessionId?: string): number {
+    if (sessionId !== undefined) {
+      return this.waiters.get(sessionId)?.length ?? 0
+    }
+    let total = 0
+    for (const list of this.waiters.values()) {
+      total += list.length
+    }
+    return total
+  }
+
+  acceptedSessionCount(): number {
+    return this.acceptedSessionIds.size
   }
 
   async waitForTranscriptUploadAccepted(
@@ -907,16 +944,32 @@ export class TranscriptUploadAckBarrier {
     if (this.acceptedSessionIds.has(sessionId)) return true
     return await new Promise<boolean>(resolve => {
       let settled = false
+      const waiter: TranscriptUploadWaiter = {
+        accept: () => done(true),
+        cancel: () => done(false),
+      }
+      const removeWaiter = () => {
+        const current = this.waiters.get(sessionId)
+        if (!current) return
+        const idx = current.indexOf(waiter)
+        if (idx !== -1) {
+          current.splice(idx, 1)
+        }
+        if (current.length === 0) {
+          this.waiters.delete(sessionId)
+        }
+      }
       const done = (ok: boolean) => {
         if (settled) return
         settled = true
         clearTimeout(timer)
+        removeWaiter()
         resolve(ok)
       }
       const timer = setTimeout(() => done(false), timeoutMs)
       timer.unref?.()
       const list = this.waiters.get(sessionId) ?? []
-      list.push(() => done(true))
+      list.push(waiter)
       this.waiters.set(sessionId, list)
     })
   }
@@ -924,15 +977,67 @@ export class TranscriptUploadAckBarrier {
   reset(sessionId?: string): void {
     if (!sessionId) {
       this.acceptedSessionIds.clear()
+      const allWaiters = [...this.waiters.values()].flat()
       this.waiters.clear()
+      for (const waiter of allWaiters) {
+        waiter.cancel()
+      }
       return
     }
     this.acceptedSessionIds.delete(sessionId)
+    const list = this.waiters.get(sessionId)
     this.waiters.delete(sessionId)
+    if (list) {
+      for (const waiter of list) {
+        waiter.cancel()
+      }
+    }
   }
 }
 
-export const sharedTranscriptUploadBarrier = new TranscriptUploadAckBarrier()
+const transcriptUploadBarrierHostSlot =
+  new HostSlot<TranscriptUploadAckBarrier>(
+    () => new TranscriptUploadAckBarrier(),
+  )
+
+export function getTranscriptUploadAckBarrier(): TranscriptUploadAckBarrier {
+  return transcriptUploadBarrierHostSlot.of(getBootstrapSessionHost())
+}
+
+export const sharedTranscriptUploadBarrier: Pick<
+  TranscriptUploadAckBarrier,
+  | 'noteTranscriptUploadAccepted'
+  | 'transcriptUploadAccepted'
+  | 'waitForTranscriptUploadAccepted'
+  | 'reset'
+  | 'pendingWaiterCount'
+  | 'acceptedSessionCount'
+> = {
+  noteTranscriptUploadAccepted(sessionId: string): void {
+    getTranscriptUploadAckBarrier().noteTranscriptUploadAccepted(sessionId)
+  },
+  transcriptUploadAccepted(sessionId: string): boolean {
+    return getTranscriptUploadAckBarrier().transcriptUploadAccepted(sessionId)
+  },
+  waitForTranscriptUploadAccepted(
+    sessionId: string,
+    timeoutMs?: number,
+  ): Promise<boolean> {
+    return getTranscriptUploadAckBarrier().waitForTranscriptUploadAccepted(
+      sessionId,
+      timeoutMs,
+    )
+  },
+  reset(sessionId?: string): void {
+    getTranscriptUploadAckBarrier().reset(sessionId)
+  },
+  pendingWaiterCount(sessionId?: string): number {
+    return getTranscriptUploadAckBarrier().pendingWaiterCount(sessionId)
+  },
+  acceptedSessionCount(): number {
+    return getTranscriptUploadAckBarrier().acceptedSessionCount()
+  },
+}
 
 // ---------------------------------------------------------------------------
 // #234 & #337: Clock-skew-aware token refresh & transient 401/403 retry policy

@@ -21,7 +21,9 @@ import {
   type SessionEntry,
 } from '../utils/bgSessionHelpers.js'
 import { tryProcessCwd } from '../utils/cachePaths.js'
+import { logForDebugging } from '../utils/debug.js'
 import { getClaudeConfigHomeDir, isEnvTruthy } from '../utils/envUtils.js'
+import { errorMessage } from '../utils/errors.js'
 import { isProcessRunning } from '../utils/genericProcessUtils.js'
 import { rewriteAddDirForBgWorktree } from '../utils/permissions/permissionSetup.js'
 import { openAgentsViewOnDetach } from './bg/agentsViewOpener.js'
@@ -1255,30 +1257,43 @@ export async function killHandler(target: string | undefined): Promise<void> {
   void unlink(pidFile).catch(() => {})
 }
 
+export type StopBgJobHandlerDeps = {
+  resolvePrefix?: (
+    prefix: string,
+  ) => Promise<
+    | { ok: true; short: string }
+    | { ok: false; kind: 'none' | 'ambiguous'; matches?: string[] }
+  >
+  listAllJobs?: () => Promise<
+    Array<{ short: string; state: import('./jobState.js').BgJobState }>
+  >
+  killJob?: (
+    short: string,
+    opts?: { state?: { state: string; tempo?: string } },
+  ) => Promise<{ confirmed: boolean; error?: string }>
+  readState?: (
+    short: string,
+  ) =>
+    | import('./jobState.js').BgJobState
+    | { state: string; tempo?: string; worktreePath?: string }
+    | null
+  writeState?: (
+    short: string,
+    state: import('./jobState.js').BgJobState,
+  ) => void
+  writeStdout?: (s: string) => void
+  writeStderr?: (s: string) => void
+}
+
 /**
- * Official 2.1.335 (#27) — `claude stop <id>` handler with guaranteed
- * stdout/stderr status and `process.exitCode = 1` when kill cannot be
- * confirmed (e.g. background service just died or is restarting).
+ * Official 2.1.335 (#27) & 2.1.337 (`KHc` @ `chunk-axvh6h4t.js@74163`) —
+ * `claude stop <id|name>` handler with name lookup, guaranteed stdout/stderr
+ * status, `process.exitCode = 1` when kill cannot be confirmed, and terminal
+ * `state.json` write after confirmed stop.
  */
 export async function stopBgJobHandler(
   target: string | undefined,
-  deps?: {
-    resolvePrefix?: (
-      prefix: string,
-    ) => Promise<
-      | { ok: true; short: string }
-      | { ok: false; kind: 'none' | 'ambiguous'; matches?: string[] }
-    >
-    killJob?: (
-      short: string,
-      opts?: { state?: { state: string; tempo?: string } },
-    ) => Promise<{ confirmed: boolean; error?: string }>
-    readState?: (
-      short: string,
-    ) => { state: string; tempo?: string; worktreePath?: string } | null
-    writeStdout?: (s: string) => void
-    writeStderr?: (s: string) => void
-  },
+  deps?: StopBgJobHandlerDeps,
 ): Promise<void> {
   const out = deps?.writeStdout ?? (s => process.stdout.write(s))
   const errOut = deps?.writeStderr ?? (s => process.stderr.write(s))
@@ -1299,25 +1314,56 @@ export async function stopBgJobHandler(
     process.exitCode = 1
     return
   }
-  const resolvePrefix =
-    deps?.resolvePrefix ??
-    (async p => {
-      const { resolveJobShortByPrefix } = await import('./deleteJob.js')
-      return resolveJobShortByPrefix(p)
-    })
-  const resolved = await resolvePrefix(target)
-  if (!resolved.ok) {
-    if (resolved.kind === 'none') {
-      errOut(`No job matching '${target}'\n`)
-    } else {
-      errOut(
-        `Ambiguous prefix '${target}', matches: ${(resolved.matches ?? []).join(', ')}\n`,
-      )
+
+  let short: string
+  if (deps?.resolvePrefix && !deps.listAllJobs) {
+    const resolved = await deps.resolvePrefix(target)
+    if (!resolved.ok) {
+      if (resolved.kind === 'none') {
+        errOut(`No job matching '${target}'\n`)
+      } else {
+        errOut(
+          `Ambiguous prefix '${target}', matches: ${(resolved.matches ?? []).join(', ')}\n`,
+        )
+      }
+      process.exitCode = 1
+      return
     }
-    process.exitCode = 1
-    return
+    short = resolved.short
+  } else {
+    const resolution = await resolveDaemonBgJobForAttach(target, {
+      resolvePrefix: deps?.resolvePrefix
+        ? async p => {
+            const r = await deps.resolvePrefix!(p)
+            if (r.ok) return r
+            return { ok: false, kind: r.kind, matches: r.matches ?? [] }
+          }
+        : undefined,
+      listAllJobs: deps?.listAllJobs,
+    })
+    if (resolution.kind === 'ambiguous') {
+      errOut(
+        `Ambiguous prefix '${target}', matches: ${resolution.matches.join(', ')}\n`,
+      )
+      process.exitCode = 1
+      return
+    }
+    if (resolution.kind === 'name_conflict') {
+      errOut(resolution.message)
+      process.exitCode = 1
+      return
+    }
+    if (resolution.kind === 'none') {
+      errOut(`No job matching '${target}'\n`)
+      process.exitCode = 1
+      return
+    }
+    if (resolution.byName && resolution.nameLines) {
+      errOut(resolution.nameLines)
+    }
+    short = resolution.short
   }
-  const short = resolved.short
+
   const readState =
     deps?.readState ??
     (s => {
@@ -1325,7 +1371,7 @@ export async function stopBgJobHandler(
         require('./jobState.js') as typeof import('./jobState.js')
       return readBgJobState(s)
     })
-  const state = readState(short)
+  const initialState = readState(short)
   const killJob =
     deps?.killJob ??
     (async (s, o) => {
@@ -1333,7 +1379,7 @@ export async function stopBgJobHandler(
       return killJobConfirmed(s, o)
     })
   const { confirmed, error } = await killJob(short, {
-    state: state ?? undefined,
+    state: initialState ?? undefined,
   })
   if (!confirmed) {
     errOut(
@@ -1345,32 +1391,195 @@ export async function stopBgJobHandler(
     return
   }
   out(`stopped ${short}\n`)
-  if (state?.worktreePath) {
+
+  // Official 2.1.337 `KHc`: re-read state.json and write terminal `stopped`
+  // state if the worker did not already record a terminal state before exit.
+  const latestState = readState(short)
+  const { isTerminalState, writeBgJobState } = await import('./jobState.js')
+  const writeState = deps?.writeState ?? writeBgJobState
+  if (
+    latestState &&
+    !isTerminalState(latestState as import('./jobState.js').BgJobState)
+  ) {
+    const nowIso = new Date().toISOString()
+    const current = latestState as import('./jobState.js').BgJobState
+    const terminalState: import('./jobState.js').BgJobState = {
+      ...current,
+      state: 'stopped',
+      detail: 'stopped',
+      tempo: 'idle',
+      needs: undefined,
+      block: undefined,
+      inFlight: undefined,
+      updatedAt: nowIso,
+      firstTerminalAt: current.firstTerminalAt ?? nowIso,
+    }
+    try {
+      writeState(short, terminalState)
+    } catch (writeErr) {
+      logForDebugging(
+        `bg stop terminal write failed: ${errorMessage(writeErr)}`,
+        { level: 'warn' },
+      )
+    }
+  }
+
+  const displayState = latestState ?? initialState
+  if (displayState?.worktreePath) {
     out(
-      `  worktree kept at ${state.worktreePath}\n  run 'claude rm ${short}' to remove the worktree and session\n`,
+      `  worktree kept at ${displayState.worktreePath}\n  run 'claude rm ${short}' to remove the worktree and session\n`,
     )
   }
 }
 
+const COMMIT_SHA_RE = /^[0-9a-f]{40}$|^[0-9a-f]{64}$/
+const WORKTREE_DIGEST_RE = /^[0-9a-f]{32}$/
+
+const RM_USAGE =
+  'Usage: claude rm <id> [--discard-unpushed <commit>@<worktree-id>] [--force-remove-worktree <worktree-id>]\n'
+const RM_HELP = `${RM_USAGE}
+  If it's safe, remove a background session from the list and delete its worktree. Its conversation is kept: \`claude --resume\` lists it. Unlike \`stop\`, works on already-exited sessions.
+  --discard-unpushed <commit>@<worktree-id>  also discard the worktree's unpushed commits (and any uncommitted changes) while it is still the same worktree at that commit \u2014 pass the value a previous 'claude rm <id>' reported
+  --force-remove-worktree <worktree-id>      delete the worktree directory even though the WorktreeRemove hook or git couldn't remove it \u2014 pass the value a previous 'claude rm <id>' reported
+`
+
+export type RmDiscardUnpushedToken = {
+  headSha: string
+  worktreeDigest: string
+}
+
+export type ParsedRmArgs = {
+  target?: string
+  discardUnpushed?: RmDiscardUnpushedToken
+  forceRemoveWorktree?: string
+  extraArgs: string[]
+  help: boolean
+  error?: string
+}
+
 /**
- * densable gJ_ — `claude rm <id>` / `claude daemon rm <id>`.
- * Delete a background job + worktree via C2e (deleteJob), not bare removeJob.
+ * Official 2.1.337 `qHc` (`chunk-axvh6h4t.js@76296`) argument parser for
+ * `claude rm <id> [--discard-unpushed <sha>@<digest>] [--force-remove-worktree <digest>]`.
+ * Accepts both `@` (official 2.1.337) and `:` as the `<headSha>/<worktreeDigest>` separator.
  */
-export async function rmHandler(target: string | undefined): Promise<void> {
-  if (target === '--help' || target === '-h') {
-    process.stdout.write(
-      `Usage: claude rm <id>\n\n  If it's safe, remove a background session from the list and delete its worktree. Its conversation is kept: \`claude --resume\` lists it. Unlike \`stop\`, works on already-exited sessions.\n`,
-    )
+export function parseRmArgs(argv: readonly string[]): ParsedRmArgs {
+  let target: string | undefined
+  let discardUnpushed: RmDiscardUnpushedToken | undefined
+  let forceRemoveWorktree: string | undefined
+  let error: string | undefined
+  const extraArgs: string[] = []
+
+  for (let i = 0; i < argv.length; i++) {
+    const token = argv[i]!
+    if (token === '--help' || token === '-h') {
+      return { help: true, extraArgs }
+    }
+    if (
+      token === '--discard-unpushed' ||
+      token.startsWith('--discard-unpushed=')
+    ) {
+      const raw = (
+        token === '--discard-unpushed'
+          ? (argv[++i] ?? '')
+          : token.slice('--discard-unpushed='.length)
+      ).toLowerCase()
+      const sep = raw.includes('@') ? '@' : raw.includes(':') ? ':' : null
+      const parts = sep ? raw.split(sep) : []
+      const [headSha, worktreeDigest, ...rest] = parts
+      if (
+        rest.length > 0 ||
+        !headSha ||
+        !COMMIT_SHA_RE.test(headSha) ||
+        !worktreeDigest ||
+        !WORKTREE_DIGEST_RE.test(worktreeDigest)
+      ) {
+        error =
+          "option '--discard-unpushed' takes the <commit>@<worktree-id> value shown by a previous 'claude rm <id>' refusal\n"
+        break
+      }
+      discardUnpushed = { headSha, worktreeDigest }
+      continue
+    }
+    if (
+      token === '--force-remove-worktree' ||
+      token.startsWith('--force-remove-worktree=')
+    ) {
+      const raw = (
+        token === '--force-remove-worktree'
+          ? (argv[++i] ?? '')
+          : token.slice('--force-remove-worktree='.length)
+      ).toLowerCase()
+      if (!WORKTREE_DIGEST_RE.test(raw)) {
+        error =
+          "option '--force-remove-worktree' takes the <worktree-id> value shown by a previous 'claude rm <id>' refusal\n"
+        break
+      }
+      forceRemoveWorktree = raw
+      continue
+    }
+    if (token.startsWith('-')) {
+      error = `unknown option '${token}'\n`
+      break
+    }
+    if (target === undefined) {
+      target = token
+    } else {
+      extraArgs.push(token)
+    }
+  }
+
+  return {
+    target,
+    discardUnpushed,
+    forceRemoveWorktree,
+    extraArgs,
+    help: false,
+    error,
+  }
+}
+
+export type RmHandlerDeps = {
+  resolvePrefix?: (
+    prefix: string,
+  ) => Promise<
+    | { ok: true; short: string }
+    | { ok: false; kind: 'none' | 'ambiguous'; matches: string[] }
+  >
+  readState?: (short: string) => { worktreePath?: string } | null
+  deleteJob?: (
+    short: string,
+    opts?: {
+      force?: boolean
+      discardUnpushed?: RmDiscardUnpushedToken
+      forceRemoveWorktree?: string
+    },
+  ) => Promise<import('./deleteJob.js').DeleteJobResult>
+  writeStdout?: (s: string) => void
+  writeStderr?: (s: string) => void
+}
+
+/**
+ * densable gJ_ / Official 2.1.337 `qHc` — `claude rm <id>` / `claude daemon rm <id>`.
+ * Delete a background job + worktree via C2e (deleteJob), forwarding
+ * `--discard-unpushed` and `--force-remove-worktree`.
+ */
+export async function rmHandler(
+  target: string | undefined,
+  extraArgs: readonly string[] = [],
+  deps?: RmHandlerDeps,
+): Promise<void> {
+  const out = deps?.writeStdout ?? (s => process.stdout.write(s))
+  const errOut = deps?.writeStderr ?? (s => process.stderr.write(s))
+  const argv = target === undefined ? [...extraArgs] : [target, ...extraArgs]
+  const parsed = parseRmArgs(argv)
+
+  if (parsed.help) {
+    out(RM_HELP)
     process.exitCode = 0
     return
   }
-  if (target?.startsWith('-')) {
-    process.stderr.write(`unknown option '${target}'\nUsage: claude rm <id>\n`)
-    process.exitCode = 1
-    return
-  }
-  if (!target) {
-    process.stderr.write(`Usage: claude rm <id>\n`)
+  if (parsed.error !== undefined || !parsed.target) {
+    errOut(`${parsed.error ?? ''}${RM_USAGE}`)
     process.exitCode = 1
     return
   }
@@ -1379,13 +1588,14 @@ export async function rmHandler(target: string | undefined): Promise<void> {
     await import('./deleteJob.js')
   const { readBgJobState } = await import('./jobState.js')
 
-  const resolved = await resolveJobShortByPrefix(target)
+  const resolvePrefix = deps?.resolvePrefix ?? resolveJobShortByPrefix
+  const resolved = await resolvePrefix(parsed.target)
   if (!resolved.ok) {
     if (resolved.kind === 'none') {
-      process.stderr.write(`No job matching '${target}'\n`)
+      errOut(`No job matching '${parsed.target}'\n`)
     } else {
-      process.stderr.write(
-        `Ambiguous prefix '${target}', matches: ${resolved.matches.join(', ')}\n`,
+      errOut(
+        `Ambiguous prefix '${parsed.target}', matches: ${resolved.matches.join(', ')}\n`,
       )
     }
     process.exitCode = 1
@@ -1393,8 +1603,21 @@ export async function rmHandler(target: string | undefined): Promise<void> {
   }
 
   const short = resolved.short
-  const state = readBgJobState(short)
-  const result = await deleteJob(short)
+  const state = deps?.readState ? deps.readState(short) : readBgJobState(short)
+  const shouldForce = Boolean(
+    parsed.discardUnpushed || parsed.forceRemoveWorktree,
+  )
+  const result = deps?.deleteJob
+    ? await deps.deleteJob(short, {
+        ...(shouldForce ? { force: true } : {}),
+        ...(parsed.discardUnpushed !== undefined
+          ? { discardUnpushed: parsed.discardUnpushed }
+          : {}),
+        ...(parsed.forceRemoveWorktree !== undefined
+          ? { forceRemoveWorktree: parsed.forceRemoveWorktree }
+          : {}),
+      })
+    : await deleteJob(short, shouldForce ? { force: true } : undefined)
 
   if (!result.removed) {
     if (result.keptWorktree) {
@@ -1413,13 +1636,13 @@ export async function rmHandler(target: string | undefined): Promise<void> {
                     result.keptReason === 'live_lock'
                   ? `wait for that session to finish (or stop it), then run 'claude rm ${short}' again.`
                   : `resolve that (commit/push, or remove the worktree), then run 'claude rm ${short}' again.`
-      process.stdout.write(
+      out(
         `kept ${short} \u2014 worktree ${formatKeptWorktreeReason(result.keptReason, result.keptErrorSummary)}\n  worktree kept at ${result.keptWorktree}\n  ${followUp}\n`,
       )
       process.exitCode = 1
       return
     }
-    process.stderr.write(
+    errOut(
       `couldn't remove ${short} \u2014 ${result.error ?? 'the background service may be restarting. Try again in a moment.'}\n`,
     )
     process.exitCode = 1
@@ -1433,7 +1656,7 @@ export async function rmHandler(target: string | undefined): Promise<void> {
   } else if (state?.worktreePath) {
     msg += `\n  worktree: ${state.worktreePath}`
   }
-  process.stdout.write(`${msg}\n`)
+  out(`${msg}\n`)
 }
 
 /**

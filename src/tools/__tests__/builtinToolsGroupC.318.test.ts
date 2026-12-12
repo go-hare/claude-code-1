@@ -139,11 +139,10 @@ describe('Wave 316-318 Group C (builtin-tools)', () => {
     expect(delSrc).toContain('isCronManagementEnabled()')
   })
 
-  test('#1650 PushNotificationTool supports status (proactive/normal) and dedup', () => {
+  test('#1650 PushNotificationTool supports message, optional proactive status, and dedup', () => {
     _resetPushNotificationDedupForTesting()
     const parsed = PushNotificationTool.inputSchema.safeParse({
-      title: 'Done',
-      body: 'Ready',
+      message: 'Done: Ready',
       status: 'proactive',
     })
     expect(parsed.success).toBe(true)
@@ -152,7 +151,7 @@ describe('Wave 316-318 Group C (builtin-tools)', () => {
       'utf8',
     )
     expect(src).toContain('recentPushByKey')
-    expect(src).toContain(".enum(['proactive', 'normal'])")
+    expect(src).toContain("z.literal('proactive').optional()")
   })
 
   test('#1549 AgentTool/UI.tsx integrates isScreenReaderModeEnabled', () => {

@@ -7,7 +7,7 @@ import {
 } from 'src/tools/AgentTool/loadAgentsDir.js'
 import type { Command as CommanderCommand } from '@commander-js/extra-typings'
 import chalk from 'chalk'
-import { readFileSync } from 'fs'
+import { readFileSync, statSync } from 'fs'
 import uniqBy from 'lodash-es/uniqBy.js'
 import { resolve } from 'path'
 import {
@@ -152,6 +152,7 @@ import {
   RESTRICTED_CLOUD_SSH_REFUSE,
   refuseRestrictedBypass,
 } from '../../utils/restricted.js'
+import { getBootstrapSessionHost, HostSlot } from '../../utils/sessionHost.js'
 import { getSessionIngressAuthToken } from '../../utils/sessionIngressAuth.js'
 import {
   processSessionStartHooks,
@@ -167,6 +168,7 @@ import {
   getSettingsForSource,
 } from '../../utils/settings/settings.js'
 import { profileCheckpoint } from '../../utils/startupProfiler.js'
+import { setSystemPromptSnapshotOption } from '../../utils/systemPromptSnapshot.js'
 import {
   DEFAULT_TASKS_MODE_TASK_LIST_ID,
   restoreSessionTaskListId,
@@ -257,6 +259,157 @@ const autoModeStateModule = feature('TRANSCRIPT_CLASSIFIER')
   ? (require('../../utils/permissions/autoModeState.js') as typeof import('../../utils/permissions/autoModeState.js'))
   : null
 /* eslint-enable @typescript-eslint/no-require-imports */
+
+const MAX_AGENTS_FILE_BYTES = 256 * 1024 * 1024
+
+export const AGENTS_FILE_REQUIRES_PRINT_ERROR =
+  'Error: --agents takes a JSON object, or a file path only with --print (-p). Pass the agents as inline JSON, or run with -p to read them from a file.'
+
+const sessionFallbackModelChainSlot = new HostSlot<{ chain: string[] }>(() => ({
+  chain: [],
+}))
+
+/** Official 2.1.337 `vXd`: store the resolved ordered fallback model chain. */
+export function setSessionFallbackModelChain(chain: readonly string[]): void {
+  sessionFallbackModelChainSlot.of(getBootstrapSessionHost()).chain = [...chain]
+}
+
+/** Official 2.1.337 `ACo`: read the resolved ordered fallback model chain. */
+export function getSessionFallbackModelChain(): readonly string[] {
+  return sessionFallbackModelChainSlot.of(getBootstrapSessionHost()).chain
+}
+
+/**
+ * Official 2.1.337 (`chunk-e6tajm8b.js@12568` `y5d`/`XJa`/`Me`):
+ * Resolve the full ordered `--fallback-model` chain (up to 3 models, preserving
+ * comma-separated order instead of truncating to `[0]`).
+ */
+export function resolveCliFallbackModelChain(
+  cliFallbackModel: string | undefined,
+  settingsFallbackModel?: string | readonly string[],
+  opts?: {
+    isAllowed?: (model: string) => boolean
+    defaultModel?: () => string
+    maxItems?: number
+  },
+): { chain: string[]; serialized: string | undefined } {
+  const defaultModelFn = opts?.defaultModel ?? getDefaultMainLoopModel
+  const rawSource =
+    cliFallbackModel !== undefined && cliFallbackModel.trim() !== ''
+      ? cliFallbackModel
+      : settingsFallbackModel
+  const resolvedList = rawSource
+    ? resolveFallbackModelList(rawSource, {
+        defaultModel: defaultModelFn,
+        isAllowed: opts?.isAllowed,
+        maxItems: opts?.maxItems,
+      })
+    : undefined
+  if (resolvedList && resolvedList.length > 0) {
+    return {
+      chain: resolvedList,
+      serialized: resolvedList.join(','),
+    }
+  }
+  const fallbackSerialized =
+    cliFallbackModel === 'default' ? defaultModelFn() : cliFallbackModel
+  return {
+    chain: [],
+    serialized: fallbackSerialized,
+  }
+}
+
+/** Official 2.1.337 `DLr`: detect whether `--agents` is inline JSON vs file path. */
+export function isInlineJsonAgentsArg(raw: string): boolean {
+  const trimmed = raw.replace(/^\uFEFF/, '').trimStart()
+  return trimmed.startsWith('{') || safeParseJSON(trimmed, false) !== null
+}
+
+/**
+ * Official 2.1.337 (`chunk-rv79w4wq.js` `DLr`/`YUl` + `chunk-wrpzfabt.js@80263`):
+ * Parse `--agents <json-or-file>` from inline JSON or (in `--print` / non-interactive
+ * mode) from a regular readable JSON file on disk.
+ */
+export function resolveAgentsCliInput(
+  rawAgents: string,
+  opts?: { isPrintOrNonInteractive?: boolean },
+):
+  | {
+      ok: true
+      json: string
+      parsed: Record<string, unknown>
+      filePath?: string
+    }
+  | { ok: false; error: string } {
+  if (isInlineJsonAgentsArg(rawAgents)) {
+    const parsed = safeParseJSON(rawAgents.replace(/^\uFEFF/, ''), false)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {
+        ok: false,
+        error: 'Error: Invalid --agents configuration: expected a JSON object',
+      }
+    }
+    return {
+      ok: true,
+      json: rawAgents,
+      parsed: parsed as Record<string, unknown>,
+    }
+  }
+
+  if (opts?.isPrintOrNonInteractive === false) {
+    return { ok: false, error: AGENTS_FILE_REQUIRES_PRINT_ERROR }
+  }
+
+  const filePath = resolve(rawAgents)
+  let rawContent: string
+  try {
+    const info = statSync(filePath)
+    if (!info.isFile()) {
+      return {
+        ok: false,
+        error: `Error reading --agents file ${filePath}: path is not a regular file`,
+      }
+    }
+    if (info.nlink > 1) {
+      return {
+        ok: false,
+        error: `Error: --agents file has more than one hard link: ${filePath} (its other names are not write-protected; pass a file with one name)`,
+      }
+    }
+    if (info.size > MAX_AGENTS_FILE_BYTES) {
+      return {
+        ok: false,
+        error: `Error: --agents file is larger than ${MAX_AGENTS_FILE_BYTES} bytes: ${filePath}`,
+      }
+    }
+    rawContent = readFileSync(filePath, 'utf8')
+  } catch (err) {
+    if (getErrnoCode(err) === 'ENOENT') {
+      return {
+        ok: false,
+        error: `Error: --agents file not found: ${filePath} (a value that is not a JSON object is read as a file path)`,
+      }
+    }
+    return {
+      ok: false,
+      error: `Error reading --agents file ${filePath}: ${errorMessage(err)}`,
+    }
+  }
+
+  const parsed = safeParseJSON(rawContent.replace(/^\uFEFF/, ''), false)
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return {
+      ok: false,
+      error: `Error: Invalid --agents configuration: expected a JSON object\n(read from ${filePath})`,
+    }
+  }
+  return {
+    ok: true,
+    json: rawContent,
+    parsed: parsed as Record<string, unknown>,
+    filePath,
+  }
+}
 
 export async function runDefaultAction(params: {
   prompt: string | undefined
@@ -444,6 +597,10 @@ export async function runDefaultAction(params: {
   if (feature('BG_SESSIONS') && agentCli) {
     process.env.CLAUDE_CODE_AGENT = agentCli
   }
+
+  // Official 2.1.337 (`chunk-2wxxezyv.js@5938` `jDe`): configure host-scoped
+  // `--system-prompt-snapshot <on|off>` runtime behavior.
+  setSystemPromptSnapshotOption(options.systemPromptSnapshot)
 
   // densable 2.1.248 launch sticky for keepParent /fork (Ie.#w / #L / #g):
   //   Cwn(Win(C)) + Rwn({appendSystemPrompt, agent, agents}) + qYe/rti argv
@@ -1394,17 +1551,15 @@ export async function runDefaultAction(params: {
       }
     }
   }
-  // Official 2.1.332 (#26) `Le`: resolve `--fallback-model` stepping down
-  // family names (e.g. `sonnet`) when `availableModels` allows only an older
-  // version of that family, instead of dropping them.
-  const resolvedFallbackList = fallbackModel
-    ? resolveFallbackModelList(fallbackModel, {
-        defaultModel: getDefaultMainLoopModel,
-      })
-    : undefined
-  const userSpecifiedFallbackModel =
-    resolvedFallbackList?.[0] ??
-    (fallbackModel === 'default' ? getDefaultMainLoopModel() : fallbackModel)
+  // Official 2.1.337 (`chunk-e6tajm8b.js@12568` `y5d` + `chunk-zcwbv349.js@16398` `vXd`):
+  // resolve the full ordered comma-separated `--fallback-model` chain (or
+  // `settings.fallbackModel`) instead of truncating to `[0]`.
+  const resolvedFallback = resolveCliFallbackModelChain(
+    fallbackModel,
+    getInitialSettings()?.fallbackModel,
+  )
+  setSessionFallbackModelChain(resolvedFallback.chain)
+  const userSpecifiedFallbackModel = resolvedFallback.serialized
 
   const currentCwd = worktreeEnabled ? getCwd() : preSetupCwd
   logForDebugging('[STARTUP] Loading commands and agents...')
@@ -1418,26 +1573,30 @@ export async function runDefaultAction(params: {
   )
   profileCheckpoint('action_commands_loaded')
 
-  // Parse CLI agents if provided via --agents flag.
+  // Parse CLI agents if provided via --agents flag (inline JSON or file path under --print).
   let cliAgents: typeof agentDefinitionsResult.activeAgents = []
   if (agentsJson) {
-    const parsedAgents = safeParseJSON(agentsJson, false)
-    if (
-      !parsedAgents ||
-      typeof parsedAgents !== 'object' ||
-      Array.isArray(parsedAgents)
-    ) {
-      process.stderr.write(
-        'Error: Invalid --agents configuration: expected a JSON object\n',
-      )
+    const resolvedAgents = resolveAgentsCliInput(agentsJson, {
+      isPrintOrNonInteractive: Boolean(
+        options.print || isNonInteractiveSession,
+      ),
+    })
+    if (!resolvedAgents.ok) {
+      process.stderr.write(`${resolvedAgents.error}\n`)
       process.exit(1)
     }
     try {
-      cliAgents = parseAgentsFromJsonOrThrow(parsedAgents, 'flagSettings')
+      cliAgents = parseAgentsFromJsonOrThrow(
+        resolvedAgents.parsed,
+        'flagSettings',
+      )
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
+      const fileSuffix = resolvedAgents.filePath
+        ? `\n(read from ${resolvedAgents.filePath})`
+        : ''
       process.stderr.write(
-        `Error: Invalid --agents configuration: ${message}\n`,
+        `Error: Invalid --agents configuration: ${message}${fileSuffix}\n`,
       )
       process.exit(1)
     }

@@ -73,13 +73,13 @@ afterEach(() => {
 })
 
 describe('densable 2.1.248 /update Mhr + gateway le (GC #w)', () => {
-  test('slash /update tip SEA: body present, gate closed', () => {
+  test('slash /restart (alias /update) 2.1.337: primary name restart + dynamic gate', () => {
     const index = src('../../commands/update/index.ts')
-    expect(index).toContain("name: 'update'")
-    expect(index).toContain("aliases: ['restart']")
-    expect(index).toContain('isEnabled: () => false')
-    expect(index).toContain('isHidden: true')
-    expect(index).toContain('Switch to the latest version')
+    expect(index).toContain("name: 'restart'")
+    expect(index).toContain("aliases: ['update']")
+    expect(index).toContain('isRestartCommandEnabled')
+    expect(index).toContain('get isHidden()')
+    expect(index).toContain('Restart Claude Code and keep this session')
     expect(index).toContain('fleetHostCall')
     expect(index).toContain('relaunch')
 

@@ -20,6 +20,7 @@ import {
   createBridgeSideQuestionHandler,
   handleIngressMessage,
   handleServerControlRequest,
+  type InboundQueuedNotificationFrame,
   makeResultMessage,
   makeWorkerShuttingDownMessage,
   isEligibleBridgeMessage,
@@ -452,6 +453,22 @@ export type BridgeCoreParams = {
   onSetFastMode?: ServerControlRequestHandlers['onSetFastMode']
   /** Official 2.1.340 (#195): expandable workspace diff context reader. */
   onReadDiffContext?: ServerControlRequestHandlers['onReadDiffContext']
+  /** Official 2.1.337 (`QFl`): generic inbound queued_notification handler. */
+  onQueuedNotification?: (frame: InboundQueuedNotificationFrame) => void
+  /** Official 2.1.337 (`e1l`): 12 bridge control_request handlers. */
+  onSetColor?: ServerControlRequestHandlers['onSetColor']
+  onFileSuggestions?: ServerControlRequestHandlers['onFileSuggestions']
+  onGetContextUsage?: ServerControlRequestHandlers['onGetContextUsage']
+  onMcpStatus?: ServerControlRequestHandlers['onMcpStatus']
+  onMcpAuthenticate?: ServerControlRequestHandlers['onMcpAuthenticate']
+  onMcpOauthCallbackUrl?: ServerControlRequestHandlers['onMcpOauthCallbackUrl']
+  onMcpReconnect?: ServerControlRequestHandlers['onMcpReconnect']
+  onApplyFlagSettings?: ServerControlRequestHandlers['onApplyFlagSettings']
+  onMcpSetServers?: ServerControlRequestHandlers['onMcpSetServers']
+  onBackgroundTasks?: ServerControlRequestHandlers['onBackgroundTasks']
+  isBackgroundTasksDisabled?: ServerControlRequestHandlers['isBackgroundTasksDisabled']
+  onCancelAsyncMessage?: ServerControlRequestHandlers['onCancelAsyncMessage']
+  onForkConversation?: ServerControlRequestHandlers['onForkConversation']
   /** Official 2.1.340 (#159): requeue unread inbound messages on shutdown/restart. */
   onRequeueUnreadMessages?: (messages: TrackedInboundBridgeMessage[]) => void
   /** Official 2.1.340 (#169): read current signed-in account identity to detect account switch. */
@@ -585,6 +602,20 @@ export async function initBridgeCore(
     getFastModeSnapshot,
     onSetFastMode,
     onReadDiffContext,
+    onQueuedNotification,
+    onSetColor,
+    onFileSuggestions,
+    onGetContextUsage,
+    onMcpStatus,
+    onMcpAuthenticate,
+    onMcpOauthCallbackUrl,
+    onMcpReconnect,
+    onApplyFlagSettings,
+    onMcpSetServers,
+    onBackgroundTasks,
+    isBackgroundTasksDisabled,
+    onCancelAsyncMessage,
+    onForkConversation,
     onRequeueUnreadMessages,
     getAccountIdentity,
     initialCustomTitle,
@@ -600,8 +631,9 @@ export async function initBridgeCore(
   // densable Qt: B??!1 / He on handle for left-arrow rit
   const outboundOnly = outboundOnlyParam ?? false
   const sessionGroupingId = sessionGroupingIdParam
+  const MAX_LIVE_BRIDGE_MESSAGES = 500
   const liveBridgeMessages: Message[] = initialMessages
-    ? [...initialMessages]
+    ? initialMessages.slice(-MAX_LIVE_BRIDGE_MESSAGES)
     : []
   const cancellableControlRequests = new Map<string, AbortController>()
   // Official 2.1.339–2.1.345 shared bridge trackers (v1 parity with v2)
@@ -1676,6 +1708,20 @@ export async function initBridgeCore(
           getFastModeSnapshot,
           onSetFastMode,
           onReadDiffContext,
+          onSetColor,
+          onFileSuggestions,
+          onGetContextUsage,
+          onMcpStatus,
+          onMcpAuthenticate,
+          onMcpOauthCallbackUrl,
+          onMcpReconnect,
+          onApplyFlagSettings,
+          onMcpSetServers,
+          onBackgroundTasks,
+          isBackgroundTasksDisabled,
+          onCancelAsyncMessage,
+          onForkConversation,
+          hasPendingPrompts: () => pendingHoldRequests.size > 0,
           onRecordQuestionCardAnswers: (reqId, answers) => {
             questionCardMerger.recordCardAnswers(reqId, answers)
           },
@@ -1980,6 +2026,14 @@ export async function initBridgeCore(
               onPermissionResponse?.(response)
             },
             onServerControlRequest,
+            requestId => {
+              const controller = cancellableControlRequests.get(requestId)
+              if (controller) {
+                cancellableControlRequests.delete(requestId)
+                controller.abort()
+              }
+            },
+            onQueuedNotification,
           )
         })
 
@@ -2034,8 +2088,34 @@ export async function initBridgeCore(
                   transport === newTransport &&
                   !pollController.signal.aborted
                 ) {
+                  if (useCcrV2) {
+                    // CCR v2 authenticates with a per-work-item worker JWT, not
+                    // the raw OAuth token. Reconnecting newTransport directly
+                    // would reuse the expired JWT; release the work item and
+                    // wake the poll loop so the server re-dispatches a fresh JWT.
+                    const seqNow = newTransport.getLastSequenceNum()
+                    if (seqNow > lastTransportSequenceNum) {
+                      lastTransportSequenceNum = seqNow
+                    }
+                    transport = null
+                    newTransport.close()
+                    flushGate.drop()
+                    if (currentWorkId) {
+                      void api
+                        .stopWork(environmentId, currentWorkId, false)
+                        .catch((e: unknown) => {
+                          logForDebugging(
+                            `[bridge:repl] stopWork during CCR v2 401/403 retry: ${errorMessage(e)}`,
+                          )
+                        })
+                      currentWorkId = null
+                      currentIngressToken = null
+                    }
+                    wakePollLoop()
+                    return
+                  }
                   const fresh = getOAuthToken()
-                  if (fresh && !useCcrV2) {
+                  if (fresh) {
                     updateSessionIngressAuthToken(fresh)
                   }
                   newTransport.connect()
@@ -2260,6 +2340,14 @@ export async function initBridgeCore(
     const teardownStart = Date.now()
     const skipArchive = skipArchiveLatch
     teardownPromise = (async () => {
+      // Official 2.1.337: abort any in-flight cancellable control requests and
+      // clear cached live messages on teardown.
+      for (const controller of cancellableControlRequests.values()) {
+        controller.abort()
+      }
+      cancellableControlRequests.clear()
+      liveBridgeMessages.length = 0
+
       logForDebugging(
         `[bridge:repl] Teardown starting: env=${environmentId} session=${currentSessionId} workId=${currentWorkId ?? 'none'} transportState=${transport?.getStateLabel() ?? 'null'}${skipArchive ? ' (skipArchive)' : ''}`,
       )
@@ -2506,6 +2594,9 @@ export async function initBridgeCore(
     flush() {
       return transport?.flush?.() ?? Promise.resolve()
     },
+    markTranscriptReset() {
+      liveBridgeMessages.length = 0
+    },
     // densable B??!1 — boolean so left-arrow does not treat unset as true
     outboundOnly,
     // densable He — pass-through (may be undefined when no Project grouping)
@@ -2527,6 +2618,12 @@ export async function initBridgeCore(
       )
       if (filtered.length === 0) return
       liveBridgeMessages.push(...filtered)
+      if (liveBridgeMessages.length > MAX_LIVE_BRIDGE_MESSAGES) {
+        liveBridgeMessages.splice(
+          0,
+          liveBridgeMessages.length - MAX_LIVE_BRIDGE_MESSAGES,
+        )
+      }
       turnEnded = false
 
       // Fire onUserMessage for title derivation. Scan before the flushGate
@@ -2651,6 +2748,13 @@ export async function initBridgeCore(
       return true
     },
     sendControlResponse(response: SDKControlResponse) {
+      const reqId = response.response?.request_id
+      const hadElicitation = [...pendingHoldRequests.values()].some(
+        entry => entry.request.request.subtype === 'elicitation',
+      )
+      if (typeof reqId === 'string') {
+        pendingHoldRequests.delete(reqId)
+      }
       if (!transport) {
         logForDebugging(
           '[bridge:repl] Transport not configured, skipping control_response',
@@ -2662,13 +2766,6 @@ export async function initBridgeCore(
         session_id: currentSessionId,
       } as TransportMessage
       void transport.write(event as StdoutMessage)
-      const reqId = response.response?.request_id
-      const hadElicitation = [...pendingHoldRequests.values()].some(
-        entry => entry.request.request.subtype === 'elicitation',
-      )
-      if (typeof reqId === 'string') {
-        pendingHoldRequests.delete(reqId)
-      }
       if (turnEnded && !hadElicitation) {
         reportAfterTurnEnded(
           turnEndHoldState,
@@ -2689,6 +2786,10 @@ export async function initBridgeCore(
       logForDebugging('[bridge:repl] Sent control_response')
     },
     sendControlCancelRequest(requestId: string) {
+      const hadElicitation = [...pendingHoldRequests.values()].some(
+        entry => entry.request.request.subtype === 'elicitation',
+      )
+      pendingHoldRequests.delete(requestId)
       if (!transport) {
         logForDebugging(
           '[bridge:repl] Transport not configured, skipping control_cancel_request',
@@ -2701,10 +2802,6 @@ export async function initBridgeCore(
         session_id: currentSessionId,
       } as TransportMessage
       void transport.write(event as StdoutMessage)
-      const hadElicitation = [...pendingHoldRequests.values()].some(
-        entry => entry.request.request.subtype === 'elicitation',
-      )
-      pendingHoldRequests.delete(requestId)
       if (turnEnded && !hadElicitation) {
         reportAfterTurnEnded(
           turnEndHoldState,

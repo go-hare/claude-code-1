@@ -596,7 +596,9 @@ export async function* runSingleMatchedHook({
         })
         yield {
           ...processed,
-          outcome: 'success' as const,
+          outcome: processed.blockingError
+            ? ('blocking' as const)
+            : ('success' as const),
           hook,
         }
         return
@@ -893,7 +895,9 @@ export async function* runSingleMatchedHook({
               command: hookCommand,
               durationMs,
             }),
-          outcome: 'success' as const,
+          outcome: processed.blockingError
+            ? ('blocking' as const)
+            : ('success' as const),
           hook,
         }
         return

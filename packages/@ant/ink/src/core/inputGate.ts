@@ -12,6 +12,21 @@ import {
 const EARLY_KEY_WINDOW_MS = 700
 const REPEAT_DROPPED_WINDOW_MS = 1000
 const TYPING_NO_RE = /^("\P{Cc}|(paste|backspace|delete|left|right|return)$)/u
+const MOVE_KEY_RE = /^(up|down|"[jk]+"|ctrl\+[np])$/
+
+export type InputGateKeyEventLike = KeyboardEvent & {
+  holdAccept?: () => void
+}
+
+export type InputGateWaitExtended = InputGateWait & {
+  isOverPane?: () => boolean
+  isBoundToMove?: (event: InputGateKeyEventLike) => boolean
+}
+
+export type InputGateNoOptionExtended = NonNullable<DOMElement['no']> & {
+  isOnHeldRow?: () => boolean
+  isOverPaneOnly?: boolean
+}
 
 export const INPUT_GATE_OTHER = 'other'
 export const INPUT_GATE_WAY_OUT = 'way out'
@@ -29,7 +44,7 @@ function setWaitDropped(
   }
 }
 
-/** Official `Gx` — walk ancestors for the enclosing wait frame and question node. */
+/** Official `Zu` — walk ancestors for the enclosing wait frame and question node. */
 function findGate(node: DOMElement): {
   frame?: DOMElement
   question?: DOMElement
@@ -40,6 +55,11 @@ function findGate(node: DOMElement): {
       question = cur
     }
     if (cur.wait) {
+      const waitExt = cur.wait as InputGateWaitExtended
+      const noExt = question?.no as InputGateNoOptionExtended | undefined
+      if (noExt?.isOverPaneOnly && !waitExt.isOverPane?.()) {
+        question = undefined
+      }
       return {
         frame: cur,
         question: question ?? (cur.wait.isMenu ? undefined : cur),
@@ -80,6 +100,9 @@ export class InputGate {
     runFrom: 0,
   }
   private lastFrame: DOMElement | undefined
+  /** Official 2.1.337 (`class Qh` `outlastedNo` / `droppedMoveAt`). */
+  private outlastedNo: DOMElement | undefined
+  private readonly droppedMoveAt = new Set<unknown>()
   /** Official 2.1.339 (#19): timestamp when terminal control / focus was handed back. */
   private handedBackAt = Number.NEGATIVE_INFINITY
 
@@ -164,9 +187,19 @@ export class InputGate {
     input: string,
     at: number,
     detail?: unknown,
+    keyEvent?: InputGateKeyEventLike,
   ): boolean {
     const { frame, question } = findGate(target)
-    const wait = frame?.wait
+    const wait = frame?.wait as InputGateWaitExtended | undefined
+    const noExt = question?.no as InputGateNoOptionExtended | undefined
+    const onHeldRow =
+      wait !== undefined &&
+      this.droppedMoveAt.has(wait.owner) &&
+      noExt?.isOnHeldRow?.() === true
+    if (keyEvent && wait && onHeldRow) {
+      keyEvent.holdAccept = () => setWaitDropped(wait, null, detail)
+    }
+
     const burstWindow =
       wait?.dropped === undefined
         ? EARLY_KEY_WINDOW_MS
@@ -193,8 +226,32 @@ export class InputGate {
       return false
     }
 
+    const isBoundToMove =
+      keyEvent !== undefined && wait.isBoundToMove?.(keyEvent) === true
+    const heldReturnOrOutlasted =
+      (question !== undefined &&
+        question === this.outlastedNo &&
+        question.no?.isBeingTyped() === false) ||
+      (keyEvent?.name === 'return' && onHeldRow)
+    const isAheadOrHeld =
+      question !== undefined &&
+      (heldReturnOrOutlasted || this.aheadOfFrame(question, runFrom))
+    const { dropped } = wait
+    const isEscapeOrWayOutOrNo =
+      input === 'escape' ||
+      input === INPUT_GATE_WAY_OUT ||
+      (input === question?.no?.key && dropped !== null)
+
+    this.outlastedNo =
+      isEscapeOrWayOutOrNo && isAheadOrHeld && question?.no
+        ? question
+        : undefined
+
     if (input === INPUT_GATE_WAY_OUT) {
+      wait.dropped = undefined
       wait.onChange(undefined)
+    }
+    if (isEscapeOrWayOutOrNo) {
       return false
     }
 
@@ -207,27 +264,23 @@ export class InputGate {
 
     // Official 2.1.340 (#133): rapid back-to-back pastes when no prior input
     // was dropped must not be dropped as an accidental duplicate burst.
-    if (
-      input === 'paste' &&
-      wait.dropped === undefined &&
-      !this.aheadOfFrame(question, runFrom)
-    ) {
+    if (input === 'paste' && wait.dropped === undefined && !isAheadOrHeld) {
       return false
     }
 
-    const { dropped } = wait
     const goBack =
       wait.goBack === goBackDoneSentinel && !inBurst ? undefined : wait.goBack
-
-    if (input === question.no?.key && dropped !== null) {
-      return false
-    }
-
     const confirmsOrNavigates =
       input === 'down' || input === 'click' || input === dropped
-    const isAheadOfFrame = this.aheadOfFrame(question, runFrom)
+    const noteDroppedMove = (): void => {
+      const moveKey = keyEvent?.ctrl ? `ctrl+${keyEvent.name}` : input
+      if ((MOVE_KEY_RE.test(moveKey) || isBoundToMove) && wait.isOverPane?.()) {
+        this.droppedMoveAt.add(wait.owner)
+      }
+    }
+
     if (
-      isAheadOfFrame ||
+      isAheadOrHeld ||
       consecutiveReturn ||
       (dropped !== undefined && (inBurst || !confirmsOrNavigates)) ||
       (dropped === undefined && goBack !== undefined && input.startsWith('"'))
@@ -237,9 +290,12 @@ export class InputGate {
         wait.onChange(undefined)
         return false
       }
+      noteDroppedMove()
       setWaitDropped(
         wait,
-        dropped === undefined || dropped === input ? input : null,
+        !heldReturnOrOutlasted && (dropped === undefined || dropped === input)
+          ? input
+          : null,
         input === 'click' ? input : detail,
       )
       return true
@@ -249,6 +305,7 @@ export class InputGate {
     wait.goBack = undefined
 
     if (input === 'down' && dropped !== undefined) {
+      noteDroppedMove()
       wait.goBack = question.no?.goTo()
       return wait.goBack !== undefined
     }

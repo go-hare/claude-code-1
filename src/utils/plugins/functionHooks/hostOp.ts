@@ -292,6 +292,139 @@ export function isEnvVarReadableByPlugin(
   )
 }
 
+export type ManagedPolicyTier = {
+  source: 'remote' | 'mdm' | 'file' | 'parent' | 'hkcu'
+  settings: Readonly<Record<string, unknown>>
+  personWritable?: true
+}
+
+function isNonEmptyPlainSettings(
+  value: unknown,
+): value is Record<string, unknown> {
+  return (
+    value !== null &&
+    typeof value === 'object' &&
+    !Array.isArray(value) &&
+    Object.keys(value).length > 0
+  )
+}
+
+function mergePolicyRecords(
+  lower: Record<string, unknown>,
+  higher: Record<string, unknown>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...lower }
+  for (const [key, val] of Object.entries(higher)) {
+    const prev = out[key]
+    if (
+      prev !== null &&
+      typeof prev === 'object' &&
+      !Array.isArray(prev) &&
+      val !== null &&
+      typeof val === 'object' &&
+      !Array.isArray(val)
+    ) {
+      out[key] = mergePolicyRecords(
+        prev as Record<string, unknown>,
+        val as Record<string, unknown>,
+      )
+    } else if (Array.isArray(prev) && Array.isArray(val)) {
+      out[key] = [...prev, ...val]
+    } else {
+      out[key] = val
+    }
+  }
+  return out
+}
+
+/**
+ * Official 2.1.337 (`claude-code.d.ts` `$.settings.read({ source: "policy" })`):
+ * Build highest-precedence-first `managedTiers` (`remote > mdm > file > parent > hkcu`)
+ * and `administratorPolicy` composed of non-`personWritable` tiers alone.
+ */
+export function buildManagedPolicyTiers(sources: {
+  remote?: unknown
+  mdm?: unknown
+  file?: unknown
+  parent?: unknown
+  hkcu?: unknown
+}): {
+  managedTiers: ManagedPolicyTier[]
+  administratorPolicy: Record<string, unknown>
+} {
+  const managedTiers: ManagedPolicyTier[] = []
+  if (isNonEmptyPlainSettings(sources.remote)) {
+    managedTiers.push({ source: 'remote', settings: { ...sources.remote } })
+  }
+  if (isNonEmptyPlainSettings(sources.mdm)) {
+    managedTiers.push({ source: 'mdm', settings: { ...sources.mdm } })
+  }
+  if (isNonEmptyPlainSettings(sources.file)) {
+    managedTiers.push({ source: 'file', settings: { ...sources.file } })
+  }
+  if (isNonEmptyPlainSettings(sources.parent)) {
+    managedTiers.push({ source: 'parent', settings: { ...sources.parent } })
+  }
+  if (isNonEmptyPlainSettings(sources.hkcu)) {
+    managedTiers.push({
+      source: 'hkcu',
+      settings: { ...sources.hkcu },
+      personWritable: true,
+    })
+  }
+  const adminTiers = managedTiers.filter(t => t.personWritable !== true)
+  let administratorPolicy: Record<string, unknown> = {}
+  for (let i = adminTiers.length - 1; i >= 0; i--) {
+    const tier = adminTiers[i]
+    if (tier) {
+      administratorPolicy = mergePolicyRecords(
+        administratorPolicy,
+        tier.settings as Record<string, unknown>,
+      )
+    }
+  }
+  return { managedTiers, administratorPolicy }
+}
+
+async function collectLiveManagedPolicyTiers(): Promise<{
+  managedTiers: ManagedPolicyTier[]
+  administratorPolicy: Record<string, unknown>
+}> {
+  let remote: unknown
+  let mdm: unknown
+  let file: unknown
+  let hkcu: unknown
+  let parent: unknown
+  try {
+    const { getActiveRemoteSettings } = await import(
+      '../../settings/remoteSettingsState.js'
+    )
+    remote = getActiveRemoteSettings()
+  } catch {
+    // optional
+  }
+  try {
+    const { collectMachineLocalManagedSettings } = await import(
+      '../../settings/settings.js'
+    )
+    const local = collectMachineLocalManagedSettings()
+    mdm = local.mdm
+    file = local.file
+    hkcu = local.hkcu
+  } catch {
+    // optional
+  }
+  try {
+    const { getParentManagedSettings } = await import(
+      '../../../bootstrap/state.js'
+    )
+    parent = getParentManagedSettings()
+  } catch {
+    // optional
+  }
+  return buildManagedPolicyTiers({ remote, mdm, file, parent, hkcu })
+}
+
 export async function handleHostOp(
   op: string,
   args: unknown[],
@@ -2320,7 +2453,26 @@ async function handleHostOpInner(
     return runThemeClear()
   }
   if (op === 'settings.read') {
-    return runSettingsRead(rec, op, plugin)
+    const result = await runSettingsRead(rec, op, plugin)
+    if (
+      rec?.source === 'policy' &&
+      isEventRecord(result) &&
+      (!Object.hasOwn(result, 'managedTiers') ||
+        !Object.hasOwn(result, 'administratorPolicy'))
+    ) {
+      const { managedTiers, administratorPolicy } =
+        await collectLiveManagedPolicyTiers()
+      if (managedTiers.length > 0) {
+        return {
+          ...result,
+          ...(!Object.hasOwn(result, 'managedTiers') ? { managedTiers } : {}),
+          ...(!Object.hasOwn(result, 'administratorPolicy')
+            ? { administratorPolicy }
+            : {}),
+        }
+      }
+    }
+    return result
   }
   if (op === 'fs.read') {
     const path = pathFrom(args)

@@ -994,7 +994,7 @@ export async function executeHookCallback({
   })
   return {
     ...processed,
-    outcome: 'success',
+    outcome: processed.blockingError ? 'blocking' : 'success',
     hook,
   }
 }

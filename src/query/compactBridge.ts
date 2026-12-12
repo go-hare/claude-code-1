@@ -674,8 +674,15 @@ export async function* runProactiveCompactionPhase(deps: {
       yield message
     }
 
-    // Official 2.1.336 #156: release old toolUseResult payloads outside fullscreen
-    stripPreCompactionToolUseResultsForNonFullscreen(preCompactMessagesSnapshot)
+    // Official 2.1.336 #156: release old toolUseResult payloads outside fullscreen.
+    // Strip the live retained pre-compaction messages (`messages`) because
+    // `messagesForQuery` only holds shallow copies already stripped for API calls.
+    stripPreCompactionToolUseResultsForNonFullscreen(messages)
+    if (preCompactMessagesSnapshot !== messages) {
+      stripPreCompactionToolUseResultsForNonFullscreen(
+        preCompactMessagesSnapshot,
+      )
+    }
 
     messagesForQuery = postCompactMessages
     needsSystemPromptRebuild = true
@@ -916,6 +923,9 @@ export async function* executeReactiveCompactAttempt(deps: {
     )
     compacted = outcome.result
     compactFailure = outcome.failure
+    if (outcome.shedTools && !Object.isFrozen(toolUseContext.options)) {
+      toolUseContext.options.tools = outcome.shedTools
+    }
   } finally {
     ptlRecoveryAbort.cleanup()
   }
@@ -942,7 +952,14 @@ export async function* executeReactiveCompactAttempt(deps: {
       postCompactMessages.push(createAttachmentMessage(att))
     }
     // Official 2.1.336 #156: release old toolUseResult payloads outside fullscreen.
-    stripPreCompactionToolUseResultsForNonFullscreen(preCompactMessagesSnapshot)
+    // Strip the live retained pre-compaction messages (`state.messages`) because
+    // `messagesForQuery` only holds shallow copies already stripped for API calls.
+    stripPreCompactionToolUseResultsForNonFullscreen(state.messages)
+    if (preCompactMessagesSnapshot !== state.messages) {
+      stripPreCompactionToolUseResultsForNonFullscreen(
+        preCompactMessagesSnapshot,
+      )
+    }
     runPostCompactCleanup(querySource)
     try {
       const refreshed = await getUserContext()

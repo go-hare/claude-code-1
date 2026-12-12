@@ -647,11 +647,17 @@ export default class Ink {
     this.inputGate.noteDrawn(target, at ?? this.pressClock());
   };
 
-  dropsInput(target: dom.DOMElement, input: string, pressedAt: number | undefined, detail?: unknown): boolean {
+  dropsInput(
+    target: dom.DOMElement,
+    input: string,
+    pressedAt: number | undefined,
+    detail?: unknown,
+    keyEvent?: KeyboardEvent,
+  ): boolean {
     if (pressedAt === undefined || !this.isTimingPresses()) return false;
     this.noteQueueWritten();
     const at = this.inputGate.asArrivedAt(pressedAt, this.pressClock());
-    return this.inputGate.drops(target, input, at, detail);
+    return this.inputGate.drops(target, input, at, detail, keyEvent);
   }
 
   noteIfStray(event: KeyboardEvent | PasteEvent, target: dom.DOMElement): void {
@@ -3912,18 +3918,20 @@ export default class Ink {
     const isWayOut = parsedKey.ctrl ? parsedKey.name === 'c' || parsedKey.name === 'd' : parsedKey.name === 'escape';
     const isPrintable = isPrintableKeyboardEvent(event);
     const inputTag =
-      event.name === 'escape' || (this.altScreenActive && /^page/.test(event.name))
+      this.altScreenActive && /^page/.test(event.name)
         ? INPUT_GATE_OTHER
-        : isWayOut
-          ? INPUT_GATE_WAY_OUT
-          : isPrintable
-            ? `"${event.key}"`
-            : event.ctrl || event.meta || event.superKey || event.shift
-              ? `"${shortcutKeyForInputGate(event) || event.sequence}"`
-              : event.name;
+        : event.name === 'escape'
+          ? event.name
+          : isWayOut
+            ? INPUT_GATE_WAY_OUT
+            : isPrintable
+              ? `"${event.key}"`
+              : event.ctrl || event.meta || event.superKey || event.shift
+                ? `"${shortcutKeyForInputGate(event) || event.sequence}"`
+                : event.name;
     const hasInput = event.shortcutKey !== '' || event.name !== '';
     const detail = target.attributes.textEntry === true ? undefined : event;
-    if (hasInput && this.dropsInput(target, inputTag, extras?.pressedAt, detail)) {
+    if (hasInput && this.dropsInput(target, inputTag, extras?.pressedAt, detail, event)) {
       return event.isReadAsEscapeThenKey;
     }
     if (!this.showsWhatInputAnswers() && !isWayOut) {

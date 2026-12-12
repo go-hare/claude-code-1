@@ -56,6 +56,10 @@ import {
   registerMcpRootsListChangedNotifier,
 } from './mcpRootsNotifier.js'
 
+let readonlyStateSeq = 0
+let activeGoalSeq = 0
+let metadataSeq = 0
+
 export {
   registerMcpRootsListChangedNotifier,
   type McpRootsClientConnection,
@@ -891,19 +895,23 @@ export function onChangeAppState({
         state: 'disabled' as const,
       })),
     ]
+    const seq = ++readonlyStateSeq
     void import('../utils/plugins/functionHooks/runtimeWave334.js')
-      .then(({ syncEngineReadonlyState }) =>
-        syncEngineReadonlyState({ mode, rules, servers, plugins }),
-      )
+      .then(({ syncEngineReadonlyState }) => {
+        if (seq !== readonlyStateSeq) return
+        syncEngineReadonlyState({ mode, rules, servers, plugins })
+      })
       .catch(() => {})
   }
 
   // Official 2.1.339 (#40): mirror `/goal` (`activeGoal`) state changes over
   // Remote Control bridge so `claude.ai/code` followers display the session goal.
   if (newState.activeGoal !== oldState.activeGoal) {
+    const seq = ++activeGoalSeq
     const nextGoal = newState.activeGoal
     void import('../bridge/replBridgeHandle.js')
       .then(({ getReplBridgeHandle }) => {
+        if (seq !== activeGoalSeq) return
         getReplBridgeHandle()?.sendActiveGoal?.(
           nextGoal
             ? {
@@ -926,6 +934,7 @@ export function onChangeAppState({
       (newState.mainLoopModel !== oldState.mainLoopModel ||
         newState.mainLoopModelForSession !== oldState.mainLoopModelForSession))
   ) {
+    const seq = ++metadataSeq
     const activeModel =
       newState.mainLoopModelForSession ?? newState.mainLoopModel
     const fastEnabled = newState.fastMode === true
@@ -938,6 +947,7 @@ export function onChangeAppState({
           { getReplBridgeHandle },
           { getFastModeState, getFastModeUnavailableReason },
         ]) => {
+          if (seq !== metadataSeq) return
           const effectiveState = getFastModeState(activeModel, fastEnabled)
           const disabledReason =
             effectiveState === 'off'

@@ -2238,6 +2238,9 @@ export class BgWorker {
   execLastLine: string | undefined
   private offData: { dispose(): void } | undefined
   private offExit: { dispose(): void } | undefined
+  private readonly pendingRepaintTimers = new Set<
+    ReturnType<typeof setTimeout>
+  >()
 
   // --- Ring buffer ---
   private ring: string[] = []
@@ -2718,88 +2721,136 @@ export class BgWorker {
     } catch {}
   }
 
-  signalPtyPgrp(): void {
-    if (process.platform === 'win32' || !this.record.pid) return
-    setTimeout(
-      (pid: number) => {
-        try {
-          process.kill(-pid, 'SIGWINCH')
-        } catch {}
-      },
-      15,
-      this.record.pid,
+  private trackRepaintTimer(
+    timer: ReturnType<typeof setTimeout>,
+  ): ReturnType<typeof setTimeout> {
+    timer.unref?.()
+    this.pendingRepaintTimers.add(timer)
+    return timer
+  }
+
+  private clearRepaintTimer(
+    timer: ReturnType<typeof setTimeout> | undefined,
+  ): void {
+    if (!timer) return
+    clearTimeout(timer)
+    this.pendingRepaintTimers.delete(timer)
+  }
+
+  private clearAllRepaintTimers(): void {
+    for (const timer of this.pendingRepaintTimers) {
+      clearTimeout(timer)
+    }
+    this.pendingRepaintTimers.clear()
+  }
+
+  private canSignalPtyPgrp(pid: number): boolean {
+    return (
+      process.platform !== 'win32' &&
+      pid > 0 &&
+      this.record.pid === pid &&
+      this.pty !== undefined &&
+      this.phase.kind !== 'retired' &&
+      this.phase.kind !== 'retiring'
     )
   }
 
+  signalPtyPgrp(): () => void {
+    const pid = this.record.pid
+    if (!this.canSignalPtyPgrp(pid)) return () => {}
+    const timer = this.trackRepaintTimer(
+      setTimeout(() => {
+        this.pendingRepaintTimers.delete(timer)
+        if (!this.canSignalPtyPgrp(pid)) return
+        try {
+          process.kill(-pid, 'SIGWINCH')
+        } catch {}
+      }, 15),
+    )
+    return () => {
+      this.clearRepaintTimer(timer)
+    }
+  }
+
   resizeForRepaint(cols: number, rows: number): () => void {
+    let cancelled = false
+    let outerTimer: ReturnType<typeof setTimeout> | undefined
+    let restoreTimer: ReturnType<typeof setTimeout> | undefined
+    const cancelSignalTimers: Array<() => void> = []
+
+    const scheduleShrinkAndRestore = (c: number, r: number) => {
+      if (cancelled) return
+      if (this.ptyCols !== c || this.ptyRows !== r) return
+      const shrunk = Math.max(2, c - 1)
+      this.resize(shrunk, r)
+      cancelSignalTimers.push(this.signalPtyPgrp())
+      restoreTimer = this.trackRepaintTimer(
+        setTimeout(() => {
+          this.pendingRepaintTimers.delete(restoreTimer!)
+          restoreTimer = undefined
+          if (cancelled) return
+          if (this.ptyCols === shrunk && this.ptyRows === r) {
+            this.resize(c, r)
+            cancelSignalTimers.push(this.signalPtyPgrp())
+          }
+        }, 30),
+      )
+    }
+
+    const cleanup = (cancelRepaint: () => void) => () => {
+      if (cancelled) return
+      cancelled = true
+      cancelRepaint()
+      this.clearRepaintTimer(outerTimer)
+      outerTimer = undefined
+      this.clearRepaintTimer(restoreTimer)
+      restoreTimer = undefined
+      for (const cancelSig of cancelSignalTimers) {
+        cancelSig()
+      }
+      cancelSignalTimers.length = 0
+    }
+
     if (cols !== this.ptyCols || rows !== this.ptyRows) {
       // Size changed — resize first, then do shrink trick to force full repaint
       this.resize(cols, rows)
-      this.signalPtyPgrp()
+      cancelSignalTimers.push(this.signalPtyPgrp())
       this.rv?.send({ type: 'repaint' })
       // Schedule shrink trick after initial resize settles
-      const timer = setTimeout(() => {
-        if (this.ptyCols !== cols || this.ptyRows !== rows) return
-        const shrunk = Math.max(2, cols - 1)
-        this.resize(shrunk, rows)
-        this.signalPtyPgrp()
-        setTimeout(
-          (origC: number, origR: number, shrunkC: number) => {
-            if (this.ptyCols === shrunkC && this.ptyRows === origR) {
-              this.resize(origC, origR)
-              this.signalPtyPgrp()
-            }
-          },
-          30,
-          cols,
-          rows,
-          shrunk,
-        )
-      }, 50)
-      return () => {
-        clearTimeout(timer)
-      }
+      outerTimer = this.trackRepaintTimer(
+        setTimeout(() => {
+          this.pendingRepaintTimers.delete(outerTimer!)
+          outerTimer = undefined
+          scheduleShrinkAndRestore(cols, rows)
+        }, 50),
+      )
+      return cleanup(() => {})
     }
 
     const rvSent = this.rv?.send({ type: 'repaint' }) === true
     let cancelRepaint = () => {}
 
-    const timer = setTimeout(
-      (c: number, r: number) => {
-        cancelRepaint()
-        if (this.ptyCols !== c || this.ptyRows !== r) return
-        const shrunk = Math.max(2, c - 1)
-        this.resize(shrunk, r)
-        this.signalPtyPgrp()
-        setTimeout(
-          (origC: number, origR: number, shrunkC: number) => {
-            if (this.ptyCols === shrunkC && this.ptyRows === origR) {
-              this.resize(origC, origR)
-              this.signalPtyPgrp()
-            }
-          },
-          30,
-          c,
-          r,
-          shrunk,
-        )
-      },
-      rvSent ? 50 : 0,
-      cols,
-      rows,
+    outerTimer = this.trackRepaintTimer(
+      setTimeout(
+        () => {
+          this.pendingRepaintTimers.delete(outerTimer!)
+          outerTimer = undefined
+          cancelRepaint()
+          scheduleShrinkAndRestore(cols, rows)
+        },
+        rvSent ? 50 : 0,
+      ),
     )
 
     if (rvSent) {
       cancelRepaint = this.onRepaintDone.subscribe(() => {
         cancelRepaint()
-        clearTimeout(timer)
+        this.clearRepaintTimer(outerTimer)
+        outerTimer = undefined
       })
     }
 
-    return () => {
-      cancelRepaint()
-      clearTimeout(timer)
-    }
+    return cleanup(() => cancelRepaint())
   }
 
   rosterEntry(): RosterEntry {
@@ -3025,6 +3076,7 @@ export class BgWorker {
       clearTimeout(this.backoffTimer)
       this.backoffTimer = null
     }
+    this.clearAllRepaintTimers()
     this.clearLiveness()
     this.offData?.dispose()
     this.offExit?.dispose()
@@ -3585,6 +3637,7 @@ export class BgWorker {
   // --- Exit handler ---
 
   private onExit(code: number, signal?: string): void {
+    this.clearAllRepaintTimers()
     if (this.isDetached) return
     if (this.phase.kind === 'retired') return
 

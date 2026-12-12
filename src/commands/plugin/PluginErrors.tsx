@@ -7,6 +7,11 @@ import {
   type PluginError,
   type PluginWarning,
 } from '../../types/plugin.js';
+import {
+  formatEngineRangeGuidance,
+  formatEngineRangeMiss,
+  sanitizeRangeDisplay,
+} from '../../utils/plugins/pluginEngineRange.js';
 import { formatManifestFieldIgnoredMessage, MANIFEST_FIELD_IGNORED_HINT } from '../../utils/plugins/pluginLoader.js';
 
 export type PluginErrorExtended =
@@ -132,9 +137,9 @@ export function formatErrorMessage(error: PluginErrorExtended): string {
       }
       return `Plugin "${error.plugin}" is enabled in project settings but isn't installed here`;
     case 'engine-range-unsatisfied':
-      return `Plugin "${error.plugin}" needs Claude Code ${error.miss.range}, this is ${error.miss.claudeCodeVersion}`;
+      return `Plugin "${sanitizeRangeDisplay(error.plugin, 120)}" ${formatEngineRangeMiss(error.miss)}`;
     case 'autoupdate-blocked-by-engine-range':
-      return `${error.newVersion ? `Update to ${error.newVersion}` : 'Update'} for "${error.plugin}" needs Claude Code ${error.miss.range}, this is ${error.miss.claudeCodeVersion}`;
+      return `${error.newVersion ? `Update to ${sanitizeRangeDisplay(error.newVersion, 100)}` : 'Update'} for "${sanitizeRangeDisplay(error.plugin, 120)}" ${formatEngineRangeMiss(error.miss)}`;
     case 'autoupdate-deferred-entry-helper':
     case 'autoupdate-disabled-by-policy':
       return error.message;
@@ -247,7 +252,7 @@ export function getErrorGuidance(error: PluginErrorExtended): string | null {
     }
     case 'engine-range-unsatisfied':
     case 'autoupdate-blocked-by-engine-range':
-      return error.miss.newerClaudeCodeMayFit ? 'Run `claude update`' : 'A newer version of the plugin may fit';
+      return formatEngineRangeGuidance(error.miss);
     case 'autoupdate-deferred-entry-helper':
     case 'autoupdate-disabled-by-policy':
       return null;

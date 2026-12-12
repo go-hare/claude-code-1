@@ -551,15 +551,21 @@ async function callMCPTool({
     const timeoutMs = getMcpToolTimeoutMs()
     let timeoutId: NodeJS.Timeout | undefined
     const isLocalStdio = config.type === 'stdio' || config.type === undefined
-    // #301 (2.1.345): Track system sleep/suspend time (`processSlept`, `suspended_ms`)
-    // for local MCP servers so long calls don't spuriously time out on wake.
-    const sleepTracker = isLocalStdio ? createProcessSleepTracker() : undefined
-
     // Official 2.1.187: abort if neither progress nor final response arrives
     // within the idle window (default 5 min). Progress resets the idle timer.
     const idleTimeoutMs = getMcpToolIdleTimeoutMs(
       config as { timeout?: number } | undefined,
     )
+    // #301 (2.1.345): Track system sleep/suspend time (`processSlept`, `suspended_ms`)
+    // for local MCP servers using two independent trackers so the idle watchdog
+    // consuming suspended ms does not drain the hard timeout's sleep grace counter.
+    const idleSleepTracker =
+      isLocalStdio && idleTimeoutMs !== null
+        ? createProcessSleepTracker()
+        : undefined
+    const timeoutSleepTracker = isLocalStdio
+      ? createProcessSleepTracker()
+      : undefined
     const idlePromise =
       idleTimeoutMs === null
         ? null
@@ -567,7 +573,7 @@ async function callMCPTool({
             armIdleWatchdog = (delayMs: number = idleTimeoutMs) => {
               if (idleTimeoutId) clearTimeout(idleTimeoutId)
               idleTimeoutId = setTimeout(() => {
-                const extraSleepMs = sleepTracker?.consumeSuspendedMs() ?? 0
+                const extraSleepMs = idleSleepTracker?.consumeSuspendedMs() ?? 0
                 if (extraSleepMs > 0) {
                   logMCPDebug(
                     name,
@@ -591,7 +597,7 @@ async function callMCPTool({
     const timeoutPromise = new Promise<never>((_, reject) => {
       const scheduleHardTimeout = (remainingMs: number) => {
         timeoutId = setTimeout(() => {
-          const extraSleepMs = sleepTracker?.consumeSuspendedMs() ?? 0
+          const extraSleepMs = timeoutSleepTracker?.consumeSuspendedMs() ?? 0
           if (extraSleepMs > 0) {
             logMCPDebug(
               name,
@@ -660,7 +666,8 @@ async function callMCPTool({
       if (idleTimeoutId) {
         clearTimeout(idleTimeoutId)
       }
-      sleepTracker?.stop()
+      idleSleepTracker?.stop()
+      timeoutSleepTracker?.stop()
       armIdleWatchdog = undefined
     })) as Awaited<ReturnType<typeof client.callTool>>
 

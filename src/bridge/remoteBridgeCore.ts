@@ -103,6 +103,7 @@ import {
   getBridgeInitializeCommands,
   handleIngressMessage,
   handleServerControlRequest,
+  type InboundQueuedNotificationFrame,
   makeResultMessage,
   makeWorkerShuttingDownMessage,
   isEligibleBridgeMessage,
@@ -390,6 +391,22 @@ export type EnvLessBridgeParams = {
   onSetFastMode?: ServerControlRequestHandlers['onSetFastMode']
   /** Official 2.1.340 (#195): expandable workspace diff context reader. */
   onReadDiffContext?: ServerControlRequestHandlers['onReadDiffContext']
+  /** Official 2.1.337 (`QFl`): generic inbound queued_notification handler. */
+  onQueuedNotification?: (frame: InboundQueuedNotificationFrame) => void
+  /** Official 2.1.337 (`e1l`): 12 bridge control_request handlers. */
+  onSetColor?: ServerControlRequestHandlers['onSetColor']
+  onFileSuggestions?: ServerControlRequestHandlers['onFileSuggestions']
+  onGetContextUsage?: ServerControlRequestHandlers['onGetContextUsage']
+  onMcpStatus?: ServerControlRequestHandlers['onMcpStatus']
+  onMcpAuthenticate?: ServerControlRequestHandlers['onMcpAuthenticate']
+  onMcpOauthCallbackUrl?: ServerControlRequestHandlers['onMcpOauthCallbackUrl']
+  onMcpReconnect?: ServerControlRequestHandlers['onMcpReconnect']
+  onApplyFlagSettings?: ServerControlRequestHandlers['onApplyFlagSettings']
+  onMcpSetServers?: ServerControlRequestHandlers['onMcpSetServers']
+  onBackgroundTasks?: ServerControlRequestHandlers['onBackgroundTasks']
+  isBackgroundTasksDisabled?: ServerControlRequestHandlers['isBackgroundTasksDisabled']
+  onCancelAsyncMessage?: ServerControlRequestHandlers['onCancelAsyncMessage']
+  onForkConversation?: ServerControlRequestHandlers['onForkConversation']
   /** Official 2.1.340 (#159): requeue unread inbound messages on shutdown/restart. */
   onRequeueUnreadMessages?: (messages: TrackedInboundBridgeMessage[]) => void
   /** Official 2.1.340 (#169): read current signed-in account identity to detect account switch. */
@@ -630,6 +647,20 @@ export async function initEnvLessBridgeCore(
     getFastModeSnapshot,
     onSetFastMode,
     onReadDiffContext,
+    onQueuedNotification,
+    onSetColor,
+    onFileSuggestions,
+    onGetContextUsage,
+    onMcpStatus,
+    onMcpAuthenticate,
+    onMcpOauthCallbackUrl,
+    onMcpReconnect,
+    onApplyFlagSettings,
+    onMcpSetServers,
+    onBackgroundTasks,
+    isBackgroundTasksDisabled,
+    onCancelAsyncMessage,
+    onForkConversation,
     onRequeueUnreadMessages,
     getAccountIdentity,
     initialCustomTitle,
@@ -658,8 +689,9 @@ export async function initEnvLessBridgeCore(
     explicitInitialState: initialWorkerState,
   })
   let replyTurnActive = effectiveInitialWorkerState === 'running'
+  const MAX_LIVE_BRIDGE_MESSAGES = 500
   const liveBridgeMessages: Message[] = initialMessages
-    ? [...initialMessages]
+    ? initialMessages.slice(-MAX_LIVE_BRIDGE_MESSAGES)
     : []
   const cancellableControlRequests = new Map<string, AbortController>()
   // Official 2.1.339–2.1.345 shared bridge trackers (v2 parity with v1)
@@ -1586,6 +1618,21 @@ export async function initEnvLessBridgeCore(
             getFastModeSnapshot,
             onSetFastMode,
             onReadDiffContext,
+            onSetColor,
+            onFileSuggestions,
+            onGetContextUsage,
+            onMcpStatus,
+            onMcpAuthenticate,
+            onMcpOauthCallbackUrl,
+            onMcpReconnect,
+            onApplyFlagSettings,
+            onMcpSetServers,
+            onBackgroundTasks,
+            isBackgroundTasksDisabled,
+            onCancelAsyncMessage,
+            onForkConversation,
+            hasPendingPrompts: () =>
+              pendingForwards.pendingControlForwards.size > 0,
             onRecordQuestionCardAnswers: (reqId, answers) => {
               questionCardMerger.recordCardAnswers(reqId, answers)
             },
@@ -1601,6 +1648,14 @@ export async function initEnvLessBridgeCore(
             seenInterruptRequestIds,
           })
         },
+        requestId => {
+          const controller = cancellableControlRequests.get(requestId)
+          if (controller) {
+            cancellableControlRequests.delete(requestId)
+            controller.abort()
+          }
+        },
+        onQueuedNotification,
       )
     })
 
@@ -2417,6 +2472,13 @@ export async function initEnvLessBridgeCore(
     return teardownPromise
   }
   async function runTeardown(): Promise<void> {
+    // Official 2.1.337: abort any in-flight cancellable control requests and
+    // drop cached live messages so teardown never leaks controllers or stale context.
+    for (const controller of cancellableControlRequests.values()) {
+      controller.abort()
+    }
+    cancellableControlRequests.clear()
+    liveBridgeMessages.length = 0
     // Official 2.1.340 (#159): flush/requeue unread inbound bridge messages
     // received within requeue_if_interrupted_within_ms before closing.
     const unreadForRequeue = inboundRequeueTracker.drainForShutdownRequeue()
@@ -2747,6 +2809,9 @@ export async function initEnvLessBridgeCore(
     flush() {
       return transport.flush?.() ?? Promise.resolve()
     },
+    markTranscriptReset() {
+      liveBridgeMessages.length = 0
+    },
     reportMetadata(metadata: Record<string, unknown>) {
       if (tornDown || permanentlyClosed) return
       transport.reportMetadata(metadata)
@@ -2766,6 +2831,12 @@ export async function initEnvLessBridgeCore(
       )
       if (filtered.length === 0) return
       liveBridgeMessages.push(...filtered)
+      if (liveBridgeMessages.length > MAX_LIVE_BRIDGE_MESSAGES) {
+        liveBridgeMessages.splice(
+          0,
+          liveBridgeMessages.length - MAX_LIVE_BRIDGE_MESSAGES,
+        )
+      }
 
       // Fire onUserMessage for title derivation. Scan before the flushGate
       // check — prompts are title-worthy even if they queue. Keeps calling
@@ -2836,15 +2907,13 @@ export async function initEnvLessBridgeCore(
         ?.subtype
       const isPendingActionForward =
         isBridgePermissionForwardSubtype(subtype) || subtype === 'elicitation'
-      // official pe.set({request}); Ze.delete
-      if (isPendingActionForward) {
-        pendingForwards.noteForward(request)
-      }
-      // official: request_user_dialog && (de.active||ce) → Ze.add; local-only
+      // Check auth recovery BEFORE noting forward for non-dialog requests so
+      // rejected requests never leak into pendingControlForwards.
       if (
         subtype === 'request_user_dialog' &&
         (flushGate.active || authRecoveryInFlight())
       ) {
+        pendingForwards.noteForward(request)
         pendingForwards.markLocalOnly(request.request_id)
         logForDebugging(`${NOT_FORWARDING_GATED_DIALOG} ${request.request_id}`)
         return false
@@ -2854,6 +2923,10 @@ export async function initEnvLessBridgeCore(
           `[remote-bridge] Dropping control_request during 401 recovery: ${request.request_id}`,
         )
         return false
+      }
+      // official pe.set({request}); Ze.delete
+      if (isPendingActionForward) {
+        pendingForwards.noteForward(request)
       }
       const event: TransportMessage = {
         ...request,
@@ -2953,6 +3026,12 @@ export async function initEnvLessBridgeCore(
       }
       const hadElicitation = hasPendingElicitation()
       pendingForwards.forgetPendingForward(requestId)
+      if (authRecoveryInFlight()) {
+        logForDebugging(
+          `[remote-bridge] Dropping control_cancel_request during 401 recovery: ${requestId}`,
+        )
+        return
+      }
       const event: TransportMessage = {
         type: 'control_cancel_request' as const,
         request_id: requestId,

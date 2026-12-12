@@ -53,7 +53,7 @@ describe('2.1.293-2.1.295 PushNotificationTool alignment', () => {
     process.env.CLAUDE_CODE_DISABLE_NOTIFICATION_PRESENCE_CHECK = '1'
     try {
       const resNoTransport = await PushNotificationTool.call(
-        { title: 'Done', body: 'Finished' },
+        { message: 'Done: Finished' },
         {
           options: { isNonInteractiveSession: false },
           getAppState: () => ({
@@ -77,7 +77,7 @@ describe('2.1.293-2.1.295 PushNotificationTool alignment', () => {
 
     // In remote-control session (replBridgeExplicit: true), config_off & user_present are bypassed
     const resRemoteControl = await PushNotificationTool.call(
-      { title: 'Done', body: 'Finished' },
+      { message: 'Done: Finished' },
       {
         options: { isNonInteractiveSession: false },
         getAppState: () => ({

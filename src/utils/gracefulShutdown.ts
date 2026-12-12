@@ -1472,14 +1472,28 @@ export async function waitForHeldOAuthRefresh(
   if (timeoutMs === OAUTH_REFRESH_WAIT_MS) return released
   const startedAt = Date.now()
   const { promise, resolve } = Promise.withResolvers<boolean>()
-  shortenOAuthRefreshWait = () => {
-    setTimeout(
+  let shortenTimer: ReturnType<typeof setTimeout> | undefined
+  const onShorten = () => {
+    if (shortenTimer !== undefined) return
+    shortenTimer = setTimeout(
       resolve,
       Math.max(0, startedAt + OAUTH_REFRESH_WAIT_MS - Date.now()),
       false,
     )
+    shortenTimer.unref?.()
   }
-  return Promise.race([released, promise])
+  shortenOAuthRefreshWait = onShorten
+  try {
+    return await Promise.race([released, promise])
+  } finally {
+    if (shortenOAuthRefreshWait === onShorten) {
+      shortenOAuthRefreshWait = undefined
+    }
+    if (shortenTimer !== undefined) {
+      clearTimeout(shortenTimer)
+      shortenTimer = undefined
+    }
+  }
 }
 
 /** Check if graceful shutdown is in progress */
@@ -1726,8 +1740,11 @@ export async function gracefulShutdown(
     const cleanupPromise = (async () => {
       try {
         await runCleanupFunctions()
-      } catch {
-        // Silently ignore cleanup errors
+      } catch (error) {
+        logForDebugging(
+          `Graceful shutdown cleanup failed: ${error instanceof Error ? error.message : String(error)}`,
+          { level: 'error' },
+        )
       }
     })()
 

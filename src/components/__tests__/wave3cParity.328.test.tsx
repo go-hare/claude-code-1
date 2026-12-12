@@ -287,8 +287,10 @@ describe('Wave 3C 2.1.328 parity fixes (BaseTextInput, useWantEveryKey, DialogWa
     const owners: unknown[] = [];
     const gate = new InputGate(owner => owners.includes(owner));
 
-    // Decline shortcut '"3"' passes immediately even at t=1050
-    expect(gate.drops(noNode!, '"3"', 1050)).toBe(false);
+    // Decline shortcut '"3"' passes immediately even at t=1050 (on its own gate;
+    // official 2.1.337 InputGate sets `outlastedNo` when a dialog survives No).
+    const declineGate = new InputGate(owner => owners.includes(owner));
+    expect(declineGate.drops(noNode!, '"3"', 1050)).toBe(false);
 
     // Accidental early Return at t=1080 is DROPPED and triggers DialogWait guidance row
     expect(gate.drops(noNode!, 'return', 1080)).toBe(true);

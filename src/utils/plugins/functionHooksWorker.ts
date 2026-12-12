@@ -196,21 +196,53 @@ function recordReplyMark(
   Atomics.store(marks, MARKS_REPLY_COUNT_SLOT, next)
 }
 
-if (parentPort) {
-  const port = parentPort
+export type WorkerPortLike = {
+  postMessage(value: unknown, transferList?: readonly unknown[]): void
+  on(event: 'message', listener: (message: unknown) => void): unknown
+}
+
+export function createRefCountedSameThread(): <T>(
+  work: () => Promise<T>,
+) => Promise<T> {
+  let depth = 0
+  let savedEnv: string | undefined
+  return async function sameThread<T>(work: () => Promise<T>): Promise<T> {
+    if (depth === 0) {
+      savedEnv = process.env.CLAUDE_CODE_HOOKS_SAME_THREAD
+      process.env.CLAUDE_CODE_HOOKS_SAME_THREAD = '1'
+    }
+    depth += 1
+    try {
+      return await work()
+    } finally {
+      depth -= 1
+      if (depth === 0) {
+        if (savedEnv === undefined) {
+          delete process.env.CLAUDE_CODE_HOOKS_SAME_THREAD
+        } else {
+          process.env.CLAUDE_CODE_HOOKS_SAME_THREAD = savedEnv
+        }
+        savedEnv = undefined
+      }
+    }
+  }
+}
+
+export type AttachedFunctionHooksWorker = {
+  readonly pendingOps: Map<number, AbortController>
+  readonly replyCounts: Map<number, number>
+  readonly sameThread: <T>(work: () => Promise<T>) => Promise<T>
+}
+
+export function attachFunctionHooksWorkerPort(
+  port: WorkerPortLike,
+): AttachedFunctionHooksWorker {
   setFunctionHooksHost({
     log: (text, level) => port.postMessage({ type: 'log', text, level }),
     hookFailed: report => port.postMessage({ type: 'hook_failed', ...report }),
     passedBy: sighting => port.postMessage({ type: 'passed_by', sighting }),
     hooked: (environmentId, registered) =>
       port.postMessage({ type: 'hooked', environmentId, registered }),
-  })
-  // Official 2.1.334 (`J` in hooks-worker.js): report unhandled rejections to host.
-  process.on('unhandledRejection', reason => {
-    port.postMessage({
-      type: 'unhandled',
-      error: reason instanceof Error ? reason.message : String(reason),
-    })
   })
   const environments = new Map<
     string,
@@ -232,6 +264,31 @@ if (parentPort) {
   const callAborts = new Map<number, AbortController>()
   const streams = new Map<number, AsyncIterator<unknown>>()
   const pendingOps = new Map<number, AbortController>()
+  const envPendingOps = new Map<string, Set<number>>()
+  const sameThread = createRefCountedSameThread()
+
+  function untrackPendingOp(environmentId: string, opId: number): void {
+    pendingOps.delete(opId)
+    const set = envPendingOps.get(environmentId)
+    if (set) {
+      set.delete(opId)
+      if (set.size === 0) envPendingOps.delete(environmentId)
+    }
+  }
+
+  function abortPendingOpsForEnvironment(
+    environmentId: string,
+    reason: string,
+  ): void {
+    const set = envPendingOps.get(environmentId)
+    if (!set) return
+    envPendingOps.delete(environmentId)
+    for (const opId of set) {
+      const controller = pendingOps.get(opId)
+      pendingOps.delete(opId)
+      controller?.abort(new Error(reason))
+    }
+  }
 
   type Frame =
     | LoadMessage
@@ -257,7 +314,8 @@ if (parentPort) {
     | DialogClientsMessage
     | HooksTakenMessage
 
-  port.on('message', (message: Frame) => {
+  port.on('message', (raw: unknown) => {
+    const message = raw as Frame
     bumpStamp()
     if (message.type === 'ping') {
       port.postMessage({ type: 'pong', n: message.n })
@@ -286,8 +344,9 @@ if (parentPort) {
       return
     }
     if (message.type === 'op_abort') {
-      pendingOps.get(message.opId)?.abort()
+      const controller = pendingOps.get(message.opId)
       pendingOps.delete(message.opId)
+      controller?.abort(new Error(message.reason ?? 'op aborted'))
       return
     }
     if (message.type === 'abort') {
@@ -331,21 +390,13 @@ if (parentPort) {
     })
   })
 
-  async function sameThread<T>(work: () => Promise<T>): Promise<T> {
-    const previous = process.env.CLAUDE_CODE_HOOKS_SAME_THREAD
-    process.env.CLAUDE_CODE_HOOKS_SAME_THREAD = '1'
-    try {
-      return await work()
-    } finally {
-      if (previous === undefined)
-        delete process.env.CLAUDE_CODE_HOOKS_SAME_THREAD
-      else process.env.CLAUDE_CODE_HOOKS_SAME_THREAD = previous
-    }
-  }
-
   async function handle(message: Frame): Promise<void> {
     if (message.type === 'unload') {
       closeCallStreamsForEnvironment(message.environmentId)
+      abortPendingOpsForEnvironment(
+        message.environmentId,
+        'environment unloaded',
+      )
       await sameThread(() => retireFunctionHooksModule(message.environmentId))
       const env = environments.get(message.environmentId)
       env?.port?.close()
@@ -356,11 +407,65 @@ if (parentPort) {
     if (message.type === 'load') {
       try {
         if (message.port) {
-          message.port.start()
-          bindHostOpPort(message.environmentId, {
-            postMessage: value => message.port?.postMessage(value),
+          const envId = message.environmentId
+          const envPort = message.port
+          const listeners = new Set<(value: unknown) => void>()
+          envPort.start()
+          bindHostOpPort(envId, {
+            postMessage: value => {
+              if (
+                value !== null &&
+                typeof value === 'object' &&
+                !Array.isArray(value)
+              ) {
+                const frame = value as Record<string, unknown>
+                if (frame.type === 'op' && typeof frame.opId === 'number') {
+                  const opId = frame.opId
+                  const controller = new AbortController()
+                  pendingOps.set(opId, controller)
+                  let set = envPendingOps.get(envId)
+                  if (!set) {
+                    set = new Set<number>()
+                    envPendingOps.set(envId, set)
+                  }
+                  set.add(opId)
+                  controller.signal.addEventListener(
+                    'abort',
+                    () => {
+                      untrackPendingOp(envId, opId)
+                      const errMsg =
+                        controller.signal.reason instanceof Error
+                          ? controller.signal.reason.message
+                          : String(controller.signal.reason ?? 'op aborted')
+                      for (const listener of [...listeners]) {
+                        listener({ type: 'op_error', opId, error: errMsg })
+                      }
+                    },
+                    { once: true },
+                  )
+                }
+              }
+              envPort.postMessage(value)
+            },
             on: (event, listener) => {
-              if (event === 'message') message.port?.on('message', listener)
+              if (event !== 'message') return
+              listeners.add(listener)
+              envPort.on('message', (raw: unknown) => {
+                if (
+                  raw !== null &&
+                  typeof raw === 'object' &&
+                  !Array.isArray(raw)
+                ) {
+                  const frame = raw as Record<string, unknown>
+                  if (
+                    (frame.type === 'op_result' || frame.type === 'op_error') &&
+                    typeof frame.opId === 'number'
+                  ) {
+                    untrackPendingOp(envId, frame.opId)
+                  }
+                }
+                listener(raw)
+              })
             },
           })
         }
@@ -636,6 +741,7 @@ if (parentPort) {
         if (step.done) {
           streams.delete(message.id)
           inFlight.delete(message.id)
+          replyCounts.delete(message.id)
         }
         port.postMessage({
           type: 'stream_step',
@@ -645,6 +751,7 @@ if (parentPort) {
       } catch (err) {
         streams.delete(message.id)
         inFlight.delete(message.id)
+        replyCounts.delete(message.id)
         port.postMessage({
           type: 'error',
           id: message.id,
@@ -724,4 +831,17 @@ if (parentPort) {
     }
   }
   port.postMessage({ type: 'online' })
+  return { pendingOps, replyCounts, sameThread }
+}
+
+if (parentPort) {
+  const port = parentPort
+  // Official 2.1.334 (`J` in hooks-worker.js): report unhandled rejections to host.
+  process.on('unhandledRejection', reason => {
+    port.postMessage({
+      type: 'unhandled',
+      error: reason instanceof Error ? reason.message : String(reason),
+    })
+  })
+  attachFunctionHooksWorkerPort(port)
 }

@@ -123,6 +123,49 @@ export function getExtraBodyParams(betaHeaders?: string[]): JsonObject {
 }
 
 /**
+ * Official 2.1.337 (`chunk-872997pb.js@4747120` `q$o`):
+ * Protected request fields that `CLAUDE_CODE_EXTRA_BODY` must not overwrite or
+ * inject when auto mode's server safeguard check is active (and `safeguards`
+ * must never be injected via extra body even when server classifier is off).
+ */
+export const AUTO_MODE_PROTECTED_EXTRA_BODY_FIELDS = [
+  'safeguards',
+  'messages',
+  'tools',
+  'tool_choice',
+] as const
+
+export function stripProtectedExtraBodyFields(
+  extraBodyParams: Record<string, unknown>,
+  opts: {
+    autoModeServerCheckActive: boolean
+  },
+): string[] {
+  const keysToCheck: readonly string[] = opts.autoModeServerCheckActive
+    ? AUTO_MODE_PROTECTED_EXTRA_BODY_FIELDS
+    : AUTO_MODE_PROTECTED_EXTRA_BODY_FIELDS
+  const stripped = keysToCheck.filter(key => key in extraBodyParams)
+  if (stripped.length === 0) {
+    return []
+  }
+  for (const key of stripped) {
+    delete extraBodyParams[key]
+  }
+  if (opts.autoModeServerCheckActive) {
+    logForDebugging(
+      `Leaving ${stripped.join(', ')} out of CLAUDE_CODE_EXTRA_BODY for this request, because auto mode's server check reads these fields or depends on them.`,
+      { level: 'warn' },
+    )
+  } else {
+    logForDebugging(
+      `Leaving ${stripped.join(', ')} out of CLAUDE_CODE_EXTRA_BODY for this request, because core request fields and safeguards cannot be overridden via CLAUDE_CODE_EXTRA_BODY.`,
+      { level: 'warn' },
+    )
+  }
+  return stripped
+}
+
+/**
  * Configure effort parameters for API request.
  */
 export function configureEffortParams(

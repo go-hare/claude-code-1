@@ -673,10 +673,10 @@ export async function daemonMain(args: string[]): Promise<void> {
       await bg.killHandler(args[1])
       break
     }
-    // densable gJ_ also reachable as `claude daemon rm <id>`
+    // densable gJ_ / 2.1.337 qHc also reachable as `claude daemon rm <id> [flags]`
     case 'rm': {
       const bg = await import('./bgHandlers.js')
-      await bg.rmHandler(args[1])
+      await bg.rmHandler(args[1], args.slice(2))
       break
     }
 

@@ -7,6 +7,7 @@ import type {
 } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs'
 import { randomUUID } from 'crypto'
 import {
+  getSessionId,
   getThinkingDisplayExplicit,
   getThinkingHighlightsRefused,
   getThinkingTypeOverride,
@@ -97,6 +98,12 @@ import {
 } from '../../../utils/model/model.js'
 import { sanitizeLoneSurrogatesInPlace } from '../../../utils/sanitization.js'
 import {
+  buildSystemPromptSnapshotKey,
+  getSystemPromptSnapshotOption,
+  isSystemPromptSnapshotEnabled,
+  recordOrReplaySystemPromptSnapshot,
+} from '../../../utils/systemPromptSnapshot.js'
+import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
 } from '../../analytics/index.js'
@@ -130,6 +137,7 @@ import {
   getAPIMetadata,
   getExtraBodyParams,
   getMaxOutputTokensForModel,
+  stripProtectedExtraBodyFields,
   type TaskBudgetParam,
 } from './requestParams.js'
 import type { ApiRequestAdaptationState, Options } from './types.js'
@@ -775,10 +783,50 @@ export function createParamsFromContext(deps: {
     sanitizeLoneSurrogatesInPlace(messagesWithBreakpoints, true)
     state.lastSentWireMessages = messagesWithBreakpoints
 
+    // Official 2.1.337 (`chunk-872997pb.js@4747120` `q$o`): strip protected
+    // fields (`safeguards`, `messages`, `tools`, `tool_choice`) from
+    // `CLAUDE_CODE_EXTRA_BODY` so user/env extra body can never tamper with
+    // auto mode's server safeguard check or overwrite core request fields.
+    stripProtectedExtraBodyFields(extraBodyParams, {
+      autoModeServerCheckActive:
+        sendServerClassifier || options.serverClassifier === true,
+    })
+
+    // Official 2.1.337 (`chunk-2wxxezyv.js@5938` `jDe`): when
+    // `--system-prompt-snapshot` is enabled, record the rendered system prompt
+    // blocks on the first turn of a conversation and replay them verbatim
+    // across subsequent turns until compacted, reset, or disabled.
+    const isSideQuerySource =
+      options.querySource !== undefined &&
+      (options.querySource.startsWith('compact') ||
+        options.querySource.startsWith('auto_mode') ||
+        options.querySource === 'extract_memories' ||
+        options.querySource === 'hook_agent' ||
+        options.querySource === 'side_question')
+    let wireSystem = state.system
+    if (
+      isAgenticQuery &&
+      !options.agentId &&
+      !isSideQuerySource &&
+      isSystemPromptSnapshotEnabled()
+    ) {
+      const explicitSnapshotOn = getSystemPromptSnapshotOption() === true
+      const snapshotKey = buildSystemPromptSnapshotKey(
+        getSessionId(),
+        messages,
+        explicitSnapshotOn,
+      )
+      wireSystem = recordOrReplaySystemPromptSnapshot(snapshotKey, state.system)
+    }
+
     return {
+      // Official: skip extra body overlays that depend on stripped betas when simulating proxy.
+      // Spread BEFORE core fields so `extraBodyParams` can never overwrite
+      // `model`, `messages`, `system`, `tools`, `tool_choice`, or inject `safeguards`.
+      ...(!simulateProxy ? extraBodyParams : {}),
       model: normalizeModelStringForAPI(options.model),
       messages: messagesWithBreakpoints,
-      system: state.system,
+      system: wireSystem,
       tools: resolvedTools,
       tool_choice: toolChoice,
       ...(sendBetasWithFallback && { betas: requestBetas }),
@@ -791,8 +839,6 @@ export function createParamsFromContext(deps: {
         requestBetas.includes(CONTEXT_MANAGEMENT_BETA_HEADER) && {
           context_management: contextManagement,
         }),
-      // Official: skip extra body overlays that depend on stripped betas when simulating proxy.
-      ...(!simulateProxy ? extraBodyParams : {}),
       ...(Object.keys(outputConfig).length > 0 && {
         output_config: outputConfig,
       }),

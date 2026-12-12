@@ -47,6 +47,7 @@ import {
   shouldEnableBodyIdleWatchdog,
 } from 'src/utils/streamWatchdogGates.js'
 import { getSettingsForSource } from 'src/utils/settings/settings.js'
+import { refusePinnedFoundryKeyOffItsResource } from 'src/utils/auth/foundryPinnedKey.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from 'src/services/analytics/growthbook.js'
 import {
   getIsNonInteractiveSession,
@@ -485,8 +486,10 @@ export function getClientTargetUrl(
             require('../oauth/gatewayIdp.js') as typeof import('../oauth/gatewayIdp.js')
           bedrockGatewayIdpUrl =
             getActiveGatewayIdpSession('bedrock')?.connection.url
-        } catch {
-          // Optional gatewayIdp module
+        } catch (err) {
+          logForDebugging(
+            `[API:auth] Bedrock gatewayIdp URL lookup failed: ${err instanceof Error ? err.message : String(err)}`,
+          )
         }
       }
       return (
@@ -539,8 +542,10 @@ export function getClientTargetUrl(
             firstPartyGatewayIdpUrl =
               getActiveGatewayIdpSession('firstParty')?.connection.url
           }
-        } catch {
-          // Optional gatewayIdp module
+        } catch (err) {
+          logForDebugging(
+            `[API:auth] First-party gatewayIdp URL lookup failed: ${err instanceof Error ? err.message : String(err)}`,
+          )
         }
       }
       return (
@@ -693,10 +698,14 @@ export async function getAnthropicClient({
     // In-flight coalesced inside maybeRefreshGatewayIdp (store path).
     // Skipped for env-unpinned sessions without idpRefreshToken.
     await maybeRefreshGatewayIdp()
-  } catch {
+  } catch (err) {
     // densable optional — invalid_url already thrown above the try.
     // Transient ensure/refresh failures must not block client build;
     // isGatewayAuthExpired check below still surfaces permanent failure.
+    logForDebugging(
+      `[API:auth] Gateway auth apply/IdP refresh failed (continuing): ${err instanceof Error ? err.message : String(err)}`,
+      { level: 'warn' },
+    )
   }
 
   // densable NMh → J_({ forAnthropicAPI: true, hasBodyIdleWatchdog: NMh(provider) })
@@ -714,8 +723,12 @@ export async function getAnthropicClient({
       const { maybeRefreshGatewayIdpSession } =
         require('../oauth/gatewayIdp.js') as typeof import('../oauth/gatewayIdp.js')
       await maybeRefreshGatewayIdpSession(requestProvider)
-    } catch {
+    } catch (err) {
       // Transient IdP refresh failure must not block client construction
+      logForDebugging(
+        `[API:auth] Gateway IdP session refresh failed for ${requestProvider} (continuing): ${err instanceof Error ? err.message : String(err)}`,
+        { level: 'warn' },
+      )
     }
   }
 
@@ -940,8 +953,10 @@ export async function getAnthropicClient({
         bedrockGatewayIdpUrl =
           getActiveGatewayIdpSession('bedrock')?.connection.url
       }
-    } catch {
-      // Optional gatewayIdp module
+    } catch (err) {
+      logForDebugging(
+        `[API:auth] Optional bedrock gatewayIdp lookup failed: ${err instanceof Error ? err.message : String(err)}`,
+      )
     }
 
     const effectiveBedrockBaseUrl = bedrockGatewayIdpUrl ?? govCloudFipsBaseUrl
@@ -1026,15 +1041,23 @@ export async function getAnthropicClient({
       }
       getFoundryIdpBearer = () => getActiveGatewayIdpBearerToken('foundry')
       refreshFoundryIdp = () => maybeRefreshGatewayIdpSession('foundry')
-    } catch {
-      // Optional gatewayIdp module
+    } catch (err) {
+      logForDebugging(
+        `[API:auth] Optional foundry gatewayIdp lookup failed: ${err instanceof Error ? err.message : String(err)}`,
+      )
     }
 
-    // Determine Azure AD token provider based on configuration
-    // SDK reads ANTHROPIC_FOUNDRY_API_KEY by default
+    // Official 2.1.337 (`chunk-r9zbbyn5.js@287970`): Determine Azure AD token
+    // provider based on configuration. Support `ANTHROPIC_FOUNDRY_AUTH_TOKEN`
+    // when `ANTHROPIC_FOUNDRY_API_KEY` is unset before falling back to
+    // skipFoundryAuth / IdP / DefaultAzureCredential.
+    // SDK reads ANTHROPIC_FOUNDRY_API_KEY by default.
     let azureADTokenProvider: (() => Promise<string>) | undefined
     if (!process.env.ANTHROPIC_FOUNDRY_API_KEY) {
-      if (skipFoundryAuth) {
+      if (process.env.ANTHROPIC_FOUNDRY_AUTH_TOKEN) {
+        azureADTokenProvider = async () =>
+          process.env.ANTHROPIC_FOUNDRY_AUTH_TOKEN ?? ''
+      } else if (skipFoundryAuth) {
         // Mock token provider for testing/proxy scenarios (similar to Vertex mock GoogleAuth)
         azureADTokenProvider = () => Promise.resolve('')
       } else if (foundryHasIdpSession) {
@@ -1058,8 +1081,32 @@ export async function getAnthropicClient({
       }
     }
 
+    // Official 2.1.337 (`chunk-rxvreb7g.js@2304,4915` `refusePinnedFoundryKeyOffItsResource`):
+    // Prevent a machine-local managed Foundry key or auth token from being sent
+    // to an arbitrary user/project/admin-console Foundry resource or base URL
+    // when org pinning (`forceLoginOrgUUID` / `allowedAdminConsoleOrgUUIDs`) or
+    // an admin-console Foundry resource is enforced.
+    const foundryResource = process.env.ANTHROPIC_FOUNDRY_RESOURCE
+    const effectiveFoundryBaseUrl =
+      process.env.ANTHROPIC_FOUNDRY_BASE_URL ||
+      (ARGS as { baseURL?: string }).baseURL ||
+      foundryIdpBaseUrl
+    const pinnedFoundryOpts = {
+      baseUrl: effectiveFoundryBaseUrl,
+      hasAdminConsoleFoundryResource: Boolean(foundryIdpBaseUrl),
+    }
+    refusePinnedFoundryKeyOffItsResource(foundryResource, pinnedFoundryOpts)
+    if (azureADTokenProvider !== undefined) {
+      const baseTokenProvider = azureADTokenProvider
+      azureADTokenProvider = async () => {
+        refusePinnedFoundryKeyOffItsResource(foundryResource, pinnedFoundryOpts)
+        return baseTokenProvider()
+      }
+    }
+
     const foundryArgs: ConstructorParameters<typeof AnthropicFoundry>[0] = {
       ...ARGS,
+      ...(foundryResource !== undefined && { resource: foundryResource }),
       ...(foundryIdpBaseUrl &&
         !(ARGS as { baseURL?: string }).baseURL &&
         !process.env.ANTHROPIC_FOUNDRY_RESOURCE && {
@@ -1092,8 +1139,10 @@ export async function getAnthropicClient({
       vertexIdpModule = await import('../oauth/gatewayIdp.js')
       vertexIdpSession = vertexIdpModule.getActiveGatewayIdpSession('vertex')
       vertexIdpToken = vertexIdpModule.getActiveGatewayIdpBearerToken('vertex')
-    } catch {
-      // Optional gatewayIdp module
+    } catch (err) {
+      logForDebugging(
+        `[API:auth] Optional vertex gatewayIdp lookup failed: ${err instanceof Error ? err.message : String(err)}`,
+      )
     }
     const useVertexIdpAuth = Boolean(vertexIdpToken || vertexIdpSession)
 

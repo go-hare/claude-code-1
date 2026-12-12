@@ -128,26 +128,35 @@ export async function removeWorktreeDirectoryNonBlocking(
         await cleanupWorktreeReftableAdminDir(adminDir, commonGitDir)
       }
 
-      const bgDelete = new Promise<void>(resolveDelete => {
+      if (opts.awaitBackgroundDelete) {
+        // Await deletion directly (no unref'd setTimeout) so process exit
+        // cannot abandon the renamed `.name.removing-<hex>` staging directory.
+        await rm(asidePath, {
+          recursive: true,
+          force: true,
+          maxRetries: 3,
+          retryDelay: 50,
+        }).catch(err => {
+          logForDebugging(
+            `removeWorktreeDirectoryNonBlocking: cleanup of ${asidePath} failed: ${errorMessage(err)}`,
+            { level: 'warn' },
+          )
+        })
+      } else {
         const timer = setTimeout(() => {
           void rm(asidePath, {
             recursive: true,
             force: true,
             maxRetries: 3,
             retryDelay: 50,
+          }).catch(err => {
+            logForDebugging(
+              `removeWorktreeDirectoryNonBlocking: async cleanup of ${asidePath} failed: ${errorMessage(err)}`,
+              { level: 'warn' },
+            )
           })
-            .catch(err => {
-              logForDebugging(
-                `removeWorktreeDirectoryNonBlocking: async cleanup of ${asidePath} failed: ${errorMessage(err)}`,
-                { level: 'warn' },
-              )
-            })
-            .finally(resolveDelete)
         }, 0)
         timer.unref?.()
-      })
-      if (opts.awaitBackgroundDelete) {
-        await bgDelete
       }
       return {
         code: 0,
@@ -879,6 +888,13 @@ const EPHEMERAL_WORKTREE_PATTERNS = [
 ]
 
 /**
+ * Staging directories left behind when `removeWorktreeDirectoryNonBlocking`
+ * renamed a worktree to `.<name>.removing-<8hex>` and the process crashed or
+ * exited before deletion completed.
+ */
+const ORPHANED_REMOVING_DIR_PATTERN = /^\..+\.removing-[0-9a-f]{8}$/
+
+/**
  * Remove stale agent/workflow worktrees older than cutoffDate.
  *
  * Safety (densable blu):
@@ -920,6 +936,37 @@ export async function cleanupStaleAgentWorktrees(
   let removed = 0
 
   for (const slug of entries) {
+    if (ORPHANED_REMOVING_DIR_PATTERN.test(slug)) {
+      const orphanPath = join(dir, slug)
+      let st
+      try {
+        st = await lstat(orphanPath)
+      } catch {
+        continue
+      }
+      if (!st.isDirectory() || st.isSymbolicLink()) {
+        continue
+      }
+      if (st.mtimeMs >= cutoffMs) {
+        continue
+      }
+      try {
+        await rm(orphanPath, {
+          recursive: true,
+          force: true,
+          maxRetries: 3,
+          retryDelay: 50,
+        })
+        removed++
+      } catch (err) {
+        logForDebugging(
+          `cleanupStaleAgentWorktrees: failed to remove orphaned staging dir ${orphanPath}: ${errorMessage(err)}`,
+          { level: 'warn' },
+        )
+      }
+      continue
+    }
+
     if (!EPHEMERAL_WORKTREE_PATTERNS.some(p => p.test(slug))) {
       continue
     }

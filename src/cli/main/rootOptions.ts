@@ -33,6 +33,28 @@ export function parseInstructionDirsArg(raw: string): string[] {
   return parsed
 }
 
+/**
+ * Official 2.1.337 (`chunk-8nvk2p5a.js@16551` `je`/`on`/`Ve`):
+ * Display `'manual'` in CLI `--help` choices while accepting both `'manual'`
+ * and `'default'` via `argParser`.
+ */
+export const CLI_DISPLAY_PERMISSION_MODES: readonly string[] =
+  PERMISSION_MODES.map(mode => (mode === 'default' ? 'manual' : mode))
+
+const CLI_ACCEPTED_PERMISSION_MODES: readonly string[] = [
+  ...PERMISSION_MODES,
+  'manual',
+]
+
+export function parsePermissionModeCliArg(value: string): string {
+  if (!CLI_ACCEPTED_PERMISSION_MODES.includes(value)) {
+    throw new InvalidArgumentError(
+      `Allowed choices are ${CLI_DISPLAY_PERMISSION_MODES.join(', ')}.`,
+    )
+  }
+  return value
+}
+
 export function registerRootOptions(program: CommanderCommand): void {
   program
     .name('claude')
@@ -331,11 +353,10 @@ export function registerRootOptions(program: CommanderCommand): void {
         .choices(['on', 'off'])
         .argParser((w: string) => {
           if (w !== 'on' && w !== 'off') {
-            throw new Error('Allowed choices are on, off.')
+            throw new InvalidArgumentError('Allowed choices are on, off.')
           }
           return w === 'on'
-        })
-        .hideHelp(),
+        }),
     )
     .addOption(
       new Option(
@@ -366,23 +387,22 @@ export function registerRootOptions(program: CommanderCommand): void {
         '--permission-mode <mode>',
         'Permission mode to use for the session',
       )
-        .argParser(String)
-        .choices(PERMISSION_MODES),
+        .choices(CLI_DISPLAY_PERMISSION_MODES)
+        .argParser(parsePermissionModeCliArg),
     )
     .addOption(
       new Option(
         '--inherit-permission-mode <mode>',
         'Permission mode carried from a parent session, used only when nothing else configures one',
       )
-        .argParser(String)
-        .choices(PERMISSION_MODES)
+        .argParser(parsePermissionModeCliArg)
         .hideHelp(),
     )
     .addOption(
       new Option(
         '--exclude-dynamic-system-prompt-sections',
-        'Exclude dynamic system prompt sections (git status, date, etc.) for improved cross-user prompt caching in print mode',
-      ).hideHelp(),
+        'Move per-machine sections (cwd, env info, memory paths, git status) from the system prompt into the first user message. Improves cross-user prompt-cache reuse. Only applies with the default system prompt (ignored with --system-prompt).',
+      ).default(false),
     )
     .option(
       '-c, --continue',
@@ -536,7 +556,7 @@ export function registerRootOptions(program: CommanderCommand): void {
     )
     .option(
       '--fallback-model <model>',
-      'Enable automatic fallback to specified model when default model is overloaded (only works with --print)',
+      'Models to fall back to when the main model is busy or unavailable (comma-separated, in order). The main model is tried again at the start of each turn.',
     )
     .addOption(
       new Option(
@@ -607,8 +627,8 @@ export function registerRootOptions(program: CommanderCommand): void {
       'Set a display name for this session (shown in /resume and terminal title)',
     )
     .option(
-      '--agents <json>',
-      'JSON object defining custom agents (e.g. \'{"reviewer": {"description": "Reviews code", "prompt": "You are a code reviewer"}}\')',
+      '--agents <json-or-file>',
+      `JSON object defining custom agents, or with --print the path to a file that holds one (e.g. '{"reviewer": {"description": "Reviews code", "prompt": "You are a code reviewer"}}')`,
     )
     .option(
       '--setting-sources <sources>',
@@ -929,9 +949,7 @@ export function registerRootOptions(program: CommanderCommand): void {
       new Option(
         '--remote-control [name]',
         'Start an interactive session with Remote Control enabled (optionally named)',
-      )
-        .argParser(value => value || true)
-        .hideHelp(),
+      ).argParser(value => value || true),
     )
     program.addOption(
       new Option('--rc [name]', 'Alias for --remote-control')

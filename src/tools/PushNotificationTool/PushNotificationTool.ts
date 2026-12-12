@@ -14,20 +14,13 @@ const PUSH_NOTIFICATION_TOOL_NAME = 'PushNotification'
 
 const inputSchema = lazySchema(() =>
   z.strictObject({
-    title: z.string().describe('Title of the push notification.'),
-    body: z.string().describe('Body text of the push notification.'),
-    priority: z
-      .enum(['normal', 'high'])
-      .optional()
+    message: z
+      .string()
+      .min(1)
       .describe(
-        'Notification priority. Use "high" for blockers or permission prompts.',
+        'The notification body. Keep it under 200 characters; mobile OSes truncate.',
       ),
-    status: z
-      .enum(['proactive', 'normal'])
-      .optional()
-      .describe(
-        "Labels intent: 'normal' when replying to what the user just asked; 'proactive' when initiating (scheduled task finished, blocker surfaced, build ready).",
-      ),
+    status: z.literal('proactive').optional(),
   }),
 )
 type InputSchema = ReturnType<typeof inputSchema>
@@ -36,12 +29,14 @@ type PushInput = z.infer<InputSchema>
 type PushDisabledReason = 'config_off' | 'user_present' | 'no_transport'
 
 type PushOutput = {
+  message: string
   sent: boolean
   pushSent?: boolean
   localSent?: boolean
   status?: 'proactive' | 'normal'
   deduplicated?: boolean
   disabledReason?: PushDisabledReason
+  sentAt?: string
   error?: string
 }
 
@@ -105,12 +100,27 @@ export function _resetPushNotificationDedupForTesting(): void {
 }
 
 export function _recordPushNotificationDedupForTesting(
-  title: string,
-  body: string,
-  status: 'proactive' | 'normal' = 'normal',
-  now: number = Date.now(),
+  message: string,
+  statusOrLegacyBody?: 'proactive' | 'normal' | string,
+  statusOrNow?: 'proactive' | 'normal' | number,
+  now?: number,
 ): void {
-  getRecentPushByKey().set(`${title}\0${body}\0${status}`, now)
+  if (typeof statusOrNow === 'number') {
+    const status = statusOrLegacyBody === 'proactive' ? 'proactive' : 'normal'
+    getRecentPushByKey().set(`${message}\0${status}`, statusOrNow)
+    return
+  }
+  if (
+    statusOrLegacyBody === undefined ||
+    statusOrLegacyBody === 'proactive' ||
+    statusOrLegacyBody === 'normal'
+  ) {
+    const status = statusOrLegacyBody ?? 'normal'
+    getRecentPushByKey().set(`${message}\0${status}`, now ?? Date.now())
+    return
+  }
+  const status = statusOrNow === 'proactive' ? 'proactive' : 'normal'
+  getRecentPushByKey().set(`${message}\0${status}`, now ?? Date.now())
 }
 
 export const PushNotificationTool = buildTool({
@@ -149,11 +159,16 @@ Requires Remote Control to be configured. Respects user notification settings (t
   },
 
   userFacingName() {
-    return 'Notify'
+    return 'PushNotification'
+  },
+
+  toAutoClassifierInput(input: PushInput) {
+    return input.message
   },
 
   renderToolUseMessage(input: Partial<PushInput>) {
-    return `Push: ${input.title ?? '...'}`
+    if (!input.message) return ''
+    return input.message
   },
 
   mapToolResultToToolResultBlockParam(
@@ -187,6 +202,7 @@ Requires Remote Control to be configured. Respects user notification settings (t
   create(deps: ToolDeps) {
     return {
       async call(input: PushInput) {
+        const sentAt = new Date().toISOString()
         const appState = deps.getAppState()
         // Official REMOTE densable.
         let isRemote = isEnvTruthy(process.env.CLAUDE_CODE_REMOTE)
@@ -217,10 +233,12 @@ Requires Remote Control to be configured. Respects user notification settings (t
         ) {
           return {
             data: {
+              message: input.message,
               sent: false,
               pushSent: false,
               localSent: false,
               disabledReason: 'config_off' as const,
+              sentAt,
             },
           }
         }
@@ -239,14 +257,16 @@ Requires Remote Control to be configured. Respects user notification settings (t
               })
             ) {
               logForDebugging(
-                `[PushNotification] suppressed: user_present (${input.title})`,
+                `[PushNotification] suppressed: user_present (${input.message})`,
               )
               return {
                 data: {
+                  message: input.message,
                   sent: false,
                   pushSent: false,
                   localSent: false,
                   disabledReason: 'user_present' as const,
+                  sentAt,
                   error: 'Notification suppressed: user is present.',
                 },
               }
@@ -258,14 +278,16 @@ Requires Remote Control to be configured. Respects user notification settings (t
 
         if (!hasTransport) {
           logForDebugging(
-            `[PushNotification] no transport active, not delivered: ${input.title}`,
+            `[PushNotification] no transport active, not delivered: ${input.message}`,
           )
           return {
             data: {
+              message: input.message,
               sent: false,
               pushSent: false,
               localSent,
               disabledReason: 'no_transport' as const,
+              sentAt,
               error:
                 'No Remote Control bridge configured. Notification not delivered.',
             },
@@ -273,7 +295,7 @@ Requires Remote Control to be configured. Respects user notification settings (t
         }
 
         const effectiveStatus = input.status ?? 'normal'
-        const dedupKey = `${input.title}\0${input.body}\0${effectiveStatus}`
+        const dedupKey = `${input.message}\0${effectiveStatus}`
         const now = Date.now()
         const recentPushByKey = getRecentPushByKey(deps.session)
         const lastSentAt = recentPushByKey.get(dedupKey)
@@ -282,15 +304,17 @@ Requires Remote Control to be configured. Respects user notification settings (t
           now - lastSentAt < PUSH_DEDUP_WINDOW_MS
         ) {
           logForDebugging(
-            `[PushNotification] suppressed duplicate (${effectiveStatus}): ${input.title}`,
+            `[PushNotification] suppressed duplicate (${effectiveStatus}): ${input.message}`,
           )
           return {
             data: {
+              message: input.message,
               sent: false,
               pushSent: false,
               localSent: false,
               status: effectiveStatus,
               deduplicated: true,
+              sentAt,
             },
           }
         }
@@ -308,17 +332,14 @@ Requires Remote Control to be configured. Respects user notification settings (t
               if (token && sessionId) {
                 const baseUrl = getBridgeBaseUrl()
                 const axios = (await import('axios')).default
-                const maskedTitle = maskPushNotificationSecrets(input.title)
-                const maskedBody = maskPushNotificationSecrets(input.body)
+                const maskedMessage = maskPushNotificationSecrets(input.message)
                 const response = await axios.post(
                   `${baseUrl}/v1/sessions/${sessionId}/events`,
                   {
                     events: [
                       {
                         type: 'push_notification',
-                        title: maskedTitle,
-                        body: maskedBody,
-                        priority: input.priority ?? 'normal',
+                        message: maskedMessage,
                         status: effectiveStatus,
                       },
                     ],
@@ -340,10 +361,12 @@ Requires Remote Control to be configured. Respects user notification settings (t
                   )
                   return {
                     data: {
+                      message: input.message,
                       sent: true,
                       pushSent: true,
                       localSent,
                       status: effectiveStatus,
+                      sentAt,
                     },
                   }
                 }
@@ -359,14 +382,16 @@ Requires Remote Control to be configured. Respects user notification settings (t
 
         // Fallback: no bridge available, push was not delivered to a remote device.
         logForDebugging(
-          `[PushNotification] no bridge available, not delivered: ${input.title}`,
+          `[PushNotification] no bridge available, not delivered: ${input.message}`,
         )
         return {
           data: {
+            message: input.message,
             sent: false,
             pushSent: false,
             localSent,
             disabledReason: 'no_transport' as const,
+            sentAt,
             error:
               'No Remote Control bridge configured. Notification not delivered.',
           },

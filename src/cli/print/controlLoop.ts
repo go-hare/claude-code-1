@@ -37,7 +37,10 @@ import {
   remoteCancelAbortReason,
   remoteRewindAbortReason,
 } from 'src/utils/hooks/interruptReason.js'
-import { markPrintInputClosed } from 'src/bootstrap/state.js'
+import {
+  isMainThreadQueuedCommand,
+  markPrintInputClosed,
+} from 'src/bootstrap/state.js'
 import { logError } from 'src/utils/log.js'
 import {
   shouldRejectParkedControl,
@@ -111,7 +114,11 @@ import type {
   SDKMessage,
   SDKUserMessage,
 } from 'src/entrypoints/agentSdkTypes.js'
-import { doesMessageExistInSession } from 'src/utils/sessionStorage.js'
+import {
+  doesMessageExistInSession,
+  flushSessionStorage,
+  recordForkBoundaryLeaf,
+} from 'src/utils/sessionStorage.js'
 import {
   getReceivedMessageUuidsState,
   trackReceivedMessageUuid,
@@ -424,42 +431,44 @@ export function startControlInputLoop(
               ) {
                 sendNowDrainLatch.clearSendNowCut()
                 backgroundForegroundToolCalls(queryForegroundSession)
-                const { shouldSpareBackgroundAgentOnEsc } = await import(
-                  'src/bridge/remoteInterruptHandling.js'
-                )
-                const activeShellTasks = Object.values(
-                  streamCtx.getAppState().tasks ?? {},
-                ).filter(t => {
-                  if (t.status !== 'running') return false
-                  const wasSendNowBg = sendNowBackgroundedIds.has(t.id)
-                  if (wasSendNowBg) return true
-                  const isBgAgent =
-                    t.type === 'local_agent' &&
-                    'isBackgrounded' in t &&
-                    t.isBackgrounded === true
-                  if (
-                    shouldSpareBackgroundAgentOnEsc({
-                      isCloudOrRemote,
-                      isStopAll: isStopAllInterrupt,
-                      isBackgroundAgent: isBgAgent,
-                      wasBackgroundedBySendNow: false,
-                    })
-                  ) {
-                    return false
-                  }
-                  return (
-                    t.type === 'local_bash' ||
-                    ('isBackgrounded' in t && !t.isBackgrounded)
+                if (!spareBackgroundTasks) {
+                  const { shouldSpareBackgroundAgentOnEsc } = await import(
+                    'src/bridge/remoteInterruptHandling.js'
                   )
-                })
-                for (const shellTask of activeShellTasks) {
-                  void stopTask(shellTask.id, {
-                    getAppState: streamCtx.getAppState,
-                    setAppState: streamCtx.setAppState,
-                    source: 'user',
-                  }).catch(() => undefined)
+                  const activeShellTasks = Object.values(
+                    streamCtx.getAppState().tasks ?? {},
+                  ).filter(t => {
+                    if (t.status !== 'running') return false
+                    const wasSendNowBg = sendNowBackgroundedIds.has(t.id)
+                    if (wasSendNowBg) return true
+                    const isBgAgent =
+                      t.type === 'local_agent' &&
+                      'isBackgrounded' in t &&
+                      t.isBackgrounded === true
+                    if (
+                      shouldSpareBackgroundAgentOnEsc({
+                        isCloudOrRemote,
+                        isStopAll: isStopAllInterrupt,
+                        isBackgroundAgent: isBgAgent,
+                        wasBackgroundedBySendNow: false,
+                      })
+                    ) {
+                      return false
+                    }
+                    return (
+                      t.type === 'local_bash' ||
+                      ('isBackgrounded' in t && !t.isBackgrounded)
+                    )
+                  })
+                  for (const shellTask of activeShellTasks) {
+                    void stopTask(shellTask.id, {
+                      getAppState: streamCtx.getAppState,
+                      setAppState: streamCtx.setAppState,
+                      source: 'user',
+                    }).catch(() => undefined)
+                  }
+                  void killAllActiveShellProcessTreesAsync(1500).catch(() => {})
                 }
-                void killAllActiveShellProcessTreesAsync(1500).catch(() => {})
               }
               void streamCtx.hostEngine.interrupt(
                 'remote-cancel',
@@ -595,14 +604,16 @@ export function startControlInputLoop(
             // abortController cleared, stop those tasks on Esc/interrupt too.
             if (!streamCtx.abortController && sendNowBackgroundedIds.size > 0) {
               sendNowDrainLatch.clearSendNowCut()
-              for (const taskId of sendNowBackgroundedIds) {
-                const task = streamCtx.getAppState().tasks?.[taskId]
-                if (task && task.status === 'running') {
-                  void stopTask(task.id, {
-                    getAppState: streamCtx.getAppState,
-                    setAppState: streamCtx.setAppState,
-                    source: 'user',
-                  }).catch(() => undefined)
+              if (!spareBackgroundTasks) {
+                for (const taskId of sendNowBackgroundedIds) {
+                  const task = streamCtx.getAppState().tasks?.[taskId]
+                  if (task && task.status === 'running') {
+                    void stopTask(task.id, {
+                      getAppState: streamCtx.getAppState,
+                      setAppState: streamCtx.setAppState,
+                      source: 'user',
+                    }).catch(() => undefined)
+                  }
                 }
               }
             }
@@ -1034,26 +1045,39 @@ export function startControlInputLoop(
               })
               continue
             }
+            let drainedMainThreadCommands: QueuedCommand[] = []
             if (
               req.interrupt_if_running === true &&
-              (streamCtx.running || streamCtx.abortController)
+              (isTurnBusy() || streamCtx.abortController)
             ) {
-              // Official 2.1.335 (#11): tag remote rewind abort with remoteRewindAbortReason().
-              if (
-                streamCtx.abortController &&
-                !streamCtx.abortController.signal.aborted
-              ) {
-                streamCtx.abortController.abort(remoteRewindAbortReason())
+              if (streamCtx.running || streamCtx.abortController) {
+                // Official 2.1.335 (#11): tag remote rewind abort with remoteRewindAbortReason().
+                if (
+                  streamCtx.abortController &&
+                  !streamCtx.abortController.signal.aborted
+                ) {
+                  streamCtx.abortController.abort(remoteRewindAbortReason())
+                }
+                void streamCtx.hostEngine.interrupt('remote-cancel')
+                await interruptAndWaitForRewindSettlement({
+                  getAbortController: () => streamCtx.abortController,
+                  isRunning: () =>
+                    streamCtx.running &&
+                    streamCtx.runPhase !== 'waiting_for_agents',
+                  getSettlingPromise: () => streamCtx.activeRunPromise,
+                })
               }
-              void streamCtx.hostEngine.interrupt('remote-cancel')
-              await interruptAndWaitForRewindSettlement({
-                getAbortController: () => streamCtx.abortController,
-                isRunning: () =>
-                  streamCtx.running &&
-                  streamCtx.runPhase !== 'waiting_for_agents',
-                getSettlingPromise: () => streamCtx.activeRunPromise,
-              })
+              // Drain pending main-thread queued prompts so rewind is not
+              // refused with `turn_running` when only queued prompts remain.
+              if (getMainThreadQueueLength() > 0) {
+                drainedMainThreadCommands = dequeueAllMatching(
+                  isMainThreadQueuedCommand,
+                )
+              }
               if (isTurnBusy()) {
+                for (const cmd of drainedMainThreadCommands) {
+                  enqueue(cmd)
+                }
                 streamCtx.sendControlResponseSuccess(msg, {
                   rewound: false,
                   reason: 'turn_running',
@@ -1066,13 +1090,59 @@ export function startControlInputLoop(
               req.target_message_uuid,
             )
             if ('refuse' in cut) {
+              for (const cmd of drainedMainThreadCommands) {
+                enqueue(cmd)
+              }
               streamCtx.sendControlResponseSuccess(msg, {
                 rewound: false,
                 reason: cut.refuse,
               })
               continue
             }
-            const removed = streamCtx.mutableMessages.splice(cut.index + 1)
+            const targetMessage = streamCtx.mutableMessages[cut.index]
+            const isUserTarget = targetMessage?.type === 'user'
+            const spliceIndex = isUserTarget ? cut.index : cut.index + 1
+            let prefillText = cut.prefillText
+            if (prefillText === undefined && isUserTarget) {
+              const rawContent = (
+                targetMessage as { message?: { content?: unknown } }
+              ).message?.content
+              if (typeof rawContent === 'string') {
+                prefillText = rawContent
+              } else if (Array.isArray(rawContent)) {
+                const textBlock = rawContent.find(
+                  (b): b is { type: 'text'; text: string } =>
+                    typeof b === 'object' &&
+                    b !== null &&
+                    (b as { type?: unknown }).type === 'text' &&
+                    typeof (b as { text?: unknown }).text === 'string',
+                )
+                if (textBlock) {
+                  prefillText = textBlock.text
+                }
+              }
+            }
+            const removed = streamCtx.mutableMessages.splice(spliceIndex)
+            const lastKeptConversational = [...streamCtx.mutableMessages]
+              .reverse()
+              .find(m => m.type === 'user' || m.type === 'assistant')
+            const precedingAssistantUuid =
+              cut.precedingAssistantUuid ?? lastKeptConversational?.uuid ?? null
+            // Official 2.1.337 (`chunk-84g9fb67.js` persistLocal): persist the
+            // rewind boundary to disk so resumed sessions do not resurrect
+            // rewound messages and `tryMatchAlreadyMadeRewindCut` matches cuts.
+            try {
+              await recordForkBoundaryLeaf(precedingAssistantUuid, {
+                rewound: true,
+                cutUuid: cut.echoUuid,
+              })
+              await flushSessionStorage()
+            } catch (err) {
+              logForDebugging(
+                `[print.ts] rewind_conversation: failed to persist rewind boundary: ${errorMessage(err)}`,
+                { level: 'warn' },
+              )
+            }
             streamCtx.stopRetirementTracker.clearLoadedRewindCut()
             pruneDetachedToolCalls(removed, streamCtx.mutableMessages)
             // Official 2.1.345 (#214): keep active worktree cwd intact after conversation rewind/edit.
@@ -1091,12 +1161,10 @@ export function startControlInputLoop(
             streamCtx.sendControlResponseSuccess(msg, {
               rewound: true,
               targetMessageUuid: cut.echoUuid,
-              ...(cut.prefillText !== undefined && {
-                prefillText: cut.prefillText,
+              ...(prefillText !== undefined && {
+                prefillText,
               }),
-              ...(cut.precedingAssistantUuid !== undefined && {
-                precedingAssistantUuid: cut.precedingAssistantUuid,
-              }),
+              precedingAssistantUuid,
             })
           } else if (msg.request.subtype === 'rewind_files') {
             const appState = streamCtx.getAppState()

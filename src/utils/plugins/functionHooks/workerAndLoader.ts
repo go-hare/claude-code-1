@@ -342,6 +342,70 @@ function replaceLoadedFunctionHooksModules(
   notifyFunctionHooksModulesLoaded(fhState().loadedModules)
 }
 
+const WORKER_FLUSH_TIMEOUT_MS = 5_000
+
+function resolveContextWindowSizeForModel(model: string): number {
+  try {
+    const { getContextWindowForModel } =
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      require('../../context.js') as typeof import('../../context.js')
+    const { getModelBetas } =
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      require('../../betas.js') as typeof import('../../betas.js')
+    const size = getContextWindowForModel(model, getModelBetas(model))
+    if (typeof size === 'number' && Number.isFinite(size) && size > 0) {
+      return size
+    }
+  } catch {
+    // fall back to model suffix heuristic when context module unavailable
+  }
+  return model.includes('[1m]') ? 1_000_000 : 200_000
+}
+
+/**
+ * Official 2.1.337 (`claude-code.d.ts` runtime alignment):
+ * - Normalize `PromptHint` `isShellMode?: true` when shell (`!`) mode is active.
+ * - Populate `context_window: { context_window_size }` on classic hook payloads
+ *   that carry `model` (excluding `SessionStart`).
+ */
+export function enrichDispatchPayload(
+  event: string,
+  payload: Record<string, unknown>,
+): Record<string, unknown> {
+  let enriched = payload
+  const isPromptHint =
+    event === 'ui.render' &&
+    (payload.site === 'PromptHint' || payload.component === 'PromptHint')
+  if (isPromptHint) {
+    const shellActive = payload.isShellMode === true || payload.mode === 'bash'
+    if (shellActive && payload.isShellMode !== true) {
+      enriched = { ...enriched, isShellMode: true as const }
+    } else if (!shellActive && 'isShellMode' in enriched) {
+      const rest = { ...enriched }
+      delete rest.isShellMode
+      enriched = rest
+    }
+  }
+  const hookEventName =
+    typeof payload.hook_event_name === 'string'
+      ? payload.hook_event_name
+      : event
+  if (
+    typeof payload.model === 'string' &&
+    payload.model.length > 0 &&
+    hookEventName !== 'SessionStart' &&
+    payload.context_window === undefined
+  ) {
+    enriched = {
+      ...enriched,
+      context_window: {
+        context_window_size: resolveContextWindowSizeForModel(payload.model),
+      },
+    }
+  }
+  return enriched
+}
+
 export class FunctionHooksWorkerClient
   implements FunctionHooksWorkerClientLike
 {
@@ -372,6 +436,14 @@ export class FunctionHooksWorkerClient
   private readonly pendingResolves = new Map<
     number,
     { resolve: (reply: WorkerReply) => void; reject: (err: Error) => void }
+  >()
+  private readonly pendingFlushes = new Map<
+    number,
+    {
+      resolve: (flushId: number) => void
+      reject: (err: Error) => void
+      timer?: ReturnType<typeof setTimeout>
+    }
   >()
   private readonly loads = new Map<
     string,
@@ -694,6 +766,17 @@ export class FunctionHooksWorkerClient
       else call.resolve(message)
       return
     }
+    if (message.type === 'flushed') {
+      const rawFlushId = (message as WorkerReply & { flushId?: unknown })
+        .flushId
+      const flushId = typeof rawFlushId === 'number' ? rawFlushId : -1
+      const flushJob = this.pendingFlushes.get(flushId)
+      if (!flushJob) return
+      this.pendingFlushes.delete(flushId)
+      if (flushJob.timer !== undefined) clearTimeout(flushJob.timer)
+      flushJob.resolve(flushId)
+      return
+    }
     if (message.type === 'press_result' || message.type === 'press_error') {
       const press = this.pendingPresses.get(message.pressId ?? -1)
       if (!press) return
@@ -855,6 +938,7 @@ export class FunctionHooksWorkerClient
     this.rejectAll(this.pendingPresses, reason)
     this.rejectAll(this.pendingBuilds, reason)
     this.rejectAll(this.pendingResolves, reason)
+    this.rejectAll(this.pendingFlushes, reason)
     this.rejectAll(this.loads, reason)
     for (const entry of this.pendingHostAborts.values()) {
       entry.ac.abort(new Error(reason))
@@ -1268,7 +1352,7 @@ export class FunctionHooksWorkerClient
         type: 'dispatch',
         id,
         event,
-        payload,
+        payload: enrichDispatchPayload(event, payload),
         environments,
         only,
         ...(callOptions?.origin !== undefined && {
@@ -1577,11 +1661,24 @@ export class FunctionHooksWorkerClient
     this.post({ type: 'press_release', environmentId, handles })
   }
 
-  flush(): Promise<number> {
+  flush(timeoutMs: number = WORKER_FLUSH_TIMEOUT_MS): Promise<number> {
     if (this.died !== undefined) return Promise.reject(new Error(this.died))
     const flushId = ++this.nextId
-    this.post({ type: 'flush', flushId })
-    return Promise.resolve(flushId)
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (!this.pendingFlushes.delete(flushId)) return
+        reject(new Error(`hooks worker flush timed out after ${timeoutMs}ms`))
+      }, timeoutMs)
+      timer.unref?.()
+      this.pendingFlushes.set(flushId, { resolve, reject, timer })
+      try {
+        this.post({ type: 'flush', flushId })
+      } catch (err) {
+        clearTimeout(timer)
+        this.pendingFlushes.delete(flushId)
+        reject(err instanceof Error ? err : new Error(String(err)))
+      }
+    })
   }
 
   abortOp(opId: number, reason?: string): void {
@@ -1594,7 +1691,12 @@ export class FunctionHooksWorkerClient
   ): Promise<number> {
     if (this.died !== undefined) return Promise.reject(new Error(this.died))
     const id = ++this.nextId
-    this.post({ type: 'dispatch_stream', id, event, payload })
+    this.post({
+      type: 'dispatch_stream',
+      id,
+      event,
+      payload: enrichDispatchPayload(event, payload),
+    })
     return Promise.resolve(id)
   }
 
@@ -1618,6 +1720,7 @@ export class FunctionHooksWorkerClient
     this.rejectAll(this.pendingPresses, reason)
     this.rejectAll(this.pendingBuilds, reason)
     this.rejectAll(this.pendingResolves, reason)
+    this.rejectAll(this.pendingFlushes, reason)
     this.rejectAll(this.loads, reason)
     for (const entry of this.pendingHostAborts.values()) {
       entry.ac.abort(new Error(reason))

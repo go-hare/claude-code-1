@@ -113,11 +113,17 @@ export function estimateMessageTokens(messages: Message[]): number {
       continue
     }
 
-    if (!Array.isArray(message.message!.content)) {
+    const content = message.message?.content
+    if (typeof content === 'string') {
+      totalTokens += roughTokenCountEstimation(content)
       continue
     }
 
-    for (const block of message.message!.content) {
+    if (!Array.isArray(content)) {
+      continue
+    }
+
+    for (const block of content) {
       if (block.type === 'text') {
         totalTokens += roughTokenCountEstimation(block.text)
       } else if (block.type === 'tool_result') {

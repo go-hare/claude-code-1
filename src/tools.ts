@@ -119,6 +119,10 @@ import { ShareOnboardingGuideTool } from './commands/team-onboarding/shareOnboar
 // densable ikw — always in the base pool; isEnabled() gates via GB + session + Ktr
 const ProposeGoalTool = require('src/tools/ProposeGoalTool/ProposeGoalTool.js')
   .ProposeGoalTool as typeof import('src/tools/ProposeGoalTool/ProposeGoalTool.js').ProposeGoalTool
+const GetGoalTool = require('src/tools/GetGoalTool/GetGoalTool.js')
+  .GetGoalTool as typeof import('src/tools/GetGoalTool/GetGoalTool.js').GetGoalTool
+const PauseGoalTool = require('src/tools/PauseGoalTool/PauseGoalTool.js')
+  .PauseGoalTool as typeof import('src/tools/PauseGoalTool/PauseGoalTool.js').PauseGoalTool
 import { TaskCreateTool } from 'src/tools/TaskCreateTool/TaskCreateTool.js'
 import { TaskGetTool } from 'src/tools/TaskGetTool/TaskGetTool.js'
 import { TaskUpdateTool } from 'src/tools/TaskUpdateTool/TaskUpdateTool.js'
@@ -277,6 +281,8 @@ export function getAllBaseTools(): Tools {
     ProjectsTool,
     ShareOnboardingGuideTool,
     ProposeGoalTool,
+    GetGoalTool,
+    PauseGoalTool,
     ...(process.env.USER_TYPE === 'ant' ? [TungstenTool] : []),
     ...(WebBrowserTool ? [WebBrowserTool] : []),
     ...(isTodoV2Enabled()
@@ -467,8 +473,10 @@ export const getTools = (permissionContext: ToolPermissionContext): Tools => {
       }
       return filterToolsByDenyRules(replSimple, permissionContext)
     }
+    const powerShellTool = getPowerShellTool()
     const simpleTools: Tool[] = [
       ...(SandboxManager.isBashToolWithheldForMxcBackend() ? [] : [BashTool]),
+      ...(powerShellTool ? [powerShellTool] : []),
       FileReadTool,
       FileEditTool,
     ]
@@ -493,11 +501,16 @@ export const getTools = (permissionContext: ToolPermissionContext): Tools => {
 
   // Filter out tools that are denied by the deny rules
   let allowedTools = filterToolsByDenyRules(tools, permissionContext)
+  const bashAvailable =
+    allowedTools.some(tool => toolMatchesName(tool, BashTool.name)) &&
+    BashTool.isEnabled()
+  let hidPrimitivesForRepl = false
 
   // When Code Mode (2.1.323 #1964) is enabled, hide non-Code-Mode tools from
   // direct use so Claude invokes tools via JavaScript inside REPL.
   if (isCodeModeEnabled()) {
     allowedTools = hideCodeModeOnlyTools(allowedTools)
+    hidPrimitivesForRepl = true
   } else if (isReplModeEnabled()) {
     // When REPL mode is enabled, hide primitive tools from direct use.
     // They're still accessible inside REPL via the VM context.
@@ -508,11 +521,29 @@ export const getTools = (permissionContext: ToolPermissionContext): Tools => {
       allowedTools = allowedTools.filter(
         tool => !REPL_ONLY_TOOLS.has(tool.name),
       )
+      hidPrimitivesForRepl = true
     }
   }
 
   const isEnabled = allowedTools.map(_ => _.isEnabled())
-  return allowedTools.filter((_, i) => isEnabled[i])
+  let enabledTools = allowedTools.filter((_, i) => isEnabled[i])
+
+  // Official 2.1.337 (`chunk-c6f2pky4.js` `if (zR() && !k && !y)`):
+  // When embedded search tools omitted Glob/Grep from the base pool, restore
+  // them if Bash is denied/withheld/disabled (unless REPL/Code Mode hid primitives).
+  if (hasEmbeddedSearchTools() && !bashAvailable && !hidPrimitivesForRepl) {
+    const fallbackSearchTools = filterToolsByDenyRules(
+      [GlobTool, GrepTool].filter(
+        tool => !enabledTools.includes(tool) && tool.isEnabled(),
+      ),
+      permissionContext,
+    )
+    if (fallbackSearchTools.length > 0) {
+      enabledTools = [...enabledTools, ...fallbackSearchTools]
+    }
+  }
+
+  return enabledTools
 }
 
 /**

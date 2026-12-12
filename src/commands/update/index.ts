@@ -1,53 +1,59 @@
 /**
-
- * densable 2.1.248 slash `/update` (alias `/restart`) — official R4n / Mhr.
-
+ * Official 2.1.337 slash `/restart` (alias `/update`) — `chunk-872997pb.js@2470082` (`iTs` / `w9n`).
  *
-
- * Tip SEA registration @186766158:
-
- *   isEnabled:()=>!1, isHidden:!0
-
- *   fleetHostCall:async({relaunch:e})=>e()
-
- * Body Mhr @192084756 still lands refuse arms incl. wU(...,GC()).
-
- *
-
- * Leftover keeps the tip gate closed; body is callable for fleetHostCall /
-
- * tests. Foreground Ket/`_G`: leftover acceptTuiRelaunch with o5/i5
-
- * extraArgs (Cmt+Rmt), env `$B()`+team+s5, injectTuiSwitch:false. Not Yk.
-
+ * Primary command name is `restart` with `aliases: ['update']` and dynamic
+ * `isEnabled` / `isHidden` gated by interactive TTY, macOS/Linux platform,
+ * non-remote/interactive session state, and `tengu_fancy_wand`.
  */
 
+import {
+  getIsNonInteractiveSession,
+  getIsRemoteMode,
+} from '../../bootstrap/state.js'
 import type { Command } from '../../commands.js'
+import { getFeatureValue_CACHED_MAY_BE_STALE } from '../../services/analytics/growthbook.js'
+import { isEnvTruthy } from '../../utils/envUtils.js'
 
-const update = {
+const RESTART_FEATURE_FLAG = 'tengu_fancy_wand'
+
+/** Official 2.1.337 `w9n` (`E9n() && sTs()`). */
+export function isRestartCommandEnabled(opts?: {
+  isTTY?: boolean
+  platform?: NodeJS.Platform
+  isNonInteractive?: boolean
+  isRemote?: boolean
+  flagEnabled?: boolean
+}): boolean {
+  const isTTY =
+    opts?.isTTY ?? Boolean(process.stdout.isTTY && process.stdin.isTTY)
+  if (!isTTY) return false
+  const platform = opts?.platform ?? process.platform
+  if (platform !== 'darwin' && platform !== 'linux') return false
+  if (opts?.isNonInteractive ?? getIsNonInteractiveSession()) return false
+  if (opts?.isRemote ?? getIsRemoteMode()) return false
+  if (isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_RESTART)) return false
+  const flagEnabled =
+    opts?.flagEnabled ??
+    getFeatureValue_CACHED_MAY_BE_STALE(RESTART_FEATURE_FLAG, false) === true
+  return flagEnabled
+}
+
+const restart = {
   type: 'local',
-
-  name: 'update',
-
-  aliases: ['restart'],
-
-  description: 'Switch to the latest version (conversation continues)',
-
+  name: 'restart',
+  aliases: ['update'],
+  get description() {
+    return 'Restart Claude Code and keep this session'
+  },
   supportsNonInteractive: false,
-
-  // official tip SEA: isEnabled:()=>!1, isHidden:!0
-
-  isEnabled: () => false,
-
-  isHidden: true,
-
-  // official tip SEA: fleetHostCall:async({relaunch:e})=>e()
-
+  isEnabled: () => isRestartCommandEnabled(),
+  get isHidden() {
+    return !isRestartCommandEnabled()
+  },
   fleetHostCall: async ({ relaunch }) => {
     await relaunch()
   },
-
   load: () => import('./update.js'),
 } satisfies Command
 
-export default update
+export default restart

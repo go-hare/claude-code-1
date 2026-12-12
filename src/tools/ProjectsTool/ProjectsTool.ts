@@ -1,9 +1,11 @@
 /**
- * Official 2.1.331 ProjectsTool (chunks #2667, #3453).
+ * Official 2.1.337 ProjectsTool (`chunk-gesw1ds7.js` & `tools-external.d.ts`).
  *
- * Read-only access to Claude Projects knowledge items (`list`, `search`,
- * `read`) delegated through an injectable per-`SessionHost` provider so
- * diskless and multi-tenant hosts never touch local disk.
+ * Read and write access to the session's attached claude.ai Project
+ * (`project_info`, `project_read`, `project_search`, `project_write`,
+ * `project_delete`, `project_memory_list`, `project_memory_read`) delegated
+ * through an injectable per-`SessionHost` provider so diskless and
+ * multi-tenant hosts never touch local disk unexpectedly.
  */
 
 import { z } from 'zod/v4'
@@ -19,89 +21,306 @@ import { getBootstrapSessionHost, HostSlot } from 'src/utils/sessionHost.js'
 
 export const PROJECTS_TOOL_NAME = 'Projects'
 
+export const PROJECTS_METHODS = [
+  'project_info',
+  'project_read',
+  'project_search',
+  'project_write',
+  'project_delete',
+  'project_memory_list',
+  'project_memory_read',
+] as const
+
+export type ProjectsToolMethod = (typeof PROJECTS_METHODS)[number]
+
 const PROJECTS_TOOL_DESCRIPTION =
-  'List, search, and read knowledge items attached to Claude Projects.'
+  "Read, search, write, and manage documents and memory in the session's attached claude.ai Project."
 
 const PROJECTS_TOOL_PROMPT = [
-  'Use this read-only tool to list, search, or read knowledge items in Claude Projects.',
-  '- `action: "list"` lists available project documents (optionally scoped by `project_id`, `page`, and `limit`).',
-  '- `action: "search"` (default) searches project knowledge using `query` (optionally scoped by `project_id`, `page`, and `limit`).',
-  '- `action: "read"` reads a specific document by `doc_id` (optionally with `project_id` and `page`).',
+  "Use this tool to interact with the session's attached claude.ai Project.",
+  '- `method: "project_info"`: read project metadata, instructions, docs, and knowledge quota.',
+  '- `method: "project_read"`: read a project document by `path`.',
+  '- `method: "project_search"`: search project knowledge using `query` (optional `n` hits, 1-15, default 5).',
+  '- `method: "project_write"`: write a project document at `path` with either `content` or `local_path` (mutually exclusive; optional `present_to_user`).',
+  '- `method: "project_delete"`: delete a project document at `path`.',
+  '- `method: "project_memory_list"`: list project memory files.',
+  '- `method: "project_memory_read"`: read a project memory file by `path`.',
 ].join('\n')
 
+const REQUIRED_FIELDS_BY_METHOD: Record<
+  ProjectsToolMethod,
+  readonly ('path' | 'query')[]
+> = {
+  project_info: [],
+  project_read: ['path'],
+  project_search: ['query'],
+  project_write: ['path'],
+  project_delete: ['path'],
+  project_memory_list: [],
+  project_memory_read: ['path'],
+}
+
+export function isReadOnlyProjectMethod(
+  method: ProjectsToolMethod | undefined,
+): boolean {
+  return (
+    method === 'project_info' ||
+    method === 'project_read' ||
+    method === 'project_search' ||
+    method === 'project_memory_list' ||
+    method === 'project_memory_read'
+  )
+}
+
+function describeProjectsCall(input?: Partial<ProjectsToolInput>): string {
+  switch (input?.method) {
+    case 'project_info':
+      return 'Read project info'
+    case 'project_read':
+      return input.path ? `Read ${input.path}` : 'Read project doc'
+    case 'project_search':
+      return input.query ? `Search "${input.query}"` : 'Search project'
+    case 'project_write': {
+      const target = input.path ?? '?'
+      const source = input.local_path ? ` from ${input.local_path}` : ''
+      return `Write ${target}${source}`
+    }
+    case 'project_delete':
+      return input.path ? `Delete ${input.path}` : 'Delete project doc'
+    case 'project_memory_list':
+      return 'List project memory'
+    case 'project_memory_read':
+      return input.path
+        ? `Read memory ${input.path}`
+        : 'Read project memory file'
+    default:
+      return 'Project'
+  }
+}
+
 const inputSchema = lazySchema(() =>
-  z
-    .strictObject({
-      action: z
-        .enum(['list', 'search', 'read'])
-        .default('search')
-        .describe('Operation to perform on project knowledge items'),
-      query: z
-        .string()
-        .optional()
-        .describe('Search query when action is "search"'),
-      project_id: z
-        .string()
-        .optional()
-        .describe('Optional project identifier to scope results'),
-      doc_id: z
-        .string()
-        .optional()
-        .describe('Document identifier when action is "read"'),
-      page: z
-        .number()
-        .int()
-        .min(1)
-        .optional()
-        .describe('1-based page number for paginated results or documents'),
-      limit: z
-        .number()
-        .int()
-        .min(1)
-        .max(50)
-        .optional()
-        .describe('Maximum number of hits to return (1-50)'),
-    })
-    .superRefine((val, ctx) => {
-      if (val.action === 'read' && (!val.doc_id || val.doc_id.trim() === '')) {
-        ctx.addIssue({
-          code: 'custom',
-          path: ['doc_id'],
-          message: 'doc_id is required when action is "read"',
-        })
-      }
-      if (val.action === 'search' && (!val.query || val.query.trim() === '')) {
-        ctx.addIssue({
-          code: 'custom',
-          path: ['query'],
-          message: 'query is required when action is "search"',
-        })
-      }
-    }),
+  z.strictObject({
+    method: z.enum(PROJECTS_METHODS),
+    path: z
+      .string()
+      .min(1)
+      .optional()
+      .describe(
+        'project_read/project_write/project_delete: doc path. project_write: an existing path is replaced in place; a new bare filename (no "/") is namespaced to "claude/<name>". project_memory_read: memory file path as listed by project_memory_list.',
+      ),
+    content: z
+      .string()
+      .optional()
+      .describe(
+        'project_write: inline doc text. Mutually exclusive with local_path.',
+      ),
+    local_path: z
+      .string()
+      .min(1)
+      .optional()
+      .describe(
+        'project_write: file path to upload directly. Mutually exclusive with content.',
+      ),
+    present_to_user: z
+      .boolean()
+      .optional()
+      .describe(
+        'project_write: true marks this doc as the file the user needs to see — the deliverable they asked for or must act on. Defaults to false; leave it unset for routine saves, notes, and bulk writes.',
+      ),
+    query: z
+      .string()
+      .min(1)
+      .optional()
+      .describe('project_search: knowledge-base query'),
+    n: z
+      .number()
+      .int()
+      .min(1)
+      .max(15)
+      .optional()
+      .describe('project_search: number of hits (default 5)'),
+  }),
 )
 type InputSchema = ReturnType<typeof inputSchema>
 export type ProjectsToolInput = z.infer<InputSchema>
 
-const projectHitSchema = lazySchema(() =>
+const projectKnowledgeSchema = lazySchema(() =>
   z.object({
-    id: z.string(),
-    title: z.string().optional(),
+    knowledge_size: z.number(),
+    max_knowledge_size: z.number(),
+  }),
+)
+
+const projectSearchHitSchema = lazySchema(() =>
+  z.object({
+    name: z.string().optional(),
+    doc_uuid: z.string().optional(),
     text: z.string().optional(),
-    project_id: z.string().optional(),
     image_attached: z.boolean().optional(),
-    page: z.number().int().min(1).optional(),
+    page: z.number().optional(),
+  }),
+)
+
+const projectSearchImageSchema = lazySchema(() =>
+  z.object({
+    content_id: z.string(),
+    page: z.number().int().optional(),
+    media_type: z.enum(['image/jpeg', 'image/png', 'image/gif', 'image/webp']),
+    data: z.string().min(1),
   }),
 )
 
 const outputSchema = lazySchema(() =>
-  z.object({
-    hits: z.array(projectHitSchema()),
-    total: z.number().int().nonnegative().optional(),
-  }),
+  z.discriminatedUnion('method', [
+    z.object({
+      method: z.literal('project_info'),
+      notice: z.string().optional(),
+      name: z.string(),
+      description: z.string(),
+      instructions: z.string(),
+      docs: z.array(
+        z.object({
+          path: z.string(),
+          created_at: z.string().nullable(),
+        }),
+      ),
+      files: z
+        .array(
+          z.object({
+            path: z.string(),
+            file_kind: z.string(),
+            created_at: z.string().nullable(),
+          }),
+        )
+        .optional(),
+      sync_sources: z
+        .array(
+          z.object({
+            type: z.string().nullable(),
+            config: z.record(z.string(), z.unknown()),
+          }),
+        )
+        .optional(),
+      knowledge: projectKnowledgeSchema(),
+    }),
+    z.object({
+      method: z.literal('project_read'),
+      notice: z.string().optional(),
+      path: z.string(),
+      version: z.string().optional(),
+      file_kind: z.string().optional(),
+      content: z.string().optional(),
+      local_file: z.string().optional(),
+      size_bytes: z.number().optional(),
+      created_at: z.string().nullable(),
+    }),
+    z.object({
+      method: z.literal('project_search'),
+      notice: z.string().optional(),
+      rag: z.boolean(),
+      hits: z.array(projectSearchHitSchema()).optional(),
+      images: z.array(projectSearchImageSchema()).optional(),
+      docs: z.array(z.string()).optional(),
+    }),
+    z.object({
+      method: z.literal('project_write'),
+      notice: z.string().optional(),
+      path: z.string(),
+      doc_uuid: z.string(),
+      version: z.string().optional(),
+      replaced: z.boolean(),
+      present_to_user: z.boolean().optional(),
+      local_path: z.string().optional(),
+    }),
+    z.object({
+      method: z.literal('project_delete'),
+      notice: z.string().optional(),
+      path: z.string(),
+      deleted: z.boolean(),
+    }),
+    z.object({
+      method: z.literal('project_memory_list'),
+      notice: z.string().optional(),
+      files: z.array(
+        z.object({
+          path: z.string(),
+          size_bytes: z.number(),
+          updated_at: z.string().nullable(),
+          truncated: z.boolean(),
+        }),
+      ),
+      truncated: z.boolean(),
+    }),
+    z.object({
+      method: z.literal('project_memory_read'),
+      notice: z.string().optional(),
+      path: z.string(),
+      content: z.string().optional(),
+      local_file: z.string().optional(),
+      size_bytes: z.number(),
+      updated_at: z.string().nullable(),
+      truncated: z.boolean(),
+    }),
+  ]),
 )
 type OutputSchema = ReturnType<typeof outputSchema>
-export type ProjectsToolHit = z.infer<ReturnType<typeof projectHitSchema>>
+export type ProjectsToolHit = z.infer<ReturnType<typeof projectSearchHitSchema>>
 export type ProjectsToolOutput = z.infer<OutputSchema>
+
+function emptyProjectsOutputForMethod(
+  input: ProjectsToolInput,
+): ProjectsToolOutput {
+  switch (input.method) {
+    case 'project_info':
+      return {
+        method: 'project_info',
+        name: '',
+        description: '',
+        instructions: '',
+        docs: [],
+        knowledge: { knowledge_size: 0, max_knowledge_size: 0 },
+      }
+    case 'project_read':
+      return {
+        method: 'project_read',
+        path: input.path ?? '',
+        created_at: null,
+      }
+    case 'project_search':
+      return {
+        method: 'project_search',
+        rag: false,
+        hits: [],
+      }
+    case 'project_write':
+      return {
+        method: 'project_write',
+        path: input.path ?? '',
+        doc_uuid: '',
+        replaced: false,
+      }
+    case 'project_delete':
+      return {
+        method: 'project_delete',
+        path: input.path ?? '',
+        deleted: false,
+      }
+    case 'project_memory_list':
+      return {
+        method: 'project_memory_list',
+        files: [],
+        truncated: false,
+      }
+    case 'project_memory_read':
+      return {
+        method: 'project_memory_read',
+        path: input.path ?? '',
+        size_bytes: 0,
+        updated_at: null,
+        truncated: false,
+      }
+  }
+}
 
 export type ProjectsToolProvider = (
   input: ProjectsToolInput,
@@ -140,7 +359,9 @@ export function hasProjectsToolProvider(
 
 export const ProjectsTool = buildTool({
   name: PROJECTS_TOOL_NAME,
-  maxResultSizeChars: 100_000,
+  searchHint: "read and write the session's attached claude.ai project",
+  backgrounding: 'never',
+  maxResultSizeChars: 300_000,
   shouldDefer: false,
 
   get inputSchema(): InputSchema {
@@ -157,42 +378,38 @@ export const ProjectsTool = buildTool({
     return PROJECTS_TOOL_PROMPT
   },
 
-  userFacingName() {
-    return PROJECTS_TOOL_NAME
+  userFacingName(input?: Partial<ProjectsToolInput>) {
+    return input?.method
+      ? `Project: ${describeProjectsCall(input)}`
+      : PROJECTS_TOOL_NAME
   },
 
   isEnabled() {
     return (
       isEnvTruthy(process.env.CLAUDE_CODE_PROJECTS_SESSION) ||
+      Boolean(process.env.CLAUDE_PROJECT_UUID) ||
       hasProjectsToolProvider()
     )
   },
 
-  isReadOnly(_input?: ProjectsToolInput) {
-    return true
+  isReadOnly(input?: ProjectsToolInput) {
+    return isReadOnlyProjectMethod(input?.method)
+  },
+  isDestructive(input?: ProjectsToolInput) {
+    return (
+      input?.method === 'project_write' || input?.method === 'project_delete'
+    )
   },
   isConcurrencySafe(_input?: ProjectsToolInput) {
-    return true
+    return false
   },
 
   toAutoClassifierInput(input: ProjectsToolInput) {
-    const action = input.action ?? 'search'
-    const parts: string[] = [action]
-    if (input.project_id) parts.push(`project=${input.project_id}`)
-    if (input.doc_id) parts.push(`doc=${input.doc_id}`)
-    if (input.query) parts.push(`query=${input.query}`)
-    return parts.join(' ')
+    return describeProjectsCall(input)
   },
 
   renderToolUseMessage(input: Partial<ProjectsToolInput>) {
-    const action = input.action ?? 'search'
-    if (action === 'read' && input.doc_id) {
-      return `read ${input.doc_id}`
-    }
-    if (input.query) {
-      return `${action}: ${input.query}`
-    }
-    return action
+    return describeProjectsCall(input)
   },
 
   mapToolResultToToolResultBlockParam(
@@ -208,6 +425,36 @@ export const ProjectsTool = buildTool({
 
   create(deps: ToolDeps) {
     return {
+      async validateInput(input: ProjectsToolInput) {
+        const missing = REQUIRED_FIELDS_BY_METHOD[input.method].filter(
+          field => {
+            const value = input[field]
+            return value === undefined || value.trim() === ''
+          },
+        )
+        if (missing.length > 0) {
+          return {
+            result: false as const,
+            message: `${input.method} requires: ${missing.join(', ')}.`,
+            errorCode: 1,
+          }
+        }
+        if (input.method === 'project_write') {
+          const sources = [input.content, input.local_path].filter(
+            v => v !== undefined,
+          )
+          if (sources.length !== 1) {
+            return {
+              result: false as const,
+              message:
+                'project_write requires exactly one of "content" or "local_path".',
+              errorCode: 1,
+            }
+          }
+        }
+        return { result: true as const }
+      },
+
       async checkPermissions(input: ProjectsToolInput) {
         return {
           behavior: 'allow' as const,
@@ -216,10 +463,6 @@ export const ProjectsTool = buildTool({
       },
 
       async call(input: ProjectsToolInput, callCtx) {
-        const normalizedInput: ProjectsToolInput = {
-          ...input,
-          action: input.action ?? 'search',
-        }
         const providerHost = deps.session?.host ?? getBootstrapSessionHost()
         const provider = getProjectsToolProvider(providerHost)
         if (!provider) {
@@ -227,19 +470,28 @@ export const ProjectsTool = buildTool({
             'Projects tool is unavailable: no Projects provider is registered for this session.',
           )
         }
-        const result = await provider(normalizedInput, {
+        const rawResult = await provider(input, {
           signal: callCtx.signal,
         })
-        const hits = Array.isArray(result?.hits) ? result.hits : []
-        const limitedHits =
-          normalizedInput.limit !== undefined
-            ? hits.slice(0, normalizedInput.limit)
-            : hits
+        if (!rawResult || typeof rawResult !== 'object') {
+          return {
+            data: emptyProjectsOutputForMethod(input),
+          }
+        }
+        if (
+          rawResult.method === 'project_search' &&
+          input.n !== undefined &&
+          Array.isArray(rawResult.hits)
+        ) {
+          return {
+            data: {
+              ...rawResult,
+              hits: rawResult.hits.slice(0, input.n),
+            },
+          }
+        }
         return {
-          data: {
-            hits: limitedHits,
-            total: result?.total ?? hits.length,
-          },
+          data: rawResult,
         }
       },
     }

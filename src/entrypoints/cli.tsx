@@ -702,9 +702,8 @@ async function main(): Promise<void> {
         const isRm = bgVerb === 'rm';
         const isRespawn = bgVerb === 'respawn';
         const isStop = bgVerb === 'stop';
-        if (!isRm && !isRespawn && !isStop) {
-          const mapped = bgVerb === 'ps' ? 'status' : bgVerb;
-          console.error(`[deprecated] Use: claude daemon ${mapped}${bgRestArgs[0] ? ' ' + bgRestArgs[0] : ''}`);
+        if (bgVerb === 'ps') {
+          console.error(`[deprecated] Use: claude daemon status${bgRestArgs[0] ? ' ' + bgRestArgs[0] : ''}`);
         }
         profileCheckpoint('cli_daemon_path');
         // Official emO bg path: loadFastPathPolicy (warn-only for logs/stop/kill/rm style).
@@ -732,9 +731,10 @@ async function main(): Promise<void> {
         const { initSinks } = await import('../utils/sinks.js');
         initSinks();
         if (isRm) {
-          // densable: y.rmHandler(t[1]) — top-level, not nested under daemon only
+          // Official 2.1.337 `qHc`: forward full bgRestArgs so --discard-unpushed
+          // and --force-remove-worktree flags are preserved.
           const bg = await import('../cli/bg.js');
-          await bg.rmHandler(bgRestArgs[0]);
+          await bg.rmHandler(bgRestArgs[0], bgRestArgs.slice(1));
           // densable process.exit after analytics drain; exitCode already set by handler
           process.exit(process.exitCode ?? 0);
         }

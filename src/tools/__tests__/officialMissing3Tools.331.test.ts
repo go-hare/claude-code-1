@@ -440,7 +440,11 @@ describe('Official 2.1.331 Missing 3 Tools (OfferChromeSetup, ShowOnboardingRole
         expect(hasProjectsToolProvider()).toBe(false)
         expect(ProjectsTool.isEnabled()).toBe(false)
 
-        disposeA = registerProjectsToolProvider(() => ({ hits: [], total: 0 }))
+        disposeA = registerProjectsToolProvider(() => ({
+          method: 'project_search',
+          rag: false,
+          hits: [],
+        }))
         expect(hasProjectsToolProvider()).toBe(true)
         expect(ProjectsTool.isEnabled()).toBe(true)
         expect(
@@ -471,10 +475,30 @@ describe('Official 2.1.331 Missing 3 Tools (OfferChromeSetup, ShowOnboardingRole
       })
     })
 
-    test('create(createExplicitToolDeps()) runs list, search, read with zero ALS and never touches disk when diskless', async () => {
+    test('create(createExplicitToolDeps()) runs 2.1.337 project methods with zero ALS and never touches disk when diskless', async () => {
       expect(hasActiveSessionAls()).toBe(false)
-      expect(ProjectsTool.isReadOnly({ action: 'search' })).toBe(true)
-      expect(ProjectsTool.isConcurrencySafe({ action: 'search' })).toBe(true)
+      expect(
+        ProjectsTool.isReadOnly({ method: 'project_search', query: 'x' }),
+      ).toBe(true)
+      expect(
+        ProjectsTool.isReadOnly({
+          method: 'project_write',
+          path: 'notes.md',
+          content: 'hi',
+        }),
+      ).toBe(false)
+      expect(
+        ProjectsTool.isDestructive?.({
+          method: 'project_delete',
+          path: 'notes.md',
+        }),
+      ).toBe(true)
+      expect(
+        ProjectsTool.isConcurrencySafe({
+          method: 'project_search',
+          query: 'x',
+        }),
+      ).toBe(false)
       expect(ProjectsTool.shouldDefer).toBe(false)
 
       const disklessSessionA = makeTestSession(true)
@@ -488,41 +512,63 @@ describe('Official 2.1.331 Missing 3 Tools (OfferChromeSetup, ShowOnboardingRole
       const dispose = registerProjectsToolProvider(
         async (input, { signal }) => {
           receivedCalls.push({ input, aborted: signal.aborted })
-          if (input.action === 'list') {
+          if (input.method === 'project_info') {
             return {
-              hits: [
-                { id: 'doc-1', title: 'Q4 Plan', project_id: 'proj-1' },
-                { id: 'doc-2', title: 'Architecture', project_id: 'proj-1' },
-                { id: 'doc-3', title: 'Runbook', project_id: 'proj-1' },
+              method: 'project_info',
+              name: 'Core Project',
+              description: 'Main docs',
+              instructions: 'Be thorough',
+              docs: [
+                { path: 'q4-plan.md', created_at: '2026-01-01T00:00:00Z' },
+                { path: 'arch.md', created_at: '2026-01-02T00:00:00Z' },
               ],
-              total: 3,
+              knowledge: { knowledge_size: 100, max_knowledge_size: 10000 },
             }
           }
-          if (input.action === 'read') {
+          if (input.method === 'project_read') {
             return {
-              hits: [
-                {
-                  id: input.doc_id ?? 'doc-1',
-                  title: 'Q4 Plan',
-                  text: 'Revenue targets and milestones.',
-                  project_id: input.project_id ?? 'proj-1',
-                  image_attached: true,
-                  page: input.page ?? 1,
-                },
-              ],
-              total: 1,
+              method: 'project_read',
+              path: input.path ?? 'q4-plan.md',
+              content: 'Revenue targets and milestones.',
+              created_at: '2026-01-01T00:00:00Z',
+            }
+          }
+          if (input.method === 'project_write') {
+            return {
+              method: 'project_write',
+              path: input.path ?? 'claude/out.md',
+              doc_uuid: 'doc-uuid-1',
+              replaced: false,
+              present_to_user: input.present_to_user,
+            }
+          }
+          if (input.method === 'project_delete') {
+            return {
+              method: 'project_delete',
+              path: input.path ?? 'old.md',
+              deleted: true,
             }
           }
           return {
+            method: 'project_search',
+            rag: true,
             hits: [
               {
-                id: 'doc-2',
-                title: 'Architecture',
+                name: 'arch.md',
+                doc_uuid: 'doc-2',
                 text: `Matched query: ${input.query ?? ''}`,
-                project_id: input.project_id ?? 'proj-1',
+              },
+              {
+                name: 'q4-plan.md',
+                doc_uuid: 'doc-1',
+                text: 'Second hit',
+              },
+              {
+                name: 'runbook.md',
+                doc_uuid: 'doc-3',
+                text: 'Third hit',
               },
             ],
-            total: 1,
           }
         },
         disklessSessionA.host,
@@ -534,56 +580,44 @@ describe('Official 2.1.331 Missing 3 Tools (OfferChromeSetup, ShowOnboardingRole
         const callCtx = createToolCallContext({ toolUseId: 'tu_proj_1' })
 
         const perm = await instanceA.checkPermissions?.(
-          { action: 'search', query: 'architecture' },
+          { method: 'project_search', query: 'architecture' },
           callCtx,
         )
         expect(perm).toEqual({
           behavior: 'allow',
-          updatedInput: { action: 'search', query: 'architecture' },
+          updatedInput: { method: 'project_search', query: 'architecture' },
         })
 
-        // list with limit=2 caps hits while preserving provider total=3
-        const listRes = await instanceA.call(
-          { action: 'list', project_id: 'proj-1', limit: 2 },
-          callCtx,
-        )
-        expect(listRes.data.hits).toHaveLength(2)
-        expect(listRes.data.total).toBe(3)
-
-        // search
+        // project_search with n=2 caps hits
         const searchRes = await instanceA.call(
-          { action: 'search', query: 'architecture', project_id: 'proj-1' },
+          { method: 'project_search', query: 'architecture', n: 2 },
           callCtx,
         )
-        expect(searchRes.data).toEqual({
-          hits: [
-            {
-              id: 'doc-2',
-              title: 'Architecture',
-              text: 'Matched query: architecture',
-              project_id: 'proj-1',
-            },
-          ],
-          total: 1,
-        })
+        expect(searchRes.data.method).toBe('project_search')
+        if (searchRes.data.method === 'project_search') {
+          expect(searchRes.data.hits).toHaveLength(2)
+          expect(searchRes.data.hits?.[0]?.text).toBe(
+            'Matched query: architecture',
+          )
+        }
 
-        // read with page & image_attached
+        // project_info
+        const infoRes = await instanceA.call(
+          { method: 'project_info' },
+          callCtx,
+        )
+        expect(infoRes.data.method).toBe('project_info')
+
+        // project_read
         const readRes = await instanceA.call(
-          { action: 'read', doc_id: 'doc-1', project_id: 'proj-1', page: 2 },
+          { method: 'project_read', path: 'q4-plan.md' },
           callCtx,
         )
         expect(readRes.data).toEqual({
-          hits: [
-            {
-              id: 'doc-1',
-              title: 'Q4 Plan',
-              text: 'Revenue targets and milestones.',
-              project_id: 'proj-1',
-              image_attached: true,
-              page: 2,
-            },
-          ],
-          total: 1,
+          method: 'project_read',
+          path: 'q4-plan.md',
+          content: 'Revenue targets and milestones.',
+          created_at: '2026-01-01T00:00:00Z',
         })
         expect(ProjectsTool.outputSchema.safeParse(readRes.data).success).toBe(
           true,
@@ -602,79 +636,72 @@ describe('Official 2.1.331 Missing 3 Tools (OfferChromeSetup, ShowOnboardingRole
         const depsB = createExplicitToolDeps({ session: disklessSessionB })
         await expect(
           ProjectsTool.create(depsB).call(
-            { action: 'search', query: 'secret' },
+            { method: 'project_search', query: 'secret' },
             callCtx,
           ),
         ).rejects.toThrow('no Projects provider is registered')
         expect(receivedCalls).toHaveLength(3)
 
-        // Input schema defaults, action-specific requirements (P2-6), & bounds validation
-        const parsedDefault = ProjectsTool.inputSchema.safeParse({
-          query: 'roadmap',
-        })
-        expect(parsedDefault.success).toBe(true)
-        if (parsedDefault.success) {
-          expect(parsedDefault.data.action).toBe('search')
-          expect(parsedDefault.data.query).toBe('roadmap')
-        }
-        // P2-6: search requires non-empty trimmed query (including default action)
+        // Input schema & method-specific validateInput checks
         expect(ProjectsTool.inputSchema.safeParse({}).success).toBe(false)
         expect(
-          ProjectsTool.inputSchema.safeParse({ action: 'search' }).success,
-        ).toBe(false)
-        expect(
-          ProjectsTool.inputSchema.safeParse({ action: 'search', query: '' })
+          ProjectsTool.inputSchema.safeParse({ method: 'project_info' })
             .success,
-        ).toBe(false)
-        expect(
-          ProjectsTool.inputSchema.safeParse({
-            action: 'search',
-            query: '   ',
-          }).success,
-        ).toBe(false)
-        // P2-6: read requires non-empty trimmed doc_id
-        expect(
-          ProjectsTool.inputSchema.safeParse({ action: 'read' }).success,
-        ).toBe(false)
-        expect(
-          ProjectsTool.inputSchema.safeParse({ action: 'read', doc_id: '' })
-            .success,
-        ).toBe(false)
-        expect(
-          ProjectsTool.inputSchema.safeParse({ action: 'read', doc_id: '   ' })
-            .success,
-        ).toBe(false)
-        expect(
-          ProjectsTool.inputSchema.safeParse({
-            action: 'read',
-            doc_id: 'doc-1',
-          }).success,
-        ).toBe(true)
-        // list requires neither doc_id nor query
-        expect(
-          ProjectsTool.inputSchema.safeParse({ action: 'list' }).success,
         ).toBe(true)
         expect(
-          ProjectsTool.inputSchema.safeParse({ action: 'list', limit: 0 })
-            .success,
-        ).toBe(false)
-        expect(
-          ProjectsTool.inputSchema.safeParse({ action: 'list', limit: 51 })
-            .success,
-        ).toBe(false)
-        expect(
           ProjectsTool.inputSchema.safeParse({
-            action: 'read',
-            doc_id: 'doc-1',
-            page: 0,
+            method: 'project_search',
+            query: 'roadmap',
+            n: 0,
           }).success,
         ).toBe(false)
         expect(
           ProjectsTool.inputSchema.safeParse({
-            action: 'list',
+            method: 'project_search',
+            query: 'roadmap',
+            n: 16,
+          }).success,
+        ).toBe(false)
+        expect(
+          ProjectsTool.inputSchema.safeParse({
+            method: 'project_info',
             unknownKey: true,
           }).success,
         ).toBe(false)
+
+        expect(
+          await instanceA.validateInput?.(
+            { method: 'project_search' },
+            callCtx,
+          ),
+        ).toEqual({
+          result: false,
+          message: 'project_search requires: query.',
+          errorCode: 1,
+        })
+        expect(
+          await instanceA.validateInput?.({ method: 'project_read' }, callCtx),
+        ).toEqual({
+          result: false,
+          message: 'project_read requires: path.',
+          errorCode: 1,
+        })
+        expect(
+          await instanceA.validateInput?.(
+            {
+              method: 'project_write',
+              path: 'a.md',
+              content: 'x',
+              local_path: '/tmp/a.md',
+            },
+            callCtx,
+          ),
+        ).toEqual({
+          result: false,
+          message:
+            'project_write requires exactly one of "content" or "local_path".',
+          errorCode: 1,
+        })
       } finally {
         dispose()
       }
@@ -744,10 +771,14 @@ describe('Official 2.1.331 Missing 3 Tools (OfferChromeSetup, ShowOnboardingRole
         const deps = createExplicitToolDeps({ session })
         const callCtx = createToolCallContext({ toolUseId: 'tu_proj_null' })
         const res = await ProjectsTool.create(deps).call(
-          { action: 'list' },
+          { method: 'project_search', query: 'x' },
           callCtx,
         )
-        expect(res.data).toEqual({ hits: [], total: 0 })
+        expect(res.data).toEqual({
+          method: 'project_search',
+          rag: false,
+          hits: [],
+        })
       } finally {
         dispose()
       }

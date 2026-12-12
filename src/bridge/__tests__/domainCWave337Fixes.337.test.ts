@@ -593,8 +593,12 @@ describe('Domain C Wave 337 P0/P1/P2 behavioral regressions', () => {
       { cwd: repo },
     )
 
-    // Modify bracket and glob-star files only
-    writeFileSync(join(repo, 'app/[id]/page.tsx'), 'export const x = 2\n')
+    // Modify bracket and glob-star files only (change byte length so git's
+    // stat cache never treats same-second writes as racily clean)
+    writeFileSync(
+      join(repo, 'app/[id]/page.tsx'),
+      'export const x = 2 // modified\n',
+    )
     writeFileSync(join(repo, 'notes/a*b.md'), 'line one\nline two\n')
 
     const prevCwd = process.cwd()

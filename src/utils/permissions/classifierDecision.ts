@@ -1,5 +1,7 @@
 import { feature } from 'bun:bundle'
+import { getFeatureValue_CACHED_MAY_BE_STALE } from 'src/services/analytics/growthbook.js'
 import { ASK_USER_QUESTION_TOOL_NAME } from 'src/tools/AskUserQuestionTool/prompt.js'
+import { isEnvDefinedFalsy, isEnvTruthy } from '../envUtils.js'
 import { ENTER_PLAN_MODE_TOOL_NAME } from 'src/tools/EnterPlanModeTool/constants.js'
 import { EXIT_PLAN_MODE_TOOL_NAME } from 'src/tools/ExitPlanModeTool/constants.js'
 import { FILE_READ_TOOL_NAME } from 'src/tools/FileReadTool/prompt.js'
@@ -58,7 +60,8 @@ const SAFE_YOLO_ALLOWLISTED_TOOLS = new Set([
   TASK_STOP_TOOL_NAME,
   'TaskOutput', // retired legacy tool name
   // Plan mode / UI
-  ASK_USER_QUESTION_TOOL_NAME,
+  // Official 2.1.337 (`chunk-872997pb.js@1528739` `$On`): AskUserQuestion is
+  // NOT unconditionally allowlisted past the auto-mode classifier.
   ENTER_PLAN_MODE_TOOL_NAME,
   EXIT_PLAN_MODE_TOOL_NAME,
   // Swarm coordination (internal mailbox/team state only — teammates have
@@ -96,11 +99,33 @@ export function isAutoModeFastPathExcludedTool(toolName: string): boolean {
 }
 
 /**
+ * Official 2.1.337 (`chunk-872997pb.js@1528739` `$On`):
+ * Whether `AskUserQuestion` should be checked by the auto-mode classifier
+ * before showing the interactive question dialog. Defaults to enabled (`true`)
+ * unless `CLAUDE_CODE_AUTO_MODE_CLASSIFY_ASK_USER_QUESTION` is explicitly set
+ * to a falsy value (`0` / `false`) or GrowthBook disables it.
+ */
+export function shouldClassifyAskUserQuestionInAutoMode(): boolean {
+  const raw = process.env.CLAUDE_CODE_AUTO_MODE_CLASSIFY_ASK_USER_QUESTION
+  if (raw !== undefined && raw.trim() !== '') {
+    if (isEnvDefinedFalsy(raw)) return false
+    if (isEnvTruthy(raw)) return true
+  }
+  const config = getFeatureValue_CACHED_MAY_BE_STALE<{
+    classifyAskUserQuestion?: boolean
+  } | null>('tengu_auto_mode_config', null)
+  return config?.classifyAskUserQuestion !== false
+}
+
+/**
  * Official NDu name-only half: static safe builtins.
  * Chrome MCP safe tools are input-dependent — use
  * `isChromeMcpSafeForAutoMode` at the call site.
  */
 export function isAutoModeAllowlistedTool(toolName: string): boolean {
+  if (toolName === ASK_USER_QUESTION_TOOL_NAME) {
+    return !shouldClassifyAskUserQuestionInAutoMode()
+  }
   return (
     toolName === YOLO_CLASSIFIER_TOOL_NAME ||
     SAFE_YOLO_ALLOWLISTED_TOOLS.has(toolName)

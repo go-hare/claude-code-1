@@ -197,14 +197,48 @@ export function isWaitingOnUser(): boolean {
   return getSessionStateHost().nestedChainIdleTracker.waitingOnUser
 }
 
+/** Read current mainLoopRefcount from the single-owner session tracker. */
+export function getMainLoopRefcount(): number {
+  return getSessionStateHost().nestedChainIdleTracker.mainLoopRefcount
+}
+
+/** Read current nested blocked chain count from the single-owner session tracker. */
+export function getNestedBlockedChainCount(): number {
+  return getSessionStateHost().nestedChainIdleTracker.nestedBlockedChainCount
+}
+
+/** Read current nested blocked chain refcounts from the single-owner session tracker. */
+export function getNestedBlockedChains(): Readonly<Record<string, number>> {
+  return getSessionStateHost().nestedChainIdleTracker.nestedBlockedChains
+}
+
+/**
+ * Sync the tracker's session state without firing `stateListener` (safe to call
+ * from bridge state listeners and unit tests).
+ */
+export function setSessionTrackerState(state: SessionState): void {
+  const hostState = getSessionStateHost()
+  hostState.currentState = state
+  hostState.nestedChainIdleTracker.setState(state)
+}
+
+/** Sweep orphaned critical-path waits when mainLoopRefcount drops to 0. */
+export function sweepOrphanedCriticalPathWaits(): number {
+  const hostState = getSessionStateHost()
+  const keys = [...hostState.criticalPathWaitKeys]
+  if (keys.length === 0) return 0
+  for (const key of keys) {
+    hostState.criticalPathWaitKeys.delete(key)
+    hostState.nestedChainIdleTracker.notifyNestedPromptUnblocking(key)
+  }
+  return keys.length
+}
+
 /** Official setMainLoopRefcount densable (+ #41 orphan critical-path sweep). */
 export function setMainLoopRefcount(n: number): void {
   const hostState = getSessionStateHost()
-  if (n === 0 && hostState.criticalPathWaitKeys.size > 0) {
-    for (const key of [...hostState.criticalPathWaitKeys]) {
-      hostState.criticalPathWaitKeys.delete(key)
-      hostState.nestedChainIdleTracker.notifyNestedPromptUnblocking(key)
-    }
+  if (n === 0) {
+    sweepOrphanedCriticalPathWaits()
   }
   hostState.nestedChainIdleTracker.setMainLoopRefcount(n)
 }
@@ -245,6 +279,11 @@ export function isUserDecisionPending(): boolean {
   return getSessionStateHost().userDecisionsPending > 0
 }
 
+/** Read current pending user-decision count from the single-owner session state. */
+export function getUserDecisionsPendingCount(): number {
+  return getSessionStateHost().userDecisionsPending
+}
+
 /** Official 2.1.335 (#41, `Ver.userDecisionPendingChanged`). */
 export function onUserDecisionPendingChanged(
   listener: (pending: boolean) => void,
@@ -261,11 +300,24 @@ export function onUserDecisionPendingChanged(
  * Register a plugin critical-path wait (`ui.ask` / `ui.pane(wait: true)`) on
  * the real `nestedChainIdleTracker` so `waitingOnUser` fires immediately and
  * queued IDE/Desktop turns unblock instead of stalling.
+ * Returns `true` when `key` was newly registered.
  */
-export function notifyCriticalPathWaitBlocking(key: string): void {
+export function notifyCriticalPathWaitBlocking(key: string): boolean {
+  if (isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_NESTED_CHAIN_IDLE)) {
+    return false
+  }
   const hostState = getSessionStateHost()
-  hostState.criticalPathWaitKeys.add(key)
-  hostState.nestedChainIdleTracker.notifyNestedPromptBlocking(key)
+  const tracker = hostState.nestedChainIdleTracker
+  if (tracker.droppedChainAgentIds[key]) {
+    return false
+  }
+  const wasNew = tracker.nestedBlockedChains[key] === undefined
+  tracker.notifyNestedPromptBlocking(key)
+  if (wasNew && tracker.nestedBlockedChains[key] !== undefined) {
+    hostState.criticalPathWaitKeys.add(key)
+    return true
+  }
+  return false
 }
 
 /** Official 2.1.335 (#41, `Ver.notifyCriticalPathWaitUnblocking`). */
@@ -280,6 +332,15 @@ export function notifyCriticalPathWaitUnblocking(key: string): void {
 /** Official 2.1.335 (#41): inspect active critical-path wait keys on real sessionState. */
 export function getCriticalPathWaitKeys(): readonly string[] {
   return [...getSessionStateHost().criticalPathWaitKeys]
+}
+
+/** Reset critical-path & nested-chain tracker state for tests. */
+export function resetCriticalPathState(): void {
+  const hostState = getSessionStateHost()
+  hostState.userDecisionsPending = 0
+  hostState.criticalPathWaitKeys.clear()
+  hostState.currentState = 'idle'
+  hostState.nestedChainIdleTracker.reset()
 }
 
 /** Official notifyNestedPromptBlocking densable. */

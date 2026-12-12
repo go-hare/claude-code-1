@@ -15,8 +15,22 @@ import { RootSessionSlot, getBootstrapSession } from '../../sessionHost.js'
 import {
   beginUserDecision as beginSessionUserDecision,
   endUserDecision as endSessionUserDecision,
+  getCriticalPathWaitKeys as getSessionCriticalPathWaitKeys,
+  getMainLoopRefcount as getSessionMainLoopRefcount,
+  getNestedBlockedChainCount as getSessionNestedBlockedChainCount,
+  getNestedBlockedChains as getSessionNestedBlockedChains,
+  getSessionState,
+  getUserDecisionsPendingCount as getSessionUserDecisionsPendingCount,
+  isUserDecisionPending as isSessionUserDecisionPending,
+  isWaitingOnUser as isSessionWaitingOnUser,
   notifyCriticalPathWaitBlocking as notifySessionCriticalPathWaitBlocking,
   notifyCriticalPathWaitUnblocking as notifySessionCriticalPathWaitUnblocking,
+  notifyNestedPromptBlocking as notifySessionNestedPromptBlocking,
+  notifyNestedPromptUnblocking as notifySessionNestedPromptUnblocking,
+  resetCriticalPathState as resetSessionCriticalPathState,
+  setMainLoopRefcount as setSessionMainLoopRefcount,
+  setSessionTrackerState,
+  sweepOrphanedCriticalPathWaits as sweepSessionOrphanedCriticalPathWaits,
 } from '../../sessionState.js'
 import {
   functionHookPatternMatches,
@@ -93,18 +107,17 @@ export const CRITICAL_PATH_WAIT_REGISTERED_EVENT =
 
 export type CriticalPathSessionState = 'idle' | 'running' | 'requires_action'
 
+/**
+ * Facade over `sessionState.ts` (single owner of `mainLoopRefcount`,
+ * `nestedBlockedChains`, `criticalPathWaitKeys`, `userDecisionsPending`, and
+ * `waitingOnUser`). Eliminates state split between plugin critical-path waits
+ * and the real session loop refcount / orphan sweep.
+ */
 export class PluginCriticalPathCoordinator {
-  userDecisionsPending = 0
-  currentState: CriticalPathSessionState = 'idle'
-  mainLoopRefcount = 0
-  nestedBlockedChains: Record<string, boolean> = Object.create(null)
-  nestedBlockedChainCount = 0
-  criticalPathWaitKeys: Record<string, boolean> = Object.create(null)
   lastWaitingOnUser = false
   chainExcessLogged = false
   refusedLeads = new WeakSet<object>()
   writtenSlim = new WeakSet<object>()
-  private readonly forwardToSessionState: boolean
 
   onWaitingOnUserChanged?: (waiting: boolean) => void
   onUserDecisionPendingChanged?: (pending: boolean) => void
@@ -114,84 +127,104 @@ export class PluginCriticalPathCoordinator {
     meta: Record<string, unknown>,
   ) => void
 
-  constructor(options?: { forwardToSessionState?: boolean }) {
-    this.forwardToSessionState = options?.forwardToSessionState === true
+  constructor(_options?: { forwardToSessionState?: boolean }) {}
+
+  get userDecisionsPending(): number {
+    return getSessionUserDecisionsPendingCount()
+  }
+
+  get currentState(): CriticalPathSessionState {
+    return getSessionState()
+  }
+
+  get mainLoopRefcount(): number {
+    return getSessionMainLoopRefcount()
+  }
+
+  get nestedBlockedChainCount(): number {
+    return getSessionNestedBlockedChainCount()
+  }
+
+  get nestedBlockedChains(): Record<string, boolean> {
+    const out: Record<string, boolean> = Object.create(null)
+    for (const key of Object.keys(getSessionNestedBlockedChains())) {
+      out[key] = true
+    }
+    return out
+  }
+
+  get criticalPathWaitKeys(): Record<string, boolean> {
+    const out: Record<string, boolean> = Object.create(null)
+    for (const key of getSessionCriticalPathWaitKeys()) {
+      out[key] = true
+    }
+    return out
   }
 
   beginUserDecision(): void {
-    this.userDecisionsPending += 1
-    if (this.forwardToSessionState) {
-      beginSessionUserDecision()
-    }
-    if (this.userDecisionsPending === 1) {
+    const prev = getSessionUserDecisionsPendingCount()
+    beginSessionUserDecision()
+    if (prev === 0 && getSessionUserDecisionsPendingCount() === 1) {
       this.onUserDecisionPendingChanged?.(true)
     }
     this.emitIfWaitingChanged()
   }
 
   endUserDecision(): void {
-    if (this.userDecisionsPending === 0) return
-    this.userDecisionsPending -= 1
-    if (this.forwardToSessionState) {
-      endSessionUserDecision()
-    }
-    if (this.userDecisionsPending === 0) {
+    if (getSessionUserDecisionsPendingCount() === 0) return
+    endSessionUserDecision()
+    if (getSessionUserDecisionsPendingCount() === 0) {
       this.onUserDecisionPendingChanged?.(false)
     }
     this.emitIfWaitingChanged()
   }
 
   get userDecisionPending(): boolean {
-    return this.userDecisionsPending > 0
+    return isSessionUserDecisionPending()
   }
 
   getState(): CriticalPathSessionState {
-    return this.currentState
+    return getSessionState()
   }
 
   setState(state: CriticalPathSessionState): void {
-    this.currentState = state
+    setSessionTrackerState(state)
     this.emitIfWaitingChanged()
   }
 
   get waitingOnUser(): boolean {
-    return (
-      this.currentState === 'requires_action' &&
-      this.mainLoopRefcount - this.nestedBlockedChainCount <= 0
-    )
+    return isSessionWaitingOnUser()
   }
 
   setMainLoopRefcount(count: number): void {
-    this.mainLoopRefcount = count
-    if (count === 0) {
-      this.sweepOrphanedCriticalPathWaits()
+    const hadCriticalWaits =
+      count === 0 ? getSessionCriticalPathWaitKeys().length : 0
+    setSessionMainLoopRefcount(count)
+    if (hadCriticalWaits > 0) {
+      this.emitLog('warn', 'critical_path_wait_outlived_brackets', {
+        swept: hadCriticalWaits,
+        nested_blocked_chain_count: getSessionNestedBlockedChainCount(),
+        session_state: getSessionState(),
+      })
     }
     this.emitIfWaitingChanged()
   }
 
   sweepOrphanedCriticalPathWaits(): number {
-    const keys = Object.keys(this.criticalPathWaitKeys)
-    if (keys.length === 0) return 0
-    for (const key of keys) {
-      delete this.criticalPathWaitKeys[key]
-      if (this.nestedBlockedChains[key] !== undefined) {
-        delete this.nestedBlockedChains[key]
-        if (this.nestedBlockedChainCount > 0) {
-          this.nestedBlockedChainCount -= 1
-        }
-      }
-    }
+    const swept = sweepSessionOrphanedCriticalPathWaits()
+    if (swept === 0) return 0
     this.emitLog('warn', 'critical_path_wait_outlived_brackets', {
-      swept: keys.length,
-      nested_blocked_chain_count: this.nestedBlockedChainCount,
-      session_state: this.currentState,
+      swept,
+      nested_blocked_chain_count: getSessionNestedBlockedChainCount(),
+      session_state: getSessionState(),
     })
-    return keys.length
+    this.emitIfWaitingChanged()
+    return swept
   }
 
   emitIfWaitingChanged(): void {
     this.checkChainInvariant()
-    const waiting = this.waitingOnUser
+    const waiting = isSessionWaitingOnUser()
     if (waiting !== this.lastWaitingOnUser) {
       this.lastWaitingOnUser = waiting
       this.onWaitingOnUserChanged?.(waiting)
@@ -199,13 +232,15 @@ export class PluginCriticalPathCoordinator {
   }
 
   checkChainInvariant(): void {
-    if (this.nestedBlockedChainCount - this.mainLoopRefcount > 0) {
+    const blockedCount = getSessionNestedBlockedChainCount()
+    const refcount = getSessionMainLoopRefcount()
+    if (blockedCount - refcount > 0) {
       if (!this.chainExcessLogged) {
         this.chainExcessLogged = true
         this.emitLog('warn', 'nested_chain_count_exceeds_refcount', {
-          nested_blocked_chain_count: this.nestedBlockedChainCount,
-          main_loop_refcount: this.mainLoopRefcount,
-          session_state: this.currentState,
+          nested_blocked_chain_count: blockedCount,
+          main_loop_refcount: refcount,
+          session_state: getSessionState(),
         })
       }
     } else {
@@ -218,25 +253,20 @@ export class PluginCriticalPathCoordinator {
   }
 
   notifyNestedPromptUnblocking(key: string): boolean {
-    if (this.nestedBlockedChains[key] === undefined) return false
-    delete this.nestedBlockedChains[key]
-    if (this.nestedBlockedChainCount > 0) {
-      this.nestedBlockedChainCount -= 1
-    }
+    if (getSessionNestedBlockedChains()[key] === undefined) return false
+    notifySessionNestedPromptUnblocking(key)
     this.emitIfWaitingChanged()
     return true
   }
 
   notifyCriticalPathWaitBlocking(key: string): boolean {
-    if (this.registerBlockedChain(key, false)) {
-      this.criticalPathWaitKeys[key] = true
-      if (this.forwardToSessionState) {
-        notifySessionCriticalPathWaitBlocking(key)
-      }
+    const registered = notifySessionCriticalPathWaitBlocking(key)
+    if (registered) {
+      this.emitIfWaitingChanged()
       this.emitLog('info', CRITICAL_PATH_WAIT_REGISTERED_EVENT, {
-        nested_blocked_chain_count: this.nestedBlockedChainCount,
-        main_loop_refcount: this.mainLoopRefcount,
-        session_state: this.currentState,
+        nested_blocked_chain_count: getSessionNestedBlockedChainCount(),
+        main_loop_refcount: getSessionMainLoopRefcount(),
+        session_state: getSessionState(),
       })
       return true
     }
@@ -244,20 +274,15 @@ export class PluginCriticalPathCoordinator {
   }
 
   notifyCriticalPathWaitUnblocking(key: string): void {
-    this.notifyNestedPromptUnblocking(key)
-    if (this.nestedBlockedChains[key] === undefined) {
-      delete this.criticalPathWaitKeys[key]
-    }
-    if (this.forwardToSessionState) {
-      notifySessionCriticalPathWaitUnblocking(key)
-    }
+    notifySessionCriticalPathWaitUnblocking(key)
+    this.emitIfWaitingChanged()
   }
 
   registerBlockedChain(key: string, _isPrompt: boolean): boolean {
     if (process.env.CLAUDE_CODE_DISABLE_NESTED_CHAIN_IDLE) return false
-    if (this.nestedBlockedChains[key] !== undefined) return false
-    this.nestedBlockedChains[key] = true
-    this.nestedBlockedChainCount += 1
+    if (getSessionNestedBlockedChains()[key] !== undefined) return false
+    notifySessionNestedPromptBlocking(key)
+    if (getSessionNestedBlockedChains()[key] === undefined) return false
     this.emitIfWaitingChanged()
     return true
   }
@@ -270,9 +295,9 @@ export class PluginCriticalPathCoordinator {
   givesWay(reason?: string): boolean {
     if (reason === 'force') return true
     return (
-      this.userDecisionsPending > 0 ||
-      Object.keys(this.criticalPathWaitKeys).length > 0 ||
-      this.waitingOnUser
+      isSessionUserDecisionPending() ||
+      getSessionCriticalPathWaitKeys().length > 0 ||
+      isSessionWaitingOnUser()
     )
   }
 
@@ -288,12 +313,7 @@ export class PluginCriticalPathCoordinator {
   }
 
   reset(): void {
-    this.userDecisionsPending = 0
-    this.currentState = 'idle'
-    this.mainLoopRefcount = 0
-    this.nestedBlockedChains = Object.create(null)
-    this.nestedBlockedChainCount = 0
-    this.criticalPathWaitKeys = Object.create(null)
+    resetSessionCriticalPathState()
     this.lastWaitingOnUser = false
     this.chainExcessLogged = false
   }

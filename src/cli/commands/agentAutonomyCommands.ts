@@ -24,6 +24,207 @@ export function formatAgentsAuthHint(hasCredentials: boolean): string | null {
   return 'Not signed in. Press l to sign in, or run claude /login.'
 }
 
+export type UltrareviewCliOptions = {
+  json?: boolean
+  timeout?: string
+  post?: boolean
+  trustWorkspace?: boolean
+  list?: string
+  output?: string
+  maxCost?: string
+  reviewMd?: string
+}
+
+type UltrareviewCliDeps = {
+  argv?: readonly string[]
+  writeStdout?: (text: string) => void
+  writeStderr?: (text: string) => void
+  checkTrust?: typeof import('../../commands/review/ultrareviewHeadless.js')['checkUltrareviewWorkspaceTrust']
+  checkOverage?: typeof import('../../commands/review/reviewRemote.js')['checkOverageGate']
+  launchReview?: typeof import('../../commands/review/reviewRemote.js')['launchRemoteReview']
+}
+
+/**
+ * Official 2.1.337 (`chunk-2jst2xv7.js@36102` + `chunk-3ta447nv.js` + `chunk-j75s9stj.js`):
+ * Execute `claude ultrareview [target]` (instead of exiting silently after the
+ * workspace trust check). Validates eval-only hidden options, enforces workspace
+ * trust, checks the overage gate, and invokes `launchRemoteReview`.
+ */
+export async function runUltrareviewCliAction(
+  target: string | undefined,
+  opts: UltrareviewCliOptions,
+  extraArgs: readonly string[] = [],
+  deps?: UltrareviewCliDeps,
+): Promise<number> {
+  const argv = deps?.argv ?? process.argv
+  const writeStdout =
+    deps?.writeStdout ?? ((text: string) => process.stdout.write(text))
+  const writeStderr =
+    deps?.writeStderr ?? ((text: string) => process.stderr.write(text))
+
+  // Official 2.1.337 `chunk-3ta447nv.js`: reject eval-only options when not
+  // running `claude ultrareview eval`, and validate eval flag incompatibilities.
+  if (target !== 'eval') {
+    const evalOnlyFlags: Array<[string, string | undefined]> = [
+      ['--list', opts.list],
+      ['--output', opts.output],
+      ['--max-cost', opts.maxCost],
+      ['--review-md', opts.reviewMd],
+    ]
+    for (const [flagName, flagValue] of evalOnlyFlags) {
+      if (flagValue !== undefined) {
+        writeStderr(`error: unknown option '${flagName}'\n`)
+        return 1
+      }
+    }
+  } else {
+    const maxCostNum = opts.maxCost === undefined ? null : Number(opts.maxCost)
+    if (
+      maxCostNum !== null &&
+      !(Number.isFinite(maxCostNum) && maxCostNum > 0)
+    ) {
+      writeStderr('--max-cost takes a number of US dollars above 0.\n')
+      return 1
+    }
+    if (opts.list !== undefined && extraArgs.length > 0) {
+      writeStderr(
+        'Give the pull requests as arguments or with --list, not both.\n',
+      )
+      return 1
+    }
+    if (
+      opts.json !== undefined ||
+      opts.timeout !== undefined ||
+      opts.post !== undefined ||
+      opts.trustWorkspace !== undefined
+    ) {
+      writeStderr(
+        "--json, --timeout, --post, --no-post and --trust-workspace don't work with eval. Leave them out.\n",
+      )
+      return 1
+    }
+    if (opts.list === '-') {
+      writeStderr(
+        '--list takes a file, not "-": put the list in a file, or give the pull requests as arguments.\n',
+      )
+      return 1
+    }
+  }
+
+  const checkTrust =
+    deps?.checkTrust ??
+    (await import('../../commands/review/ultrareviewHeadless.js'))
+      .checkUltrareviewWorkspaceTrust
+  const trust = checkTrust({
+    trustWorkspace: opts.trustWorkspace,
+    argv,
+    jsonMode: opts.json,
+  })
+  if (!trust.trusted) {
+    writeStderr(`${trust.message}\n`)
+    return 1
+  }
+
+  const shouldPost =
+    !argv.includes('--no-post') && opts.post === true && argv.includes('--post')
+  const parsedTimeout = opts.timeout !== undefined ? Number(opts.timeout) : NaN
+  const timeoutMinutes =
+    Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? parsedTimeout : 45
+
+  const reviewRemoteMod =
+    deps?.checkOverage && deps?.launchReview
+      ? null
+      : await import('../../commands/review/reviewRemote.js')
+  const checkOverage = deps?.checkOverage ?? reviewRemoteMod!.checkOverageGate
+  const launchReview = deps?.launchReview ?? reviewRemoteMod!.launchRemoteReview
+
+  const gate = await checkOverage({ overageConfirmed: false })
+  if (gate.kind !== 'proceed') {
+    const reasonText =
+      gate.kind === 'not-enabled'
+        ? 'Free ultrareviews used. Enable Extra Usage at https://claude.ai/settings/billing to continue.'
+        : gate.kind === 'blocked'
+          ? gate.actionUrl
+            ? `${gate.message}\n  → ${gate.actionUrl}`
+            : gate.message
+          : gate.kind === 'low-balance'
+            ? `Balance too low to launch ultrareview ($${gate.available.toFixed(2)} available, $10 minimum). Top up at https://claude.ai/settings/billing`
+            : `${gate.body || 'This review requires Extra Usage billing confirmation.'} Run /ultrareview in an interactive session to confirm.`
+    if (opts.json) {
+      writeStdout(`${JSON.stringify({ error: reasonText })}\n`)
+    } else {
+      writeStderr(`${reasonText}\n`)
+    }
+    return 1
+  }
+
+  const abortController = new AbortController()
+  const onSigint = () => {
+    abortController.abort()
+  }
+  process.once('SIGINT', onSigint)
+  try {
+    const minimalContext = {
+      abortController,
+    } as Parameters<typeof launchReview>[1]
+    const effectiveTarget =
+      target === 'eval' ? extraArgs.join(' ').trim() : (target ?? '').trim()
+    const blocks = await launchReview(
+      effectiveTarget,
+      minimalContext,
+      gate.billingNote ?? '',
+      {
+        invocation: 'claude ultrareview',
+        skipTaskRegistration: true,
+        applyFixesOnComplete: false,
+      },
+    )
+    if (!blocks || blocks.length === 0) {
+      const errMsg =
+        'Ultrareview failed to launch the remote session. Check that this is a GitHub repo and try again.'
+      if (opts.json) {
+        writeStdout(`${JSON.stringify({ error: errMsg })}\n`)
+      } else {
+        writeStderr(`${errMsg}\n`)
+      }
+      return 1
+    }
+    const outputText = blocks
+      .map(block =>
+        block.type === 'text' && typeof block.text === 'string'
+          ? block.text
+          : '',
+      )
+      .filter(Boolean)
+      .join('\n')
+    const launched = outputText.includes('Ultrareview launched')
+    if (!launched) {
+      if (opts.json) {
+        writeStdout(`${JSON.stringify({ error: outputText })}\n`)
+      } else {
+        writeStderr(`${outputText}\n`)
+      }
+      return 1
+    }
+    if (opts.json) {
+      writeStdout(
+        `${JSON.stringify({
+          status: 'launched',
+          target: effectiveTarget || null,
+          post: shouldPost,
+          timeoutMinutes,
+          message: outputText,
+        })}\n`,
+      )
+    } else {
+      writeStdout(`${outputText}\n`)
+    }
+    return 0
+  } finally {
+    process.removeListener('SIGINT', onSigint)
+  }
+}
+
 export function registerAgentAutonomyCommands(program: CommanderCommand): void {
   // `claude ssh <host> [dir]` — registered here only so --help shows it.
   // The actual interactive flow is handled by early argv rewriting in main().
@@ -193,33 +394,38 @@ export function registerAgentAutonomyCommands(program: CommanderCommand): void {
     .addOption(new Option('--output <file>').hideHelp())
     .addOption(new Option('--max-cost <dollars>').hideHelp())
     .addOption(new Option('--review-md <file>').hideHelp())
-    .action(
-      async (
-        _target: string | undefined,
-        opts: {
-          json?: boolean
-          timeout?: string
-          post?: boolean
-          trustWorkspace?: boolean
-        },
-      ) => {
-        const { checkUltrareviewWorkspaceTrust } = await import(
-          '../../commands/review/ultrareviewHeadless.js'
-        )
-        const trust = checkUltrareviewWorkspaceTrust({
-          trustWorkspace: opts.trustWorkspace,
-          argv: process.argv,
-          jsonMode: opts.json,
-        })
-        if (!trust.trusted) {
-          process.stderr.write(`${trust.message}\n`)
-          // eslint-disable-next-line custom-rules/no-process-exit
-          process.exit(1)
-        }
+    .action(async (target, opts, cmd) => {
+      const exitCode = await runUltrareviewCliAction(
+        target,
+        opts,
+        cmd.args.slice(1),
+      )
+      // eslint-disable-next-line custom-rules/no-process-exit
+      process.exit(exitCode)
+    })
+
+  // Official 2.1.337 (`chunk-2jst2xv7.js@11818` `Lr`/`pi`): accept a new copy
+  // of a pinned program (such as git or bwrap) that appeared earlier on PATH.
+  program
+    .command('accept-program [path]')
+    .description(
+      'Accept a new copy of a program Claude Code runs (such as git or bwrap) that appeared earlier on PATH. With no path, list what changed.',
+    )
+    .allowExcessArguments(false)
+    .action(async (programPath: string | undefined) => {
+      const { runAcceptProgramCommand } = await import(
+        '../../utils/storedPrograms.js'
+      )
+      const { ok, text } = await runAcceptProgramCommand(programPath)
+      if (ok) {
+        process.stdout.write(`${text}\n`)
         // eslint-disable-next-line custom-rules/no-process-exit
         process.exit(0)
-      },
-    )
+      }
+      process.stderr.write(`${text}\n`)
+      // eslint-disable-next-line custom-rules/no-process-exit
+      process.exit(1)
+    })
 
   if (feature('TRANSCRIPT_CLASSIFIER')) {
     // Skip when tengu_auto_mode_config.enabled === 'disabled' (circuit breaker).
@@ -227,7 +433,7 @@ export function registerAgentAutonomyCommands(program: CommanderCommand): void {
     if (getAutoModeEnabledStateIfCached() !== 'disabled') {
       const autoModeCmd = program
         .command('auto-mode')
-        .description('Inspect auto mode classifier configuration')
+        .description('Inspect or reset auto mode configuration')
 
       autoModeCmd
         .command('defaults')

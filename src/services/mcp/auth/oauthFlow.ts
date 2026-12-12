@@ -181,14 +181,18 @@ export async function performMCPOAuthFlow(
     const hasCustomRedirectUri = Boolean(options?.redirectUri)
     const port = hasCustomRedirectUri
       ? 0
-      : (configuredCallbackPort ?? (await findAvailablePort()))
+      : (configuredCallbackPort ?? (await findAvailablePort(preferredPort)))
     const redirectUri = options?.redirectUri ?? buildRedirectUri(port)
     logMCPDebug(
       serverName,
       hasCustomRedirectUri
         ? `Using custom redirectUri: ${redirectUri} (no localhost listener)`
         : `Using redirect port: ${port}${
-            configuredCallbackPort ? ' (from --callback-port)' : ' (ephemeral)'
+            configuredCallbackPort
+              ? ' (from --callback-port)'
+              : preferredPort && port === preferredPort
+                ? ' (reusing registered port)'
+                : ' (ephemeral)'
           }`,
     )
 
@@ -218,6 +222,12 @@ export async function performMCPOAuthFlow(
       onAuthorizationUrl,
       options?.skipBrowserOpen,
     )
+    const hasConfiguredScopeOrMetadata = Boolean(
+      serverConfig.oauth?.scopes || serverConfig.oauth?.authServerMetadataUrl,
+    )
+    if (wwwAuthParams.scope && !hasConfiguredScopeOrMetadata) {
+      provider.markStepUpPending(wwwAuthParams.scope)
+    }
 
     // Fetch and store OAuth metadata for scope information
     const authFetch = wrapAuthFetchWithHeaders(

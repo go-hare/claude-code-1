@@ -4,6 +4,7 @@ import {
   isPromptTooLongMessage,
   PROMPT_TOO_LONG_ERROR_MESSAGE,
 } from '../api/errors.js'
+import type { Tools } from '../../Tool.js'
 import type { AssistantMessage, Message } from '../../types/message.js'
 import {
   type CompactionResult,
@@ -383,6 +384,8 @@ export type TryReactiveCompactOutcome = {
   result: CompactionResult | null
   /** densable ia — set when compact threw; Ysa uses reason==="error"+detail */
   failure?: ReactiveCompactFailure
+  /** Official 2.1.345 (#300): updated tool list when oversized MCP schemas were shed */
+  shedTools?: Tools
 }
 
 export const tryReactiveCompact: (params: {
@@ -420,6 +423,7 @@ export const tryReactiveCompact: (params: {
   // non-deferred MCP tool schemas, shed them into the deferred pool first so
   // both compaction and subsequent turns stay under the prompt token limit.
   let effectiveToolUseContext = params.toolUseContext
+  let shedTools: Tools | undefined
   if (effectiveToolUseContext?.options?.tools?.length) {
     const shed = shedOversizedMcpToolsForPtl(
       effectiveToolUseContext.options.tools,
@@ -430,12 +434,20 @@ export const tryReactiveCompact: (params: {
         `reactiveCompact: shed ${shed.shedCount} oversized MCP tool(s) (${shed.shedChars} schema chars) into deferred pool`,
         { level: 'info' },
       )
-      effectiveToolUseContext = {
-        ...effectiveToolUseContext,
-        options: {
-          ...effectiveToolUseContext.options,
-          tools: shed.tools,
-        },
+      shedTools = shed.tools
+      // Persist shed tools on the live options object so both compaction and
+      // subsequent turns in query.ts use the deferred MCP tool pool instead of
+      // immediately re-hitting PTL.
+      if (!Object.isFrozen(effectiveToolUseContext.options)) {
+        effectiveToolUseContext.options.tools = shed.tools
+      } else {
+        effectiveToolUseContext = {
+          ...effectiveToolUseContext,
+          options: {
+            ...effectiveToolUseContext.options,
+            tools: shed.tools,
+          },
+        }
       }
     }
   }
@@ -462,7 +474,7 @@ export const tryReactiveCompact: (params: {
       tokenGap,
       requestCannotGoOut ?? true,
     )
-    return { result }
+    return { result, ...(shedTools && { shedTools }) }
   } catch (finalError) {
     if (
       isAbortError(finalError) ||
@@ -470,7 +482,11 @@ export const tryReactiveCompact: (params: {
       hasExactErrorMessage(finalError, ERROR_MESSAGE_INCOMPLETE_RESPONSE)
     ) {
       logForDebugging('Reactive compact aborted', { level: 'info' })
-      return { result: null, failure: { reason: 'aborted' } }
+      return {
+        result: null,
+        failure: { reason: 'aborted' },
+        ...(shedTools && { shedTools }),
+      }
     }
     const detail =
       finalError instanceof Error ? finalError.message : String(finalError)
@@ -482,6 +498,7 @@ export const tryReactiveCompact: (params: {
     return {
       result: null,
       failure: { reason: 'error', detail },
+      ...(shedTools && { shedTools }),
     }
   }
 }

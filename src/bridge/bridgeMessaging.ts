@@ -313,6 +313,73 @@ export function shouldReportRunningForMessages(
 
 // ─── Ingress routing ─────────────────────────────────────────────────────────
 
+export type InboundQueuedNotificationFrame = {
+  type: 'queued_notification'
+  notification: unknown
+}
+
+function isQueuedNotificationFrame(
+  value: unknown,
+): value is InboundQueuedNotificationFrame & { uuid?: unknown } {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    'type' in value &&
+    (value as { type?: unknown }).type === 'queued_notification'
+  )
+}
+
+function isForkDisplayFrame(value: Record<string, unknown>): boolean {
+  const type = value.type
+  return (
+    (type === 'user' || type === 'assistant' || type === 'system') &&
+    value.historical === true &&
+    value.display_only === true
+  )
+}
+
+/**
+ * Official 2.1.337 `X5i` (`chunk-zz0x6t98.js`): convert a cross-session
+ * `mcp_send_message` queued_notification payload into a synthetic inbound
+ * user frame. Returns `undefined` for non-matching notification payloads so
+ * callers can route them to the notification buffer instead.
+ */
+function tryConvertCrossSessionQueuedNotification(
+  notification: unknown,
+  frameUuid: unknown,
+  preservePriority: boolean,
+): SDKMessage | undefined {
+  if (typeof notification !== 'object' || notification === null) {
+    return undefined
+  }
+  const rec = notification as Record<string, unknown>
+  if (
+    typeof rec.notification_id !== 'string' ||
+    rec.notification_id.length === 0 ||
+    rec.origin !== 'mcp_send_message' ||
+    typeof rec.content !== 'string'
+  ) {
+    return undefined
+  }
+  const showToAutoMode = rec.show_to_auto_mode === true
+  const uuid =
+    showToAutoMode && typeof frameUuid === 'string'
+      ? frameUuid
+      : rec.notification_id
+  const userFrame: Record<string, unknown> = {
+    type: 'user',
+    uuid,
+    message: { role: 'user', content: rec.content },
+    parent_tool_use_id: null,
+    isSynthetic: true,
+    inbound_origin: 'mcp_send_message',
+  }
+  if (preservePriority && rec.priority === 'later' && !showToAutoMode) {
+    userFrame.priority = 'later'
+  }
+  return userFrame as unknown as SDKMessage
+}
+
 /**
  * Parse an ingress WebSocket message and route it to the appropriate handler.
  * Ignores messages whose UUID is in recentPostedUUIDs (echoes of what we sent)
@@ -326,9 +393,14 @@ export function handleIngressMessage(
   onInboundMessage: ((msg: SDKMessage) => void | Promise<void>) | undefined,
   onPermissionResponse?: ((response: SDKControlResponse) => void) | undefined,
   onControlRequest?: ((request: SDKControlRequest) => void) | undefined,
+  onControlCancelRequest?: ((requestId: string) => void) | undefined,
+  onQueuedNotification?:
+    | ((frame: InboundQueuedNotificationFrame) => void)
+    | undefined,
+  preserveNotificationPriority = false,
 ): void {
   try {
-    const parsed: unknown = normalizeControlMessageKeys(jsonParse(data))
+    let parsed: unknown = normalizeControlMessageKeys(jsonParse(data))
 
     // control_response is not an SDKMessage — check before the type guard
     if (isSDKControlResponse(parsed)) {
@@ -345,6 +417,55 @@ export function handleIngressMessage(
       )
       onControlRequest?.(parsed)
       return
+    }
+
+    // Official 2.1.337 `QFl` (`chunk-zz0x6t98.js`): route control_cancel_request
+    // to abort and remove the matching in-flight cancellable control request.
+    if (
+      typeof parsed === 'object' &&
+      parsed !== null &&
+      'type' in parsed &&
+      (parsed as { type?: unknown }).type === 'control_cancel_request' &&
+      'request_id' in parsed &&
+      typeof (parsed as { request_id?: unknown }).request_id === 'string'
+    ) {
+      const requestId = (parsed as { request_id: string }).request_id
+      logForDebugging(
+        `[bridge:repl] Inbound control_cancel_request request_id=${requestId}`,
+      )
+      onControlCancelRequest?.(requestId)
+      return
+    }
+
+    // Official 2.1.337 `QFl`: handle queued_notification frames — either convert
+    // cross-session `mcp_send_message` notifications into user frames or pass
+    // generic notifications to the host notification buffer.
+    if (isQueuedNotificationFrame(parsed)) {
+      const converted = tryConvertCrossSessionQueuedNotification(
+        parsed.notification,
+        parsed.uuid,
+        preserveNotificationPriority,
+      )
+      if (converted === undefined) {
+        if (onQueuedNotification) {
+          logForDebugging(
+            '[bridge:repl] Ingress message type=queued_notification',
+          )
+          onQueuedNotification({
+            type: 'queued_notification',
+            notification: parsed.notification,
+          })
+        } else {
+          logForDebugging(
+            '[bridge:repl] Ignoring queued_notification: host has no notification buffer',
+          )
+        }
+        return
+      }
+      logForDebugging(
+        '[bridge:repl] Ingress queued_notification from another session: delivering as its user frame',
+      )
+      parsed = converted
     }
 
     if (!isSDKMessage(parsed)) return
@@ -379,6 +500,21 @@ export function handleIngressMessage(
     )
 
     if (parsed.type === 'user') {
+      const userRecord = parsed as unknown as Record<string, unknown>
+      // Official 2.1.337 `QFl`: ignore historical replay frames so replayed
+      // prompts are never re-executed as fresh turns.
+      if (userRecord.isReplay === true) {
+        logForDebugging(
+          `[bridge:repl] Ignoring replay echo: uuid=${uuid ?? 'none'}`,
+        )
+        return
+      }
+      if (isForkDisplayFrame(userRecord)) {
+        logForDebugging(
+          `[bridge:repl] Ignoring fork display frame at ingress: uuid=${uuid ?? 'none'}`,
+        )
+        return
+      }
       if (uuid) recentInboundUUIDs.add(uuid)
       // #1885: Preserve inbound priority: 'later' ("Queue for later") so remote
       // messages queued for later do not interrupt the currently running turn.
@@ -684,6 +820,268 @@ export type ServerControlRequestHandlers = {
     | { ok: true; lines: string[]; totalLines: number; startLine: number }
     | { ok: false; error: string }
   >
+  /** Official 2.1.337 (`chunk-zz0x6t98.js` `e1l`): set session accent color. */
+  onSetColor?: (color: unknown) => { ok: true } | { ok: false; error: string }
+  /** Official 2.1.337: file path autocomplete suggestions for remote clients. */
+  onFileSuggestions?: (query: string) => Promise<unknown>
+  /** Official 2.1.337: context window usage breakdown for remote clients. */
+  onGetContextUsage?: (opts: {
+    detail?: unknown
+  }) => Promise<Record<string, unknown>>
+  /** Official 2.1.337: MCP server status snapshot (defaults to `{ mcpServers: [] }`). */
+  onMcpStatus?: () =>
+    | { mcpServers: unknown[] }
+    | Promise<{ mcpServers: unknown[] }>
+  /** Official 2.1.337: initiate OAuth authentication for an MCP server. */
+  onMcpAuthenticate?: (
+    serverName: string,
+    redirectUri?: string,
+    redirectUriOnly?: boolean,
+  ) => Promise<Record<string, unknown>>
+  /** Official 2.1.337: deliver OAuth callback URL for an MCP server. */
+  onMcpOauthCallbackUrl?: (
+    serverName: string,
+    callbackUrl: string,
+  ) => Promise<Record<string, unknown>>
+  /** Official 2.1.337: reconnect an MCP server. */
+  onMcpReconnect?: (serverName: string) => Promise<Record<string, unknown>>
+  /** Official 2.1.337: apply remote flag settings (`effortLevel` / `ultracode`). */
+  onApplyFlagSettings?: (
+    settings: { effortLevel?: string | null; ultracode?: boolean },
+    requestId: string,
+  ) => { ok: true } | { ok: false; error: string }
+  /** Official 2.1.337: update project-injected MCP servers over Remote Control. */
+  onMcpSetServers?: (servers: Record<string, unknown>) =>
+    | {
+        ok: true
+        added: string[]
+        removed: string[]
+        errors: Record<string, string>
+        unknownServerCount: number
+      }
+    | { ok: false; error: string }
+  /** Official 2.1.337: background active local shell task(s). */
+  onBackgroundTasks?: (
+    toolUseId: string | undefined,
+  ) => boolean | undefined | Promise<boolean | undefined>
+  /** Official 2.1.337: whether background tasks are disabled in this session. */
+  isBackgroundTasksDisabled?: () => boolean
+  /** Official 2.1.337: cancel a queued async message by UUID. */
+  onCancelAsyncMessage?: (
+    messageUuid: string,
+  ) => boolean | 'read' | Promise<boolean | 'read'>
+  /** Official 2.1.337: fork conversation into a new session. */
+  onForkConversation?: (
+    request: Record<string, unknown>,
+    ctx: { promptPending: boolean; requestId: string },
+  ) => Promise<Record<string, unknown>>
+  /** Official 2.1.337: whether any permission/dialog prompt is currently pending. */
+  hasPendingPrompts?: () => boolean
+}
+
+const ALLOWED_BRIDGE_FLAG_SETTINGS = new Set(['effortLevel', 'ultracode'])
+const MAX_FLAG_SETTINGS_UNKNOWN_KEYS = 5
+const MAX_FLAG_SETTINGS_KEY_LEN = 40
+const BACKGROUND_TASKS_DISABLED_ERROR =
+  'Background tasks are disabled in this session.'
+const BACKGROUND_TASKS_INVALID_TOOL_USE_ID_ERROR =
+  'background_tasks: tool_use_id must be a string'
+const MCP_SERVERS_NOT_ADOPTED_KEY = '(servers not adopted)'
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function makeControlErrorResponse(
+  requestId: string,
+  error: string,
+  errorCode?: string,
+): SDKControlResponse {
+  return {
+    type: 'control_response',
+    response: {
+      subtype: 'error',
+      request_id: requestId,
+      error,
+      ...(errorCode !== undefined ? { error_code: errorCode } : {}),
+    },
+  } as SDKControlResponse
+}
+
+function makeUnsupportedControlResponse(
+  requestId: string,
+  error: string,
+): SDKControlResponse {
+  return makeControlErrorResponse(requestId, error, 'unsupported_request')
+}
+
+function validateBridgeFlagSettings(raw: unknown):
+  | {
+      ok: true
+      settings: { effortLevel?: string | null; ultracode?: boolean }
+    }
+  | { ok: false; error: string } {
+  if (!isPlainRecord(raw)) {
+    return {
+      ok: false,
+      error: 'apply_flag_settings: settings must be an object',
+    }
+  }
+  const unknownKeys = Object.keys(raw).filter(
+    k => !ALLOWED_BRIDGE_FLAG_SETTINGS.has(k),
+  )
+  if (unknownKeys.length > 0) {
+    const shown = unknownKeys
+      .slice(0, MAX_FLAG_SETTINGS_UNKNOWN_KEYS)
+      .map(k =>
+        k.length > MAX_FLAG_SETTINGS_KEY_LEN
+          ? `${k.slice(0, MAX_FLAG_SETTINGS_KEY_LEN)}…`
+          : k,
+      )
+    const extra =
+      unknownKeys.length > shown.length
+        ? ` (+${unknownKeys.length - shown.length} more)`
+        : ''
+    return {
+      ok: false,
+      error: `apply_flag_settings: ${shown.join(', ')}${extra} cannot be changed over Remote Control (only effortLevel and ultracode can)`,
+    }
+  }
+  const settings: { effortLevel?: string | null; ultracode?: boolean } = {}
+  if ('effortLevel' in raw) {
+    const val = raw.effortLevel
+    if (val !== null && typeof val !== 'string') {
+      return {
+        ok: false,
+        error: 'apply_flag_settings: effortLevel must be a string or null',
+      }
+    }
+    settings.effortLevel = val
+  }
+  if ('ultracode' in raw) {
+    const val = raw.ultracode
+    if (typeof val !== 'boolean') {
+      return {
+        ok: false,
+        error: 'apply_flag_settings: ultracode must be a boolean',
+      }
+    }
+    settings.ultracode = val
+  }
+  if (!('effortLevel' in settings) && !('ultracode' in settings)) {
+    return {
+      ok: false,
+      error:
+        'apply_flag_settings: nothing to apply — only effortLevel and ultracode can be changed over Remote Control',
+    }
+  }
+  return { ok: true, settings }
+}
+
+function formatMcpSetServersErrors(
+  errors: Record<string, string>,
+  unknownServerCount: number,
+): Record<string, string> {
+  if (unknownServerCount <= 0) return errors
+  return {
+    ...errors,
+    [MCP_SERVERS_NOT_ADOPTED_KEY]: `${unknownServerCount} server(s) not adopted: a Remote Control bridge only honors the injected Project servers`,
+  }
+}
+
+function parseBackgroundTasksToolUseId(
+  raw: unknown,
+): { valid: true; toolUseId: string | undefined } | { valid: false } {
+  if (raw == null || raw === '') {
+    return { valid: true, toolUseId: undefined }
+  }
+  if (typeof raw === 'string') {
+    return { valid: true, toolUseId: raw }
+  }
+  return { valid: false }
+}
+
+function stripPathAndPluginId(
+  items: unknown,
+): Array<Record<string, unknown>> | undefined {
+  if (!Array.isArray(items)) return undefined
+  return items.map(item => {
+    if (!isPlainRecord(item)) return {}
+    const { path: _path, pluginId: _pluginId, ...rest } = item
+    return rest
+  })
+}
+
+function sanitizeBridgeContextUsage(
+  usage: Record<string, unknown>,
+): Record<string, unknown> {
+  const sanitizedAgents = stripPathAndPluginId(usage.agents)
+  const rawSkills = isPlainRecord(usage.skills) ? usage.skills : undefined
+  const sanitizedSkills = rawSkills
+    ? {
+        ...rawSkills,
+        ...(Array.isArray(rawSkills.skillFrontmatter)
+          ? {
+              skillFrontmatter: stripPathAndPluginId(
+                rawSkills.skillFrontmatter,
+              ),
+            }
+          : {}),
+      }
+    : usage.skills
+  return {
+    ...usage,
+    memoryFiles: [],
+    mcpInstructions: undefined,
+    ...(sanitizedAgents !== undefined ? { agents: sanitizedAgents } : {}),
+    ...(sanitizedSkills !== undefined ? { skills: sanitizedSkills } : {}),
+    lastCompactedAt: undefined,
+  }
+}
+
+function replyAsyncControlRequest(
+  request: SDKControlRequest,
+  transport: ReplBridgeTransport,
+  sessionId: string,
+  subtype: string,
+  result: Promise<unknown>,
+): void {
+  void result
+    .then(
+      payload =>
+        ({
+          type: 'control_response',
+          response: {
+            subtype: 'success',
+            request_id: request.request_id,
+            response: isPlainRecord(payload) ? payload : {},
+          },
+        }) satisfies SDKControlResponse,
+    )
+    .catch(
+      err =>
+        ({
+          type: 'control_response',
+          response: {
+            subtype: 'error',
+            request_id: request.request_id,
+            error: errorMessage(err),
+          },
+        }) satisfies SDKControlResponse,
+    )
+    .then(response => {
+      const event = { ...response, session_id: sessionId }
+      void transport.write(event)
+      const resultSubtype = response.response.subtype
+      rcLog(
+        `control_response: subtype=${subtype}` +
+          ` request_id=${request.request_id}` +
+          ` result=${resultSubtype}`,
+      )
+      logForDebugging(
+        `[bridge:repl] Sent control_response for ${subtype} request_id=${request.request_id} result=${resultSubtype}`,
+      )
+    })
 }
 
 export const SIDE_QUESTION_TIMEOUT_MS = 660_000
@@ -848,6 +1246,20 @@ export function handleServerControlRequest(
     onSetFastMode,
     onRecordQuestionCardAnswers,
     onReadDiffContext,
+    onSetColor,
+    onFileSuggestions,
+    onGetContextUsage,
+    onMcpStatus,
+    onMcpAuthenticate,
+    onMcpOauthCallbackUrl,
+    onMcpReconnect,
+    onApplyFlagSettings,
+    onMcpSetServers,
+    onBackgroundTasks,
+    isBackgroundTasksDisabled,
+    onCancelAsyncMessage,
+    onForkConversation,
+    hasPendingPrompts,
   } = handlers
   if (!transport) {
     logForDebugging(
@@ -1323,7 +1735,9 @@ export function handleServerControlRequest(
             },
           )
           .finally(() => {
-            cancellableRequests?.delete(request.request_id)
+            if (cancellableRequests?.get(request.request_id) === abort) {
+              cancellableRequests.delete(request.request_id)
+            }
           }),
       )
       return
@@ -1619,6 +2033,343 @@ export function handleServerControlRequest(
           subtype: 'error',
           request_id: request.request_id,
           error: `REPL bridge does not handle control_request subtype: ${req.subtype}`,
+        },
+      }
+      break
+    }
+
+    case 'set_color': {
+      const verdict = onSetColor?.(req.color)
+      if (!verdict) {
+        response = makeUnsupportedControlResponse(
+          request.request_id,
+          'set_color is not supported in this context (onSetColor callback not registered)',
+        )
+      } else if (verdict.ok) {
+        response = {
+          type: 'control_response',
+          response: {
+            subtype: 'success',
+            request_id: request.request_id,
+          },
+        }
+      } else {
+        response = makeControlErrorResponse(request.request_id, verdict.error)
+      }
+      break
+    }
+
+    case 'file_suggestions': {
+      if (!onFileSuggestions) {
+        response = makeUnsupportedControlResponse(
+          request.request_id,
+          'file_suggestions is not supported in this context (onFileSuggestions callback not registered)',
+        )
+        break
+      }
+      const query = typeof req.query === 'string' ? req.query : ''
+      replyAsyncControlRequest(
+        request,
+        transport,
+        sessionId,
+        'file_suggestions',
+        Promise.resolve()
+          .then(() => onFileSuggestions(query))
+          .then(suggestions => ({ suggestions })),
+      )
+      return
+    }
+
+    case 'get_context_usage': {
+      if (!onGetContextUsage) {
+        response = makeUnsupportedControlResponse(
+          request.request_id,
+          'get_context_usage is not supported in this context (onGetContextUsage callback not registered)',
+        )
+        break
+      }
+      replyAsyncControlRequest(
+        request,
+        transport,
+        sessionId,
+        'get_context_usage',
+        Promise.resolve()
+          .then(() => onGetContextUsage({ detail: req.detail }))
+          .then(usage => sanitizeBridgeContextUsage(usage)),
+      )
+      return
+    }
+
+    case 'mcp_status': {
+      if (!onMcpStatus) {
+        response = {
+          type: 'control_response',
+          response: {
+            subtype: 'success',
+            request_id: request.request_id,
+            response: { mcpServers: [] },
+          },
+        }
+        break
+      }
+      const statusResult = onMcpStatus()
+      if (isPromiseLike(statusResult)) {
+        replyAsyncControlRequest(
+          request,
+          transport,
+          sessionId,
+          'mcp_status',
+          Promise.resolve(statusResult),
+        )
+        return
+      }
+      response = {
+        type: 'control_response',
+        response: {
+          subtype: 'success',
+          request_id: request.request_id,
+          response: statusResult as Record<string, unknown>,
+        },
+      }
+      break
+    }
+
+    case 'mcp_authenticate':
+    case 'mcp_oauth_callback_url':
+    case 'mcp_reconnect': {
+      const serverName =
+        typeof req.serverName === 'string' ? req.serverName : ''
+      const handler =
+        req.subtype === 'mcp_authenticate'
+          ? onMcpAuthenticate &&
+            ((name: string) =>
+              onMcpAuthenticate(
+                name,
+                typeof req.redirectUri === 'string'
+                  ? req.redirectUri
+                  : undefined,
+                typeof req.redirectUriOnly === 'boolean'
+                  ? req.redirectUriOnly
+                  : undefined,
+              ))
+          : req.subtype === 'mcp_oauth_callback_url'
+            ? onMcpOauthCallbackUrl &&
+              ((name: string) =>
+                onMcpOauthCallbackUrl(
+                  name,
+                  typeof req.callbackUrl === 'string' ? req.callbackUrl : '',
+                ))
+            : onMcpReconnect
+      if (!handler) {
+        response = makeUnsupportedControlResponse(
+          request.request_id,
+          `${req.subtype} is not supported in this context (callback not registered)`,
+        )
+        break
+      }
+      replyAsyncControlRequest(
+        request,
+        transport,
+        sessionId,
+        req.subtype,
+        Promise.resolve().then(() => handler(serverName)),
+      )
+      return
+    }
+
+    case 'apply_flag_settings': {
+      const validated = validateBridgeFlagSettings(req.settings)
+      let verdict: { ok: true } | { ok: false; error: string }
+      if (!validated.ok) {
+        verdict = validated
+      } else if (!onApplyFlagSettings) {
+        response = makeUnsupportedControlResponse(
+          request.request_id,
+          'apply_flag_settings is not supported in this context (onApplyFlagSettings callback not registered)',
+        )
+        break
+      } else {
+        verdict = onApplyFlagSettings(validated.settings, request.request_id)
+      }
+      if (verdict.ok) {
+        response = {
+          type: 'control_response',
+          response: {
+            subtype: 'success',
+            request_id: request.request_id,
+          },
+        }
+      } else {
+        response = makeControlErrorResponse(request.request_id, verdict.error)
+      }
+      break
+    }
+
+    case 'mcp_set_servers': {
+      const servers = req.servers
+      const hint = 'hint' in req ? req.hint : undefined
+      let result:
+        | {
+            ok: true
+            added: string[]
+            removed: string[]
+            errors: Record<string, string>
+            unknownServerCount: number
+          }
+        | { ok: false; error: string }
+      if (servers === undefined && typeof hint === 'string') {
+        logForDebugging(
+          '[bridge:repl] mcp_set_servers carried an advisory hint and no servers; acknowledged, nothing to apply',
+        )
+        result = {
+          ok: true,
+          added: [],
+          removed: [],
+          errors: {},
+          unknownServerCount: 0,
+        }
+      } else if (!isPlainRecord(servers)) {
+        result = {
+          ok: false,
+          error: 'mcp_set_servers: servers must be an object',
+        }
+      } else if (!onMcpSetServers) {
+        response = makeUnsupportedControlResponse(
+          request.request_id,
+          'mcp_set_servers is not supported in this context (onMcpSetServers callback not registered)',
+        )
+        break
+      } else {
+        try {
+          result = onMcpSetServers(servers)
+        } catch (err) {
+          logForDebugging(
+            `[bridge:repl] mcp_set_servers handler threw: ${errorMessage(err)}`,
+            { level: 'error' },
+          )
+          result = { ok: false, error: 'mcp_set_servers failed to apply' }
+        }
+      }
+      if (result.ok) {
+        response = {
+          type: 'control_response',
+          response: {
+            subtype: 'success',
+            request_id: request.request_id,
+            response: {
+              added: result.added,
+              removed: result.removed,
+              errors: formatMcpSetServersErrors(
+                result.errors,
+                result.unknownServerCount,
+              ),
+            },
+          },
+        }
+      } else {
+        response = makeControlErrorResponse(request.request_id, result.error)
+      }
+      break
+    }
+
+    case 'background_tasks': {
+      const parsedId = parseBackgroundTasksToolUseId(req.tool_use_id)
+      if (!parsedId.valid) {
+        response = makeControlErrorResponse(
+          request.request_id,
+          BACKGROUND_TASKS_INVALID_TOOL_USE_ID_ERROR,
+        )
+        break
+      }
+      if (!onBackgroundTasks) {
+        response = makeUnsupportedControlResponse(
+          request.request_id,
+          'background_tasks is not supported in this context (callback not registered)',
+        )
+        break
+      }
+      if (isBackgroundTasksDisabled?.()) {
+        response = makeControlErrorResponse(
+          request.request_id,
+          BACKGROUND_TASKS_DISABLED_ERROR,
+        )
+        break
+      }
+      const { toolUseId } = parsedId
+      replyAsyncControlRequest(
+        request,
+        transport,
+        sessionId,
+        'background_tasks',
+        Promise.resolve()
+          .then(() => onBackgroundTasks(toolUseId))
+          .then(backgrounded =>
+            toolUseId === undefined
+              ? {}
+              : { backgrounded: Boolean(backgrounded) },
+          ),
+      )
+      return
+    }
+
+    case 'cancel_async_message': {
+      const messageUuid = req.message_uuid
+      if (typeof messageUuid !== 'string') {
+        response = makeControlErrorResponse(
+          request.request_id,
+          'cancel_async_message: message_uuid must be a string',
+        )
+        break
+      }
+      if (!onCancelAsyncMessage) {
+        response = makeUnsupportedControlResponse(
+          request.request_id,
+          'cancel_async_message is not supported in this context (callback not registered)',
+        )
+        break
+      }
+      replyAsyncControlRequest(
+        request,
+        transport,
+        sessionId,
+        'cancel_async_message',
+        Promise.resolve()
+          .then(() => onCancelAsyncMessage(messageUuid))
+          .then(res =>
+            res === true
+              ? { cancelled: true, message_uuid: messageUuid }
+              : { cancelled: res === 'read' },
+          ),
+      )
+      return
+    }
+
+    case 'fork_conversation': {
+      if (onForkConversation) {
+        replyAsyncControlRequest(
+          request,
+          transport,
+          sessionId,
+          'fork_conversation',
+          Promise.resolve().then(() =>
+            onForkConversation(req, {
+              promptPending: hasPendingPrompts?.() ?? false,
+              requestId: request.request_id,
+            }),
+          ),
+        )
+        return
+      }
+      response = {
+        type: 'control_response',
+        response: {
+          subtype: 'success',
+          request_id: request.request_id,
+          response: {
+            forked: false,
+            error: 'unsupported',
+            reason: 'requires_remote_control_server',
+          },
         },
       }
       break

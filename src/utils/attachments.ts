@@ -82,6 +82,10 @@ import {
   getDiagnosticAttachments,
   getLSPDiagnosticAttachments,
 } from './attachments/ideAndDiagnostics.js'
+import {
+  getPluginRulesAttachmentsFromContext,
+  isPluginRulesConfigured,
+} from './plugins/pluginRules.js'
 
 export type {
   AgentMentionAttachment,
@@ -473,6 +477,18 @@ export async function getAttachments(
     // relevant_memories moved to async prefetch (startRelevantMemoryPrefetch)
     maybe('dynamic_skill', () => getDynamicSkillAttachments(context)),
     maybe('skill_listing', () => getSkillListingAttachments(context, messages)),
+    ...(isPluginRulesConfigured()
+      ? [
+          maybe('plugin_rules', () =>
+            Promise.resolve(
+              getPluginRulesAttachmentsFromContext(
+                toolUseContext,
+                messages,
+              ) as unknown as Attachment[],
+            ),
+          ),
+        ]
+      : []),
     // Inter-turn skill discovery now runs via startSkillDiscoveryPrefetch
     // (query.ts, concurrent with the main turn). The blocking call that
     // previously lived here was the assistant_turn signal — 97% of those

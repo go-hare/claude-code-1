@@ -660,6 +660,7 @@ export async function cleanupWorktree(persist?: {
           await removeWorktreeDirectoryNonBlocking(worktreePath, gitRoot, {
             deregisterIfStopped: true,
             adminDir,
+            awaitBackgroundDelete: true,
           })
         if (removeCode !== 0) {
           const stillThere = await lstat(worktreePath).then(

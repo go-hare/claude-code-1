@@ -58,6 +58,7 @@ import {
 import { getToolNameForPermissionCheck } from '../../services/mcp/mcpStringUtils.js'
 import { shouldHoldConnectorApprovalWhilePluginsLoading } from '../../services/mcp/config.js'
 import { workflowNeedsUsageConsentPrompt } from './workflowUsageConsent.js'
+import { ASK_USER_QUESTION_TOOL_NAME } from 'src/tools/AskUserQuestionTool/prompt.js'
 import { POWERSHELL_TOOL_NAME } from 'src/tools/PowerShellTool/toolName.js'
 import { logForDebugging } from '../debug.js'
 import { REPL_TOOL_NAME } from 'src/tools/REPLTool/constants.js'
@@ -729,8 +730,17 @@ export const evaluateToolPermission: CanUseToolFn = async (
       ) {
         return result
       }
+      // Official 2.1.337 (`chunk-872997pb.js@5277700` `us` + `@1528739` `$On`):
+      // Do not unconditionally short-circuit `AskUserQuestion` past the auto-mode
+      // classifier; classify it by default unless opted out via
+      // `CLAUDE_CODE_AUTO_MODE_CLASSIFY_ASK_USER_QUESTION=0`/`false`.
+      const classifyAskUserQuestion =
+        tool.name === ASK_USER_QUESTION_TOOL_NAME &&
+        result.behavior === 'ask' &&
+        (classifierDecisionModule?.shouldClassifyAskUserQuestionInAutoMode() ??
+          true)
       if (
-        (tool.requiresUserInteraction?.() ||
+        ((!classifyAskUserQuestion && tool.requiresUserInteraction?.()) ||
           result.askRequiresUserInteraction === true ||
           result.afterClassifierBlock === true) &&
         result.behavior === 'ask'
@@ -912,6 +922,7 @@ export const evaluateToolPermission: CanUseToolFn = async (
         (Array.isArray(allowedDomainsInput) && allowedDomainsInput.length > 0)
       if (
         result.behavior === 'ask' &&
+        !classifyAskUserQuestion &&
         !isReplOrEvalTool &&
         !isSandboxOverride &&
         !hasSafetyCheckReason &&
@@ -999,6 +1010,12 @@ export const evaluateToolPermission: CanUseToolFn = async (
       // circuitBreaker (dangerousRemoval / backgroundOperator /
       // suspiciousWindowsPath) must hit the classifier, not plugin-origin allow.
       const pluginOrigin = pluginOriginCaller(context)
+      if (classifyAskUserQuestion && pluginOrigin !== undefined) {
+        logForDebugging(
+          `Skipping auto mode classifier for ${tool.name}: called by plugin ${pluginOrigin}`,
+        )
+        return result
+      }
       if (
         pluginOrigin !== undefined &&
         !mustAskPerson &&
@@ -1498,6 +1515,18 @@ export const evaluateToolPermission: CanUseToolFn = async (
       if (classifierResult.shouldBlock) {
         // densable transcriptTooLong + #1730 (`s1s` server_call_unavailable_input_too_long).
         if (classifierResult.transcriptTooLong) {
+          if (classifyAskUserQuestion) {
+            logForDebugging(
+              'Auto mode classifier transcript too long for AskUserQuestion, falling back to the question dialog',
+              { level: 'warn' },
+            )
+            logEvent('tengu_auto_mode_fallback_to_ask', {
+              reason:
+                'requires_user_interaction' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+              toolName: sanitizeToolNameForAnalytics(tool.name),
+            })
+            return result
+          }
           const isServerInputTooLong =
             classifierResult.errorKind ===
             SERVER_CALL_UNAVAILABLE_INPUT_TOO_LONG
@@ -1600,6 +1629,18 @@ export const evaluateToolPermission: CanUseToolFn = async (
         // edits ('acceptEdits') asks for approval instead of refusing when no
         // auto mode safety check can judge a command.
         if (classifierResult.unavailable) {
+          if (classifyAskUserQuestion) {
+            logForDebugging(
+              'Auto mode classifier unavailable for AskUserQuestion, falling back to the question dialog',
+              { level: 'warn' },
+            )
+            logEvent('tengu_auto_mode_fallback_to_ask', {
+              reason:
+                'requires_user_interaction' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+              toolName: sanitizeToolNameForAnalytics(tool.name),
+            })
+            return result
+          }
           const { shouldPlanModeAskWithoutAutoVerdict } =
             // eslint-disable-next-line @typescript-eslint/no-require-imports
             require('./permissionSetup.js') as typeof import('./permissionSetup.js')
@@ -1879,16 +1920,19 @@ export const evaluateToolPermission: CanUseToolFn = async (
 
         // If denial limit hit, fall back to prompting so the user
         // can review. We check after the classifier so we can include
-        // its reason in the prompt.
-        const denialLimitResult = handleDenialLimitExceeded(
-          newDenialState,
-          appState,
-          classifierResult.reason,
-          assistantMessage,
-          tool,
-          result,
-          context,
-        )
+        // its reason in the prompt. (Official 2.1.337: `AskUserQuestion`
+        // classified as unsafe is denied without falling back to the dialog.)
+        const denialLimitResult = classifyAskUserQuestion
+          ? null
+          : handleDenialLimitExceeded(
+              newDenialState,
+              appState,
+              classifierResult.reason,
+              assistantMessage,
+              tool,
+              result,
+              context,
+            )
         if (denialLimitResult) {
           return denialLimitResult
         }
@@ -1914,6 +1958,18 @@ export const evaluateToolPermission: CanUseToolFn = async (
       // Reset consecutive denials on success
       const newDenialState = recordSuccess(denialState)
       persistDenialState(context, newDenialState)
+
+      // Official 2.1.337 (`chunk-872997pb.js` `if (us) return l(...), Lt`):
+      // When the classifier clears `AskUserQuestion`, still return the original
+      // `ask` result so the interactive question dialog is shown to the user.
+      if (classifyAskUserQuestion) {
+        logEvent('tengu_auto_mode_fallback_to_ask', {
+          reason:
+            'requires_user_interaction' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+          toolName: sanitizeToolNameForAnalytics(tool.name),
+        })
+        return result
+      }
 
       // Official `FYn` / `po`: gate classifier allow on `!mustAskPerson`
       // (`hookAskFloor` or `personOnly: true`) — deny in `dontAsk`/non-interactive,

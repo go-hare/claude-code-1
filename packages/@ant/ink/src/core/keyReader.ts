@@ -132,9 +132,11 @@ export function readKeys(
   }
   const pasteStartedAt = inPaste ? (reader.pasteStartedAt ?? now) : null
   const pasteHoldBudgetMs =
-    inPaste && next.pasteBuffer.length > 0 && pasteStartedAt !== null
+    inPaste && pasteStartedAt !== null
       ? Math.min(
-          KEY_READER_PASTE_CHUNK_HOLD_MS,
+          next.pasteBuffer.length > 0
+            ? KEY_READER_PASTE_CHUNK_HOLD_MS
+            : KEY_READER_PASTE_MS,
           Math.max(0, pasteStartedAt + KEY_READER_PASTE_MAX_MS - now),
         )
       : KEY_READER_PASTE_MS
@@ -194,26 +196,38 @@ export function flushKeys(reader: KeyReader, now: number): KeyReadResult {
   // Official 2.1.339 (#20): keep non-empty bracketed paste open across slow
   // connection interruptions up to the chunk-hold / max-paste safety cap so
   // multi-line pastes are never flushed early and submitted line-by-line.
-  if (next.parse.mode === 'IN_PASTE' && next.parse.pasteBuffer.length > 0) {
-    const chunkRemaining =
-      KEY_READER_PASTE_CHUNK_HOLD_MS - (now - next.lastInputAt)
+  // Once KEY_READER_PASTE_MAX_MS elapses, flush immediately even if a partial
+  // escape or UTF-8 tail remains in `parse.incomplete`.
+  if (next.parse.mode === 'IN_PASTE') {
     const maxRemaining =
       next.pasteStartedAt !== null
         ? KEY_READER_PASTE_MAX_MS - (now - next.pasteStartedAt)
         : KEY_READER_PASTE_MAX_MS
-    const remaining = Math.min(chunkRemaining, maxRemaining)
-    if (remaining > 0) {
-      return { keys: [], reader: next, wakeAt: now + remaining }
+    if (maxRemaining <= 0) {
+      return readKeys(next, null, now)
+    }
+    if (next.parse.pasteBuffer.length > 0) {
+      const chunkRemaining =
+        KEY_READER_PASTE_CHUNK_HOLD_MS - (now - next.lastInputAt)
+      const remaining = Math.min(chunkRemaining, maxRemaining)
+      if (remaining > 0) {
+        return { keys: [], reader: next, wakeAt: now + remaining }
+      }
+      return readKeys(next, null, now)
     }
   }
   if (next.parse.incomplete) {
     const budget =
       next.parse.mode === 'IN_PASTE'
-        ? next.parse.pasteBuffer.length > 0
-          ? KEY_READER_PASTE_CHUNK_HOLD_MS
-          : KEY_READER_PASTE_MS
+        ? KEY_READER_PASTE_MS
         : KEY_READER_NORMAL_MS
-    const remaining = budget - (now - next.lastInputAt)
+    const remaining =
+      next.parse.mode === 'IN_PASTE' && next.pasteStartedAt !== null
+        ? Math.min(
+            budget - (now - next.lastInputAt),
+            KEY_READER_PASTE_MAX_MS - (now - next.pasteStartedAt),
+          )
+        : budget - (now - next.lastInputAt)
     if (remaining > 0) {
       return { keys: [], reader: next, wakeAt: now + remaining }
     }

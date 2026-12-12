@@ -1279,9 +1279,12 @@ export function runHeadlessStreaming<
     }
   })
 
+  let disposed = false
+
   // Official 2.1.333 (#172): wire saved-session reader for `$.session.read(id)` in print/SDK mode.
   void import('src/utils/plugins/functionHooks/runtimeWave334.js')
     .then(({ setSavedSessionsReader }) => {
+      if (disposed) return
       setSavedSessionsReader(async id => {
         try {
           const { getTranscriptPathForSession } = await import(
@@ -1340,6 +1343,7 @@ export function runHeadlessStreaming<
   let readyIdleMonitor: ReadyIdleMonitor | undefined
 
   disposeSessionListeners = () => {
+    disposed = true
     readyIdleMonitor?.cancel()
     transcriptMirrorDisposed = true
     transcriptMirrorOutput = null

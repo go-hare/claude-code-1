@@ -791,7 +791,7 @@ describe('Official 2.1.331 Bucket 5 Tools — Tool.create(deps) Migration', () =
     process.env.CLAUDE_CODE_DISABLE_NOTIFICATION_PRESENCE_CHECK = '1'
     try {
       const pushRes = await PushNotificationTool.create(deps).call(
-        { title: 'Done', body: 'All checks passed' },
+        { message: 'Done: All checks passed' },
         callCtx,
       )
       expect(pushRes.data.sent).toBe(false)

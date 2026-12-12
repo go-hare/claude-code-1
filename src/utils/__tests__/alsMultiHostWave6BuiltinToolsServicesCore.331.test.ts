@@ -1637,8 +1637,7 @@ describe('2.1.331 Wave 6 ALS multi-host isolation: Builtin Tools, Services & Cor
       }) as unknown as ToolUseContext
 
     const input = {
-      title: 'Build Ready',
-      body: 'Done',
+      message: 'Build Ready: Done',
       status: 'proactive' as const,
     }
     const b1 = createBarrier()
@@ -1647,11 +1646,7 @@ describe('2.1.331 Wave 6 ALS multi-host isolation: Builtin Tools, Services & Cor
     const [resA, resB] = await Promise.all([
       runWithNewHostSession({ id: 'push-a' }, async () => {
         _resetPushNotificationDedupForTesting()
-        _recordPushNotificationDedupForTesting(
-          input.title,
-          input.body,
-          input.status,
-        )
+        _recordPushNotificationDedupForTesting(input.message, input.status)
         const first = await PushNotificationTool.call(input, makeCtx())
         b1.release()
         await b2.promise
