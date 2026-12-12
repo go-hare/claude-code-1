@@ -56,6 +56,8 @@ import { jsonStringify } from '../../utils/slowOperations.js'
 import { getClaudeCodeUserAgent } from '../../utils/userAgent.js'
 import { logEvent } from '../analytics/index.js'
 import type { AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS } from '../analytics/metadata.js'
+import { getFeatureValue_CACHED_MAY_BE_STALE } from '../analytics/growthbook.js'
+import { isMemoryBulkInflateDisabled } from '../../utils/memoryStoreGates.js'
 import { getRetryDelay } from '../api/withRetry.js'
 import { scanForSecrets } from './secretScanner.js'
 import {
@@ -764,21 +766,50 @@ export function isTeamMemorySyncAvailable(): boolean {
 }
 
 /**
+ * Official 2.1.337 `o0` (`chunk-4emvr1d8.js`): decide whether an initial cold
+ * team-memory pull may attempt bulk inflate (`exportAll`) instead of per-file
+ * pull. Blocked when already populated, when
+ * `CLAUDE_CODE_DISABLE_MEMORY_BULK_INFLATE` is set, or when the
+ * `tengu_memory_bulk_inflate` gate is disabled.
+ */
+export function shouldAttemptMemoryBulkInflate(
+  state: Pick<SyncState, 'lastKnownChecksum' | 'serverChecksums'>,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (state.lastKnownChecksum !== null || state.serverChecksums.size > 0) {
+    return false
+  }
+  if (isMemoryBulkInflateDisabled(env)) {
+    return false
+  }
+  if (!getFeatureValue_CACHED_MAY_BE_STALE('tengu_memory_bulk_inflate', true)) {
+    return false
+  }
+  return true
+}
+
+/**
  * Pull team memory from the server and write to local directory.
  * Returns true if any files were updated.
  */
 export async function pullTeamMemory(
   state: SyncState,
-  options?: { skipEtagCache?: boolean },
+  options?: {
+    skipEtagCache?: boolean
+    env?: NodeJS.ProcessEnv
+    exportAll?: () => Promise<Record<string, string>>
+  },
 ): Promise<{
   success: boolean
   filesWritten: number
   /** Number of entries the server returned, regardless of whether they were written to disk. */
   entryCount: number
   notModified?: boolean
+  bulkInflated?: boolean
   error?: string
 }> {
   const skipEtagCache = options?.skipEtagCache ?? false
+  const env = options?.env ?? process.env
   const startTime = Date.now()
 
   if (!isUsingOAuth()) {
@@ -800,6 +831,51 @@ export async function pullTeamMemory(
       entryCount: 0,
       error: 'No git remote found',
     }
+  }
+
+  if (options?.exportAll) {
+    if (shouldAttemptMemoryBulkInflate(state, env)) {
+      try {
+        const bulkEntries = await options.exportAll()
+        state.serverChecksums.clear()
+        for (const [key, content] of Object.entries(bulkEntries)) {
+          state.serverChecksums.set(key, hashContent(content))
+        }
+        const filesWritten = await writeRemoteEntriesToLocal(bulkEntries)
+        if (filesWritten > 0) {
+          const { clearMemoryFileCaches } = await import(
+            '../../utils/claudemd.js'
+          )
+          clearMemoryFileCaches()
+        }
+        logForDebugging(
+          `team-memory-sync: bulk inflated ${filesWritten} files`,
+          { level: 'info' },
+        )
+        logPull(startTime, { success: true, filesWritten })
+        return {
+          success: true,
+          filesWritten,
+          entryCount: Object.keys(bulkEntries).length,
+          bulkInflated: true,
+        }
+      } catch (err) {
+        logForDebugging(
+          `team-memory-sync: bulk inflate unavailable (${err instanceof Error ? err.message : String(err)}) — falling back to pull`,
+          { level: 'debug' },
+        )
+      }
+    } else if (isMemoryBulkInflateDisabled(env)) {
+      logForDebugging(
+        'team-memory-sync: bulk inflate disabled via CLAUDE_CODE_DISABLE_MEMORY_BULK_INFLATE',
+        { level: 'debug' },
+      )
+    }
+  } else if (isMemoryBulkInflateDisabled(env)) {
+    logForDebugging(
+      'team-memory-sync: bulk inflate disabled via CLAUDE_CODE_DISABLE_MEMORY_BULK_INFLATE',
+      { level: 'debug' },
+    )
   }
 
   const etag = skipEtagCache ? null : state.lastKnownChecksum

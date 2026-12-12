@@ -5,6 +5,8 @@
  * `Oo`, `dn` @202409730, `Do` @202409780, `Io` @202409453) in comments.
  * Do not invent a consent store / WBe / device-key.
  */
+import { existsSync, readFileSync } from 'fs'
+import { isAbsolute, join, relative, resolve, sep } from 'path'
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
@@ -194,4 +196,232 @@ export function waitCloudPluginConsentPin(
         signal.removeEventListener('abort', onAborted)
       })
   })
+}
+
+function isPathWithinAnyRoot(
+  candidatePaths: readonly string[],
+  roots: readonly string[],
+): boolean {
+  for (const rawRoot of roots) {
+    if (!rawRoot) continue
+    const normRoot = resolve(rawRoot)
+    for (const candidate of candidatePaths) {
+      if (!candidate) continue
+      const normCandidate = resolve(candidate)
+      const rel = relative(normRoot, normCandidate)
+      if (
+        rel === '' ||
+        (!isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`))
+      ) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+/**
+ * Official 2.1.337 `chunk-2wa8c0n5.js` distrust classification:
+ * checks whether the saved consent store path falls inside launch roots,
+ * sync roots, or another writable root.
+ */
+export async function classifyPluginConsentDistrust(opts: {
+  consentPath: string
+  launchRoots: readonly string[]
+  syncRoots?: readonly string[]
+  otherWriteRoots?: readonly string[]
+  syncElsewhere?: boolean
+  realpath?: (p: string) => Promise<string>
+}): Promise<'outside' | PluginDistrustKind> {
+  try {
+    if (opts.syncElsewhere === true) return 'unknown'
+    if (!opts.consentPath || !isAbsolute(opts.consentPath)) return 'unknown'
+    const rp = opts.realpath ?? (async (p: string) => p)
+    const consentReal = await rp(opts.consentPath).catch(() => opts.consentPath)
+    const consentCandidates = [opts.consentPath, consentReal]
+
+    const expandRoots = async (roots: readonly string[]): Promise<string[]> => {
+      const expanded: string[] = []
+      for (const root of roots) {
+        if (!root) continue
+        expanded.push(root)
+        const real = await rp(root).catch(() => root)
+        if (real !== root) expanded.push(real)
+      }
+      return expanded
+    }
+
+    const launchExpanded = await expandRoots(opts.launchRoots)
+    const syncExpanded = await expandRoots(opts.syncRoots ?? [])
+    const otherExpanded = await expandRoots(opts.otherWriteRoots ?? [])
+
+    if (isPathWithinAnyRoot(consentCandidates, launchExpanded)) {
+      return 'in_launch_dir'
+    }
+    if (isPathWithinAnyRoot(consentCandidates, syncExpanded)) {
+      return 'in_sync_root'
+    }
+    if (isPathWithinAnyRoot(consentCandidates, otherExpanded)) {
+      return 'in_other_root'
+    }
+    return 'outside'
+  } catch {
+    return 'unknown'
+  }
+}
+
+export function createFileCloudPluginConsentPinHost(
+  consentPath: string,
+): CloudPluginConsentPinHost {
+  return {
+    async read(): Promise<CloudPluginConsentPinResult> {
+      try {
+        if (!existsSync(consentPath)) return 'unset'
+        const parsed = JSON.parse(readFileSync(consentPath, 'utf8')) as {
+          consent?: unknown
+        }
+        if (parsed.consent === 'accepted' || parsed.consent === 'declined') {
+          return parsed.consent
+        }
+        return 'unset'
+      } catch {
+        return 'unreadable'
+      }
+    },
+  }
+}
+
+export type CloudPluginPackResult =
+  | CloudPluginAdmissionOff
+  | {
+      feature: 'plugins'
+      report: () => {
+        state: 'on'
+        reason: 'admitted'
+        source: string
+      }
+    }
+
+/**
+ * Official 2.1.337 cloud plugin forwarding pack for headless cloud sessions.
+ * Evaluates env opt-out, consent store distrust classification, consent pin
+ * timeout/abort, and dialog settlement, emitting mapped notices.
+ */
+export function createCloudPluginsPack(): (ctx: {
+  trigger: string
+  bound: boolean
+  consentPath?: string
+  configHome?: string
+  launchRoots: readonly string[]
+  syncRoots?: readonly string[]
+  otherWriteRoots?: readonly string[]
+  syncElsewhere?: boolean
+  pin?: CloudPluginConsentPinHost | null
+  signal?: AbortSignal
+  clock?: CloudPluginConsentClock
+  dialogState?: CloudPluginDialogState
+  realpath?: (p: string) => Promise<string>
+  onNotice?: (notice: { level: string; text: string }) => void
+}) => Promise<CloudPluginPackResult> {
+  return async ctx => {
+    const reattach = ctx.trigger === 'attach'
+    if (isCloudPluginForwardingOptedOut()) {
+      return cloudPluginAdmissionOff('opted_out', 'opted_out', 'env', reattach)
+    }
+    if (ctx.dialogState && !isDialogSettled(ctx.dialogState)) {
+      return cloudPluginAdmissionOff(
+        'no_consent',
+        'no_consent',
+        'dialog_pending',
+        reattach,
+      )
+    }
+    const consentPath =
+      ctx.consentPath ??
+      (ctx.configHome ? join(ctx.configHome, 'cloud-plugins-consent.json') : '')
+    const distrust = await classifyPluginConsentDistrust({
+      consentPath,
+      launchRoots: ctx.launchRoots,
+      syncRoots: ctx.syncRoots,
+      otherWriteRoots: ctx.otherWriteRoots,
+      syncElsewhere: ctx.syncElsewhere,
+      realpath: ctx.realpath,
+    })
+    if (distrust !== 'outside') {
+      const msg = pluginDistrustCopy(distrust)
+      ctx.onNotice?.({ level: mapCloudNoticeLevel('warning'), text: msg })
+      return cloudPluginAdmissionOff(
+        'no_consent',
+        'no_consent',
+        'untrusted_store',
+        reattach,
+        { source: 'default', message: msg },
+      )
+    }
+
+    const pinHost =
+      ctx.pin !== undefined
+        ? ctx.pin
+        : createFileCloudPluginConsentPinHost(consentPath)
+    const signal = ctx.signal ?? new AbortController().signal
+    const pinResult = await waitCloudPluginConsentPin(
+      pinHost,
+      signal,
+      ctx.clock,
+    )
+    if (pinResult === 'accepted') {
+      logEvent('tengu_cloud_plugins_admission', {
+        admission:
+          'admitted' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+        source:
+          'stored' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+        reattach,
+      })
+      return {
+        feature: 'plugins',
+        report: () => ({
+          state: 'on',
+          reason: 'admitted',
+          source: 'stored',
+        }),
+      }
+    }
+    if (pinResult === 'declined') {
+      return cloudPluginAdmissionOff(
+        'declined',
+        'opted_out',
+        'stored',
+        reattach,
+        { source: 'stored' },
+      )
+    }
+    if (pinResult === 'unset') {
+      ctx.onNotice?.({
+        level: mapCloudNoticeLevel('notice'),
+        text: PLUGIN_FORWARD_UNDECIDED_COPY,
+      })
+      return cloudPluginAdmissionOff(
+        'no_consent',
+        'no_consent',
+        'undecided',
+        reattach,
+        { source: 'default', message: PLUGIN_FORWARD_UNDECIDED_COPY },
+      )
+    }
+    if (pinResult === 'unreadable') {
+      logCcrCloudPluginsForward('read_failed')
+      return cloudPluginAdmissionOff(
+        'no_consent',
+        'no_consent',
+        'read_failed',
+        reattach,
+      )
+    }
+    return cloudPluginAdmissionOff(
+      'no_consent',
+      'no_consent',
+      'aborted',
+      reattach,
+    )
+  }
 }

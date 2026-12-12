@@ -23,6 +23,12 @@ import {
 } from './modelCatalogCapabilities.js'
 import { isModelAllowed } from './modelAllowlist.js'
 import { isModelDenied } from './entitlementOverlay.js'
+import {
+  isHostManagedProviderFlag,
+  listBedrockFallbackCandidates,
+  listVertexFallbackCandidates,
+  readHostManagedAdminPin,
+} from './hostManagedProfileLists.js'
 import { detectCloudModelConfigWarnings, getAPIProvider } from './providers.js'
 
 export type ThirdPartyModelTier = 'opus' | 'sonnet' | 'haiku'
@@ -111,7 +117,7 @@ export function findStalePinnedModelTiers(
     let foundEnvVar: string | undefined
     let foundKey: string | undefined
     for (const envVar of config.envVarPriority) {
-      const raw = env[envVar]?.trim()
+      const raw = readHostManagedAdminPin(env[envVar], env)
       if (!raw) continue
       // Skip tiers pinned by managed policySettings.env (#1370)
       if (Object.hasOwn(policyEnv, envVar)) break
@@ -190,7 +196,7 @@ async function findProviderUpgradeCandidates(
 ): Promise<ThirdPartyUpgradeCandidate[]> {
   const env = opts?.env ?? process.env
   if (getAPIProvider() !== provider) return []
-  if (isEnvTruthy(env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST)) return []
+  if (isHostManagedProviderFlag(env)) return []
 
   const staleTiers = findStalePinnedModelTiers(
     defaultTierConfigsForProvider(provider),
@@ -736,6 +742,11 @@ export async function probeAndApplyThirdPartyTierDefaults(
   Partial<Record<ThirdPartyModelTier, ThirdPartyProbeFallbackResult>>
 > {
   const env = opts?.env ?? process.env
+  // Official 2.1.337 `CMc`/`TMc` (`chunk-0stpmjaj.js`): skip 3P default fallback
+  // probing when the host manages the provider configuration.
+  if (isHostManagedProviderFlag(env)) {
+    return {}
+  }
   const catalog = getDensableModelCatalog()
   const probe =
     opts?.probeModel ??
@@ -757,10 +768,17 @@ export async function probeAndApplyThirdPartyTierDefaults(
         : tier === 'sonnet'
           ? THIRD_PARTY_PROBE_ENV_KEYS.seededSonnet
           : undefined
+    const hostFallbackCandidates =
+      provider === 'bedrock'
+        ? await listBedrockFallbackCandidates(env, { tier })
+        : provider === 'vertex'
+          ? await listVertexFallbackCandidates(env, { tier })
+          : []
     const rawCandidates: Array<string | null | undefined> = [
       ...(opts?.extraCandidatesByTier?.[tier] ?? []),
       seededKey ? env[seededKey] : undefined,
       env[TIER_TO_DEFAULT_MODEL_ENV[tier]],
+      ...hostFallbackCandidates,
       ...catalog.models
         .filter(m => m.id.toLowerCase().includes(tier))
         .map(m => m.provider_ids[provider]),

@@ -10,8 +10,14 @@ import { wrapWithSessionServices } from '../context/sessionServices.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../services/analytics/growthbook.js'
 import { isEnvDefinedFalsy, isEnvTruthy } from './envUtils.js'
 import { isTmuxControlMode } from './fullscreen.js'
+import {
+  resolveAltGrAsTextMode,
+  shouldMapBsAsCtrlBackspace,
+} from './keyboardEnv.js'
 import { getPlatform, type Platform } from './platform.js'
+import { isBenchLiveCountsEnabled } from './residualFinalEnvGates.js'
 import { isScreenReaderModeEnabled } from './screenReaderGate.js'
+import { isNativeCursorEnabled as isNativeCursorFeatureGateEnabled } from './terminalFeatureGates.js'
 import {
   getActiveSessionFromAls,
   getBootstrapSession,
@@ -32,6 +38,8 @@ export function registerDefaultInkHostAdapter(): void {
     getFeatureFlag: getFeatureValue_CACHED_MAY_BE_STALE,
     isScreenReaderModeEnabled: () => isScreenReaderModeEnabled(),
     isTmuxControlMode,
+    resolveAltGrAsTextMode: wtSession => resolveAltGrAsTextMode({ wtSession }),
+    shouldMapBsAsCtrlBackspace: () => shouldMapBsAsCtrlBackspace(),
   })
 }
 
@@ -338,6 +346,12 @@ export async function createRoot(
     'storageV5' in options ? optionStorageV5 : getPinnedStorageV5()
   const root = await createInkRoot({
     ...inkOptions,
+    nativeCursor:
+      inkOptions.nativeCursor ??
+      (isEnvTruthy(process.env.CLAUDE_CODE_ACCESSIBILITY) ||
+        isScreenReaderModeEnabled() ||
+        isNativeCursorFeatureGateEnabled()),
+    benchLiveCounts: inkOptions.benchLiveCounts ?? isBenchLiveCountsEnabled(),
     timesPresses: inkOptions.timesPresses ?? isEarlyKeyGuardEnabled,
     newRenderer: inkOptions.newRenderer ?? isNewRendererEnabled(),
   })

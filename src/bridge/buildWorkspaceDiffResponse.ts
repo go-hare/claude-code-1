@@ -12,7 +12,11 @@ import { basename, dirname, isAbsolute, join } from 'path'
 import type { ToolPermissionContext } from '../Tool.js'
 import { getCwd } from '../utils/cwd.js'
 import { execFileNoThrowWithCwd } from '../utils/execFileNoThrow.js'
-import { fetchGitDiff, hunkRefForDiff } from '../utils/gitDiff.js'
+import {
+  fetchGitDiff,
+  hunkRefForDiff,
+  resolveBaseRefForDir,
+} from '../utils/gitDiff.js'
 import { formatLiteralGitPathspec, gitExe } from '../utils/git.js'
 export { formatLiteralGitPathspec }
 import {
@@ -701,6 +705,25 @@ export async function buildWorkspaceDiffResponse(
         baseRef: resolvedBaseRef,
       }
       ref = resolvedBaseRef
+    }
+  } else {
+    // Official 2.1.337 `Sn(e)` (`chunk-v08cfrc7.js`): multi-repo checkout base ref
+    // from CLAUDE_CODE_REPO_CHECKOUTS + CLAUDE_CODE_BASE_REFS / CLAUDE_CODE_BASE_REF.
+    const checkoutBaseRef = resolveBaseRefForDir(rootAfter)
+    if (typeof checkoutBaseRef === 'string') {
+      const resolvedBaseRef = await resolveWorktreeMergeBase(
+        rootAfter,
+        checkoutBaseRef,
+        checkoutBaseRef,
+      )
+      if (resolvedBaseRef) {
+        diffSource = {
+          kind: 'branch',
+          baseBranch: checkoutBaseRef,
+          baseRef: resolvedBaseRef,
+        }
+        ref = resolvedBaseRef
+      }
     }
   }
 

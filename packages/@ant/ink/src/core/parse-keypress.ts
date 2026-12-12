@@ -7,6 +7,7 @@
 import { Buffer } from 'buffer'
 import { StringDecoder } from 'string_decoder'
 import { SPECIAL_KEY_NAMES } from './events/keyboard-event.js'
+import { getInkHostAdapter } from './hostAdapter.js'
 import { familyFromTerm } from './terminalCapabilities.js'
 import { attacherCaps } from './termio/osc.js'
 import { FOCUS_IN, FOCUS_OUT, PASTE_END, PASTE_START } from './termio/csi.js'
@@ -112,17 +113,45 @@ const ORPHAN_SGR_WHOLE_TOKEN_RE = /^\[<\d+;-?\d+;-?\d+[Mm]$/
 const ORPHAN_X10_WHEEL_WHOLE_TOKEN_RE = /^\[M[\u0060-\u007f][\u0020-\uffff]{2}$/
 
 /**
- * Official Uog/Bog densable: CLAUDE_CODE_ALTGR_AS_TEXT / WT_SESSION.
- * force | off | auto (Windows Terminal default).
+ * Official 2.1.337 `Ze`/`je` (`chunk-mbxhb2zj.js`):
+ * CLAUDE_CODE_ALTGR_AS_TEXT / WT_SESSION -> force | off | auto.
  */
 function resolveAltGrAsTextMode(): 'force' | 'off' | 'auto' {
+  const wtSession = attacherCaps()?.wtSession
+  const hostResolver = getInkHostAdapter().resolveAltGrAsTextMode
+  if (hostResolver) {
+    return hostResolver(wtSession)
+  }
   const raw = process.env.CLAUDE_CODE_ALTGR_AS_TEXT
   if (raw) {
     const normalized = raw.toLowerCase().trim()
     if (['1', 'true', 'yes', 'on'].includes(normalized)) return 'force'
     if (['0', 'false', 'no', 'off'].includes(normalized)) return 'off'
   }
-  return process.env.WT_SESSION ? 'auto' : 'off'
+  return (wtSession ?? Boolean(process.env.WT_SESSION)) ? 'auto' : 'off'
+}
+
+/**
+ * Official 2.1.337 `ze`/`R5i` (`chunk-mbxhb2zj.js`):
+ * CLAUDE_CODE_BS_AS_CTRL_BACKSPACE — truthy force on, falsy force off, else
+ * win32 && not mintty/cygwin.
+ */
+function shouldMapBsAsCtrlBackspace(): boolean {
+  const hostResolver = getInkHostAdapter().shouldMapBsAsCtrlBackspace
+  if (hostResolver) {
+    return hostResolver()
+  }
+  const raw = process.env.CLAUDE_CODE_BS_AS_CTRL_BACKSPACE
+  if (raw) {
+    const normalized = raw.toLowerCase().trim()
+    if (['1', 'true', 'yes', 'on'].includes(normalized)) return true
+    if (['0', 'false', 'no', 'off'].includes(normalized)) return false
+  }
+  return (
+    process.platform === 'win32' &&
+    process.env.TERM_PROGRAM !== 'mintty' &&
+    process.env.TERM !== 'cygwin'
+  )
 }
 
 /**
@@ -1630,6 +1659,9 @@ function parseKeypress(s: string = ''): ParsedKey {
   } else if (s === '\b' || s === '\x1b\b') {
     key.name = 'backspace'
     key.meta = s.charAt(0) === '\x1b'
+    if (shouldMapBsAsCtrlBackspace()) {
+      key.ctrl = true
+    }
   } else if (s === '\x7f' || s === '\x1b\x7f') {
     key.name = 'backspace'
     key.meta = s.charAt(0) === '\x1b'

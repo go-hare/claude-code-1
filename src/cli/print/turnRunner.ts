@@ -15,9 +15,11 @@ import {
   keepSessionTurnOpen,
   letSessionTurnClose,
   decideIdleReportState,
+  hasSessionMetadataChangedListener,
   setGoalReportedListener,
   type GoalMetadataSnapshot,
 } from 'src/utils/sessionState.js'
+import { isRemoteRecapEnabled } from 'src/utils/remoteRecapGate.js'
 import { headlessProfilerCheckpoint } from 'src/utils/headlessProfiler.js'
 import { getHooksConfigFromSnapshot } from '../../utils/hooks/hooksConfigSnapshot.js'
 import {
@@ -28,6 +30,7 @@ import { normalizeNameForMCP } from '../../services/mcp/normalization.js'
 import { createAbortController } from 'src/utils/abortController.js'
 import {
   raceWithTimeoutMs,
+  resolveSyncPluginInstallTimeoutOverrideMs,
   resolveSyncPluginsInstallTimeoutMs,
   formatSyncPluginInstallTimeoutLog,
 } from 'src/utils/residualFinalEnvGates.js'
@@ -108,6 +111,7 @@ import { unassignTeammateTasks } from '../../utils/tasks.js'
 import { TEAMMATE_MESSAGE_TAG } from 'src/constants/xml.js'
 import { finalizePendingAsyncHooks } from 'src/utils/hooks/AsyncHookRegistry.js'
 import { statusListeners } from 'src/services/claudeAiLimits.js'
+import type { RemoteRecapState } from 'src/services/awaySummary.js'
 import { stopAllHookHeartbeatsForSession } from '../../utils/hooks/hookHeartbeat.js'
 
 /**
@@ -219,10 +223,17 @@ export class LocalGoalMetadataForwarder {
 export function createTurnRunner(
   streamCtx: HeadlessStreamingContext,
 ): () => Promise<void> {
+  const ccrRecapState: RemoteRecapState = {
+    startedForTurnEnd: false,
+    inFlight: null,
+  }
   const run = async () => {
     if (streamCtx.running) {
       return
     }
+    ccrRecapState.startedForTurnEnd = false
+    ccrRecapState.inFlight?.abort()
+    ccrRecapState.inFlight = null
 
     let resolveActiveRun!: () => void
     const currentRunPromise = new Promise<void>(resolve => {
@@ -418,8 +429,11 @@ export function createTurnRunner(
     // If CLAUDE_CODE_SYNC_PLUGIN(S)_INSTALL_TIMEOUT_MS is set, races against that
     // deadline and proceeds without plugins on timeout (logging an error).
     if (streamCtx.pluginInstallPromise) {
-      // Official Lmn: default 30s; env SYNC_PLUGIN(S)_INSTALL_TIMEOUT_MS override.
-      const timeoutMs = resolveSyncPluginsInstallTimeoutMs()
+      // Official 2.1.337 (`chunk-84g9fb67.js@939420` + `Xre()`): honor singular
+      // CLAUDE_CODE_SYNC_PLUGIN_INSTALL_TIMEOUT_MS override first, else 30s default.
+      const timeoutMs =
+        resolveSyncPluginInstallTimeoutOverrideMs() ??
+        resolveSyncPluginsInstallTimeoutMs()
       const raced = await raceWithTimeoutMs(
         streamCtx.pluginInstallPromise,
         timeoutMs,
@@ -928,6 +942,13 @@ export function createTurnRunner(
           decideIdleReportState() === 'idle'
         ) {
           notifySessionStateChanged('idle')
+          if (hasSessionMetadataChangedListener() && isRemoteRecapEnabled()) {
+            void import('src/services/awaySummary.js')
+              .then(({ maybeStartRemoteRecap }) => {
+                maybeStartRemoteRecap(ccrRecapState)
+              })
+              .catch(() => {})
+          }
         }
         // Drain so the idle session_state_changed SDK event (plus any
         // terminal task_notification bookends emitted during bg-agent

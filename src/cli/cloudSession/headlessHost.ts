@@ -32,6 +32,7 @@ import {
 import type { StdoutMessage } from 'src/entrypoints/sdk/controlTypes.js'
 import { attachHeadlessFeatures } from '../headlessFeatureAttach.js'
 import { createCloudHooksPack } from '../cloudHooksPack.js'
+import { createCloudPluginsPack } from '../cloudPluginForward.js'
 import { createCloudToolsPack } from '../cloudToolsPack.js'
 import { createSettingsToCloudPack } from '../settingsToCloudPack.js'
 import { composeExtraReachForCloudHooks } from '../extraReach.js'
@@ -610,10 +611,12 @@ export async function runHeadlessCloudHost(
     const configHome = getClaudeConfigHomeDir()
     const realpathSafe = (p: string): Promise<string> =>
       fsRealpath(p).catch(() => p)
+    const launchDir = getOriginalCwd()
+    const projectDir = findGitRoot(launchDir) ?? launchDir
     await composeExtraReachForCloudHooks({
       kind: 'forward',
-      launchDir: getOriginalCwd(),
-      projectDir: findGitRoot(getOriginalCwd()) ?? getOriginalCwd(),
+      launchDir,
+      projectDir,
       configHome,
       extraReachRoots: [],
       realpath: realpathSafe,
@@ -623,6 +626,7 @@ export async function runHeadlessCloudHost(
       real: await realpathSafe(configHome),
     })
     void legacyConfigFileCache({}, { path: homedir() })
+    const pluginPackNotices: HeadlessCloudNotice[] = []
     const packs = await attachHeadlessFeatures<HeadlessCloudFeaturePack>(
       [
         c =>
@@ -638,6 +642,21 @@ export async function runHeadlessCloudHost(
             trigger: c.trigger,
             bound,
             sessionId: opened.sessionId,
+          }),
+        c =>
+          createCloudPluginsPack()({
+            trigger: c.trigger,
+            bound,
+            configHome,
+            launchRoots: [launchDir, projectDir],
+            realpath: realpathSafe,
+            signal: opened.seedAbort?.signal,
+            onNotice: notice => {
+              pluginPackNotices.push({
+                level: notice.level === 'warning' ? 'warning' : 'notice',
+                text: notice.text,
+              })
+            },
           }),
         () =>
           createCloudToolsPack()({
@@ -665,7 +684,11 @@ export async function runHeadlessCloudHost(
       replayUserMessages: args.effectiveReplayUserMessages,
       includePartialMessages: args.effectiveIncludePartialMessages,
       sessionId: openedWithNotices.sessionId,
-      notices: [...applied.notices, ...(openedWithNotices.notices ?? [])],
+      notices: [
+        ...applied.notices,
+        ...(openedWithNotices.notices ?? []),
+        ...pluginPackNotices,
+      ],
       notApplied: applied.entries,
       serveOnly: honours.includes('attachServeRequest'),
       entry: opts.entry,

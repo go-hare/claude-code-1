@@ -10,6 +10,8 @@
 import { refreshAccountSkillsSyncVeto } from './accountSkillsSyncVeto.js'
 import {
   isSyncSkillsEnabled,
+  raceWithTimeoutMs,
+  resolveSyncSkillsInstallTimeoutMs,
   resolveSyncSkillsWaitTimeoutMs,
 } from './residualFinalEnvGates.js'
 import { getBootstrapSessionHost, HostSlot } from './sessionHost.js'
@@ -71,7 +73,7 @@ export async function runSyncSkillMaterialization(
   work: () =>
     | Promise<SyncSkillMaterializationResult>
     | SyncSkillMaterializationResult,
-  input?: { env?: NodeJS.ProcessEnv },
+  input?: { env?: NodeJS.ProcessEnv; installTimeoutMs?: number },
 ): Promise<SyncSkillMaterializationResult> {
   if (!syncSkillMaterializationAllowed(input?.env)) {
     try {
@@ -83,9 +85,21 @@ export async function runSyncSkillMaterialization(
       }
     }
   }
+  const installTimeoutMs =
+    input?.installTimeoutMs ?? resolveSyncSkillsInstallTimeoutMs(input?.env)
   const resolve = registerSyncSkillMaterialization(skillName)
   try {
-    const result = await work()
+    const raced = await raceWithTimeoutMs(
+      Promise.resolve().then(work),
+      installTimeoutMs,
+    )
+    const result: SyncSkillMaterializationResult =
+      raced.status === 'timeout'
+        ? {
+            ok: false,
+            reason: `install timed out after ${installTimeoutMs}ms`,
+          }
+        : raced.value
     resolve(result)
     return result
   } catch (error) {

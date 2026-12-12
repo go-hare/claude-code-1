@@ -19,6 +19,10 @@ import { initBundledWorkflows } from './bundled/init.js'
 import { buildHostBundle, makeHostHandle } from './hostHandle.js'
 import { installWorkflowNotifications } from './notifications.js'
 import { workflowReadableRoots } from './readableRoots.js'
+import type {
+  SaveDynamicWorkflowResult,
+  WorkflowSaveScope,
+} from './saveDynamicWorkflow.js'
 import {
   attachRunStatePersistence,
   getRunsDir,
@@ -107,6 +111,17 @@ export type WorkflowService = {
   loadPersistedRuns(): Promise<void>
   subscribe(listener: () => void): () => void
   listNamed(workflowDir?: string): Promise<string[]>
+  /**
+   * Official 2.1.337 `Yn`/`$r` (`chunk-etrj0n0w.js`): persist a dynamic workflow
+   * script into project or user workflows dir with symlink guard + collision check.
+   */
+  saveWorkflow(input: {
+    name: string
+    scope: WorkflowSaveScope
+    script: string
+    overwrite?: boolean
+    cwd?: string
+  }): Promise<SaveDynamicWorkflowResult>
 }
 
 type WorkflowServiceHostState = {
@@ -462,6 +477,17 @@ export function makeService(
       return listNamedWorkflows(
         workflowDir ?? join(getProjectRoot(), WORKFLOW_DIR_NAME),
       )
+    },
+
+    async saveWorkflow(input) {
+      const { saveDynamicWorkflow } = await import('./saveDynamicWorkflow.js')
+      return saveDynamicWorkflow({
+        name: input.name,
+        scope: input.scope,
+        script: input.script,
+        overwrite: input.overwrite ?? false,
+        cwd: input.cwd ?? cwdOverride ?? getProjectRoot(),
+      })
     },
   }
 }

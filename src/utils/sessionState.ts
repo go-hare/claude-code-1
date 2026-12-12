@@ -65,6 +65,8 @@ export type SessionExternalMetadata = {
   is_ultracode_active?: boolean | null
   /** Official 2.1.333 (#270): active/terminal goal snapshot for Desktop/host UIs. */
   goal?: GoalMetadataSnapshot | null
+  /** Official 2.1.337 (`chunk-6y23d5s1.js`): remote turn-end recap pushed on idle. */
+  recap?: string | null
 }
 
 /** Official 2.1.333 (#270): goal snapshot mirrored via session_metadata / onGoalReported. */
@@ -394,6 +396,10 @@ export function setSessionMetadataChangedListener(
   }
 
   cb(snapshot)
+}
+
+export function hasSessionMetadataChangedListener(): boolean {
+  return getSessionStateHost().metadataListener !== null
 }
 
 /**

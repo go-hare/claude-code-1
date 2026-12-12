@@ -4,6 +4,7 @@
  * Live phase/agent monitor is Tasks → WorkflowDetailDialog, not this screen.
  */
 
+import { readFile } from 'node:fs/promises';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Box, Text, type KeyboardEvent, useAnimationFrame } from '@anthropic/ink';
 import type { Theme } from '@anthropic/ink';
@@ -125,6 +126,8 @@ export function WorkflowHistoryDialog({
   const [loading, setLoading] = useState(true);
   const [mode, setMode] = useState<Mode>({ mode: 'list' });
   const [selected, setSelected] = useState(0);
+  const [saveOverwriteTarget, setSaveOverwriteTarget] = useState<string | null>(null);
+  const [saveNotice, setSaveNotice] = useState<string | null>(null);
   const [clockRef, now] = useAnimationFrame(1000);
   const didAutoOpenRef = useRef(false);
 
@@ -246,6 +249,38 @@ export function WorkflowHistoryDialog({
     onDone('Workflow resume queued');
   };
 
+  const saveItem = (item: HistoryItem | undefined): void => {
+    if (!item?.scriptPath) return;
+    const overwrite = saveOverwriteTarget === item.taskId;
+    const scriptPath = item.scriptPath;
+    void readFile(scriptPath, 'utf8')
+      .then(script =>
+        getWorkflowService().saveWorkflow({
+          name: item.workflowName,
+          scope: 'project',
+          script,
+          overwrite,
+        }),
+      )
+      .then(saved => {
+        setSaveOverwriteTarget(null);
+        setSaveNotice(null);
+        onDone(
+          `Saved workflow to ${saved.path}. Run it as /${saved.name} or Workflow({name: "${saved.name}"}) in future sessions.`,
+        );
+      })
+      .catch(err => {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes('Use a different name or overwrite.')) {
+          setSaveOverwriteTarget(item.taskId);
+          setSaveNotice(`${msg} Press s again to overwrite.`);
+        } else {
+          setSaveOverwriteTarget(null);
+          setSaveNotice(msg);
+        }
+      });
+  };
+
   const handleKeyDown = (e: KeyboardEvent): void => {
     if (mode.mode === 'detail') {
       if (e.key === 'left') {
@@ -262,6 +297,9 @@ export function WorkflowHistoryDialog({
       ) {
         e.preventDefault();
         resumeItem(detailItem);
+      } else if (e.key === 's' && detailItem?.scriptPath) {
+        e.preventDefault();
+        saveItem(detailItem);
       }
       return;
     }
@@ -305,9 +343,16 @@ export function WorkflowHistoryDialog({
               {canResumeWorkflowStatus(detailItem.status) && detailItem.scriptPath && detailItem.workflowRunId && (
                 <KeyboardShortcutHint shortcut="p" action="resume" />
               )}
+              {detailItem.scriptPath && (
+                <KeyboardShortcutHint
+                  shortcut="s"
+                  action={saveOverwriteTarget === detailItem.taskId ? 'overwrite' : 'save'}
+                />
+              )}
             </Byline>
           )}
         >
+          {saveNotice ? <Text color="warning">{saveNotice}</Text> : null}
           {detailItem.summary ? <Text>{detailItem.summary}</Text> : null}
           {detailItem.scriptPath ? <Text color="subtle">script: {detailItem.scriptPath}</Text> : null}
           {detailItem.workflowRunId ? <Text color="subtle">runId: {detailItem.workflowRunId}</Text> : null}

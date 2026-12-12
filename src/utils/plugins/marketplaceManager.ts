@@ -65,6 +65,11 @@ import {
 } from './marketplace/types.js'
 
 export {
+  loadPluginDirectoryMarketplaceByPurpose,
+  loadPluginDirectoryMarketplaceListing,
+  PLUGIN_DIRECTORY_MARKETPLACE_NAME,
+} from './pluginDirectoryMarketplace.js'
+export {
   clearMarketplacesCache,
   getMarketplace,
   getMarketplaceCacheOnly,

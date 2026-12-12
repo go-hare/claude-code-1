@@ -254,6 +254,48 @@ export type RemoteToolsBridgeCloseInfo = {
   willReconnect: boolean
 }
 
+export type RemoteToolsBridgeTransportEvent =
+  | {
+      kind: 'authenticated'
+      protocolVersion: number
+      timings: {
+        hbIntervalMs: number
+        stalenessMs: number
+        rpcTimeoutMs: number
+      }
+    }
+  | {
+      kind: 'rejected'
+      phase: string
+      reason?: string | null
+      status?: number | string | null
+      slotContention: boolean
+    }
+  | {
+      kind: 'closed'
+      phase: string
+      code?: number | string | null
+      superseded: boolean
+    }
+  | { kind: 'token_unavailable' }
+  | { kind: 'handshake_timeout' }
+  | { kind: 'socket_error' }
+  | { kind: 'dial_failed' }
+
+export type RemoteToolsBridgeLivenessEvent =
+  | { kind: 'pong_timeout'; consecutive: number }
+  | { kind: 'reconnect_exhausted' }
+  | { kind: 'heartbeat_unsupported'; protocolVersion: unknown }
+  | {
+      kind: 'reannounce'
+      reason: string
+      outcome: string
+      inFlightAtStart: number
+      drainedMs: number
+      drainTimedOut: boolean
+    }
+  | { kind: 'reannounce_contended'; reason: string }
+
 export type RemoteToolsBridgeClientOptions = {
   url: string
   token?: string
@@ -271,6 +313,8 @@ export type RemoteToolsBridgeClientOptions = {
   onClose?: (info: RemoteToolsBridgeCloseInfo) => void
   onError?: (error: Error) => void
   onTokenExpired?: () => void
+  onTransportEvent?: (event: RemoteToolsBridgeTransportEvent) => void
+  onLivenessEvent?: (event: RemoteToolsBridgeLivenessEvent) => void
 }
 
 const WS_OPEN = 1
@@ -387,6 +431,7 @@ export class RemoteToolsBridgeClient {
   #reconnectTimer: ReturnType<typeof setTimeout> | undefined
   #reconnectAttempt = 0
   #consecutiveSlotContention = 0
+  #consecutivePongTimeouts = 0
   #disposed = false
   #options: RemoteToolsBridgeClientOptions
   #socketCleanup: (() => void) | undefined
@@ -524,6 +569,7 @@ export class RemoteToolsBridgeClient {
     if (parsed !== null && typeof parsed === 'object' && 'type' in parsed) {
       const msgType = (parsed as { type?: unknown }).type
       if (msgType === 'pong') {
+        this.#consecutivePongTimeouts = 0
         this.#clearPongTimer()
         return
       }
@@ -534,6 +580,47 @@ export class RemoteToolsBridgeClient {
           // Ignore write errors during pong
         }
         return
+      }
+      if (msgType === 'authenticated') {
+        const authFrame = parsed as {
+          protocolVersion?: unknown
+          timings?: {
+            hbIntervalMs?: unknown
+            stalenessMs?: unknown
+            rpcTimeoutMs?: unknown
+          }
+        }
+        const protocolVersion =
+          typeof authFrame.protocolVersion === 'number'
+            ? authFrame.protocolVersion
+            : 1
+        const timings = {
+          hbIntervalMs:
+            typeof authFrame.timings?.hbIntervalMs === 'number'
+              ? authFrame.timings.hbIntervalMs
+              : (this.#options.keepaliveIntervalMs ??
+                DEFAULT_KEEPALIVE_INTERVAL_MS),
+          stalenessMs:
+            typeof authFrame.timings?.stalenessMs === 'number'
+              ? authFrame.timings.stalenessMs
+              : (this.#options.pongTimeoutMs ?? DEFAULT_PONG_TIMEOUT_MS),
+          rpcTimeoutMs:
+            typeof authFrame.timings?.rpcTimeoutMs === 'number'
+              ? authFrame.timings.rpcTimeoutMs
+              : DEFAULT_KEEPALIVE_INTERVAL_MS,
+        }
+        this.#consecutivePongTimeouts = 0
+        this.#options.onTransportEvent?.({
+          kind: 'authenticated',
+          protocolVersion,
+          timings,
+        })
+        if (protocolVersion < 1) {
+          this.#options.onLivenessEvent?.({
+            kind: 'heartbeat_unsupported',
+            protocolVersion,
+          })
+        }
       }
     }
     this.#options.onFrame?.(parsed)
@@ -546,6 +633,7 @@ export class RemoteToolsBridgeClient {
     this.#clearReconnectTimer()
     if (this.#checkTokenDeadline()) {
       this.#state = 'idle'
+      this.#options.onTransportEvent?.({ kind: 'token_unavailable' })
       return
     }
     this.#state = 'connecting'
@@ -556,6 +644,7 @@ export class RemoteToolsBridgeClient {
       ws = new WsCtor(this.url)
     } catch (err) {
       this.#state = 'reconnecting'
+      this.#options.onTransportEvent?.({ kind: 'dial_failed' })
       this.#options.onError?.(
         err instanceof Error ? err : new Error(String(err)),
       )
@@ -653,11 +742,13 @@ export class RemoteToolsBridgeClient {
               extractEventField<string>(event, 'message') ??
                 'Remote tools bridge WebSocket error',
             )
+      this.#options.onTransportEvent?.({ kind: 'socket_error' })
       this.#options.onError?.(err)
     }
 
     const onClose = (event: unknown) => {
       if (this.#ws !== ws) return
+      const phase = this.#state === 'open' ? 'open' : 'handshake'
       this.#clearKeepaliveTimers()
       this.#detachSocketListeners()
       this.#ws = undefined
@@ -673,7 +764,8 @@ export class RemoteToolsBridgeClient {
       const maxContention =
         this.#options.maxConsecutiveSlotContention ??
         DEFAULT_MAX_CONSECUTIVE_SLOT_CONTENTION
-      if (isSlotContentionClose(code, reason)) {
+      const slotContention = isSlotContentionClose(code, reason)
+      if (slotContention) {
         this.#consecutiveSlotContention += 1
       } else {
         this.#consecutiveSlotContention = 0
@@ -684,6 +776,26 @@ export class RemoteToolsBridgeClient {
       const willReconnect =
         !isTerminalClose && this.#consecutiveSlotContention < maxContention
       this.#state = willReconnect ? 'reconnecting' : 'idle'
+
+      if (slotContention || isTerminalClose) {
+        this.#options.onTransportEvent?.({
+          kind: 'rejected',
+          phase,
+          reason,
+          status: code,
+          slotContention,
+        })
+      } else {
+        this.#options.onTransportEvent?.({
+          kind: 'closed',
+          phase,
+          code,
+          superseded: reason === 'superseded',
+        })
+      }
+      if (!willReconnect && this.#consecutiveSlotContention >= maxContention) {
+        this.#options.onLivenessEvent?.({ kind: 'reconnect_exhausted' })
+      }
       this.#options.onClose?.({ code, reason, willReconnect })
 
       if (willReconnect) {
@@ -739,6 +851,11 @@ export class RemoteToolsBridgeClient {
       if (pongTimeoutMs > 0) {
         this.#pongTimer = setTimeout(() => {
           if (this.#disposed || !this.#ws) return
+          this.#consecutivePongTimeouts += 1
+          this.#options.onLivenessEvent?.({
+            kind: 'pong_timeout',
+            consecutive: this.#consecutivePongTimeouts,
+          })
           try {
             this.#ws.close(WS_CLOSE_PONG_TIMEOUT, 'pong timeout')
           } catch {

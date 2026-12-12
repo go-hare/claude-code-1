@@ -17,6 +17,10 @@ import {
 } from '../../utils/model/providers.js'
 import { MODEL_COSTS } from '../../utils/modelCost.js'
 import {
+  resolveDatadogFlushIntervalMs,
+  resolveDdErrorTrackingFlushIntervalMs,
+} from '../../utils/residualFinalEnvGates.js'
+import {
   exitSessionContext,
   getActiveSessionFromAls,
   getBootstrapSessionHost,
@@ -34,6 +38,8 @@ const DATADOG_LOGS_ENDPOINT =
   'https://http-intake.logs.us5.datadoghq.com/api/v2/logs'
 const DATADOG_CLIENT_TOKEN = 'pubea5604404508cdd34afb69e6f42a05bc'
 const DEFAULT_FLUSH_INTERVAL_MS = 15000
+/** Official 2.1.337 `chunk-sxzvdrjp.js@807` (`var g = 30000`). */
+export const DEFAULT_DD_ERROR_TRACKING_FLUSH_INTERVAL_MS = 30000
 const MAX_BATCH_SIZE = 100
 const NETWORK_TIMEOUT_MS = 5000
 
@@ -900,17 +906,20 @@ function getUserBucket(): number {
 
 function getFlushIntervalMs(): number {
   // Official DATADOG_FLUSH_INTERVAL_MS densable pure parse.
-  try {
-    const { resolveDatadogFlushIntervalMs } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../../utils/residualFinalEnvGates.js') as typeof import('../../utils/residualFinalEnvGates.js')
-    return resolveDatadogFlushIntervalMs() ?? DEFAULT_FLUSH_INTERVAL_MS
-  } catch {
-    return (
-      parseInt(process.env.CLAUDE_CODE_DATADOG_FLUSH_INTERVAL_MS || '', 10) ||
-      DEFAULT_FLUSH_INTERVAL_MS
-    )
-  }
+  return resolveDatadogFlushIntervalMs() ?? DEFAULT_FLUSH_INTERVAL_MS
+}
+
+/**
+ * Official 2.1.337 `chunk-sxzvdrjp.js@807` (`m()`):
+ * CLAUDE_CODE_DD_ERROR_TRACKING_FLUSH_INTERVAL_MS override, default 30_000ms.
+ */
+export function getDdErrorTrackingFlushIntervalMs(
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  return (
+    resolveDdErrorTrackingFlushIntervalMs(env) ??
+    DEFAULT_DD_ERROR_TRACKING_FLUSH_INTERVAL_MS
+  )
 }
 
 /**

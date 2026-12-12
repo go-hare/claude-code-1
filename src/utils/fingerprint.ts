@@ -7,16 +7,22 @@ import type { AssistantMessage, UserMessage } from '../types/message.js'
  */
 export const FINGERPRINT_SALT = '59cf53e54c78'
 
+type FingerprintableMessage = UserMessage | AssistantMessage | { type: string }
+
+function isNonMetaUserMessage(msg: FingerprintableMessage): msg is UserMessage {
+  return msg.type === 'user' && 'message' in msg && !msg.isMeta
+}
+
 /**
- * Extracts text content from the first user message.
+ * Extracts text content from the first non-meta user message.
  *
  * @param messages - Array of internal message types
  * @returns First text content, or empty string if not found
  */
 export function extractFirstMessageText(
-  messages: (UserMessage | AssistantMessage)[],
+  messages: ReadonlyArray<FingerprintableMessage>,
 ): string {
-  const firstUserMessage = messages.find(msg => msg.type === 'user')
+  const firstUserMessage = messages.find(isNonMetaUserMessage)
   if (!firstUserMessage) {
     return ''
   }
@@ -34,6 +40,33 @@ export function extractFirstMessageText(
     }
   }
 
+  return ''
+}
+
+/**
+ * Official 2.1.337 `S2` (`chunk-4emvr1d8.js`): extract first user text from
+ * raw Anthropic API `MessageParam[]` (used by `sideQuery`).
+ */
+export function extractFirstApiMessageText(
+  messages: ReadonlyArray<{
+    role?: string
+    content?: string | ReadonlyArray<{ type?: string; text?: string }>
+  }>,
+): string {
+  const firstUser = messages.find(msg => msg.role === 'user')
+  if (!firstUser) {
+    return ''
+  }
+  const content = firstUser.content
+  if (typeof content === 'string') {
+    return content
+  }
+  if (Array.isArray(content)) {
+    const textBlock = content.find(block => block.type === 'text')
+    if (textBlock && typeof textBlock.text === 'string') {
+      return textBlock.text
+    }
+  }
   return ''
 }
 
@@ -69,8 +102,9 @@ export function computeFingerprint(
  * @returns 3-character hex fingerprint
  */
 export function computeFingerprintFromMessages(
-  messages: (UserMessage | AssistantMessage)[],
+  messages: ReadonlyArray<FingerprintableMessage>,
 ): string {
   const firstMessageText = extractFirstMessageText(messages)
-  return computeFingerprint(firstMessageText, MACRO.VERSION)
+  const version = typeof MACRO !== 'undefined' ? MACRO.VERSION : ''
+  return computeFingerprint(firstMessageText, version)
 }

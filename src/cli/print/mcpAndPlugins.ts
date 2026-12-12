@@ -95,7 +95,11 @@ import {
   installPluginsForHeadless,
   scheduleHeadlessBackgroundPluginFetch,
 } from '../../utils/plugins/headlessPluginInstall.js'
-import { isSyncPluginsOrInstallEnabled } from 'src/utils/residualFinalEnvGates.js'
+import {
+  isSyncPluginsOrInstallEnabled,
+  raceWithTimeoutMs,
+  resolveSyncPluginsMcpTimeoutMs,
+} from 'src/utils/residualFinalEnvGates.js'
 import { refreshActivePlugins } from '../../utils/plugins/refresh.js'
 import { getCommands, clearCommandsCache } from '../../commands.js'
 import { getCwd } from 'src/utils/cwd.js'
@@ -1093,7 +1097,24 @@ export function initializeStreamingMcpAndPlugins(
       if (signal?.aborted) return
 
       if (pluginsInstalled) {
-        await applyPluginMcpDiff()
+        // Official 2.1.337 `chunk-84g9fb67.js@953551` (`xw` + `qad()`):
+        // bound post-plugin-sync MCP reconciliation with CLAUDE_CODE_SYNC_PLUGINS_MCP_TIMEOUT_MS
+        // (0 skips waiting and connects in background).
+        const mcpTimeoutMs = resolveSyncPluginsMcpTimeoutMs()
+        if (mcpTimeoutMs === 0) {
+          void applyPluginMcpDiff().catch(logError)
+          logEvent('tengu_plugins_sync_mcp_skipped', {})
+        } else {
+          const mcpRace = await raceWithTimeoutMs(
+            applyPluginMcpDiff(),
+            mcpTimeoutMs,
+          )
+          if (mcpRace.status === 'timeout') {
+            logEvent('tengu_plugins_sync_mcp_timeout', {
+              timeout_ms: mcpTimeoutMs,
+            })
+          }
+        }
       }
     } catch (error) {
       if (!signal?.aborted) {

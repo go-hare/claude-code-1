@@ -19,12 +19,14 @@ import { registerCleanup } from '../../utils/cleanupRegistry.js'
 import { logForDebugging } from '../../utils/debug.js'
 import { errorMessage } from '../../utils/errors.js'
 import { getGithubRepo } from '../../utils/git.js'
+import { isMemoryPeriodicResyncDisabled } from '../../utils/memoryStoreGates.js'
 import {
   getBootstrapSession,
   getBootstrapSessionHost,
   HostSlot,
   runWithSession,
 } from '../../utils/sessionHost.js'
+import { getFeatureValue_CACHED_MAY_BE_STALE } from '../analytics/growthbook.js'
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
@@ -39,11 +41,36 @@ import {
 import type { TeamMemorySyncPushResult } from './types.js'
 
 const DEBOUNCE_MS = 2000 // Wait 2s after last change before pushing
+const DEFAULT_MEMORY_RESYNC_INTERVAL_MINUTES = 60
+const MIN_MEMORY_RESYNC_INTERVAL_MINUTES = 1
+
+/**
+ * Official 2.1.337 `gm()` (`chunk-4emvr1d8.js`): compute periodic resync
+ * interval in ms. Returns `0` when `CLAUDE_CODE_DISABLE_MEMORY_PERIODIC_RESYNC`
+ * is truthy or the GrowthBook interval is non-positive/non-finite.
+ */
+export function getMemoryStoreResyncIntervalMs(
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  if (isMemoryPeriodicResyncDisabled(env)) {
+    return 0
+  }
+  const minutes = getFeatureValue_CACHED_MAY_BE_STALE<number>(
+    'tengu_memory_store_resync_interval_minutes',
+    DEFAULT_MEMORY_RESYNC_INTERVAL_MINUTES,
+  )
+  if (!Number.isFinite(minutes) || minutes <= 0) {
+    return 0
+  }
+  return Math.max(minutes, MIN_MEMORY_RESYNC_INTERVAL_MINUTES) * 60_000
+}
 
 // ─── Watcher state (HostSlot) ───────────────────────────────
 type TeamMemoryWatcherState = {
   watcher: FSWatcher | null
   debounceTimer: ReturnType<typeof setTimeout> | null
+  resyncTimer: ReturnType<typeof setInterval> | null
+  lastSyncCompletedAt: number | null
   pushInProgress: boolean
   hasPendingChanges: boolean
   currentPushPromise: Promise<void> | null
@@ -62,6 +89,8 @@ type TeamMemoryWatcherState = {
 const watcherStateByHost = new HostSlot<TeamMemoryWatcherState>(() => ({
   watcher: null,
   debounceTimer: null,
+  resyncTimer: null,
+  lastSyncCompletedAt: null,
   pushInProgress: false,
   hasPendingChanges: false,
   currentPushPromise: null,
@@ -370,6 +399,9 @@ export async function startTeamMemoryWatcher(): Promise<void> {
     const pullResult = await pullTeamMemory(state.syncState)
     initialPullSuccess = pullResult.success
     serverHasContent = pullResult.entryCount > 0
+    if (pullResult.success) {
+      state.lastSyncCompletedAt = Date.now()
+    }
     if (pullResult.success && pullResult.filesWritten > 0) {
       initialFilesPulled = pullResult.filesWritten
       logForDebugging(
@@ -388,6 +420,37 @@ export async function startTeamMemoryWatcher(): Promise<void> {
   // and the alternative (lazy start on notifyTeamMemoryWrite) creates
   // a bootstrap dead zone for fresh repos.
   await startFileWatcher(getTeamMemPath())
+
+  // Official 2.1.337 `gm()` / `maybeResyncStaleStores`: schedule periodic
+  // pull resync unless disabled via CLAUDE_CODE_DISABLE_MEMORY_PERIODIC_RESYNC.
+  const resyncIntervalMs = getMemoryStoreResyncIntervalMs()
+  if (resyncIntervalMs > 0 && state.resyncTimer === null) {
+    const rootSessionRef = new WeakRef(getBootstrapSession().root)
+    const stateRef = new WeakRef(state)
+    const timer = setInterval(() => {
+      const liveState = stateRef.deref()
+      const session = rootSessionRef.deref()
+      if (!liveState || !session || !liveState.syncState) return
+      if (liveState.pushInProgress || liveState.lastSyncCompletedAt === null) {
+        return
+      }
+      const interval = getMemoryStoreResyncIntervalMs()
+      if (interval <= 0) return
+      if (Date.now() - liveState.lastSyncCompletedAt < interval) return
+      runWithSession(session, () => {
+        if (!liveState.syncState) return
+        void pullTeamMemory(liveState.syncState)
+          .then(res => {
+            if (res.success) {
+              liveState.lastSyncCompletedAt = Date.now()
+            }
+          })
+          .catch(() => {})
+      })
+    }, resyncIntervalMs)
+    timer.unref?.()
+    state.resyncTimer = timer
+  }
 
   logEvent('tengu_team_mem_sync_started', {
     initial_pull_success: initialPullSuccess,
@@ -417,6 +480,10 @@ async function stopWatcherState(state: TeamMemoryWatcherState): Promise<void> {
   if (state.debounceTimer) {
     clearTimeout(state.debounceTimer)
     state.debounceTimer = null
+  }
+  if (state.resyncTimer) {
+    clearInterval(state.resyncTimer)
+    state.resyncTimer = null
   }
   if (state.watcher) {
     state.watcher.close()

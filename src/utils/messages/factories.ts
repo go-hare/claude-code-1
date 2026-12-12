@@ -54,6 +54,7 @@ import { logForDebugging } from '../debug.js'
 import { formatTokens } from '../format.js'
 import { em } from '../model/modelNoticeCode.js'
 import { jsonStringify } from '../slowOperations.js'
+import { withTagIsMeta } from '../tagIsMetaMessages.js'
 import {
   CANCEL_MESSAGE,
   INTERRUPT_MESSAGE,
@@ -261,13 +262,24 @@ export function createUserMessage({
   /** densable BX `taskDelivery` — GetTask snapshot on As. */
   taskDelivery?: unknown
 }): UserMessage {
+  const isSyntheticUserMessage =
+    isCompactSummary === true ||
+    isVirtual === true ||
+    isVisibleInTranscriptOnly === true ||
+    turnCompanion === true ||
+    (origin !== undefined && !isUnsetOrHumanMessageOrigin(origin))
+  const resolvedIsMeta: true | undefined = isSyntheticUserMessage
+    ? withTagIsMeta(isMeta)
+      ? true
+      : undefined
+    : isMeta
   const m: UserMessage = {
     type: 'user',
     message: {
       role: 'user',
       content: content || NO_CONTENT_MESSAGE, // Make sure we don't send empty messages
     },
-    isMeta,
+    isMeta: resolvedIsMeta,
     isVisibleInTranscriptOnly,
     isVirtual,
     isCompactSummary,
@@ -472,6 +484,7 @@ export function createUserInterruptionMessage({
         text: content,
       },
     ],
+    isMeta: withTagIsMeta(undefined) ? true : undefined,
     interruptedMessageId,
     interruptedByShutdown,
   })
@@ -722,11 +735,18 @@ export function createModelSwitchBreadcrumbs(
   modelArg: string,
   resolvedDisplay: string,
 ): UserMessage[] {
+  const breadcrumbIsMeta: true | undefined = withTagIsMeta(undefined)
+    ? true
+    : undefined
   return [
     createSyntheticUserCaveatMessage(),
-    createUserMessage({ content: formatCommandInputTags('model', modelArg) }),
+    createUserMessage({
+      content: formatCommandInputTags('model', modelArg),
+      isMeta: breadcrumbIsMeta,
+    }),
     createUserMessage({
       content: `<${LOCAL_COMMAND_STDOUT_TAG}>Set model to ${em(resolvedDisplay)}</${LOCAL_COMMAND_STDOUT_TAG}>`,
+      isMeta: breadcrumbIsMeta,
     }),
   ]
 }

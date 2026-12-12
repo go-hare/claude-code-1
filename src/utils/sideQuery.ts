@@ -11,6 +11,10 @@ import {
   getAttributionHeader,
   getCLISyspromptPrefix,
 } from '../constants/system.js'
+import {
+  computeFingerprint,
+  extractFirstApiMessageText,
+} from './fingerprint.js'
 import { getAnthropicApiKey, isClaudeAISubscriber } from './auth.js'
 import { logEvent } from '../services/analytics/index.js'
 import type { AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS } from '../services/analytics/metadata.js'
@@ -301,9 +305,15 @@ export async function sideQuery(opts: SideQueryOptions): Promise<BetaMessage> {
     betas.push(STRUCTURED_OUTPUTS_BETA_HEADER)
   }
 
-  const attributionHeader = getAttributionHeader(
-    attributionHeaderOptionsForSideQuery(forceAttributionHeader),
+  const sideQueryVersion = typeof MACRO !== 'undefined' ? MACRO.VERSION : ''
+  const sideQueryFingerprint = computeFingerprint(
+    extractFirstApiMessageText(messages),
+    sideQueryVersion,
   )
+  const attributionHeader = getAttributionHeader({
+    ...attributionHeaderOptionsForSideQuery(forceAttributionHeader),
+    fingerprint: sideQueryFingerprint,
+  })
 
   // Build system as array to keep attribution header in its own block
   // (prevents server-side parsing from including system content in cc_entrypoint)

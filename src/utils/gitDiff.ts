@@ -20,6 +20,11 @@ import {
 } from './git.js'
 import { isReftableRepo } from './git/gitFilesystem.js'
 import type { DiffBaseMode } from './replDiffTab.js'
+import {
+  getBaseRefs,
+  getRepoCheckoutLabelForPath,
+  getRepoCheckouts,
+} from './repoCheckouts.js'
 import { hasActiveSessionAls } from './sessionHost.js'
 
 export type GitDiffStats = {
@@ -1105,15 +1110,42 @@ export function parseRawDiffToToolUseDiff(
 }
 
 /**
+ * Official 2.1.337 `Sn(e)` (`chunk-v08cfrc7.js`): resolve the configured base
+ * ref for a checkout root from `CLAUDE_CODE_REPO_CHECKOUTS` +
+ * `CLAUDE_CODE_BASE_REFS`, falling back to `CLAUDE_CODE_BASE_REF`.
+ * Returns `null` when a configured ref begins with `-` (option-injection guard),
+ * and `undefined` when no explicit base ref is configured.
+ */
+export function resolveBaseRefForDir(
+  gitRoot: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string | null | undefined {
+  const checkouts = getRepoCheckouts(env, gitRoot)
+  const label = getRepoCheckoutLabelForPath(gitRoot, checkouts)
+  const ref =
+    (label !== undefined ? getBaseRefs(env).get(label) : undefined) ||
+    env.CLAUDE_CODE_BASE_REF
+  if (!ref) return undefined
+  return ref.startsWith('-') ? null : ref
+}
+
+/**
  * Determine the best ref to diff against for a PR-like diff.
  * Priority:
- * 1. CLAUDE_CODE_BASE_REF env var (set externally, e.g. by CCR managed containers)
- * 2. Merge base with the default branch (best guess)
- * 3. HEAD (fallback if merge-base fails)
+ * 1. Per-checkout CLAUDE_CODE_BASE_REFS (via CLAUDE_CODE_REPO_CHECKOUTS label)
+ * 2. CLAUDE_CODE_BASE_REF env var (set externally, e.g. by CCR managed containers)
+ * 3. Merge base with the default branch (best guess)
+ * 4. HEAD (fallback if merge-base fails or ref starts with '-')
  */
 async function getDiffRef(gitRoot: string): Promise<string> {
-  const baseBranch =
-    process.env.CLAUDE_CODE_BASE_REF || (await getDefaultBranchForDir(gitRoot))
+  const configuredBase = resolveBaseRefForDir(gitRoot)
+  if (configuredBase === null) {
+    return 'HEAD'
+  }
+  const baseBranch = configuredBase ?? (await getDefaultBranchForDir(gitRoot))
+  if (baseBranch.startsWith('-')) {
+    return 'HEAD'
+  }
   const { stdout, code } = await execFileNoThrowWithCwd(
     gitExe(),
     ['--no-optional-locks', 'merge-base', 'HEAD', baseBranch],

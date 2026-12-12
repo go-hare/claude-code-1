@@ -28,6 +28,8 @@ export type ClipboardAttacherCaps = {
   keyDialect?: 'st' | 'rxvt' | null
   /** densable `op()?.terminal` — outer terminal type for VTE OSC 52 guard. */
   terminal?: string | null
+  /** Official 2.1.337 `bf()?.wtSession` — Windows Terminal attacher flag for AltGr auto mode. */
+  wtSession?: boolean
   /** densable `op()?.printsUnknownSequences` — older VTE (< 5300) OSC 52 guard. */
   printsUnknownSequences?: boolean
 }

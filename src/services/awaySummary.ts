@@ -6,6 +6,12 @@ import { APIUserAbortError } from '@anthropic-ai/sdk'
 import { logForDebugging } from '../utils/debug.js'
 import { createUserMessage, extractTextContent } from '../utils/messages.js'
 import { getLastCacheSafeParams, runForkedAgent } from '../utils/forkedAgent.js'
+import { isRemoteRecapEnabled } from '../utils/remoteRecapGate.js'
+import {
+  getSessionState,
+  hasSessionMetadataChangedListener,
+  notifySessionMetadataChanged,
+} from '../utils/sessionState.js'
 import { truncateAtWordBoundary } from '../utils/stringUtils.js'
 import { currentLimits } from './claudeAiLimits.js'
 
@@ -90,4 +96,68 @@ export async function generateAwaySummary(
     logForDebugging(`[awaySummary] generation failed: ${err}`)
     return null
   }
+}
+
+export type RemoteRecapState = {
+  startedForTurnEnd: boolean
+  inFlight: AbortController | null
+}
+
+export function createRemoteRecapState(): RemoteRecapState {
+  return {
+    startedForTurnEnd: false,
+    inFlight: null,
+  }
+}
+
+/** Official 2.1.337 `$ql` — clear turn-end latch when a new turn begins. */
+export function resetRemoteRecapForNewTurn(state: RemoteRecapState): void {
+  state.startedForTurnEnd = false
+  state.inFlight?.abort()
+  state.inFlight = null
+}
+
+/**
+ * Official 2.1.337 `gWo` / `k` (`chunk-6y23d5s1.js`):
+ * When the session transitions to idle with a metadata listener attached and
+ * `isRemoteRecapEnabled()` (`CLAUDE_CODE_ENABLE_REMOTE_RECAP` /
+ * `tengu_harbor_moth`) is enabled, generate a turn-end recap in the background
+ * and publish it via `notifySessionMetadataChanged({ recap })`.
+ */
+export function maybeStartRemoteRecap(
+  state: RemoteRecapState,
+  opts?: {
+    env?: NodeJS.ProcessEnv
+    gbValue?: boolean
+    generate?: (signal: AbortSignal) => Promise<string | null>
+  },
+): boolean {
+  if (!hasSessionMetadataChangedListener()) return false
+  if (!isRemoteRecapEnabled({ env: opts?.env, gbValue: opts?.gbValue })) {
+    return false
+  }
+  if (state.startedForTurnEnd) return false
+  state.startedForTurnEnd = true
+
+  state.inFlight?.abort()
+  const controller = new AbortController()
+  state.inFlight = controller
+  const runGenerate =
+    opts?.generate ?? (signal => generateAwaySummary([], signal))
+
+  void runGenerate(controller.signal)
+    .then(text => {
+      if (controller.signal.aborted || !text) return
+      if (getSessionState() === 'running') {
+        logForDebugging(
+          '[awaySummary] ccr recap dropped: new turn already running',
+        )
+        return
+      }
+      notifySessionMetadataChanged({ recap: text })
+    })
+    .catch(err => {
+      logForDebugging(`[awaySummary] ccr recap failed: ${err}`)
+    })
+  return true
 }

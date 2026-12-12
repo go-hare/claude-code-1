@@ -12,7 +12,11 @@ import {
 } from 'path'
 import { join as posixJoin } from 'path/posix'
 import { logEvent } from 'src/services/analytics/index.js'
-import { getOriginalCwd, getSessionId } from '../bootstrap/state.js'
+import {
+  getInvokedSkillsForAgent,
+  getOriginalCwd,
+  getSessionId,
+} from '../bootstrap/state.js'
 import { generateTaskId } from '../Task.js'
 import {
   appendPluginBinPathsToPath,
@@ -51,6 +55,8 @@ import { accessSync } from 'fs'
 import { onCwdChangedForHooks } from './hooks/fileChangedWatcher.js'
 import { getClaudeTempDirName } from './permissions/filesystem.js'
 import { getPlatform } from './platform.js'
+import { getInvokedSkills } from './residualFinalEnvGates.js'
+import { enforceScriptCaps } from './scriptCaps.js'
 import {
   hasPathDotSegment,
   isNetworkUncPath,
@@ -676,6 +682,19 @@ export function buildShellSpawnEnv({
     CLAUDE_PID: String(process.pid),
     ...envOverrides,
   }
+  // Official 2.1.337 (`chunk-4emvr1d8.js@723232` `b4 = "CLAUDE_CODE_INVOKED_SKILLS"`):
+  // propagate deduplicated invoked skill names (env + session) to child shells.
+  if (envOverrides.CLAUDE_CODE_INVOKED_SKILLS === undefined) {
+    const mergedSkills = new Set<string>(
+      getInvokedSkills(baseSubprocessEnv as NodeJS.ProcessEnv),
+    )
+    for (const [, info] of getInvokedSkillsForAgent(null)) {
+      if (info.skillName) mergedSkills.add(info.skillName)
+    }
+    if (mergedSkills.size > 0) {
+      env.CLAUDE_CODE_INVOKED_SKILLS = [...mergedSkills].join(',')
+    }
+  }
   // #1482: Strip SHELLOPTS after merging envOverrides so parent/override shell
   // options (e.g. errexit/pipefail) do not leak into spawned child shells.
   delete env.SHELLOPTS
@@ -954,6 +973,11 @@ export async function exec(
   if (shellType === 'bash') {
     consumeBashSnapshotHeadStart()
   }
+
+  // Official 2.1.337 `Fcl` (`chunk-872997pb.js@5982877`): enforce latched
+  // CLAUDE_CODE_SCRIPT_CAPS before spawning any shell command when subprocess
+  // env scrub is active.
+  enforceScriptCaps(command)
 
   const provider = await resolveProvider[shellType]()
   if (shellType === 'bash') {

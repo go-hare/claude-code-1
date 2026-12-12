@@ -33,8 +33,10 @@ import { logForDebugging } from '../debug.js'
 import { getErrnoCode, isENOENT } from '../errors.js'
 import { execFileNoThrow } from '../execFileNoThrow.js'
 import {
+  DEFAULT_SYNC_PLUGINS_INSTALL_TIMEOUT_MS,
   isSyncPluginsBufferedDownloadEnabled,
   isSyncPluginsEnabled,
+  resolveSyncPluginInstallTimeoutOverrideMs,
   resolveSyncPluginsDownloadStallMs,
 } from '../residualFinalEnvGates.js'
 import { isSessionRefsSyncEnabled } from '../sessionRefsGate.js'
@@ -90,6 +92,16 @@ import {
 } from './syncedPluginSyncNames.js'
 import { extractZipToDirectory } from './zipCache.js'
 import { unwrapZpfZipRoot, ZPF_URL_MAX_BYTES } from './zpfLoad.js'
+
+/** Official 2.1.337 (`chunk-84g9fb67.js` / `Xre()`): effective sync plugin install timeout. */
+export function resolveSyncedPluginInstallTimeoutMs(
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  return (
+    resolveSyncPluginInstallTimeoutOverrideMs(env) ??
+    DEFAULT_SYNC_PLUGINS_INSTALL_TIMEOUT_MS
+  )
+}
 
 /** leftover 239 IVS */
 export const LIST_PLUGINS_PATH =

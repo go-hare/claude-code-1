@@ -16,6 +16,19 @@ import {
   noteBridgeTrustedDevicesRequired,
   logDeviceBridgeStarted,
 } from '../deviceBridgeRegister.js'
+import {
+  deviceBridgeRejectKey,
+  logDeviceBridgeLivenessEvent,
+  logDeviceBridgeTransportEvent,
+  remoteToolsBridgeBaseUrl,
+  type DeviceBridgeLivenessEvent,
+  type DeviceBridgeTransportEvent,
+} from '../deviceBridgeLogs.js'
+import {
+  RemoteToolsBridgeClient,
+  resolveRemoteToolsTransportMode,
+  type RemoteToolsBridgeClientOptions,
+} from '../../services/tools/remoteToolsTransport.js'
 import { isCloudEgressAllowed } from './cliOptions.js'
 import { cloudDeviceDisplayName } from './consentAndDialogs.js'
 import type { HeadlessCloudNotice } from './controlRouting.js'
@@ -395,6 +408,90 @@ const DEVICE_BRIDGE_SKIPPED_TRUSTED =
 
 const DEVICE_BRIDGE_GATE_OFF = '[deviceBridge] stopping: the gate turned off'
 
+const DEVICE_BRIDGE_SKIPPED_OAUTH_ENV =
+  '[deviceBridge] skipped: no device bridge for this OAuth environment'
+
+/**
+ * Official 2.1.337 `G` & `x` (`chunk-48tw24h1.js`): coalescing transport and
+ * liveness event dispatchers for the device bridge. Deduplicates repeated
+ * reject/close/failure events via `deviceBridgeRejectKey` and resets on
+ * `'authenticated'`, forwarding to `logDeviceBridgeTransportEvent` /
+ * `logDeviceBridgeLivenessEvent`.
+ */
+export function createDeviceBridgeEventDispatchers(): {
+  onTransportEvent: (event: DeviceBridgeTransportEvent) => void
+  onLivenessEvent: (event: DeviceBridgeLivenessEvent) => void
+} {
+  const seenRejectKeys = new Set<string>()
+  let reconnectExhaustedLogged = false
+
+  return {
+    onTransportEvent: event => {
+      if (event.kind === 'authenticated') {
+        seenRejectKeys.clear()
+        reconnectExhaustedLogged = false
+        logDeviceBridgeTransportEvent(event)
+        return
+      }
+      const key = deviceBridgeRejectKey(event)
+      if (key === undefined || seenRejectKeys.has(key)) {
+        return
+      }
+      seenRejectKeys.add(key)
+      logDeviceBridgeTransportEvent(event)
+    },
+    onLivenessEvent: event => {
+      if (event.kind === 'reconnect_exhausted') {
+        if (reconnectExhaustedLogged) return
+        reconnectExhaustedLogged = true
+      }
+      logDeviceBridgeLivenessEvent(event)
+    },
+  }
+}
+
+/**
+ * Official 2.1.337 `Ye` (`chunk-48tw24h1.js`): construct a configured
+ * `RemoteToolsBridgeClient` using `remoteToolsBridgeBaseUrl()` and the
+ * coalescing `deviceBridgeLogs` event dispatchers. Returns `undefined` when no
+ * bridge base URL is configured for the active OAuth environment.
+ */
+export function createDeviceBridgeClient(
+  opts: Omit<
+    RemoteToolsBridgeClientOptions,
+    'url' | 'onTransportEvent' | 'onLivenessEvent'
+  > & {
+    getBridgeBaseUrl?: () => string | undefined
+    onTransportEvent?: (event: DeviceBridgeTransportEvent) => void
+    onLivenessEvent?: (event: DeviceBridgeLivenessEvent) => void
+  } = {},
+): RemoteToolsBridgeClient | undefined {
+  const baseUrl = (opts.getBridgeBaseUrl ?? remoteToolsBridgeBaseUrl)()
+  if (baseUrl === undefined) {
+    logForDebugging(DEVICE_BRIDGE_SKIPPED_OAUTH_ENV)
+    return undefined
+  }
+  const dispatchers = createDeviceBridgeEventDispatchers()
+  const {
+    getBridgeBaseUrl: _ignoreGetter,
+    onTransportEvent,
+    onLivenessEvent,
+    ...rest
+  } = opts
+  return new RemoteToolsBridgeClient({
+    ...rest,
+    url: baseUrl,
+    onTransportEvent: event => {
+      dispatchers.onTransportEvent(event)
+      onTransportEvent?.(event)
+    },
+    onLivenessEvent: event => {
+      dispatchers.onLivenessEvent(event)
+      onLivenessEvent?.(event)
+    },
+  })
+}
+
 type DeviceBridgeBindAccount =
   | { status: 'missing' }
   | { status: 'mismatch' }
@@ -416,6 +513,7 @@ export function startLaptopRegistration(opts: {
   sessionId: string
   deviceId?: string
   transport?: 'bridge' | 'auto'
+  getBridgeBaseUrl?: () => string | undefined
   isEnabled?: () => Promise<boolean>
   isEgressAllowed?: () => boolean
   isBridgeRefused?: () => boolean
@@ -423,10 +521,15 @@ export function startLaptopRegistration(opts: {
   getAccount?: () => Promise<DeviceBridgeBindAccount>
   isMuted?: () => boolean
   isStillEnabled?: () => boolean
-}): { started: Promise<boolean>; stop: (reason?: string) => Promise<void> } {
+}): {
+  started: Promise<boolean>
+  stop: (reason?: string) => Promise<void>
+  dispatchers: ReturnType<typeof createDeviceBridgeEventDispatchers>
+} {
   let r = false
   let E = false
-  const n = opts.transport ?? 'auto'
+  const n = resolveRemoteToolsTransportMode({ requested: opts.transport })
+  const dispatchers = createDeviceBridgeEventDispatchers()
   const started = (async () => {
     const readiness = createServingReadiness()
     readiness.ready()
@@ -448,6 +551,13 @@ export function startLaptopRegistration(opts: {
       logForDebugging(DEVICE_BRIDGE_SKIPPED_TRUSTED)
       noteBridgeTrustedDevicesRequired()
       return false
+    }
+    if (n === 'bridge') {
+      const bridgeUrl = (opts.getBridgeBaseUrl ?? remoteToolsBridgeBaseUrl)()
+      if (bridgeUrl === undefined) {
+        logForDebugging(DEVICE_BRIDGE_SKIPPED_OAUTH_ENV)
+        return false
+      }
     }
     const A = await (
       opts.getAccount ?? (async () => defaultDeviceBridgeBindAccount())
@@ -491,6 +601,7 @@ export function startLaptopRegistration(opts: {
   })()
   return {
     started,
+    dispatchers,
     stop: async (reason?: string) => {
       r = true
       if (E) {

@@ -19,11 +19,13 @@ import {
 } from '../services/policyLimits/index.js'
 import {
   getRemoteSettingsLoadStatus,
+  loadRemoteSettingsFromOverrideFile,
   onRemoteSettingsLoadStatusChanged,
 } from '../utils/settings/remoteSettingsState.js'
 import { preconnectAnthropicApi } from '../utils/apiPreconnect.js'
 import { applyExtraCACertsFromConfig } from '../utils/caCertsConfig.js'
 import { registerCleanup } from '../utils/cleanupRegistry.js'
+import { latchScriptCaps } from '../utils/scriptCaps.js'
 import { applyHostCredsFromFileIfManaged } from '../utils/hostCredsFile.js'
 import {
   enableConfigs,
@@ -510,6 +512,12 @@ export const init = memoizePerHost(async (): Promise<void> => {
 
     // Make sure things get flushed on exit
     setupGracefulShutdown()
+    // Official 2.1.337 `Oe()` (`chunk-mxtn9y3z.js`): latch CLAUDE_CODE_SCRIPT_CAPS
+    // at startup before any subprocess or tool can mutate environment variables.
+    latchScriptCaps()
+    // Official 2.1.337 `chunk-2qfqm5kw.js@33770`: honor local remote settings
+    // override file (`CLAUDE_CODE_REMOTE_SETTINGS_PATH`) or mock mode at startup.
+    loadRemoteSettingsFromOverrideFile()
     profileCheckpoint('init_after_graceful_shutdown')
 
     // densable Ku() — verify temp directory volume has space at startup.

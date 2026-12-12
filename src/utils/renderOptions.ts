@@ -3,8 +3,12 @@ import { ReadStream } from 'tty'
 import type { RenderOptions } from '@anthropic/ink'
 import { isEnvTruthy } from './envUtils.js'
 import { logError } from './log.js'
-import { applyRelaunchTerminalSizeFromEnv } from './residualFinalEnvGates.js'
+import {
+  applyRelaunchTerminalSizeFromEnv,
+  isBenchLiveCountsEnabled,
+} from './residualFinalEnvGates.js'
 import { isScreenReaderModeEnabled } from './screenReaderGate.js'
+import { isNativeCursorEnabled } from './terminalFeatureGates.js'
 
 // Cached stdin override - process-scoped because there is only one controlling
 // terminal (/dev/tty) per process; opening per host would leak unclosed FDs.
@@ -77,10 +81,16 @@ export function getBaseRenderOptions(
   // Official t2u — restore stdout size from relaunch env before Ink measures.
   applyRelaunchTerminalSizeFromEnv()
   const stdin = getStdinOverride()
+  const screenReader = isScreenReaderModeEnabled()
   // Official zBn / uU → Ink isScreenReaderEnabled (full onRenderScreenReader denser).
   const options: RenderOptions = {
     exitOnCtrlC,
-    isScreenReaderEnabled: isScreenReaderModeEnabled(),
+    isScreenReaderEnabled: screenReader,
+    nativeCursor:
+      isEnvTruthy(process.env.CLAUDE_CODE_ACCESSIBILITY) ||
+      screenReader ||
+      isNativeCursorEnabled(),
+    benchLiveCounts: isBenchLiveCountsEnabled(),
   }
   if (stdin) {
     options.stdin = stdin

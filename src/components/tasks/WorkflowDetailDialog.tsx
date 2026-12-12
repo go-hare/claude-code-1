@@ -34,6 +34,7 @@ import type { SdkWorkflowAgentProgress, SdkWorkflowProgress } from '../../types/
 import { formatDuration, truncateToWidth } from '../../utils/format.js';
 import { plural } from '../../utils/stringUtils.js';
 import { truncateToWidthNoEllipsis } from '../../utils/truncate.js';
+import { evaluateWorkflowSizeWarning, formatWorkflowSizeWarningMessage } from '../../utils/workflowSizeWarning.js';
 import { agentDisplayStatus, type FoldedPhase, foldWorkflowPhases, isAgentLive } from '../../workflow/foldProgress.js';
 import { formatTaskModelEffort } from './BackgroundTask.js';
 
@@ -690,6 +691,21 @@ export function WorkflowDetailDialog({
     [task.workflowProgress, task.declaredPhases, task.agentCount],
   );
 
+  const sizeWarning = useMemo(() => {
+    if (!running) return null;
+    let startedAgents = 0;
+    for (const p of phases) {
+      for (const a of p.agents) {
+        if (resolveAgentStatus(a, running) !== 'queued') startedAgents += 1;
+      }
+    }
+    return evaluateWorkflowSizeWarning({
+      scheduledAgents: totalAgents,
+      startedAgents,
+      totalTokens: task.totalTokens ?? 0,
+    });
+  }, [running, phases, totalAgents, task.totalTokens]);
+
   const [level, setLevel] = useState<DrillLevel>(() => (initialPhaseIndex !== undefined ? 'agents' : 'phases'));
   const [phaseIdx, setPhaseIdx] = useState(() => clamp(initialPhaseIndex ?? 0, 0, Math.max(0, phases.length - 1)));
   const [agentIdx, setAgentIdx] = useState(0);
@@ -961,6 +977,11 @@ export function WorkflowDetailDialog({
           {task.status === 'failed' && task.error ? (
             <Box marginBottom={1}>
               <Text color="error">Error: {task.error}</Text>
+            </Box>
+          ) : null}
+          {sizeWarning ? (
+            <Box marginBottom={1}>
+              <Text color="warning">⚠ Large workflow · {formatWorkflowSizeWarningMessage(sizeWarning)}</Text>
             </Box>
           ) : null}
 

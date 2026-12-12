@@ -2,8 +2,13 @@
 
 import { feature } from 'bun:bundle'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../services/analytics/growthbook.js'
+import type { AssistantMessage, UserMessage } from '../types/message.js'
 import { logForDebugging } from '../utils/debug.js'
 import { isEnvDefinedFalsy } from '../utils/envUtils.js'
+import {
+  computeFingerprint,
+  computeFingerprintFromMessages,
+} from '../utils/fingerprint.js'
 import {
   getGatewayAuth,
   isGatewayAuthPinned,
@@ -23,6 +28,15 @@ export type AttributionHeaderOptions = {
    * so auto-mode classifier sideQuery still sends the billing header.
    */
   ignoreEnvOptOut?: boolean
+  /**
+   * Official 2.1.337 `Kol` (`chunk-zcwbv349.js`): 3-char hex message
+   * fingerprint appended to `cc_version=${MACRO.VERSION}.${fingerprint}`.
+   */
+  fingerprint?: string
+  /** Optional normalized messages used to compute `fingerprint` when omitted. */
+  messages?: (UserMessage | AssistantMessage)[]
+  /** Optional raw first user message text used to compute `fingerprint` when omitted. */
+  firstUserMessageText?: string
   responseBeforeCompaction?: {
     messageId?: string
     turnPosition?: { promptIndex?: number; turnIndex?: number }
@@ -161,6 +175,16 @@ export function getAttributionHeader(
   const isFirstPartyDirect =
     provider === 'firstParty' && isFirstPartyAnthropicBaseUrl()
   const version = MACRO.VERSION
+  const resolvedFingerprint =
+    options?.fingerprint ??
+    (options?.messages !== undefined
+      ? computeFingerprintFromMessages(options.messages)
+      : options?.firstUserMessageText !== undefined
+        ? computeFingerprint(options.firstUserMessageText, version)
+        : undefined)
+  const ccVersion = resolvedFingerprint
+    ? `${version}.${resolvedFingerprint}`
+    : version
   const entrypoint = process.env.CLAUDE_CODE_ENTRYPOINT ?? 'unknown'
 
   // cch=00000 placeholder is overwritten by Bun's HTTP stack with attestation token
@@ -241,7 +265,7 @@ export function getAttributionHeader(
       ? ` cc_dispatch_entrypoint=${bgDispatch};`
       : ''
 
-  const header = `x-anthropic-billing-header: cc_version=${version}; cc_entrypoint=${entrypoint};${cch}${workloadPair}${gatewayPair}${prevMsgPair}${prevPosPair}${dispatchPair}`
+  const header = `x-anthropic-billing-header: cc_version=${ccVersion}; cc_entrypoint=${entrypoint};${cch}${workloadPair}${gatewayPair}${prevMsgPair}${prevPosPair}${dispatchPair}`
 
   logForDebugging(`attribution header ${header}`)
   return header

@@ -71,6 +71,7 @@ import {
   getAttributionHeader,
   getCLISyspromptPrefix,
 } from '../../../constants/system.js'
+import { computeFingerprintFromMessages } from '../../../utils/fingerprint.js'
 import { type Tool, type Tools, toolMatchesName } from '../../../Tool.js'
 import type { Message } from '../../../types/message.js'
 import { logAPIPrefix, toolToAPISchema } from '../../../utils/api.js'
@@ -711,10 +712,14 @@ export function prepareAnthropicRequestContext(params: {
     ? autoModeStateModule?.getAutoModeStopProgramsInstruction()
     : undefined
 
+  const messageFingerprint = computeFingerprintFromMessages(
+    prepared.messagesForAPI,
+  )
+
   // filter(Boolean) works by converting each element to a boolean - empty strings become false and are filtered out.
   let systemPrompt = asSystemPrompt(
     [
-      getAttributionHeader(),
+      getAttributionHeader({ fingerprint: messageFingerprint }),
       getCLISyspromptPrefix({
         isNonInteractive: options.isNonInteractiveSession,
         hasAppendSystemPrompt: options.hasAppendSystemPrompt,

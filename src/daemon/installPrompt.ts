@@ -23,6 +23,7 @@ import { getGlobalConfig, saveGlobalConfig } from '../utils/config.js'
 import { logForDebugging } from '../utils/debug.js'
 import { getPlatform } from '../utils/platform.js'
 import {
+  isDaemonColdStart,
   planDaemonColdStart,
   resolveDaemonColdStartModeFull,
 } from '../utils/residualFinalEnvGates.js'
@@ -52,6 +53,12 @@ export type EnsureDaemonRunningResult = {
   reason?: string
   askInstall?: boolean
   manager: { close(): Promise<void> } | null
+}
+
+export function isDaemonColdStartConfigured(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  return isDaemonColdStart(env)
 }
 
 export function isDaemonInstallPromptDismissed(): boolean {
@@ -598,6 +605,7 @@ export async function ensureDaemonRunning(opts?: {
       via_service: false,
       fresh_install: false,
       clock_jump: clockJump,
+      cold_start_override: isDaemonColdStart(),
       duration_ms: Date.now() - t0,
       platform_darwin: platform === 'macos',
       platform_linux: platform === 'linux' || platform === 'wsl',

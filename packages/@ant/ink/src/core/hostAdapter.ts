@@ -21,6 +21,8 @@ export type InkHostAdapter = {
   getFeatureFlag?: <T>(name: string, defaultValue: T) => T
   isScreenReaderModeEnabled?: () => boolean
   isTmuxControlMode?: () => boolean
+  resolveAltGrAsTextMode?: (wtSession?: boolean) => 'force' | 'off' | 'auto'
+  shouldMapBsAsCtrlBackspace?: () => boolean
 }
 
 let registeredAdapter: InkHostAdapter = {}

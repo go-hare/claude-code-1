@@ -56,6 +56,8 @@ export type RenderOptions = {
   timesPresses?: () => boolean
   /** Official 2.1.328 (`newRenderer`) — enables the covering/inline/fullscreen byte renderer + IncrementalPainter. */
   newRenderer?: boolean
+  /** Official 2.1.337 (`CLAUDE_CODE_BENCH_LIVE_COUNTS`) — live Ink DOM/fiber sampling. */
+  benchLiveCounts?: boolean
 }
 
 export type Instance = {
@@ -170,6 +172,7 @@ export async function createRoot({
   pressClock,
   timesPresses,
   newRenderer,
+  benchLiveCounts,
 }: RenderOptions = {}): Promise<Root> {
   // See wrappedRender — preserve microtask boundary from the old WASM await.
   await Promise.resolve()
@@ -191,6 +194,7 @@ export async function createRoot({
     pressClock,
     timesPresses,
     newRenderer,
+    benchLiveCounts,
   })
 
   // Register in the active host's Ns() map so that code that looks up the Ink

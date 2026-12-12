@@ -4,8 +4,13 @@
  * - `droppedHelperTier` & MDM / remote-settings base URL + `apiKeyHelper` reconciliation
  */
 
+import { existsSync, readFileSync } from 'fs'
 import { logForDebugging } from '../debug.js'
 import { isEnvTruthy } from '../envUtils.js'
+import {
+  getRemoteSettingsPath,
+  isMockRemoteSettingsEnabled,
+} from '../residualFinalEnvGates.js'
 import {
   getGatewayAuth,
   isGatewayAuthExpired,
@@ -454,6 +459,96 @@ export function onRemoteSettingsLoadStatusChanged(
 
 export function getActiveRemoteSettings(): SettingsJson | null {
   return getRemoteSettingsHostState().sessionCache
+}
+
+/**
+ * Official 2.1.337 `chunk-0tke9r7c.js@415175` & `chunk-2qfqm5kw.js@33770`:
+ * returns the local override path from `CLAUDE_CODE_REMOTE_SETTINGS_PATH`, if set.
+ */
+export function resolveRemoteSettingsOverrideFilePath(
+  env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  return getRemoteSettingsPath(env)
+}
+
+/**
+ * Official 2.1.337 `chunk-0tke9r7c.js@415175`: skip storageV5 priming when
+ * `CLAUDE_CODE_REMOTE_SETTINGS_PATH` override is configured.
+ */
+export function shouldSkipRemoteSettingsStoragePrime(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  return getRemoteSettingsPath(env) !== undefined
+}
+
+/**
+ * Official 2.1.337 `chunk-0tke9r7c.js` / `chunk-2qfqm5kw.js`:
+ * whether `CLAUDE_CODE_MOCK_REMOTE_SETTINGS` mock mode is enabled.
+ */
+export function isMockRemoteSettingsActive(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  return isMockRemoteSettingsEnabled(env)
+}
+
+/**
+ * Official 2.1.337 `chunk-2qfqm5kw.js@33770`:
+ * when `CLAUDE_CODE_REMOTE_SETTINGS_PATH` is configured, load remote managed
+ * settings from the local override file instead of issuing an API fetch.
+ */
+export function loadRemoteSettingsFromOverrideFile(
+  env: NodeJS.ProcessEnv = process.env,
+): {
+  settings: SettingsJson | null
+  fetchSucceeded: boolean
+  resolution: 'local' | 'mock' | 'none'
+} {
+  const overridePath = getRemoteSettingsPath(env)
+  if (!overridePath) {
+    if (isMockRemoteSettingsEnabled(env)) {
+      logForDebugging(
+        'Remote settings: CLAUDE_CODE_MOCK_REMOTE_SETTINGS is enabled; skipping live API fetch',
+      )
+      return {
+        settings: getRemoteSettingsHostState().sessionCache,
+        fetchSucceeded: true,
+        resolution: 'mock',
+      }
+    }
+    return { settings: null, fetchSucceeded: false, resolution: 'none' }
+  }
+  logForDebugging(
+    `Remote settings: Using override file ${overridePath} (CLAUDE_CODE_REMOTE_SETTINGS_PATH), skipping API fetch`,
+  )
+  try {
+    if (!existsSync(overridePath)) {
+      setRemoteSettingsLoadStatus({ state: 'ok', hasSettings: false })
+      return { settings: null, fetchSucceeded: true, resolution: 'local' }
+    }
+    const parsed = JSON.parse(
+      readFileSync(overridePath, 'utf8'),
+    ) as SettingsJson
+    const settings =
+      parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? parsed
+        : null
+    setVerifiedRemoteSettingsForTesting(settings)
+    setRemoteSettingsLoadStatus({
+      state: 'ok',
+      hasSettings: settings !== null && Object.keys(settings).length > 0,
+    })
+    return { settings, fetchSucceeded: true, resolution: 'local' }
+  } catch (err) {
+    logForDebugging(
+      `Remote settings: Failed to read override file ${overridePath}: ${String(err)}`,
+      { level: 'warn' },
+    )
+    setRemoteSettingsLoadStatus({
+      state: 'failed',
+      failure: { errorKind: 'override_read_failed' },
+    })
+    return { settings: null, fetchSucceeded: false, resolution: 'local' }
+  }
 }
 
 export function setRemoteSettingsLoadStatus(

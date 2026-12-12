@@ -110,6 +110,13 @@ export async function saveDynamicWorkflow(
     throw err
   }
 
+  try {
+    const { clearCommandMemoizationCaches } = await import('../commands.js')
+    clearCommandMemoizationCaches()
+  } catch {
+    // Best-effort cache invalidation (standalone tests may not load commands).
+  }
+
   logEvent('tengu_workflow_saved', {
     scope:
       input.scope as unknown as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,

@@ -18,9 +18,25 @@ import {
   setWorkflowDeclaredPhases,
   WORKFLOW_PROGRESS_LOG_CAP,
 } from '../tasks/LocalWorkflowTask/LocalWorkflowTask.js'
+import { getFeatureValue_CACHED_MAY_BE_STALE } from '../services/analytics/growthbook.js'
+import {
+  type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+  logEvent,
+} from '../services/analytics/index.js'
 import type { SetAppState } from '../Task.js'
 import type { SdkWorkflowProgress } from '../types/workflowProgress.js'
+import { getGlobalConfig } from '../utils/config.js'
+import { logForDebugging } from '../utils/debug.js'
 import { emitTaskProgress } from '../utils/task/sdkProgress.js'
+import {
+  resolveSessionWorkflowSizeGuideline,
+  workflowSizeGuidelineToAgentCap,
+} from '../utils/workflowSizeGuideline.js'
+import {
+  evaluateWorkflowSizeWarning,
+  formatWorkflowSizeWarningMessage,
+  type WorkflowSizeWarning,
+} from '../utils/workflowSizeWarning.js'
 import type { ProgressBus } from './progress/bus.js'
 import type { ProgressStore } from './progress/store.js'
 
@@ -327,6 +343,13 @@ export type InstallWorkflowTaskProgressBridgeOpts = {
    * pass `0` to disable in unit tests.
    */
   resendIntervalMs?: number
+  /**
+   * Official 2.1.337 `zG` (`chunk-bd03k70m.js`): invoked once per run when
+   * scheduled agents or projected tokens cross the configured size warning cap.
+   */
+  onSizeWarning?: (runId: string, warning: WorkflowSizeWarning) => void
+  /** Override ultracode state for size-warning suppression (tests / host). */
+  isUltracodeActive?: () => boolean
 }
 
 /**
@@ -344,6 +367,7 @@ export function installWorkflowTaskProgressBridge(
   const buffers = new Map<string, RunBuffer>()
   const lastProgressAtByRun = new Map<string, number>()
   const lastBatchByRun = new Map<string, SdkWorkflowProgress[]>()
+  const warnedRuns = new Set<string>()
   /** densable IGg last SDK emit time (for xGg gap when rate-limited). */
   let lastSdkEmitAt = 0
 
@@ -420,6 +444,8 @@ export function installWorkflowTaskProgressBridge(
     // densable tm8 / Vss: always merge full batch (incl. logs) into task state first.
     let totalTokens = 0
     let toolUses = 0
+    let scheduledAgents = 0
+    let startedAgents = 0
     if (binding.setAppState) {
       const applied = applyWorkflowProgressDeltas(
         binding.taskId,
@@ -429,15 +455,74 @@ export function installWorkflowTaskProgressBridge(
       if (applied) {
         totalTokens = applied.totalTokens
         toolUses = applied.totalToolCalls
+        scheduledAgents = applied.agentCount
+        for (const item of applied.workflowProgress) {
+          if (item.type === 'workflow_agent') {
+            scheduledAgents = Math.max(scheduledAgents, item.index)
+            if (
+              item.state === 'start' ||
+              item.state === 'progress' ||
+              item.state === 'done' ||
+              item.state === 'error'
+            ) {
+              startedAgents += 1
+            }
+          }
+        }
       }
     } else {
       // Fallback: store agents (tests / no AppState).
       const run = opts.store.get(runId)
       if (run) {
+        scheduledAgents = Math.max(run.agentCount, run.agents.length)
+        startedAgents = run.agents.length
         for (const a of run.agents) {
           totalTokens += a.tokenCount ?? 0
           toolUses += a.toolCount ?? 0
         }
+      }
+    }
+
+    // Official 2.1.337 `zG` (`chunk-bd03k70m.js`): evaluate workflow size warning
+    // once per run and emit telemetry + debug notice when caps are exceeded.
+    if (!warnedRuns.has(runId) && (scheduledAgents > 0 || totalTokens > 0)) {
+      let guidelineAgents: number | undefined
+      try {
+        const resolved = resolveSessionWorkflowSizeGuideline(
+          getGlobalConfig().workflowSizeGuideline,
+        )
+        guidelineAgents = workflowSizeGuidelineToAgentCap(resolved.size)
+      } catch {
+        guidelineAgents = undefined
+      }
+      const gbConfig = getFeatureValue_CACHED_MAY_BE_STALE<{
+        enabled?: boolean
+        agents?: number
+        tokens?: number
+      }>('tengu_ochre_gantry', {})
+      const warning = evaluateWorkflowSizeWarning({
+        scheduledAgents,
+        startedAgents,
+        totalTokens,
+        ultracodeActive: opts.isUltracodeActive?.() ?? false,
+        gbConfig,
+        guidelineAgents,
+      })
+      if (warning) {
+        warnedRuns.add(runId)
+        logForDebugging(formatWorkflowSizeWarningMessage(warning), {
+          level: 'warn',
+        })
+        logEvent('tengu_workflow_size_warning_shown', {
+          axis: warning.axis as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+          scheduled_agents: warning.scheduledAgents,
+          total_tokens: warning.totalTokens,
+          projected_tokens: warning.projectedTokens,
+          agent_cap: warning.agentCap,
+          token_cap: warning.tokenCap,
+          cap_from_guideline: warning.capFromGuideline,
+        })
+        opts.onSizeWarning?.(runId, warning)
       }
     }
 
@@ -534,6 +619,7 @@ export function installWorkflowTaskProgressBridge(
       buffers.delete(runId)
       lastProgressAtByRun.delete(runId)
       lastBatchByRun.delete(runId)
+      warnedRuns.delete(runId)
     }
   }
 
@@ -603,6 +689,7 @@ export function installWorkflowTaskProgressBridge(
       buffers.clear()
       lastProgressAtByRun.clear()
       lastBatchByRun.clear()
+      warnedRuns.clear()
     },
     forceFlush: (runId?: string) => {
       if (runId) {

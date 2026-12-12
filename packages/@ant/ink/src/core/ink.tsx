@@ -445,6 +445,8 @@ export type Options = {
   timesPresses?: () => boolean;
   /** Official 2.1.328 (`newRenderer`) — enables the covering/inline/fullscreen byte renderer + IncrementalPainter. */
   newRenderer?: boolean;
+  /** Official 2.1.337 (`CLAUDE_CODE_BENCH_LIVE_COUNTS`) — live Ink DOM/fiber sampling. */
+  benchLiveCounts?: boolean;
 };
 
 /** No-op logger used when no logger is injected. */
@@ -809,7 +811,7 @@ export default class Ink {
     autoBind(this);
     this.logger = options.logger ?? noopLogger;
     // Official: this.liveCountsEnabled=ct(process.env.CLAUDE_CODE_BENCH_LIVE_COUNTS)
-    this.liveCountsEnabled = isBenchLiveCountsEnvEnabled();
+    this.liveCountsEnabled = options.benchLiveCounts ?? isBenchLiveCountsEnvEnabled();
     // Official: this.accessibilityMode=be.CLAUDE_CODE_ACCESSIBILITY
     this.accessibilityMode = isEnvTruthyLike(process.env.CLAUDE_CODE_ACCESSIBILITY);
     // densable: bgWorkerForceShowCursor = this.altScreenFullRepaint && !nativeCursor && bg && windows

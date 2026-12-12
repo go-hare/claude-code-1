@@ -9,7 +9,14 @@ import { getFsImplementation } from '../../fsOperations.js'
 import { getBootstrapSessionHost, HostSlot } from '../../sessionHost.js'
 import { jsonParse } from '../../slowOperations.js'
 import { isHoverRestOn } from '../../storageV5/hoverRestPin.js'
+import { getInitialSettings } from '../../settings/settings.js'
+import { getStrictKnownMarketplaces } from '../marketplaceHelpers.js'
 import { parsePluginIdentifier } from '../pluginIdentifier.js'
+import {
+  loadPluginDirectoryMarketplaceByPurpose,
+  loadPluginDirectoryMarketplaceListing,
+  PLUGIN_DIRECTORY_MARKETPLACE_NAME,
+} from '../pluginDirectoryMarketplace.js'
 import {
   formatMarketplaceLookalikeHint,
   isAsciiLookalikeOfficialName,
@@ -48,6 +55,37 @@ export function clearMarketplacesCache(): void {
   getMarketplace.cache?.clear?.()
 }
 
+function resolvePluginDirectoryHostFlags(): {
+  policyBlocked: boolean
+  orgEnabled: boolean
+} {
+  let policyBlocked = false
+  try {
+    const allowlist = getStrictKnownMarketplaces()
+    if (allowlist !== null) {
+      policyBlocked = !allowlist.some(
+        entry => (entry as { source?: string }).source === 'pluginDirectory',
+      )
+    }
+  } catch {
+    policyBlocked = false
+  }
+  let orgEnabled = false
+  try {
+    const extra = getInitialSettings().extraKnownMarketplaces
+    if (extra && typeof extra === 'object') {
+      orgEnabled = Object.values(extra).some(entry => {
+        if (!entry || typeof entry !== 'object') return false
+        const src = (entry as { source?: { source?: unknown } }).source
+        return src?.source === 'pluginDirectory'
+      })
+    }
+  } catch {
+    orgEnabled = false
+  }
+  return { policyBlocked, orgEnabled }
+}
+
 /**
  * Get a specific marketplace by name from cache only (no network).
  * Returns null if cache is missing or corrupted.
@@ -60,6 +98,15 @@ export async function getMarketplaceCacheOnly(
 ): Promise<PluginMarketplace | null> {
   if (options?.registryEntry) {
     return readMarketplaceCacheEntry(storageV5, name, options.registryEntry)
+  }
+  if (name === PLUGIN_DIRECTORY_MARKETPLACE_NAME) {
+    const directory = await loadPluginDirectoryMarketplaceListing({
+      storageV5,
+      ...resolvePluginDirectoryHostFlags(),
+    })
+    if (directory?.marketplace) {
+      return directory.marketplace as PluginMarketplace
+    }
   }
   const backend = asKnownMarketplacesStorage(storageV5)
   const registryKey =
@@ -287,6 +334,24 @@ export async function getPluginByIdCacheOnly(
   const { name: pluginName, marketplace: marketplaceName } =
     parsePluginIdentifier(pluginId)
   if (!pluginName || !marketplaceName) {
+    return null
+  }
+  if (marketplaceName === PLUGIN_DIRECTORY_MARKETPLACE_NAME) {
+    const directory = await loadPluginDirectoryMarketplaceByPurpose(
+      pluginName,
+      storageV5,
+      'load',
+      false,
+      resolvePluginDirectoryHostFlags(),
+    )
+    const marketplace = directory?.marketplace as PluginMarketplace | undefined
+    const plugin = marketplace?.plugins?.find(p => p.name === pluginName)
+    if (directory && plugin) {
+      return {
+        entry: plugin,
+        marketplaceInstallLocation: String(directory.installLocation),
+      }
+    }
     return null
   }
 

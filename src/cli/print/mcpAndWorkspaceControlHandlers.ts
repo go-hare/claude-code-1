@@ -13,6 +13,7 @@ import type {
 import {
   raceWithTimeoutMs,
   resolveSyncPluginsInstallTimeoutMs,
+  resolveSyncSkillsInstallTimeoutMs,
 } from 'src/utils/residualFinalEnvGates.js'
 import { isEnvTruthy } from '../../utils/envUtils.js'
 import { feature } from 'bun:bundle'
@@ -220,13 +221,18 @@ export async function handleMcpAndWorkspaceControlRequest(
       streamCtx.sendControlResponseError(msg, errorMessage(error))
     }
   } else if (req.subtype === 'reload_skills') {
-    // densable print @206564194
+    // Official 2.1.337 `chunk-84g9fb67.js@1056244` (`ALr()`): bound reload_skills
+    // materialization/rescan wait with CLAUDE_CODE_SYNC_SKILLS_INSTALL_TIMEOUT_MS.
     try {
       const { getSkillDirCommands } = await import(
         'src/skills/loadSkillsDir.js'
       )
       getSkillDirCommands.cache?.clear?.()
-      const reloaded = await getSkillDirCommands(getOriginalCwd())
+      const raced = await raceWithTimeoutMs(
+        getSkillDirCommands(getOriginalCwd()),
+        resolveSyncSkillsInstallTimeoutMs(),
+      )
+      const reloaded = raced.status === 'completed' ? raced.value : []
       const names = new Set(reloaded.map(cmd => cmd.name))
       streamCtx.currentCommands = [
         ...streamCtx.currentCommands.filter(cmd => !names.has(cmd.name)),

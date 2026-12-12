@@ -49,11 +49,13 @@ export function evaluateWorkflowSizeWarning(input: {
   scheduledAgents: number
   startedAgents: number
   totalTokens: number
+  ultracodeActive?: boolean
   env?: NodeJS.ProcessEnv
   gbConfig?: { enabled?: boolean; agents?: number; tokens?: number } | null
   guidelineAgents?: number
   tokensPerStartedDefault?: number
 }): WorkflowSizeWarning | null {
+  if (input.ultracodeActive) return null
   const gb = input.gbConfig
   if (gb?.enabled === false) return null
 
