@@ -240,6 +240,70 @@ export type {
   QueryParams,
 }
 
+export function buildOverdueSessionStartInjections(
+  overdueSessionStart: ReadonlyArray<{
+    message?: unknown
+    additionalContexts?: readonly string[]
+  }>,
+  existingMessages: readonly Message[],
+): Message[] {
+  const existingUuids = new Set<string>()
+  const existingAdditionalContexts = new Set<string>()
+  for (const m of existingMessages) {
+    if ('uuid' in m && typeof m.uuid === 'string') {
+      existingUuids.add(m.uuid)
+    }
+    if (m.type === 'attachment' && m.attachment) {
+      const att = m.attachment as { type?: unknown; content?: unknown }
+      if (att.type === 'hook_additional_context') {
+        if (Array.isArray(att.content)) {
+          for (const item of att.content) {
+            if (typeof item === 'string') {
+              existingAdditionalContexts.add(item)
+            }
+          }
+        } else if (typeof att.content === 'string') {
+          existingAdditionalContexts.add(att.content)
+        }
+      }
+    }
+  }
+  const injected: Message[] = []
+  for (const hookRes of overdueSessionStart) {
+    if (hookRes.message) {
+      const origMsg = hookRes.message as Message
+      const origUuid = 'uuid' in origMsg ? origMsg.uuid : undefined
+      if (typeof origUuid !== 'string' || !existingUuids.has(origUuid)) {
+        const freshUuid = randomUUID()
+        const clonedMsg = { ...origMsg, uuid: freshUuid } as Message
+        existingUuids.add(freshUuid)
+        injected.push(clonedMsg)
+      }
+    }
+    if (hookRes.additionalContexts && hookRes.additionalContexts.length > 0) {
+      const novelContexts: string[] = []
+      for (const ctx of hookRes.additionalContexts) {
+        if (!existingAdditionalContexts.has(ctx)) {
+          existingAdditionalContexts.add(ctx)
+          novelContexts.push(ctx)
+        }
+      }
+      if (novelContexts.length > 0) {
+        injected.push(
+          createAttachmentMessage({
+            type: 'hook_additional_context',
+            content: novelContexts,
+            hookName: 'SessionStart',
+            toolUseID: randomUUID(),
+            hookEvent: 'SessionStart',
+          }),
+        )
+      }
+    }
+  }
+  return injected
+}
+
 async function* queryBody(
   params: QueryParams,
 ): AsyncGenerator<QueryLoopEvent, Terminal> {
@@ -311,39 +375,10 @@ async function* queryBody(
     releaseDeferredSessionStartHooks(sessionId)
     const overdueSessionStart = consumeOverdueSessionStartHooks(sessionId)
     if (overdueSessionStart.length > 0) {
-      const existingUuids = new Set<string>()
-      for (const m of paramsWithTrace.messages) {
-        if ('uuid' in m && typeof m.uuid === 'string') {
-          existingUuids.add(m.uuid)
-        }
-      }
-      const injected: Message[] = []
-      for (const hookRes of overdueSessionStart) {
-        if (hookRes.message) {
-          const origMsg = hookRes.message as Message
-          const origUuid = 'uuid' in origMsg ? origMsg.uuid : undefined
-          if (typeof origUuid !== 'string' || !existingUuids.has(origUuid)) {
-            const freshUuid = randomUUID()
-            const clonedMsg = { ...origMsg, uuid: freshUuid } as Message
-            existingUuids.add(freshUuid)
-            injected.push(clonedMsg)
-          }
-        }
-        if (
-          hookRes.additionalContexts &&
-          hookRes.additionalContexts.length > 0
-        ) {
-          injected.push(
-            createAttachmentMessage({
-              type: 'hook_additional_context',
-              content: hookRes.additionalContexts,
-              hookName: 'SessionStart',
-              toolUseID: randomUUID(),
-              hookEvent: 'SessionStart',
-            }),
-          )
-        }
-      }
+      const injected = buildOverdueSessionStartInjections(
+        overdueSessionStart,
+        paramsWithTrace.messages,
+      )
       if (injected.length > 0) {
         for (const msg of injected) {
           yield msg

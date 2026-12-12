@@ -649,7 +649,7 @@ export function createInProcessCanUseTool(
             },
             toolUseID,
             permissionResult: result,
-            permissionPromptStartTimeMs: permissionStartMs,
+            permissionPromptStartTimeMs: Date.now(),
             workerBadge: identity.color
               ? { name: identity.agentName, color: identity.color }
               : undefined,

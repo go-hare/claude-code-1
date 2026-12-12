@@ -22,6 +22,7 @@ import {
   checkArtifactReadPermissions,
   isArtifactReadAction,
 } from './readPermissions.js'
+import { resolveCombinedPublishFiles } from './publishFilesPlan.js'
 import {
   artifactViewerUrlFor,
   parseArtifactUrlAnyCase,
@@ -54,6 +55,15 @@ export type ArtifactActionInput = {
   schema?: unknown
   paths?: unknown
   edits?: unknown
+  files?:
+    | Array<{
+        path: string
+        contentType?: string
+        file_path?: string | null
+      }>
+    | Record<string, unknown>
+  root?: string
+  hash?: string
 }
 
 /** Gold `Tat` — stamped on updatedInput in checkPermissions, not on tT(). */
@@ -1869,88 +1879,157 @@ export async function checkArtifactActionPermissions(
     }
     const mode = perms.mode ?? appState?.toolPermissionContext?.mode
 
-    const hasFilePath =
-      typeof input.file_path === 'string' && input.file_path.length > 0
     const hasEdits = Array.isArray(input.edits)
       ? input.edits.length > 0
       : input.edits !== undefined
-    const expanded = hasFilePath
-      ? expandPath(input.file_path!, baseDir)
-      : undefined
+    const targetPath =
+      typeof input.path === 'string' && input.path.length > 0
+        ? input.path
+        : 'index.html'
+    const isExistingForPlan = Boolean(
+      (typeof input.url === 'string' &&
+        parseArtifactUrlAnyCase(input.url) !== null) ||
+        (typeof input.hash === 'string' && input.hash.length > 0),
+    )
 
-    let readAsk: Extract<PermissionResult, { behavior: 'ask' }> | undefined
-    if (hasFilePath && expanded !== undefined) {
-      if (
-        isDeviceOrNtNamespacePath(expanded) ||
-        isDeviceOrNtNamespacePath(input.file_path!)
-      ) {
+    let effectiveFilePath =
+      typeof input.file_path === 'string' && input.file_path.length > 0
+        ? input.file_path
+        : undefined
+    let auxiliaryFiles: Array<{ path: string; localPath: string }> = []
+    if (
+      input.files !== undefined ||
+      (typeof input.root === 'string' && input.root.trim() !== '')
+    ) {
+      const plan = resolveCombinedPublishFiles({
+        filePath: effectiveFilePath,
+        files: input.files,
+        root: input.root,
+        targetPath,
+        isExistingArtifact: isExistingForPlan,
+        hasEdits,
+      })
+      if (!plan.ok) {
         return {
           behavior: 'deny',
-          message:
-            'file_path: device- or NT-namespace paths cannot be published — spell the path plainly',
+          message: plan.error,
           decisionReason: {
             type: 'safetyCheck',
-            reason: 'Device or NT-namespace paths cannot be published',
+            reason: plan.error,
             classifierApprovable: false,
           },
         }
       }
+      effectiveFilePath ??= plan.indexFilePath
+      auxiliaryFiles = plan.auxiliaryWrites.map(w => ({
+        path: w.path,
+        localPath: w.localPath,
+      }))
+    }
+
+    const hasFilePath = effectiveFilePath !== undefined
+    const expanded =
+      effectiveFilePath !== undefined
+        ? expandPath(effectiveFilePath, baseDir)
+        : undefined
+
+    const filesToReadCheck: Array<{
+      label: string
+      rawPath: string
+      expandedPath: string
+    }> = []
+    if (effectiveFilePath !== undefined && expanded !== undefined) {
+      filesToReadCheck.push({
+        label: 'file_path',
+        rawPath: effectiveFilePath,
+        expandedPath: expanded,
+      })
+    }
+    for (const aux of auxiliaryFiles) {
+      filesToReadCheck.push({
+        label: `files["${aux.path}"]`,
+        rawPath: aux.localPath,
+        expandedPath: expandPath(aux.localPath, baseDir),
+      })
+    }
+
+    let readAsk: Extract<PermissionResult, { behavior: 'ask' }> | undefined
+    if (filesToReadCheck.length > 0) {
       const { FileReadTool } = await import('../FileReadTool/FileReadTool.js')
       const { Gqe, resolveUploadSource } = await import(
         'src/services/artifactAutoReact/readPerm/uploadReadGate.js'
       )
-      const source = resolveUploadSource(expanded)
-      if (source.kind === 'network') {
-        return {
-          behavior: 'deny',
-          message: 'Artifact publish reads only local, non-network paths',
-          decisionReason: {
-            type: 'other',
-            reason: 'Artifact publish reads only local, non-network paths',
-          },
+      for (const entry of filesToReadCheck) {
+        if (
+          isDeviceOrNtNamespacePath(entry.expandedPath) ||
+          isDeviceOrNtNamespacePath(entry.rawPath)
+        ) {
+          return {
+            behavior: 'deny',
+            message: `${entry.label}: device- or NT-namespace paths cannot be published — spell the path plainly`,
+            decisionReason: {
+              type: 'safetyCheck',
+              reason: 'Device or NT-namespace paths cannot be published',
+              classifierApprovable: false,
+            },
+          }
         }
-      }
-      const readGate = Gqe(
-        FileReadTool,
-        { file_path: expanded },
-        expanded,
-        source,
-        perms,
-        undefined,
-        'Publishing an artifact reads file contents',
-      )
-      if (readGate.refused !== undefined) {
-        return readGate.refused
-      }
-      if (readGate.readAsks || readGate.hardLinked) {
-        const askSource =
-          readGate.read.behavior === 'ask'
-            ? readGate.read
-            : readGate.pinRead?.behavior === 'ask'
-              ? readGate.pinRead
-              : undefined
-        const readMessage =
-          askSource?.message ??
-          (readGate.hardLinked
-            ? `Claude wants to read hard-linked file "${expanded}" to publish an Artifact. Allow this read?`
-            : `Claude requested permission to read "${expanded}" to publish an Artifact.`)
-        readAsk = {
-          behavior: 'ask',
-          message: readMessage,
-          updatedInput: input,
-          ...(askSource?.blockedPath !== undefined
-            ? { blockedPath: askSource.blockedPath }
-            : {}),
-          ...(askSource?.suggestions !== undefined
-            ? { suggestions: askSource.suggestions }
-            : {}),
-          suppressAlwaysAllowRule: true,
-          localDisplayOnly: true,
-          decisionReason: {
-            type: 'safetyCheck',
-            reason: readMessage,
-            classifierApprovable: false,
-          },
+        const source = resolveUploadSource(entry.expandedPath)
+        if (source.kind === 'network') {
+          return {
+            behavior: 'deny',
+            message: 'Artifact publish reads only local, non-network paths',
+            decisionReason: {
+              type: 'other',
+              reason: 'Artifact publish reads only local, non-network paths',
+            },
+          }
+        }
+        const readGate = Gqe(
+          FileReadTool,
+          { file_path: entry.expandedPath },
+          entry.expandedPath,
+          source,
+          perms,
+          undefined,
+          'Publishing an artifact reads file contents',
+        )
+        if (readGate.refused !== undefined) {
+          return readGate.refused
+        }
+        if (
+          readAsk === undefined &&
+          (readGate.readAsks || readGate.hardLinked)
+        ) {
+          const askSource =
+            readGate.read.behavior === 'ask'
+              ? readGate.read
+              : readGate.pinRead?.behavior === 'ask'
+                ? readGate.pinRead
+                : undefined
+          const readMessage =
+            askSource?.message ??
+            (readGate.hardLinked
+              ? `Claude wants to read hard-linked file "${entry.expandedPath}" to publish an Artifact. Allow this read?`
+              : `Claude requested permission to read "${entry.expandedPath}" to publish an Artifact.`)
+          readAsk = {
+            behavior: 'ask',
+            message: readMessage,
+            updatedInput: input,
+            ...(askSource?.blockedPath !== undefined
+              ? { blockedPath: askSource.blockedPath }
+              : {}),
+            ...(askSource?.suggestions !== undefined
+              ? { suggestions: askSource.suggestions }
+              : {}),
+            suppressAlwaysAllowRule: true,
+            localDisplayOnly: true,
+            decisionReason: {
+              type: 'safetyCheck',
+              reason: readMessage,
+              classifierApprovable: false,
+            },
+          }
         }
       }
     }
@@ -2028,10 +2107,10 @@ export async function checkArtifactActionPermissions(
     // Official 2.1.327 (#419): capture source file pin + sha256 at permission
     // time ONLY AFTER Read/Write deny checks pass, so `callUpload` can verify
     // via `publishSourcePinMatches` that the file was not swapped.
-    if (hasFilePath) {
+    if (hasFilePath && effectiveFilePath !== undefined) {
       await captureApprovedPublishSourcePin(
-        context.toolUseId ?? input.file_path!,
-        input.file_path!,
+        context.toolUseId ?? effectiveFilePath,
+        effectiveFilePath,
         baseDir,
       )
     }

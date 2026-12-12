@@ -250,9 +250,7 @@ export function selectRangeTo(
       } else if (rawRow > maxRow) {
         nextVirtualAnchorRow = rawRow
         nextVirtualAnchorCol = anchorCol
-        if (s.scope) {
-          anchorCol = s.scope.x2 - 1
-        }
+        anchorCol = s.scope ? s.scope.x2 - 1 : Number.POSITIVE_INFINITY
       }
     } else if (anchorRow < 0) {
       nextVirtualAnchorRow = anchorRow

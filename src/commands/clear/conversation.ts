@@ -42,6 +42,7 @@ import {
   getSessionEndHookTimeoutMs,
   getSessionEndHooksBoundMs,
 } from '../../utils/hooks.js'
+import { clearSessionStartHookState } from '../../utils/hooks/hookSessionAndPromptEvents.js'
 import { logError } from '../../utils/log.js'
 import { clearAllPlanSlugs } from '../../utils/plans.js'
 import { setCwd } from '../../utils/Shell.js'
@@ -684,6 +685,11 @@ export async function clearConversation({
       // best-effort when diskless or storage unavailable
     }
   }
+
+  // Official 2.1.345 (#141b): clear captured/deferred/overdue SessionStart
+  // hook state for the pre-clear session ID BEFORE rotating to the new session
+  // ID so cleared sessions never leak entries in deferredSessionStartSlot.
+  clearSessionStartHookState(prevSessionId)
 
   regenerateSessionId({ setCurrentAsParent: true })
   const newSessionId = getSessionId()

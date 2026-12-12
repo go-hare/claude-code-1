@@ -670,6 +670,10 @@ export class RemoteControlStartupPromptGuard {
     return this.promptActive
   }
 
+  getPromptOpenedAtMs(): number {
+    return this.promptOpenedAtMs
+  }
+
   /**
    * Returns whether an input event should be accepted as a direct answer to
    * the Remote Control consent prompt. Queued/buffered startup typeahead or

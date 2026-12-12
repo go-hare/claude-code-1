@@ -966,4 +966,178 @@ describe('Wave 2C (2.1.339–2.1.345) Bridge & Remote Control v1+v2 parity', () 
     expect(userOn.mode).toBe('enabled')
     expect(userOn.shouldPromptInTerminal).toBe(false)
   })
+
+  test('#54 & #134 Ink-safe consent flow isolates startup typeahead, accepts/declines via guard, persists user choice, cleans up on unmount, and fails closed non-TTY', async () => {
+    const { requestRemoteControlStartupConsent } = await import(
+      '../../hooks/useReplBridge.js'
+    )
+    const { handleRemoteControlStartupConsentKeyInput } = await import(
+      '../../screens/repl/ReplBottomOverlays.js'
+    )
+    const { getDefaultAppState } = await import('../../state/AppStateStore.js')
+
+    // 1. Non-TTY fails closed cleanly without opening overlay
+    {
+      const guard = new RemoteControlStartupPromptGuard()
+      guard.openPrompt(1000)
+      guard.captureStartupTypeahead('typed before headless')
+      let state = getDefaultAppState()
+      const enqueued: string[] = []
+      const persisted: boolean[] = []
+      const accepted = await requestRemoteControlStartupConsent({
+        guard,
+        isInteractiveTty: false,
+        isCancelled: () => false,
+        setAppState: updater => {
+          state = updater(state)
+        },
+        persistDecision: v => persisted.push(v),
+        enqueuePreservedTypeahead: t => enqueued.push(t),
+      })
+      expect(accepted).toBe(false)
+      expect(state.replBridgeStartupConsent).toBeNull()
+      expect(persisted).toEqual([])
+      expect(enqueued).toEqual(['typed before headless'])
+    }
+
+    // 2. Interactive TTY: startup typeahead is isolated & preserved, explicit 'y' accepts & persists
+    {
+      const guard = new RemoteControlStartupPromptGuard()
+      guard.openPrompt(2000)
+      let state = getDefaultAppState()
+      const enqueued: string[] = []
+      const persisted: boolean[] = []
+      const decisions: boolean[] = []
+      const consentPromise = requestRemoteControlStartupConsent({
+        guard,
+        isInteractiveTty: true,
+        isCancelled: () => false,
+        setAppState: updater => {
+          state = updater(state)
+        },
+        onDecision: v => decisions.push(v),
+        persistDecision: v => persisted.push(v),
+        enqueuePreservedTypeahead: t => enqueued.push(t),
+      })
+      expect(state.replBridgeStartupConsent).not.toBeNull()
+      const req = state.replBridgeStartupConsent!
+
+      // Pre-prompt timestamped 'y', buffered 'y', multi-char text, and char-by-char text must NOT answer
+      expect(
+        handleRemoteControlStartupConsentKeyInput('y', {}, req, {
+          receivedAtMs: 1500,
+        }),
+      ).toBe('typeahead')
+      expect(
+        handleRemoteControlStartupConsentKeyInput('y', {}, req, {
+          fromTypeaheadBuffer: true,
+          receivedAtMs: 2100,
+        }),
+      ).toBe('typeahead')
+      expect(
+        handleRemoteControlStartupConsentKeyInput('fix bug ', {}, req, {
+          receivedAtMs: 2200,
+        }),
+      ).toBe('typeahead')
+      expect(
+        handleRemoteControlStartupConsentKeyInput('!', {}, req, {
+          receivedAtMs: 2300,
+        }),
+      ).toBe('typeahead')
+      // Bare Return key must be ignored (never auto-accepts)
+      expect(
+        handleRemoteControlStartupConsentKeyInput('\r', { return: true }, req, {
+          receivedAtMs: 2350,
+        }),
+      ).toBe('ignored')
+      expect(state.replBridgeStartupConsent).not.toBeNull()
+
+      // Explicit post-open 'y' resolves true
+      expect(
+        handleRemoteControlStartupConsentKeyInput('y', {}, req, {
+          receivedAtMs: 2400,
+        }),
+      ).toBe('accepted')
+      expect(await consentPromise).toBe(true)
+      expect(state.replBridgeStartupConsent).toBeNull()
+      expect(decisions).toEqual([true])
+      expect(persisted).toEqual([true])
+      expect(enqueued).toEqual(['yyfix bug !'])
+    }
+
+    // 3. Interactive TTY decline ('n') persists false and notifies
+    {
+      const guard = new RemoteControlStartupPromptGuard()
+      guard.openPrompt(3000)
+      let state = getDefaultAppState()
+      const persisted: boolean[] = []
+      let notified = false
+      const consentPromise = requestRemoteControlStartupConsent({
+        guard,
+        isInteractiveTty: true,
+        isCancelled: () => false,
+        setAppState: updater => {
+          state = updater(state)
+        },
+        persistDecision: v => persisted.push(v),
+        onDeclinedNotification: () => {
+          notified = true
+        },
+      })
+      const req = state.replBridgeStartupConsent!
+      expect(
+        handleRemoteControlStartupConsentKeyInput('n', {}, req, {
+          receivedAtMs: 3100,
+        }),
+      ).toBe('declined')
+      expect(await consentPromise).toBe(false)
+      expect(state.replBridgeStartupConsent).toBeNull()
+      expect(persisted).toEqual([false])
+      expect(notified).toBe(true)
+    }
+
+    // 4. Unmount/cancel resolves false, clears overlay & guard, and does NOT persist a user decision
+    {
+      const guard = new RemoteControlStartupPromptGuard()
+      guard.openPrompt(4000)
+      let state = getDefaultAppState()
+      const cancelHolder: { fn: (() => void) | null } = { fn: null }
+      let cancelled = false
+      const persisted: boolean[] = []
+      const consentPromise = requestRemoteControlStartupConsent({
+        guard,
+        isInteractiveTty: true,
+        isCancelled: () => cancelled,
+        setAppState: updater => {
+          state = updater(state)
+        },
+        registerCancel: fn => {
+          cancelHolder.fn = fn
+        },
+        persistDecision: v => persisted.push(v),
+      })
+      expect(state.replBridgeStartupConsent).not.toBeNull()
+      cancelled = true
+      cancelHolder.fn?.()
+      expect(await consentPromise).toBe(false)
+      expect(state.replBridgeStartupConsent).toBeNull()
+      expect(guard.isPromptActive()).toBe(false)
+      expect(persisted).toEqual([])
+    }
+  })
+
+  test('#159 both v1 replBridge.ts and v2 remoteBridgeCore.ts stamp synthesized uuid onto UUID-less deliveredMsg', () => {
+    const v1Src = readFileSync(
+      join(import.meta.dir, '../replBridge.ts'),
+      'utf8',
+    )
+    const v2Src = readFileSync(
+      join(import.meta.dir, '../remoteBridgeCore.ts'),
+      'utf8',
+    )
+    for (const src of [v1Src, v2Src]) {
+      expect(src).toContain('if (!hasRawUuid)')
+      expect(src).toContain('uuid: msgUuid')
+    }
+  })
 })

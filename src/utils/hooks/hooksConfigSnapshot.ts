@@ -1,4 +1,5 @@
-import { getProjectRoot, resetSdkInitState } from '../../bootstrap/state.js'
+import { resolve } from 'path'
+import { getOriginalCwd, resetSdkInitState } from '../../bootstrap/state.js'
 import {
   getBootstrapSession,
   getBootstrapSessionHost,
@@ -191,7 +192,10 @@ function annotateProjectHooksWithRoot(
   if (!projectHooks && !localHooks) {
     return mergedHooks
   }
-  const currentProjectRoot = getProjectRoot()
+  const currentProjectRoot =
+    (typeof settingsModule.getSettingsRootPathForSource === 'function'
+      ? settingsModule.getSettingsRootPathForSource('projectSettings')
+      : undefined) || resolve(getOriginalCwd())
   if (!currentProjectRoot) {
     return mergedHooks
   }

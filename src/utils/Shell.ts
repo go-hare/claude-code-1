@@ -481,16 +481,20 @@ function isPathStrictlyInsideIsolationRoot(
   return target === normalizedRoot || target.startsWith(`${normalizedRoot}/`)
 }
 
+const WORKTREE_UNSAFE_QUOTE_OR_ESCAPE_RE = /['"`\\]/
+
 function isUnsafeWorktreeDirTarget(
   rawTarget: string,
   normalizedRoot: string,
 ): boolean {
+  if (WORKTREE_UNSAFE_QUOTE_OR_ESCAPE_RE.test(rawTarget)) {
+    return true
+  }
   const target = rawTarget.replace(/\/+$/, '') || rawTarget
   return (
     target === '-' ||
     target.startsWith('~') ||
     target.includes('$') ||
-    target.includes('`') ||
     target === '..' ||
     target.startsWith('../') ||
     target.includes('/..') ||
@@ -520,16 +524,19 @@ export function isSafeWorktreeLoopOrSourceCommand(
 
   // Check every `cd` invocation (skipping `cd` option flags like `-L`, `-P`,
   // `-e`, `-@`, `--` so `cd -P /outside` cannot bypass path validation;
-  // rejecting bare `cd`, `cd ~`, `cd -`, `cd $VAR`, relative `..`, unknown
-  // flags, and absolute paths outside isolationRoot).
+  // rejecting bare `cd`, `cd ~`, `cd -`, `cd $VAR`, quotes/backticks/escapes,
+  // relative `..`, unknown flags, and absolute paths outside isolationRoot).
   const cdMatches = command.matchAll(
-    /(?:^|[\s;|&(])cd(?=$|[\s;|&)`'"])((?:[ \t]+[^\s;|&)`'"]+)*)/g,
+    /(?:^|[\s;|&(])cd(?=$|[\s;|&)`'"])((?:[ \t]+[^\s;|&)]+)*)/g,
   )
   for (const m of cdMatches) {
     const tokens = (m[1] ?? '')
       .trim()
       .split(/[ \t]+/)
       .filter(Boolean)
+    if (tokens.some(t => WORKTREE_UNSAFE_QUOTE_OR_ESCAPE_RE.test(t))) {
+      return false
+    }
     let idx = 0
     while (idx < tokens.length) {
       const tok = tokens[idx]!
@@ -554,16 +561,19 @@ export function isSafeWorktreeLoopOrSourceCommand(
   }
 
   // Check every `pushd` invocation (skipping `-n` / `--`; rejecting bare
-  // `pushd`, directory-stack rotations like `+1`/`-0`, unknown flags, and any
-  // target outside isolationRoot).
+  // `pushd`, directory-stack rotations like `+1`/`-0`, unknown flags,
+  // quotes/backticks/escapes, and any target outside isolationRoot).
   const pushdMatches = command.matchAll(
-    /(?:^|[\s;|&(])pushd(?=$|[\s;|&)`'"])((?:[ \t]+[^\s;|&)`'"]+)*)/g,
+    /(?:^|[\s;|&(])pushd(?=$|[\s;|&)`'"])((?:[ \t]+[^\s;|&)]+)*)/g,
   )
   for (const m of pushdMatches) {
     const tokens = (m[1] ?? '')
       .trim()
       .split(/[ \t]+/)
       .filter(Boolean)
+    if (tokens.some(t => WORKTREE_UNSAFE_QUOTE_OR_ESCAPE_RE.test(t))) {
+      return false
+    }
     let idx = 0
     while (idx < tokens.length) {
       const tok = tokens[idx]!
@@ -590,21 +600,20 @@ export function isSafeWorktreeLoopOrSourceCommand(
     }
   }
 
-  // Tighten `source` / `.` check: reject bare/empty, `~`, `$`, backticks, `..`,
-  // or absolute script paths outside isolationRoot.
+  // Tighten `source` / `.` check: reject bare/empty, `~`, `$`, quotes/backticks/
+  // backslashes, `..`, or absolute script paths outside isolationRoot.
   const sourceMatches = command.matchAll(
-    /(?:^|[\s;|&(])(?:source|\.)(?=$|[\s;|&)`'"])(?:[ \t]+([^\s;|&)`'"]+))?/g,
+    /(?:^|[\s;|&(])(?:source|\.)(?=$|[\s;|&)`'"])(?:[ \t]+([^\s;|&)]+))?/g,
   )
   for (const m of sourceMatches) {
     const rawTarget = m[1]
-    if (!rawTarget) {
+    if (!rawTarget || WORKTREE_UNSAFE_QUOTE_OR_ESCAPE_RE.test(rawTarget)) {
       return false
     }
     const target = rawTarget.replace(/\/+$/, '') || rawTarget
     if (
       target.startsWith('~') ||
       target.includes('$') ||
-      target.includes('`') ||
       target === '..' ||
       target.startsWith('../') ||
       target.includes('/..') ||

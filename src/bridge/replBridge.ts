@@ -1921,9 +1921,19 @@ export async function initBridgeCore(
                     }
                   }
                   // Official 2.1.340 (#159): track unread inbound message content (`string | ContentBlock[]`)
-                  // for requeue on shutdown/restart.
-                  const msgUuid =
-                    typeof rawRec.uuid === 'string' ? rawRec.uuid : randomUUID()
+                  // for requeue on shutdown/restart. Stamp synthesized uuid onto deliveredMsg so
+                  // markInboundMessageConsumed / queuedUuids match and UUID-less messages never duplicate.
+                  const hasRawUuid =
+                    typeof rawRec.uuid === 'string' && rawRec.uuid.length > 0
+                  const msgUuid = hasRawUuid
+                    ? (rawRec.uuid as string)
+                    : randomUUID()
+                  if (!hasRawUuid) {
+                    deliveredMsg = {
+                      ...(deliveredMsg as unknown as Record<string, unknown>),
+                      uuid: msgUuid,
+                    } as unknown as SDKMessage
+                  }
                   const requeueWindow =
                     typeof rawRec.requeue_if_interrupted_within_ms === 'number'
                       ? rawRec.requeue_if_interrupted_within_ms

@@ -32,7 +32,8 @@ import {
   RemoteControlStartupPromptGuard,
   type TrackedInboundBridgeMessage,
 } from '../bridge/wave345BridgeRuntime.js';
-import { getGlobalConfig } from '../utils/config.js';
+import { getGlobalConfig, saveGlobalConfig } from '../utils/config.js';
+import type { AppState, ReplBridgeStartupConsentRequest } from '../state/AppStateStore.js';
 import { getReplDiffHost } from '../utils/replDiffTab.js';
 import {
   clearBridgeSessionMeta,
@@ -359,6 +360,7 @@ export function useReplBridge(
     decided: false,
     consented: false,
   });
+  const pendingStartupConsentCancelRef = useRef<(() => void) | null>(null);
   const inboundBridgeUuidsRef = useRef(new Set<string>());
   const leftoverEnRef = useRef(false);
   const leftoverGRef = useRef(false);
@@ -1212,32 +1214,46 @@ export function useReplBridge(
             onAutostartDeclined: reason => {
               autostartDeclinedReason = reason;
             },
-            onStartupConsentRequired: async guard => {
-              // Never write raw stdout or attach raw stdin listeners inside an active Ink TUI.
-              // Record the decision cleanly, surface an Ink notification, and flush any
-              // preserved startup typeahead back into the composer queue.
-              startupConsentDecisionRef.current = { decided: true, consented: false };
-              const preserved = guard.closePrompt();
-              if (!cancelled) {
-                if (preserved.length > 0) {
-                  const preservedText = preserved.join('');
-                  if (preservedText.trim().length > 0) {
-                    messageQueue.enqueue({
-                      value: preservedText,
-                      mode: 'prompt' as const,
+            onStartupConsentRequired: guard =>
+              requestRemoteControlStartupConsent({
+                guard,
+                isInteractiveTty: Boolean(process.stdin?.isTTY && process.stdout?.isTTY),
+                isCancelled: () => cancelled,
+                setAppState,
+                registerCancel: cancelFn => {
+                  pendingStartupConsentCancelRef.current = cancelFn;
+                },
+                onDecision: accepted => {
+                  startupConsentDecisionRef.current = { decided: true, consented: accepted };
+                },
+                persistDecision: accepted => {
+                  try {
+                    if (typeof saveGlobalConfig === 'function') {
+                      saveGlobalConfig(current => {
+                        if (current.remoteControlAtStartup === accepted) return current;
+                        return { ...current, remoteControlAtStartup: accepted };
+                      });
+                    }
+                  } catch {
+                    // config may be unavailable in minimal test mocks
+                  }
+                },
+                enqueuePreservedTypeahead: preservedText => {
+                  messageQueue.enqueue({
+                    value: preservedText,
+                    mode: 'prompt' as const,
+                  });
+                },
+                onDeclinedNotification: () => {
+                  if (process.env.NODE_ENV !== 'test') {
+                    addNotification({
+                      key: 'remote-control-auto-on',
+                      text: 'Remote Control kept off. Run /remote-control to enable or /config to enable at startup.',
+                      priority: 'low',
                     });
                   }
-                }
-                if (process.env.NODE_ENV !== 'test') {
-                  addNotification({
-                    key: 'remote-control-auto-on',
-                    text: 'Remote Control requires confirmation. Run /remote-control to enable or /config to enable at startup.',
-                    priority: 'low',
-                  });
-                }
-              }
-              return false;
-            },
+                },
+              }),
             // Official 2.1.340 (#159): requeue unread inbound bridge messages on teardown/restart
             onRequeueUnreadMessages: (unreadMessages: TrackedInboundBridgeMessage[]) => {
               const seenInTranscript = new Set<string>(messagesRef.current.map(m => m.uuid));
@@ -1968,6 +1984,8 @@ export function useReplBridge(
 
       return () => {
         cancelled = true;
+        pendingStartupConsentCancelRef.current?.();
+        pendingStartupConsentCancelRef.current = null;
         clearTimeout(failureTimeoutRef.current);
         failureTimeoutRef.current = undefined;
         giTimerRef.current && clearTimeout(giTimerRef.current);
@@ -2544,4 +2562,95 @@ export function useReplBridge(
   }, [replBridgeConnected]);
 
   return { sendBridgeResult };
+}
+
+/**
+ * Official 2.1.339 (#54) & 2.1.340 (#134): Ink-safe interactive Remote Control
+ * autostart consent flow. Surfaces `AppState.replBridgeStartupConsent` so the
+ * REPL overlay can collect a guarded `y`/`n` decision without writing raw
+ * stdout or attaching raw stdin listeners, flushes preserved startup typeahead
+ * back into the composer queue, persists the user's explicit decision, fails
+ * closed on headless/non-TTY environments, and cleans up cleanly on unmount.
+ */
+export function requestRemoteControlStartupConsent(params: {
+  guard: RemoteControlStartupPromptGuard;
+  isInteractiveTty: boolean;
+  isCancelled: () => boolean;
+  setAppState: (updater: (prev: AppState) => AppState) => void;
+  registerCancel?: (cancel: (() => void) | null) => void;
+  onDecision?: (accepted: boolean) => void;
+  persistDecision?: (accepted: boolean) => void;
+  enqueuePreservedTypeahead?: (text: string) => void;
+  onDeclinedNotification?: () => void;
+}): Promise<boolean> {
+  const {
+    guard,
+    isInteractiveTty,
+    isCancelled,
+    setAppState,
+    registerCancel,
+    onDecision,
+    persistDecision,
+    enqueuePreservedTypeahead,
+    onDeclinedNotification,
+  } = params;
+
+  const flushPreservedTypeahead = () => {
+    const preserved = guard.closePrompt();
+    if (!isCancelled() && preserved.length > 0) {
+      const preservedText = preserved.join('');
+      if (preservedText.trim().length > 0) {
+        enqueuePreservedTypeahead?.(preservedText);
+      }
+    }
+  };
+
+  if (!isInteractiveTty || isCancelled()) {
+    if (!isCancelled()) {
+      onDecision?.(false);
+    }
+    flushPreservedTypeahead();
+    return Promise.resolve(false);
+  }
+
+  return new Promise<boolean>(resolvePromise => {
+    let settled = false;
+    const clearOverlay = () => {
+      setAppState(prev =>
+        prev.replBridgeStartupConsent === consentRequest ? { ...prev, replBridgeStartupConsent: null } : prev,
+      );
+    };
+
+    const settle = (accepted: boolean, fromUserDecision: boolean) => {
+      if (settled) return;
+      settled = true;
+      registerCancel?.(null);
+      clearOverlay();
+      if (fromUserDecision) {
+        onDecision?.(accepted);
+        persistDecision?.(accepted);
+      }
+      flushPreservedTypeahead();
+      if (fromUserDecision && !accepted && !isCancelled()) {
+        onDeclinedNotification?.();
+      }
+      resolvePromise(accepted);
+    };
+
+    const consentRequest: ReplBridgeStartupConsentRequest = {
+      guard,
+      resolve: accepted => {
+        settle(accepted, true);
+      },
+    };
+
+    registerCancel?.(() => {
+      settle(false, false);
+    });
+
+    setAppState(prev => ({
+      ...prev,
+      replBridgeStartupConsent: consentRequest,
+    }));
+  });
 }

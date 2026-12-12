@@ -33,6 +33,7 @@ import {
   finishRange,
   finishSelection,
   getSelectedText,
+  isCellSelected,
   keepRangeStart,
   selectLineAt,
   selectRangeTo,
@@ -266,9 +267,16 @@ describe('Wave 2D — official 2.1.339–2.1.345 Ink alignment', () => {
     for (const cp of [0x0d81, 0x0dca, 0x0dd2, 0x0dd3, 0x0dd4, 0x0dd6]) {
       expect(stringWidthJavaScript(String.fromCodePoint(cp))).toBe(0)
     }
-    // Sinhala spacing Mc marks remain width >= 1
+    // Sinhala spacing Mc marks remain width 1 without double-counting
     expect(stringWidthJavaScript('\u0dcf')).toBe(1)
-    expect(stringWidth('\u0dcf')).toBeGreaterThanOrEqual(1)
+    expect(stringWidth('\u0dcf')).toBe(1)
+    // #233 exact widths without double-counting marks already measured by rawBaseWidth
+    expect(stringWidth('का')).toBe(2)
+    expect(stringWidth('कः')).toBe(2)
+    expect(stringWidth('කා')).toBe(2)
+    expect(stringWidth('काः')).toBe(3)
+    expect(stringWidth('\u093e')).toBe(1)
+    expect(stringWidth('\u0903')).toBe(1)
   })
 
   test('#290 Shift-click range selection clamps scrolled-off rangeStart, clears scrolledOff accumulators, and preserves anchorSpan.hi on backward Shift-click', () => {
@@ -334,6 +342,36 @@ describe('Wave 2D — official 2.1.339–2.1.345 Ink alignment', () => {
     )
     expect(getSelectedText(controller.selection, screen)).not.toContain(
       'chrome',
+    )
+
+    // #290: Unscoped bare click -> scroll UP so rangeStart goes below viewportBottom (rawRow > maxRow)
+    // -> Shift-click higher up must select the ENTIRE bottom visible row (anchorCol = +Infinity),
+    // not truncate at the bare-click column.
+    const upController = new OverlayController(root, styles, {
+      screen: () => screen,
+      isAltScreenActive: () => true,
+      scheduleRender: () => {},
+    })
+    keepRangeStart(upController.selection, 2, 3)
+    upController.followScroll({
+      delta: -5,
+      viewportTop: 2,
+      viewportBottom: 4,
+      viewportLeft: 0,
+      viewportRight: 11,
+    })
+    expect(upController.selection.scope).toBeUndefined()
+    expect(upController.selection.rangeStart).toEqual({ col: 2, row: 4 })
+    expect(upController.selection.virtualRangeStartRow).toBe(8)
+    expect(selectRangeTo(upController.selection, 4, 2)).toBe(true)
+    expect(upController.selection.anchor).toEqual({
+      col: Number.POSITIVE_INFINITY,
+      row: 4,
+    })
+    expect(upController.selection.virtualAnchorRow).toBe(8)
+    expect(isCellSelected(upController.selection, 10, 4)).toBe(true)
+    expect(getSelectedText(upController.selection, screen)).toBe(
+      'ef ghijk\nhello world\nsecond line',
     )
 
     // Backward Shift-click after double-click preserves anchorSpan.hi so whole word stays selected

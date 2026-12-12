@@ -441,10 +441,15 @@ export function computeGraphemeExtraWidth(
   baseWidth: number,
   calibrator: EmojiWidthCalibrator | undefined = getActiveEmojiCalibrator(),
 ): number {
-  const indicExtra = Math.min(
-    grapheme.split(INDIC_WIDE_VOWEL_RE).length - 1,
-    MAX_INDIC_VOWEL_EXTRA,
-  )
+  let indicExtra = 0
+  if (INDIC_WIDE_VOWEL_RE.test(grapheme)) {
+    for (const ch of grapheme) {
+      if (INDIC_WIDE_VOWEL_RE.test(ch) && rawBaseWidth(ch) === 0) {
+        indicExtra++
+        if (indicExtra >= MAX_INDIC_VOWEL_EXTRA) break
+      }
+    }
+  }
   const symbolExtra =
     baseWidth === 1 && WIDE_SYMBOL_CALIBRATION_RE.test(grapheme) ? 1 : 0
   const emojiExtra =

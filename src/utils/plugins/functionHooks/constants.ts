@@ -1408,7 +1408,17 @@ function copyModelFrom(value: unknown): ModelFromRef | undefined {
 export function normalizeModelCompleteInput(
   input: Record<string, unknown>,
 ): Record<string, unknown> {
-  const { prompt, system, tools, from, promptMessages, ...rest } = input
+  const {
+    prompt,
+    system,
+    tools,
+    from,
+    promptMessages,
+    rawPrompt: _ignoredRawPrompt,
+    promptBlocks: _ignoredPromptBlocks,
+    systemBlocks: _ignoredSystemBlocks,
+    ...rest
+  } = input
   const promptBlocks = copyPromptBlockList(prompt)
   const copiedMessages =
     copyModelMessages(prompt) ?? copyModelMessages(promptMessages)

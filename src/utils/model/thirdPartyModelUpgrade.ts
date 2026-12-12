@@ -549,11 +549,35 @@ export function hasThirdPartyLiveProbeCredentials(
   }
 }
 
+export type ThirdPartyLiveProbeClient = {
+  beta?: {
+    messages?: {
+      countTokens?: (
+        body: {
+          model: string
+          messages: Array<{ role: 'user'; content: string }>
+        },
+        options?: { signal?: AbortSignal },
+      ) => Promise<unknown>
+      create: (
+        body: {
+          model: string
+          max_tokens: number
+          messages: Array<{ role: 'user'; content: string }>
+        },
+        options?: { signal?: AbortSignal },
+      ) => Promise<unknown>
+    }
+  }
+}
+
 /**
  * Official 2.1.345 (#306): Real lightweight provider availability/config probe
  * for Bedrock, Vertex, and Foundry startup. Checks allowlist/denylist, cloud
- * region/config compatibility, catalog provider IDs, and optional live countTokens
- * check when credentials/live probing are active.
+ * region/config compatibility, catalog provider IDs, and optional live probe
+ * when credentials/live probing are active (using `beta.messages.create` with
+ * `max_tokens: 1` for Bedrock or clients lacking `countTokens`, and
+ * `beta.messages.countTokens` otherwise).
  */
 export async function probeThirdPartyModelAvailability(
   provider: 'bedrock' | 'vertex' | 'foundry',
@@ -562,6 +586,11 @@ export async function probeThirdPartyModelAvailability(
     env?: NodeJS.ProcessEnv
     liveProbe?: boolean
     timeoutMs?: number
+    getClient?: (params: {
+      maxRetries: number
+      model: string
+      source: string
+    }) => Promise<ThirdPartyLiveProbeClient>
   },
 ): Promise<boolean> {
   const trimmed = modelId.trim()
@@ -607,7 +636,7 @@ export async function probeThirdPartyModelAvailability(
   }
   if (
     opts?.liveProbe === true &&
-    process.env.NODE_ENV !== 'test' &&
+    (opts?.getClient !== undefined || process.env.NODE_ENV !== 'test') &&
     !isEnvTruthy(env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC) &&
     hasThirdPartyLiveProbeCredentials(provider, env)
   ) {
@@ -619,21 +648,40 @@ export async function probeThirdPartyModelAvailability(
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
       const probePromise = (async () => {
-        const { getAnthropicClient } = await import(
-          '../../services/api/client.js'
-        )
-        const client = await getAnthropicClient({
-          maxRetries: 0,
-          model: trimmed,
-          source: '3p_startup_probe',
-        })
-        await client.beta.messages.countTokens(
-          {
-            model: baseId,
-            messages: [{ role: 'user', content: 'ping' }],
-          },
-          { signal: controller.signal },
-        )
+        const client: ThirdPartyLiveProbeClient = opts?.getClient
+          ? await opts.getClient({
+              maxRetries: 0,
+              model: trimmed,
+              source: '3p_startup_probe',
+            })
+          : await (
+              await import('../../services/api/client.js')
+            ).getAnthropicClient({
+              maxRetries: 0,
+              model: trimmed,
+              source: '3p_startup_probe',
+            })
+        if (
+          provider === 'bedrock' ||
+          typeof client.beta?.messages?.countTokens !== 'function'
+        ) {
+          await client.beta?.messages?.create(
+            {
+              model: baseId,
+              max_tokens: 1,
+              messages: [{ role: 'user', content: 'ping' }],
+            },
+            { signal: controller.signal },
+          )
+        } else {
+          await client.beta.messages.countTokens(
+            {
+              model: baseId,
+              messages: [{ role: 'user', content: 'ping' }],
+            },
+            { signal: controller.signal },
+          )
+        }
       })()
       // Attach rejection sink so a late-rejecting probe after timeout never
       // surfaces an unhandled rejection.
@@ -647,7 +695,11 @@ export async function probeThirdPartyModelAvailability(
       })
       await Promise.race([probePromise, timeoutPromise])
     } catch (err) {
-      const status = (err as { status?: number } | null)?.status
+      const errObj = err as {
+        status?: number
+        $metadata?: { httpStatusCode?: number }
+      } | null
+      const status = errObj?.status ?? errObj?.$metadata?.httpStatusCode
       if (status === 400 || status === 403 || status === 404) {
         return false
       }
@@ -674,6 +726,11 @@ export async function probeAndApplyThirdPartyTierDefaults(
     probeModel?: (modelId: string) => Promise<boolean>
     liveProbe?: boolean
     timeoutMs?: number
+    getClient?: (params: {
+      maxRetries: number
+      model: string
+      source: string
+    }) => Promise<ThirdPartyLiveProbeClient>
   },
 ): Promise<
   Partial<Record<ThirdPartyModelTier, ThirdPartyProbeFallbackResult>>
@@ -687,6 +744,7 @@ export async function probeAndApplyThirdPartyTierDefaults(
         env,
         liveProbe: opts?.liveProbe,
         timeoutMs: opts?.timeoutMs,
+        getClient: opts?.getClient,
       }))
   const results: Partial<
     Record<ThirdPartyModelTier, ThirdPartyProbeFallbackResult>

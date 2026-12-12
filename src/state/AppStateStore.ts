@@ -241,6 +241,26 @@ export type UIAppState = DeepImmutable<{
   }
   // Active overlays (Select dialogs, etc.) for Escape key coordination
   activeOverlays: ReadonlySet<string>
+  // Official 2.1.339 (#54) & 2.1.340 (#134): Ink-safe interactive Remote Control
+  // autostart consent request with startup typeahead isolation guard.
+  replBridgeStartupConsent?: ReplBridgeStartupConsentRequest | null
+}
+
+export type ReplBridgeStartupConsentGuard = {
+  captureStartupTypeahead: (text: string) => void
+  shouldAcceptAsPromptAnswer: (input: {
+    text: string
+    fromTypeaheadBuffer?: boolean
+    receivedAtMs?: number
+  }) => boolean
+  closePrompt: () => string[]
+  isPromptActive: () => boolean
+  getPromptOpenedAtMs: () => number
+}
+
+export type ReplBridgeStartupConsentRequest = {
+  guard: ReplBridgeStartupConsentGuard
+  resolve: (accepted: boolean) => void
 }
 
 export type SessionAppState = DeepImmutable<{
@@ -915,5 +935,6 @@ export function getDefaultAppState(): AppState {
       pinned: [],
     },
     activeOverlays: new Set<string>(),
+    replBridgeStartupConsent: null,
   }
 }

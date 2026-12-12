@@ -7,7 +7,7 @@
 import { createHash } from 'crypto'
 import { constants as fsConstants } from 'fs'
 import { lstat, open, realpath } from 'fs/promises'
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'path'
+import { dirname } from 'path'
 import type {
   Tool,
   ToolDef,
@@ -100,6 +100,13 @@ import {
   getAgentContext,
   isDelegatedObservation,
 } from 'src/utils/agentContext.js'
+import {
+  type CombinedPublishFileEntry,
+  type CombinedPublishFilesPlan,
+  collectArtifactAssetsBySha256,
+  normalizeArtifactPublishedPath,
+  resolveCombinedPublishFiles,
+} from './publishFilesPlan.js'
 import { renderToolResultMessage } from './UI.js'
 import {
   ARTIFACT_DELETE_PIN,
@@ -3357,224 +3364,12 @@ export async function writePublishEditsBack(opts: {
   }
 }
 
-export type CombinedPublishFileEntry = {
-  path: string
-  localPath: string
-  contentType?: string
-}
-
-export type CombinedPublishFilesPlan =
-  | {
-      ok: true
-      indexFilePath: string | undefined
-      auxiliaryWrites: CombinedPublishFileEntry[]
-      deletions: string[]
-    }
-  | {
-      ok: false
-      error: string
-    }
-
-function normalizeArtifactPublishedPath(raw: string): string {
-  return raw.normalize('NFC').replace(/^\.\//, '')
-}
-
-function validateArtifactPublishedPath(
-  rawPath: string,
-  rootDir?: string,
-): { ok: true; pubPath: string } | { ok: false; error: string } {
-  const trimmed = rawPath.trim()
-  if (!trimmed) {
-    return { ok: false, error: 'files entry has an empty published path' }
-  }
-  if (
-    trimmed.startsWith('/') ||
-    trimmed.includes('\\') ||
-    /(?:^|\/)\.\.(?:\/|$)/.test(trimmed)
-  ) {
-    return {
-      ok: false,
-      error: `Invalid published path "${rawPath}": must be a relative path without leading "/", backslashes, or ".." segments.`,
-    }
-  }
-  const pubPath = normalizeArtifactPublishedPath(trimmed)
-  if (
-    !pubPath ||
-    pubPath.startsWith('/') ||
-    pubPath.includes('\\') ||
-    /(?:^|\/)\.\.(?:\/|$)/.test(pubPath)
-  ) {
-    return {
-      ok: false,
-      error: `Invalid published path "${rawPath}": must be a relative path without leading "/", backslashes, or ".." segments.`,
-    }
-  }
-  if (rootDir !== undefined) {
-    const resolvedRoot = resolve(rootDir)
-    const resolvedCandidate = resolve(resolvedRoot, pubPath)
-    const rel = relative(resolvedRoot, resolvedCandidate)
-    if (isAbsolute(rel) || rel === '..' || rel.startsWith(`..${sep}`)) {
-      return {
-        ok: false,
-        error: `Invalid published path "${rawPath}": resolves outside root directory.`,
-      }
-    }
-  }
-  return { ok: true, pubPath }
-}
-
-/**
- * Official 2.1.339 (#32): normalize combined `edits` + `files` / `root` publish
- * inputs. Supports both array form (`Array<{ path, file_path?, contentType? }>`)
- * and `Record<string, unknown>` map form (including `null` deletion entries),
- * validates `null` deletions against new vs existing artifacts, and rejects
- * combining inline `edits` with deleting the edited target page.
- */
-export function resolveCombinedPublishFiles(opts: {
-  filePath?: string
-  files?:
-    | Array<{
-        path: string
-        contentType?: string
-        file_path?: string | null
-      }>
-    | Record<string, unknown>
-  root?: string
-  targetPath: string
-  isExistingArtifact: boolean
-  hasEdits: boolean
-}): CombinedPublishFilesPlan {
-  const rootDir =
-    typeof opts.root === 'string' && opts.root.trim() !== ''
-      ? opts.root
-      : undefined
-  const validatedTarget = validateArtifactPublishedPath(
-    opts.targetPath,
-    rootDir,
-  )
-  if (!validatedTarget.ok) {
-    return validatedTarget
-  }
-  const normalizedTarget = validatedTarget.pubPath
-  let indexFilePath =
-    typeof opts.filePath === 'string' && opts.filePath !== ''
-      ? opts.filePath
-      : undefined
-  const auxiliaryWrites: CombinedPublishFileEntry[] = []
-  const deletions: string[] = []
-
-  const resolveLocalPath = (
-    publishedPath: string,
-    explicitLocal?: string,
-  ): string | undefined => {
-    if (typeof explicitLocal === 'string' && explicitLocal.trim() !== '') {
-      if (
-        rootDir !== undefined &&
-        !explicitLocal.startsWith('/') &&
-        !/^[A-Za-z]:[\\/]/.test(explicitLocal)
-      ) {
-        return join(rootDir, explicitLocal)
-      }
-      return explicitLocal
-    }
-    if (rootDir !== undefined) {
-      return join(rootDir, publishedPath)
-    }
-    return undefined
-  }
-
-  const recordEntry = (
-    rawPath: string,
-    value: unknown,
-  ): { ok: true } | { ok: false; error: string } => {
-    const validatedPath = validateArtifactPublishedPath(rawPath, rootDir)
-    if (!validatedPath.ok) {
-      return validatedPath
-    }
-    const pubPath = validatedPath.pubPath
-    if (value === null) {
-      if (!opts.isExistingArtifact) {
-        return {
-          ok: false,
-          error: `Cannot delete "${pubPath}" with null when publishing a new artifact; null file deletions are only valid when updating an existing artifact.`,
-        }
-      }
-      if (opts.hasEdits && pubPath === normalizedTarget) {
-        return {
-          ok: false,
-          error: `Cannot combine inline edits with deleting "${pubPath}".`,
-        }
-      }
-      deletions.push(pubPath)
-      return { ok: true }
-    }
-    let explicitFilePath: string | undefined
-    let contentType: string | undefined
-    if (typeof value === 'string') {
-      explicitFilePath = value
-    } else if (value !== null && typeof value === 'object') {
-      const rec = value as Record<string, unknown>
-      if (rec.file_path === null) {
-        return recordEntry(rawPath, null)
-      }
-      if (typeof rec.file_path === 'string') {
-        explicitFilePath = rec.file_path
-      }
-      if (typeof rec.contentType === 'string') {
-        contentType = rec.contentType
-      }
-    } else if (value !== undefined) {
-      return {
-        ok: false,
-        error: `Invalid files entry for "${pubPath}": expected a local file path, object, or null.`,
-      }
-    }
-    const resolvedLocal = resolveLocalPath(pubPath, explicitFilePath)
-    if (!resolvedLocal) {
-      return {
-        ok: false,
-        error: `files entry "${pubPath}" requires file_path or root to locate the local file.`,
-      }
-    }
-    if (pubPath === normalizedTarget) {
-      indexFilePath ??= resolvedLocal
-    } else {
-      auxiliaryWrites.push({
-        path: pubPath,
-        localPath: resolvedLocal,
-        ...(contentType !== undefined ? { contentType } : {}),
-      })
-    }
-    return { ok: true }
-  }
-
-  if (Array.isArray(opts.files)) {
-    for (const item of opts.files) {
-      const res = recordEntry(item.path, item)
-      if (!res.ok) return res
-    }
-  } else if (
-    opts.files !== undefined &&
-    opts.files !== null &&
-    typeof opts.files === 'object'
-  ) {
-    for (const [pubPath, val] of Object.entries(opts.files)) {
-      const res = recordEntry(pubPath, val)
-      if (!res.ok) return res
-    }
-  }
-
-  if (indexFilePath === undefined && rootDir !== undefined) {
-    indexFilePath = join(rootDir, normalizedTarget)
-  }
-
-  return {
-    ok: true,
-    indexFilePath,
-    auxiliaryWrites,
-    deletions,
-  }
-}
+export {
+  type CombinedPublishFileEntry,
+  type CombinedPublishFilesPlan,
+  collectArtifactAssetsBySha256,
+  resolveCombinedPublishFiles,
+} from './publishFilesPlan.js'
 
 async function callUpload(
   input: ArtifactInput,
@@ -4302,22 +4097,22 @@ async function callUpload(
         const { deleteArtifactAsset, listArtifactAssets } = await import(
           'src/services/artifactAutoReact/restApis.js'
         )
-        let assetsBySha256: Map<string, string> | undefined
-        const ensureAssetsBySha256 = async (): Promise<Map<string, string>> => {
-          if (assetsBySha256) return assetsBySha256
-          assetsBySha256 = new Map()
-          const listed = await listArtifactAssets({
+        let assetsBySha256: Map<string, string[]> | undefined
+        const ensureAssetsBySha256 = async (): Promise<
+          | { kind: 'ok'; bySha256: Map<string, string[]> }
+          | { kind: 'error'; message: string }
+        > => {
+          if (assetsBySha256) return { kind: 'ok', bySha256: assetsBySha256 }
+          const collected = await collectArtifactAssetsBySha256({
             slug: publishedSlug,
             signal: context?.abortController?.signal,
+            listAssets: listArtifactAssets,
           })
-          if (listed.kind === 'ok') {
-            for (const asset of listed.assets) {
-              if (asset.sha256) {
-                assetsBySha256.set(asset.sha256, asset.id)
-              }
-            }
+          if (collected.kind === 'error') {
+            return collected
           }
-          return assetsBySha256
+          assetsBySha256 = collected.bySha256
+          return collected
         }
         for (const delPath of combinedPlan.deletions) {
           const directIdMatch = /^(?:_blob\/)?([0-9a-f]{32})$/.exec(delPath)
@@ -4327,8 +4122,19 @@ async function callUpload(
               liveFilesByPath?.get(delPath) ??
               artifactStore.pathPins.get(publishedSlug)?.get(delPath)?.sha256
             if (pinnedSha) {
-              const shaMap = await ensureAssetsBySha256()
-              assetId = shaMap.get(pinnedSha)
+              const shaRes = await ensureAssetsBySha256()
+              if (shaRes.kind === 'error') {
+                return emptyErr(
+                  `Failed to delete file "${delPath}": failed to list remote assets: ${shaRes.message}`,
+                )
+              }
+              const matchingIds = shaRes.bySha256.get(pinnedSha) ?? []
+              if (matchingIds.length > 1) {
+                return emptyErr(
+                  `Failed to delete file "${delPath}": ambiguous remote asset deletion (${matchingIds.length} assets share sha256 ${pinnedSha.slice(0, 12)})`,
+                )
+              }
+              assetId = matchingIds[0]
             }
           }
           if (!assetId) {

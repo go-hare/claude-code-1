@@ -727,7 +727,11 @@ async function runModelCompleteCore(
     })
   } else {
     const effectivePrompt =
-      typeof input.rawPrompt === 'string' ? input.rawPrompt : prompt
+      toolsParam !== undefined &&
+      toolsParam.length > 0 &&
+      typeof input.rawPrompt === 'string'
+        ? input.rawPrompt
+        : prompt
     const userContent = buildCachedBlocks(
       effectivePrompt,
       dropCacheMarks

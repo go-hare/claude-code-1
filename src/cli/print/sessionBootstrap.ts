@@ -482,7 +482,6 @@ export async function loadInitialMessages<
         if (!ownerCheck.allowed) {
           return { messages: [] }
         }
-        applyPrintGatewayResumedSessionModel(result, setAppState)
         // Match coordinator mode to the resumed session's mode.
         // When lazy require yields an incomplete namespace, still flip env so
         // tool filter / footer match the transcript (saveMode already does).
@@ -530,6 +529,7 @@ export async function loadInitialMessages<
           }
         }
         restoreSessionStateFromLog(result, setAppState)
+        applyPrintGatewayResumedSessionModel(result, setAppState)
 
         // Restore session metadata so it's re-appended on exit via reAppendSessionMetadata
         restoreSessionMetadata(
@@ -964,7 +964,6 @@ export async function loadInitialMessages<
       if (!resumeOwnerCheck.allowed) {
         return { messages: [] }
       }
-      applyPrintGatewayResumedSessionModel(result, setAppState)
 
       // Handle resumeSessionAt feature
       if (options.resumeSessionAt) {
@@ -1024,6 +1023,7 @@ export async function loadInitialMessages<
         }
       }
       restoreSessionStateFromLog(result, setAppState)
+      applyPrintGatewayResumedSessionModel(result, setAppState)
       const planModeOnResume = applyPrintPlanModeResume(
         setAppState,
         restored,

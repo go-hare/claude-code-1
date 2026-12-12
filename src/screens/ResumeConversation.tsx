@@ -2,7 +2,7 @@ import { feature } from 'bun:bundle';
 import { dirname } from 'path';
 import React from 'react';
 import { useTerminalSize } from 'src/hooks/useTerminalSize.js';
-import { getOriginalCwd, getSessionId, switchSession } from '../bootstrap/state.js';
+import { getMainLoopModelOverride, getOriginalCwd, getSessionId, switchSession } from '../bootstrap/state.js';
 import type { Command } from '../commands.js';
 import { type AccountSwitchChoice, AccountSwitchDialog } from '../components/AccountSwitchDialog.js';
 import { LogSelector } from '../components/LogSelector.js';
@@ -473,8 +473,9 @@ export function ResumeConversation({
       });
 
       // Official 2.1.345 (#308): Preserve the resumed session's custom/gateway
-      // model ID when running behind ANTHROPIC_BASE_URL.
-      if (isCustomAnthropicBaseUrlProxy()) {
+      // model ID when running behind ANTHROPIC_BASE_URL, unless an explicit
+      // `--model` CLI override was supplied.
+      if (!getMainLoopModelOverride() && isCustomAnthropicBaseUrlProxy()) {
         let recordedModel =
           (result as { sessionModel?: string | null }).sessionModel ?? (result as { model?: string | null }).model;
         if (!recordedModel && Array.isArray(result.messages)) {

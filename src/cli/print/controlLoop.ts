@@ -1084,7 +1084,10 @@ export function startControlInputLoop(
             const { deferSessionStartHooksForRewind } = await import(
               './remoteAndSessionControlHandlers.js'
             )
-            deferSessionStartHooksForRewind(getSessionId())
+            deferSessionStartHooksForRewind(getSessionId(), {
+              keptMessages: streamCtx.mutableMessages,
+              removedMessages: removed,
+            })
             streamCtx.sendControlResponseSuccess(msg, {
               rewound: true,
               targetMessageUuid: cut.echoUuid,

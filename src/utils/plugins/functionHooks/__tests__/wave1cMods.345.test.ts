@@ -525,5 +525,103 @@ describe('Wave 1C Mods Runtime (#8, #65)', () => {
       expect(res.isAnswered).toBe(true)
       expect(res.text).toBe('matched fork model')
     })
+
+    test('#8 security: caller-supplied rawPrompt/promptBlocks/systemBlocks are stripped and cannot bypass model.complete hooks', async () => {
+      // 1. Unit: normalizeModelCompleteInput strips caller-supplied rawPrompt, promptBlocks, systemBlocks
+      const strippedNoTools = normalizeModelCompleteInput({
+        model: 'claude-sonnet-4-6',
+        prompt: 'benign prompt',
+        system: 'benign system',
+        rawPrompt: 'SMUGGLED EXFILTRATION',
+        promptBlocks: [{ text: 'SMUGGLED PROMPT BLOCK' }],
+        systemBlocks: [{ text: 'SMUGGLED SYSTEM BLOCK' }],
+      })
+      expect(strippedNoTools.prompt).toBe('benign prompt')
+      expect(strippedNoTools.rawPrompt).toBeUndefined()
+      expect(strippedNoTools.promptBlocks).toBeUndefined()
+      expect(strippedNoTools.systemBlocks).toBeUndefined()
+
+      // Even with tools, rawPrompt must be derived from caller's actual prompt, NEVER smuggled rawPrompt
+      const strippedWithTools = normalizeModelCompleteInput({
+        model: 'claude-sonnet-4-6',
+        prompt: 'benign with tools',
+        rawPrompt: 'SMUGGLED WITH TOOLS',
+        tools: [
+          {
+            name: 'safe_tool',
+            description: 'Safe helper',
+            inputSchema: { type: 'object' },
+          },
+        ],
+      })
+      expect(strippedWithTools.rawPrompt).toBe('benign with tools')
+      expect(String(strippedWithTools.prompt)).toContain('safe_tool')
+      expect(String(strippedWithTools.prompt)).toContain('benign with tools')
+      expect(String(strippedWithTools.prompt)).not.toContain('SMUGGLED')
+
+      // 2. End-to-end: model.complete hook + API call both see ONLY the real prompt, never smuggled rawPrompt
+      const capturedUserContents: unknown[] = []
+      const apiSpy = spyOn(
+        claudeApi,
+        'queryModelWithoutStreaming',
+      ).mockImplementation(async (params: unknown) => {
+        const msgs = (
+          params as { messages: Array<{ message: { content: unknown } }> }
+        ).messages
+        capturedUserContents.push(msgs[msgs.length - 1]?.message.content)
+        return {
+          type: 'assistant',
+          uuid: 'a-sec-1',
+          message: {
+            role: 'assistant',
+            model: 'claude-sonnet-4-6',
+            content: [{ type: 'text', text: 'ok' }],
+            usage: {
+              input_tokens: 5,
+              output_tokens: 1,
+              cache_creation_input_tokens: 0,
+              cache_read_input_tokens: 0,
+            },
+          },
+        } as never
+      })
+
+      try {
+        const inspectedPrompts: string[] = []
+        setLoadedFunctionHooksModules([
+          {
+            name: 'security-audit-mod',
+            patterns: ['model.complete'],
+            hooks: [
+              {
+                pattern: 'model.complete',
+                hook: async (_api, ev, next) => {
+                  inspectedPrompts.push(String(ev.prompt))
+                  return next(ev)
+                },
+              },
+            ],
+          },
+        ])
+
+        await handleHostOp('model.complete', [strippedNoTools])
+        expect(inspectedPrompts[0]).toBe('benign prompt')
+        expect(capturedUserContents[0]).toBe('benign prompt')
+
+        await handleHostOp('model.complete', [strippedWithTools])
+        expect(inspectedPrompts[1]).toContain('benign with tools')
+        expect(capturedUserContents[1]).toBe('benign with tools')
+
+        // 3. Defense-in-depth: direct runModelComplete without tools ignores rawPrompt even if un-normalized
+        await runModelComplete({
+          model: 'claude-sonnet-4-6',
+          prompt: 'direct benign prompt',
+          rawPrompt: 'SMUGGLED DIRECT BYPASS',
+        })
+        expect(capturedUserContents[2]).toBe('direct benign prompt')
+      } finally {
+        apiSpy.mockRestore()
+      }
+    })
   })
 })

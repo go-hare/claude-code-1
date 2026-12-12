@@ -764,4 +764,256 @@ describe('Wave 2C (2.1.339–2.1.345) Print, Headless, SessionStorage & Teleport
       setMainLoopModelOverride(prevOverride)
     }
   })
+
+  test('#308 sessionBootstrap runs applyPrintGatewayResumedSessionModel strictly after restoreSessionStateFromLog so refusal-fallback hydration cannot overwrite preserved gateway model', async () => {
+    const { getMainLoopModelOverride, setMainLoopModelOverride } = await import(
+      '../../../bootstrap/state.js'
+    )
+    const { restoreSessionStateFromLog } = await import(
+      '../../../utils/sessionRestore.js'
+    )
+    const { applyPrintGatewayResumedSessionModel } = await import(
+      '../sessionBootstrap.js'
+    )
+
+    const bootstrapSrc = readFileSync(
+      join(import.meta.dir, '../sessionBootstrap.ts'),
+      'utf8',
+    )
+    const restoreMatches = [
+      ...bootstrapSrc.matchAll(
+        /restoreSessionStateFromLog\(result, setAppState\)/g,
+      ),
+    ]
+    const applyMatches = [
+      ...bootstrapSrc.matchAll(
+        /applyPrintGatewayResumedSessionModel\(result, setAppState\)/g,
+      ),
+    ]
+    expect(restoreMatches).toHaveLength(2)
+    expect(applyMatches).toHaveLength(2)
+    expect(applyMatches[0]!.index!).toBeGreaterThan(restoreMatches[0]!.index!)
+    expect(applyMatches[1]!.index!).toBeGreaterThan(restoreMatches[1]!.index!)
+
+    // Behavioral check: even when refusal-fallback hydration runs in restoreSessionStateFromLog,
+    // applying gateway resumed model afterward preserves the recorded gateway model.
+    const prevOverride = getMainLoopModelOverride()
+    try {
+      setMainLoopModelOverride(undefined)
+      const { getDefaultAppState } = await import(
+        '../../../state/AppStateStore.js'
+      )
+      let state = getDefaultAppState()
+      const setAppState = (
+        f: (
+          prev: import('../../../state/AppStateStore.js').AppState,
+        ) => import('../../../state/AppStateStore.js').AppState,
+      ) => {
+        state = f(state)
+      }
+      const resumed = {
+        messages: [
+          {
+            type: 'system',
+            subtype: 'model_fallback',
+            originalModel: 'claude-opus-4-6',
+            fallbackModel: 'claude-sonnet-4-6',
+            uuid: 'sys-fb-1',
+            timestamp: new Date().toISOString(),
+          },
+          {
+            type: 'assistant',
+            uuid: 'asst-gw-1',
+            message: {
+              role: 'assistant',
+              model: 'corp-gateway/claude-opus-custom',
+              content: [{ type: 'text', text: 'ok' }],
+            },
+          },
+        ],
+        sessionModel: 'corp-gateway/claude-opus-custom',
+      } as unknown as Parameters<typeof restoreSessionStateFromLog>[0]
+
+      restoreSessionStateFromLog(resumed, setAppState)
+      const preserved = applyPrintGatewayResumedSessionModel(
+        resumed as {
+          sessionModel?: string | null
+          messages?: import('../../../types/message.js').Message[]
+        },
+        setAppState,
+        { ANTHROPIC_BASE_URL: 'https://gateway.internal.example.com' },
+      )
+      expect(preserved).toBe('corp-gateway/claude-opus-custom')
+      expect(state.mainLoopModel).toBe('corp-gateway/claude-opus-custom')
+      expect(getMainLoopModelOverride()).toBe('corp-gateway/claude-opus-custom')
+    } finally {
+      setMainLoopModelOverride(prevOverride)
+    }
+  })
+
+  test('#39 headless RC bridge onInboundMessage merges partial card answers recorded via control_response', async () => {
+    const { HeadlessControlPlane } = await import(
+      '../../headless/HeadlessControlPlane.js'
+    )
+    const { mergeInboundBridgeTypedAnswer } = await import(
+      '../remoteAndSessionControlHandlers.js'
+    )
+
+    const controlPlane = new HeadlessControlPlane({
+      output: { enqueue: () => {} } as never,
+      getAppState: () => ({}) as never,
+      setAppState: () => {},
+    })
+
+    // 1. Outgoing AskUserQuestion prompt observed
+    controlPlane.observeOutgoingControlRequest({
+      type: 'control_request',
+      request_id: 'ask-rc-39',
+      request: {
+        subtype: 'can_use_tool',
+        tool_name: 'AskUserQuestion',
+        tool_use_id: 'tu-ask-39',
+        input: {
+          questions: [
+            { question: 'framework' },
+            { question: 'styling' },
+            { question: 'extra' },
+          ],
+        },
+      } as never,
+    })
+
+    // 2. Partial card answers arrive via control_response with keepsOpenAsk=true
+    controlPlane.observeControlResponse({
+      type: 'control_response',
+      response: {
+        subtype: 'success',
+        request_id: 'ask-rc-39',
+        response: {
+          keepsOpenAsk: true,
+          remoteBrowserCardAnswers: {
+            framework: 'React',
+            styling: 'Tailwind',
+          },
+        },
+      },
+    } as never)
+
+    // 3. User types final answer over Remote Control -> merged with partial card answers
+    const mergedText = mergeInboundBridgeTypedAnswer(
+      controlPlane,
+      'Use Vite too',
+    )
+    expect(mergedText).toContain('framework: React')
+    expect(mergedText).toContain('styling: Tailwind')
+    expect(mergedText).toContain('Use Vite too')
+
+    // Also supports ContentBlockParam[] while preserving non-text blocks
+    controlPlane.observeOutgoingControlRequest({
+      type: 'control_request',
+      request_id: 'ask-rc-39-blocks',
+      request: {
+        subtype: 'can_use_tool',
+        tool_name: 'AskUserQuestion',
+        tool_use_id: 'tu-ask-39b',
+        input: { questions: [{ question: 'db' }, { question: 'notes' }] },
+      } as never,
+    })
+    controlPlane.observeControlResponse({
+      type: 'control_response',
+      response: {
+        subtype: 'success',
+        request_id: 'ask-rc-39-blocks',
+        response: {
+          typeInstead: true,
+          remoteBrowserCardAnswers: { db: 'Postgres' },
+        },
+      },
+    } as never)
+    const mergedBlocks = mergeInboundBridgeTypedAnswer(controlPlane, [
+      {
+        type: 'image',
+        source: { type: 'base64', media_type: 'image/png', data: 'abc' },
+      },
+      { type: 'text', text: 'Enable pgvector' },
+    ])
+    expect(mergedBlocks[0]!.type).toBe('image')
+    expect((mergedBlocks[1] as { text: string }).text).toContain('db: Postgres')
+    expect((mergedBlocks[1] as { text: string }).text).toContain(
+      'Enable pgvector',
+    )
+
+    // Verify remoteAndSessionControlHandlers.ts wires mergeInboundBridgeTypedAnswer inside onInboundMessage
+    const handlerSrc = readFileSync(
+      join(import.meta.dir, '../remoteAndSessionControlHandlers.ts'),
+      'utf8',
+    )
+    expect(handlerSrc).toContain(
+      'mergeInboundBridgeTypedAnswer(\n                streamCtx.controlPlane,\n                content,',
+    )
+  })
+
+  test('#141b print rewind passes keptMessages/removedMessages so Turn 2+ rewind does not re-queue SessionStart hooks', async () => {
+    const {
+      consumeOverdueSessionStartHooks,
+      recordCapturedSessionStartResult,
+      resetDeferredSessionStartHooksForTests,
+    } = await import('../../../utils/hooks/hookSessionAndPromptEvents.js')
+    const { deferSessionStartHooksForRewind } = await import(
+      '../remoteAndSessionControlHandlers.js'
+    )
+
+    resetDeferredSessionStartHooksForTests()
+    try {
+      const sid = 'sess-print-rewind-141b'
+      const sessionStartMsg = {
+        type: 'attachment',
+        uuid: 'ss-uuid-1',
+        attachment: {
+          type: 'hook_additional_context',
+          hookEvent: 'SessionStart',
+        },
+      } as unknown as import('../../../types/message.js').Message
+      recordCapturedSessionStartResult(sid, {
+        message: sessionStartMsg,
+      } as never)
+
+      const turn1User = {
+        type: 'user',
+        uuid: 'u-turn-1',
+        message: { role: 'user', content: 'turn 1' },
+      } as unknown as import('../../../types/message.js').Message
+      const turn2User = {
+        type: 'user',
+        uuid: 'u-turn-2',
+        message: { role: 'user', content: 'turn 2' },
+      } as unknown as import('../../../types/message.js').Message
+
+      // Turn 2+ rewind keeps SessionStart message -> MUST NOT re-queue SessionStart hooks
+      deferSessionStartHooksForRewind(sid, {
+        keptMessages: [sessionStartMsg, turn1User],
+        removedMessages: [turn2User],
+      })
+      expect(consumeOverdueSessionStartHooks(sid)).toEqual([])
+
+      // Rewinding past SessionStart (removing ss-uuid-1) DOES re-queue SessionStart hooks
+      deferSessionStartHooksForRewind(sid, {
+        keptMessages: [],
+        removedMessages: [sessionStartMsg, turn1User],
+      })
+      expect(consumeOverdueSessionStartHooks(sid)).toHaveLength(1)
+
+      // Verify controlLoop.ts passes keptMessages & removedMessages
+      const controlLoopSrc = readFileSync(
+        join(import.meta.dir, '../controlLoop.ts'),
+        'utf8',
+      )
+      expect(controlLoopSrc).toContain(
+        'keptMessages: streamCtx.mutableMessages',
+      )
+      expect(controlLoopSrc).toContain('removedMessages: removed')
+    } finally {
+      resetDeferredSessionStartHooksForTests()
+    }
+  })
 })

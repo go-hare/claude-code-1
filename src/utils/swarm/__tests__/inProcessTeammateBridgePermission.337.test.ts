@@ -348,4 +348,87 @@ describe('Official 2.1.336 #130: in-process teammate Remote Control permission c
 
     unregisterLeaderSetToolPermissionContext()
   })
+
+  test('#340 permissionPromptStartTimeMs uses wall-clock Date.now() while onPermissionWaitMs keeps monotonic duration', async () => {
+    const {
+      registerLeaderToolUseConfirmQueue,
+      unregisterLeaderToolUseConfirmQueue,
+    } = await import('../leaderPermissionBridge.js')
+
+    let confirmQueue: Array<{
+      permissionPromptStartTimeMs?: number
+      onAllow?: (
+        updatedInput: Record<string, unknown>,
+        permissionUpdates: unknown[],
+      ) => Promise<void> | void
+    }> = []
+    registerLeaderToolUseConfirmQueue(updater => {
+      confirmQueue = updater(confirmQueue as never) as typeof confirmQueue
+    })
+
+    const waitMsSamples: number[] = []
+    const ac = new AbortController()
+    const canUseTool = createInProcessCanUseTool(
+      {
+        agentId: 'worker-wallclock@team-a',
+        agentName: 'worker-wallclock',
+        teamName: 'team-a',
+        planModeRequired: false,
+        parentSessionId: 'parent-session-wallclock',
+      },
+      ac,
+      ms => waitMsSamples.push(ms),
+    )
+
+    const fakeTool = {
+      name: 'Bash',
+      description: async () => 'Run ls',
+    }
+    const fakeContext = {
+      options: { isNonInteractiveSession: false, tools: [] },
+      getAppState: () => ({
+        toolPermissionContext: {
+          mode: 'default',
+          additionalWorkingDirectories: new Map(),
+          alwaysAllowRules: {},
+          alwaysDenyRules: {},
+          alwaysAskRules: {},
+          isBypassPermissionsModeAvailable: false,
+        },
+      }),
+    }
+
+    try {
+      const beforeEpoch = Date.now()
+      const decisionPromise = canUseTool(
+        fakeTool as never,
+        { command: 'ls' },
+        fakeContext as never,
+        {} as never,
+        'tu-wallclock-1',
+        { behavior: 'ask', message: 'Needs approval' } as never,
+      )
+      await new Promise(r => setTimeout(r, 15))
+      const afterEpoch = Date.now()
+
+      expect(confirmQueue).toHaveLength(1)
+      const pushed = confirmQueue[0]!
+      expect(typeof pushed.permissionPromptStartTimeMs).toBe('number')
+      expect(pushed.permissionPromptStartTimeMs!).toBeGreaterThanOrEqual(
+        beforeEpoch,
+      )
+      expect(pushed.permissionPromptStartTimeMs!).toBeLessThanOrEqual(
+        afterEpoch,
+      )
+
+      await pushed.onAllow?.({ command: 'ls' }, [])
+      const decision = await decisionPromise
+      expect(decision.behavior).toBe('allow')
+      expect(waitMsSamples).toHaveLength(1)
+      expect(waitMsSamples[0]!).toBeGreaterThanOrEqual(0)
+      expect(waitMsSamples[0]!).toBeLessThan(10_000)
+    } finally {
+      unregisterLeaderToolUseConfirmQueue()
+    }
+  })
 })

@@ -1,4 +1,4 @@
-import { Box } from '@anthropic/ink';
+import { Box, Byline, Dialog, KeyboardShortcutHint, Text, useInput } from '@anthropic/ink';
 import { WEB_FETCH_TOOL_NAME } from 'src/tools/WebFetchTool/prompt.js';
 import * as React from 'react';
 import { PluginHintMenu } from 'src/components/ClaudeCodeHint/PluginHintMenu.js';
@@ -44,11 +44,13 @@ import { UltraplanChoiceDialog } from '../../components/ultraplan/UltraplanChoic
 import { UltraplanLaunchDialog } from '../../components/ultraplan/UltraplanLaunchDialog.js';
 import { LOCAL_COMMAND_STDOUT_TAG } from '../../constants/xml.js';
 import type { Notification } from '../../context/notifications.js';
+import { useRegisterOverlay } from '../../context/overlayContext.js';
 import type { useSkillImprovementSurvey } from '../../hooks/useSkillImprovementSurvey.js';
 import { cloudMoveRefusal } from '../../services/codeMode/executor.js';
 import { codeModeRemoteControlNotice, isCodeModeEnabled } from '../../services/codeMode/optIn.js';
 import type { ElicitationRequestEvent } from '../../services/mcp/elicitationHandler.js';
-import type { AppState } from '../../state/AppStateStore.js';
+import { useAppState } from '../../state/AppState.js';
+import type { AppState, ReplBridgeStartupConsentRequest } from '../../state/AppStateStore.js';
 import type { Store } from '../../state/store.js';
 import type { McpTaskQuestionController, McpTaskQuestionNoticeTracker } from '../../tasks/McpTask/McpTask.js';
 import { setMcpTaskQuestionState } from '../../tasks/McpTask/McpTask.js';
@@ -75,6 +77,108 @@ const AntModelSwitchCallout =
 const UndercoverAutoCallout =
   process.env.USER_TYPE === 'ant' ? require('../../components/UndercoverAutoCallout.js').UndercoverAutoCallout : null;
 /* eslint-enable custom-rules/no-process-env-top-level, @typescript-eslint/no-require-imports */
+
+export type RemoteControlStartupConsentKeyInputResult = 'accepted' | 'declined' | 'typeahead' | 'ignored';
+
+/**
+ * Official 2.1.339 (#54) & 2.1.340 (#134): Ink-safe keyboard handler for the
+ * Remote Control autostart consent overlay. Validates direct y/n answers via
+ * `RemoteControlStartupPromptGuard.shouldAcceptAsPromptAnswer()` and preserves
+ * any startup typeahead via `captureStartupTypeahead()` so typed composer input
+ * is never mistaken for a consent answer.
+ */
+export function handleRemoteControlStartupConsentKeyInput(
+  input: string,
+  key: {
+    escape?: boolean;
+    ctrl?: boolean;
+    meta?: boolean;
+    return?: boolean;
+    tab?: boolean;
+    backspace?: boolean;
+    delete?: boolean;
+    upArrow?: boolean;
+    downArrow?: boolean;
+    leftArrow?: boolean;
+    rightArrow?: boolean;
+  },
+  request: ReplBridgeStartupConsentRequest,
+  opts?: { fromTypeaheadBuffer?: boolean; receivedAtMs?: number },
+): RemoteControlStartupConsentKeyInputResult {
+  if (key.escape || (key.ctrl && (input === 'c' || input === 'd'))) {
+    request.resolve(false);
+    return 'declined';
+  }
+  if (
+    key.ctrl ||
+    key.meta ||
+    key.return ||
+    key.tab ||
+    key.backspace ||
+    key.delete ||
+    key.upArrow ||
+    key.downArrow ||
+    key.leftArrow ||
+    key.rightArrow ||
+    input.length === 0
+  ) {
+    return 'ignored';
+  }
+
+  const receivedAtMs = opts?.receivedAtMs ?? Date.now();
+  const fromTypeaheadBuffer = opts?.fromTypeaheadBuffer === true;
+  if (
+    request.guard.shouldAcceptAsPromptAnswer({
+      text: input,
+      fromTypeaheadBuffer,
+      receivedAtMs,
+    })
+  ) {
+    const normalized = input.trim().toLowerCase();
+    const accepted = normalized === 'y' || normalized === 'yes';
+    request.resolve(accepted);
+    return accepted ? 'accepted' : 'declined';
+  }
+
+  // `shouldAcceptAsPromptAnswer` already captures buffered/pre-prompt and
+  // multi-character inputs; capture single-character non-confirmation keys
+  // arriving char-by-char in Ink without double-capturing.
+  if (!fromTypeaheadBuffer && receivedAtMs >= request.guard.getPromptOpenedAtMs() && input.trim().length <= 1) {
+    request.guard.captureStartupTypeahead(input);
+  }
+  return 'typeahead';
+}
+
+function RemoteControlStartupConsentDialog({ request }: { request: ReplBridgeStartupConsentRequest }): React.ReactNode {
+  useRegisterOverlay('remote-control-auto-on');
+
+  useInput((input, key) => {
+    handleRemoteControlStartupConsentKeyInput(input, key, request);
+  });
+
+  return (
+    <Dialog title="Remote Control" onCancel={() => request.resolve(false)} hideInputGuide>
+      <Box flexDirection="column" gap={1}>
+        <Text>
+          Enable Remote Control for this session? You can access this session from claude.ai/code or the Claude mobile
+          app.
+        </Text>
+        <Text dimColor>
+          <Byline>
+            <KeyboardShortcutHint shortcut="y" action="enable" />
+            <KeyboardShortcutHint shortcut="n/esc" action="keep off" />
+          </Byline>
+        </Text>
+      </Box>
+    </Dialog>
+  );
+}
+
+export function RemoteControlStartupConsentOverlay(): React.ReactNode {
+  const consentRequest = useAppState(s => s.replBridgeStartupConsent);
+  if (!consentRequest) return null;
+  return <RemoteControlStartupConsentDialog request={consentRequest} />;
+}
 
 export function ReplInlinePluginPane({
   panesDocked,
@@ -627,6 +731,7 @@ export function ReplBottomPrePromptOverlays({
           }}
         />
       )}
+      <RemoteControlStartupConsentOverlay />
 
       {pke.kind === 'dialog' ? pke.node : null}
 

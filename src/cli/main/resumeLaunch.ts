@@ -3,7 +3,11 @@ import type { AgentColorName } from 'src/tools/AgentTool/agentColorManager.js'
 import type { AgentDefinition } from 'src/tools/AgentTool/loadAgentsDir.js'
 import chalk from 'chalk'
 import { resolve } from 'path'
-import { getOriginalCwd, getSessionId } from '../../bootstrap/state.js'
+import {
+  getMainLoopModelOverride,
+  getOriginalCwd,
+  getSessionId,
+} from '../../bootstrap/state.js'
 import type { Command } from '../../commands.js'
 import { launchResumeChooser } from '../../dialogLaunchers.js'
 import { exitWithError, renderAndRun } from '../../interactiveHelpers.js'
@@ -98,7 +102,7 @@ async function prepareResumeContextWithPluginAgent(
   }
 }
 
-function applyGatewayResumedSessionModel(
+export function applyGatewayResumedSessionModel(
   result: {
     sessionModel?: string | null
     model?: string | null
@@ -106,7 +110,11 @@ function applyGatewayResumedSessionModel(
   },
   initialState: AppState | undefined,
 ): void {
-  if (!initialState || !isCustomAnthropicBaseUrlProxy()) {
+  if (
+    !initialState ||
+    getMainLoopModelOverride() ||
+    !isCustomAnthropicBaseUrlProxy()
+  ) {
     return
   }
   let recordedModel = result.sessionModel ?? result.model

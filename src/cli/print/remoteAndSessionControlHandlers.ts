@@ -46,7 +46,10 @@ import {
   processSessionStartHooks,
   takeInitialUserMessage,
 } from 'src/utils/sessionStart.js'
-import { deferSessionStartHooks } from 'src/utils/hooks/hookSessionAndPromptEvents.js'
+import {
+  deferSessionStartHooks,
+  type DeferSessionStartHooksOptions,
+} from 'src/utils/hooks/hookSessionAndPromptEvents.js'
 import { sleep } from 'src/utils/sleep.js'
 import { getCwd } from 'src/utils/cwd.js'
 import { buildSdkInitializeResponse } from 'src/cli/headless/HeadlessControlPlane.js'
@@ -112,10 +115,33 @@ import {
   clearFastModeCooldown,
   applyFastModeOnModelSwitch,
 } from 'src/utils/fastMode.js'
-import { buildBridgeFastModeSnapshot } from 'src/bridge/wave345BridgeRuntime.js'
+import {
+  buildBridgeFastModeSnapshot,
+  extractBridgeMessageText,
+  replaceBridgeMessageText,
+} from 'src/bridge/wave345BridgeRuntime.js'
 import { notifySessionMetadataChanged } from 'src/utils/sessionState.js'
 import type { StdoutMessage } from 'src/entrypoints/sdk/controlTypes.js'
 import { getSessionIngressAuthToken } from 'src/utils/sessionIngressAuth.js'
+
+/**
+ * Official 2.1.339 (#39): merge any partial Remote Control question card
+ * answers recorded via `control_response` into an inbound typed final answer
+ * before enqueuing onto the headless prompt queue.
+ */
+export function mergeInboundBridgeTypedAnswer<T>(
+  controlPlane: Pick<
+    HeadlessStreamingContext['controlPlane'],
+    'mergeTypedAnswerIfOpen'
+  >,
+  content: T,
+): T {
+  const extractedText = extractBridgeMessageText(content)
+  if (extractedText === undefined) return content
+  const merged = controlPlane.mergeTypedAnswerIfOpen(extractedText)
+  if (!merged.merged) return content
+  return replaceBridgeMessageText(content, merged.formattedText) as T
+}
 
 /**
  * Official 2.1.340 (#141b): defer SessionStart hook execution across
@@ -124,8 +150,9 @@ import { getSessionIngressAuthToken } from 'src/utils/sessionIngressAuth.js'
  */
 export function deferSessionStartHooksForRewind(
   sessionId: string = getSessionId(),
+  options?: DeferSessionStartHooksOptions,
 ): void {
-  deferSessionStartHooks(sessionId)
+  deferSessionStartHooks(sessionId, options)
 }
 
 export async function handleRemoteAndSessionControlRequest(
@@ -1017,8 +1044,12 @@ export async function handleRemoteAndSessionControlRequest(
                 priority,
                 origin,
               } = fields
+              const mergedContent = mergeInboundBridgeTypedAnswer(
+                streamCtx.controlPlane,
+                content,
+              )
               enqueue({
-                value: content,
+                value: mergedContent,
                 mode: 'prompt' as const,
                 uuid,
                 // Official 2.1.328 (#429): preserve `priority` (e.g.

@@ -763,13 +763,24 @@ export function transitionPermissionMode(
           refreshManagedSettings: async () => {
             const [
               { refreshMdmSettings, setMdmSettingsCache },
+              { isRetryableMdmUnreadCause },
               { resetSettingsCache },
             ] = await Promise.all([
               import('../settings/mdm/settings.js'),
+              import('../settings/mdm/rawRead.js'),
               import('../settings/settingsCache.js'),
             ])
             const { mdm, hkcu } = await refreshMdmSettings()
-            setMdmSettingsCache(mdm, hkcu)
+            const hasRetryableMdmUnread =
+              Object.keys(mdm.settings).length === 0 &&
+              mdm.errors.some(
+                e =>
+                  e.severity !== 'warning' &&
+                  isRetryableMdmUnreadCause(e.unreadCause),
+              )
+            if (!hasRetryableMdmUnread) {
+              setMdmSettingsCache(mdm, hkcu)
+            }
             resetSettingsCache()
           },
         })

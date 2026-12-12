@@ -78,6 +78,9 @@ describe('#1965 performPluginUpdate engines["claude-code"] gating', () => {
       },
       scope: 'user',
       projectPath: undefined,
+      options: {
+        listAvailableVersions: async () => [],
+      },
     })
 
     expect(res.success).toBe(false)
@@ -115,6 +118,9 @@ describe('#1965 performPluginUpdate engines["claude-code"] gating', () => {
       },
       scope: 'user',
       projectPath: undefined,
+      options: {
+        listAvailableVersions: async () => [],
+      },
     })
 
     expect(res.success).toBe(false)

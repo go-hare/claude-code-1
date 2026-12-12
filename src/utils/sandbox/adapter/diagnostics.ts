@@ -10,7 +10,7 @@ import { FILE_EDIT_TOOL_NAME } from 'src/tools/FileEditTool/constants.js'
 import { FILE_READ_TOOL_NAME } from 'src/tools/FileReadTool/prompt.js'
 import { WEB_FETCH_TOOL_NAME } from 'src/tools/WebFetchTool/prompt.js'
 import { spawnSync } from 'child_process'
-import { accessSync, constants, existsSync, readFileSync } from 'fs'
+import { accessSync, constants, existsSync, readFileSync, statSync } from 'fs'
 import { isIP } from 'node:net'
 import { URL as NodeURL } from 'node:url'
 import { logForDebugging } from '../../debug.js'
@@ -212,7 +212,11 @@ export function resolveSandboxRuntimeOnPath(opts?: {
       try {
         if (process.platform === 'win32') {
           // eslint-disable-next-line custom-rules/no-sync-fs -- sync PATH probe
-          return existsSync(p)
+          return existsSync(p) && statSync(p).isFile()
+        }
+        // eslint-disable-next-line custom-rules/no-sync-fs -- sync PATH probe
+        if (!statSync(p).isFile()) {
+          return false
         }
         // eslint-disable-next-line custom-rules/no-sync-fs -- sync PATH probe
         accessSync(p, constants.X_OK)
