@@ -48,7 +48,6 @@ import {
 import { SleepTool } from '../SleepTool/SleepTool.js'
 import { SnipTool } from '../SnipTool/SnipTool.js'
 import { SubscribePRTool } from '../SubscribePRTool/SubscribePRTool.js'
-import { SuggestBackgroundPRTool } from '../SuggestBackgroundPRTool/SuggestBackgroundPRTool.js'
 import {
   createSyntheticOutputTool,
   SyntheticOutputTool,
@@ -90,10 +89,6 @@ const ALL_BUCKET_5_TOOLS: ReadonlyArray<{ name: string; tool: Tool }> = [
   { name: 'SleepTool', tool: SleepTool as unknown as Tool },
   { name: 'SnipTool', tool: SnipTool as unknown as Tool },
   { name: 'SubscribePRTool', tool: SubscribePRTool as unknown as Tool },
-  {
-    name: 'SuggestBackgroundPRTool',
-    tool: SuggestBackgroundPRTool as unknown as Tool,
-  },
   {
     name: 'SyntheticOutputTool',
     tool: SyntheticOutputTool as unknown as Tool,
@@ -154,8 +149,8 @@ describe('Official 2.1.331 Bucket 5 Tools — Tool.create(deps) Migration', () =
     }
   })
 
-  test('all 22 Bucket 5 tools expose create(deps) and survive undefined-returning Proxy probe without eager deps calls', () => {
-    expect(ALL_BUCKET_5_TOOLS).toHaveLength(22)
+  test('all 21 Bucket 5 tools expose create(deps) and survive undefined-returning Proxy probe without eager deps calls', () => {
+    expect(ALL_BUCKET_5_TOOLS).toHaveLength(21)
 
     for (const { name, tool } of ALL_BUCKET_5_TOOLS) {
       expect(typeof tool.create).toBe('function')
@@ -845,13 +840,6 @@ describe('Official 2.1.331 Bucket 5 Tools — Tool.create(deps) Migration', () =
     )
     expect(badPrRes.data.subscribed).toBe(false)
     expect(badPrRes.data.error).toBe('repo must be owner/repo')
-
-    // SuggestBackgroundPRTool
-    const suggestRes = await SuggestBackgroundPRTool.create(deps).call(
-      { title: 'Cleanup', description: 'Refactor helper' },
-      callCtx,
-    )
-    expect(suggestRes.data).toEqual({ suggested: false, suggestion_id: '' })
 
     // ArtifactTool
     const artifactInst = ArtifactTool.create(deps)

@@ -49,6 +49,11 @@ import { BASH_TOOL_NAME } from 'src/tools/BashTool/toolName.js'
 import { POWERSHELL_TOOL_NAME } from 'src/tools/PowerShellTool/toolName.js'
 import { isPowerShellToolEnabled } from './utils/shell/shellToolUtils.js'
 
+import {
+  isClaudeMdsDisabled,
+  isRemoteEnvEnabled,
+  isExcludeDynamicContextEnabled,
+} from './utils/residualFinalEnvGates.js'
 export const MAX_STATUS_CHARS = 2000
 
 /** Official 2.1.333 (#199 `WUe`): cap git status/log/config probes at 30s so first prompt, subagents, and `-p` don't stall for 10 min. */
@@ -600,27 +605,9 @@ const getSystemContextImpl = ((): Promise<{ [k: string]: string }> => {
     // Skip git status in CCR (unnecessary overhead on resume), when git instructions
     // are disabled, or when --exclude-dynamic-system-prompt-sections is set.
     // Official EXCLUDE_DYNAMIC_CONTEXT densable.
-    let excludeDynamicContext = isEnvTruthy(
-      process.env.CLAUDE_CODE_EXCLUDE_DYNAMIC_CONTEXT,
-    )
-    try {
-      const { isExcludeDynamicContextEnabled } =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('./utils/residualFinalEnvGates.js') as typeof import('./utils/residualFinalEnvGates.js')
-      excludeDynamicContext = isExcludeDynamicContextEnabled()
-    } catch {
-      // keep raw env fallback
-    }
+    let excludeDynamicContext = isExcludeDynamicContextEnabled()
     // Official REMOTE densable — skip git status in CCR.
-    let isRemote = isEnvTruthy(process.env.CLAUDE_CODE_REMOTE)
-    try {
-      const { isRemoteEnvEnabled } =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('./utils/residualFinalEnvGates.js') as typeof import('./utils/residualFinalEnvGates.js')
-      isRemote = isRemoteEnvEnabled()
-    } catch {
-      // keep raw env fallback
-    }
+    let isRemote = isRemoteEnvEnabled()
     let gitStatusTimedOut = false
     let gitStatus: string | null = null
     if (!isRemote && !excludeDynamicContext && shouldIncludeGitInstructions()) {
@@ -783,17 +770,7 @@ const getUserContextMemoized = memoizePerRootSession(
     // CLAUDE_CODE_DISABLE_CLAUDE_MDS: hard off, always.
     // --bare: skip auto-discovery (cwd walk), BUT honor explicit --add-dir.
     // --bare means "skip what I didn't ask for", not "ignore what I asked for".
-    let claudeMdsEnvDisabled = isEnvTruthy(
-      process.env.CLAUDE_CODE_DISABLE_CLAUDE_MDS,
-    )
-    try {
-      const { isClaudeMdsDisabled } =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('./utils/residualFinalEnvGates.js') as typeof import('./utils/residualFinalEnvGates.js')
-      claudeMdsEnvDisabled = isClaudeMdsDisabled()
-    } catch {
-      // residual helpers optional
-    }
+    let claudeMdsEnvDisabled = isClaudeMdsDisabled()
     const shouldDisableClaudeMd =
       claudeMdsEnvDisabled ||
       (isBareMode() && getAdditionalDirectoriesForClaudeMd().length === 0)

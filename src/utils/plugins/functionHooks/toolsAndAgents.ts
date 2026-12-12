@@ -93,6 +93,7 @@ import type {
   PluginModCanUseToolDecision,
 } from './types.js'
 
+import { isThinkingDisabled } from '../../residualFinalEnvGates.js'
 /**
  * Await host.removeMcpServer for Xj keys. Idempotent; used by nuclear
  * setLoaded (fire-and-forget) and SAME_THREAD load (awaited).
@@ -164,9 +165,6 @@ export async function resolveModelCompleteThinkingBudget(
     if (halfBudget < MODEL_COMPLETE_THINKING_MIN_BUDGET) {
       return undefined
     }
-    const { isThinkingDisabled } = await import(
-      '../../residualFinalEnvGates.js'
-    )
     if (isThinkingDisabled()) {
       return undefined
     }

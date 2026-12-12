@@ -43,20 +43,22 @@ import {
   deleteStorageKeyAndSidecar,
   tombstoneDigestRecords,
   readDigestRecords,
-  observeDigestIndexState,
-  getLogHeadStats,
   isFramedDigestStreamKey,
-  readFramedStreamFu,
-  readFramedRangeGu,
-  FRAMED_VIEW_BUDGET_BYTES,
-  readValueRangePl,
-  readValueWholeSe,
   storageAppendRecords,
   publishValidatedStorageFile,
   purgeTombstonedDigestLog,
   digestStringifyCanonKey,
   type DigestHost,
 } from './digestLog.js'
+import {
+  FRAMED_VIEW_BUDGET_BYTES,
+  getLogHeadStats,
+  observeDigestIndexState,
+  readFramedRangeGu,
+  readFramedStreamFu,
+  readValueRangePl,
+  readValueWholeSe,
+} from './framedStream.js'
 import { defaultLockUnconditionalPublishes } from './storageLock.js'
 import { listScopeEntries } from './listEntriesZa.js'
 import { listRecursiveXa } from './listRecursiveXa.js'

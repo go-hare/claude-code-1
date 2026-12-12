@@ -44,6 +44,10 @@ import { resetPlanFileCacheToUnknown } from './plans.js'
 import { getBootstrapSessionHost, HostSlot } from './sessionHost.js'
 import { recordFileHistorySnapshot } from './sessionStorage.js'
 
+import {
+  isSdkFileCheckpointingEnabled,
+  isFileCheckpointingDisabled,
+} from './residualFinalEnvGates.js'
 type BackupFileName = string | null // The null value means the file does not exist in this version
 
 export type FileHistoryBackup = {
@@ -86,14 +90,7 @@ export type DiffStats =
 
 function isFileCheckpointingEnvDisabled(): boolean {
   // Official DISABLE_FILE_CHECKPOINTING densable.
-  try {
-    const { isFileCheckpointingDisabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js')
-    return isFileCheckpointingDisabled()
-  } catch {
-    return isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING)
-  }
+  return isFileCheckpointingDisabled()
 }
 
 export function fileHistoryEnabled(): boolean {
@@ -127,17 +124,7 @@ function fileHistoryEnabledSdk(): boolean {
     // policySettings unavailable
   }
   // Official ENABLE_SDK_FILE_CHECKPOINTING densable.
-  let sdkCheckpointingEnabled = isEnvTruthy(
-    process.env.CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING,
-  )
-  try {
-    const { isSdkFileCheckpointingEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js')
-    sdkCheckpointingEnabled = isSdkFileCheckpointingEnabled()
-  } catch {
-    // keep raw env fallback
-  }
+  let sdkCheckpointingEnabled = isSdkFileCheckpointingEnabled()
   return sdkCheckpointingEnabled && !isFileCheckpointingEnvDisabled()
 }
 

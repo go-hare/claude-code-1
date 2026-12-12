@@ -7,7 +7,7 @@ import { logForDebugging } from './debug.js'
 import { isEnvTruthy } from './envUtils.js'
 import { execSync_DEPRECATED } from './execSyncWrapper.js'
 import { getPlatform } from './platform.js'
-import { isTestNoGitBash } from './residualFinalEnvGates.js'
+import { isTestNoGitBash, resolveGitBashPath } from './residualFinalEnvGates.js'
 import { getBootstrapSessionHost, HostSlot } from './sessionHost.js'
 
 type HostMemoized<Args extends unknown[], Result> = ((
@@ -893,14 +893,7 @@ export function findGitBashPathOrNullWithDeps(
   // Official GIT_BASH_PATH densable.
   let gitBashPathEnv: string | null | undefined = deps.envOverride
   if (gitBashPathEnv === undefined) {
-    try {
-      const { resolveGitBashPath } =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js')
-      gitBashPathEnv = resolveGitBashPath()
-    } catch {
-      gitBashPathEnv = process.env.CLAUDE_CODE_GIT_BASH_PATH || null
-    }
+    gitBashPathEnv = resolveGitBashPath()
   }
   const envOverride = gitBashPathEnv
 
@@ -1003,15 +996,7 @@ export function findGitBashPath(): string {
     return result
   }
   // Official GIT_BASH_PATH densable (error path).
-  let envOverride: string | null = process.env.CLAUDE_CODE_GIT_BASH_PATH || null
-  try {
-    const { resolveGitBashPath } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js')
-    envOverride = resolveGitBashPath()
-  } catch {
-    // keep raw env fallback
-  }
+  let envOverride: string | null = resolveGitBashPath()
   if (envOverride) {
     console.error(
       `Claude Code was unable to find CLAUDE_CODE_GIT_BASH_PATH path "${envOverride}"`,

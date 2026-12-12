@@ -42,6 +42,7 @@ import { errorMessage } from './utils/errors.js'
 import {
   getTriggerId,
   isSyncPluginsOrInstallEnabled,
+  isBubblewrapEnabled,
 } from './utils/residualFinalEnvGates.js'
 import { findCanonicalGitRoot, findGitRoot, getIsGit } from './utils/git.js'
 import { initializeFileChangedWatcher } from './utils/hooks/fileChangedWatcher.js'
@@ -548,14 +549,7 @@ export async function setup(
       process.env.IS_SANDBOX !== '1' &&
       !(() => {
         // Official BUBBLEWRAP densable.
-        try {
-          const { isBubblewrapEnabled } =
-            // eslint-disable-next-line @typescript-eslint/no-require-imports
-            require('./utils/residualFinalEnvGates.js') as typeof import('./utils/residualFinalEnvGates.js')
-          return isBubblewrapEnabled()
-        } catch {
-          return isEnvTruthy(process.env.CLAUDE_CODE_BUBBLEWRAP)
-        }
+        return isBubblewrapEnabled()
       })()
     ) {
       // Root + bypass = every tool call executes without review at uid 0.

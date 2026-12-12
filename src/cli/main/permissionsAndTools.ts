@@ -69,6 +69,10 @@ import { isCoordinatorModeEnv, type TeammateOptions } from '../mainBootstrap.js'
 import { isSubprocessEnvScrubEnabled, markSpareParked } from '../spareClaim.js'
 import type { RootCliOptions } from './types.js'
 
+import {
+  shouldToolsListOptInToBrief,
+  isPewterOwlToolEnabled,
+} from '../../utils/residualFinalEnvGates.js'
 export function parseStartupChannels(params: {
   options: RootCliOptions
   isNonInteractiveSession: boolean
@@ -223,8 +227,6 @@ export async function initializeStartupPermissions(params: {
       require('src/tools/BriefTool/prompt.js') as typeof import('src/tools/BriefTool/prompt.js')
     const { isBriefEntitled } =
       require('src/tools/BriefTool/BriefTool.js') as typeof import('src/tools/BriefTool/BriefTool.js')
-    const { shouldToolsListOptInToBrief, isPewterOwlToolEnabled } =
-      require('../../utils/residualFinalEnvGates.js') as typeof import('../../utils/residualFinalEnvGates.js')
     /* eslint-enable @typescript-eslint/no-require-imports */
     // Official Xtg: tools list includes brief name && !pewter_owl_tool && entitled.
     const parsed = parseToolListFromCLI(baseTools)

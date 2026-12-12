@@ -14,6 +14,7 @@
  */
 
 // Re-export in-process teammate utilities from teammateContext.ts
+import { isPlanModeRequiredFromEnv } from './residualFinalEnvGates.js'
 export {
   createTeammateContext,
   getTeammateContext,
@@ -154,14 +155,7 @@ export function isPlanModeRequired(): boolean {
     return dynamicCtx.planModeRequired
   }
   // Official Nkr densable — CLAUDE_CODE_PLAN_MODE_REQUIRED env fallback.
-  try {
-    const { isPlanModeRequiredFromEnv } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js')
-    return isPlanModeRequiredFromEnv()
-  } catch {
-    return isEnvTruthy(process.env.CLAUDE_CODE_PLAN_MODE_REQUIRED)
-  }
+  return isPlanModeRequiredFromEnv()
 }
 
 /**

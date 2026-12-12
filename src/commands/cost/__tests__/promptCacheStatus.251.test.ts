@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { call } from '../cost.js'
+import { runUsageNonInteractive as call } from '../../usage/index.js'
 import {
   formatPromptCacheCostLine,
   formatPromptCacheLine,

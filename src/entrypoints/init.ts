@@ -90,6 +90,10 @@ import { registerDefaultInkHostAdapter } from '../utils/inkRoot.js'
 import { setCachedSystemTheme } from '../utils/systemTheme.js'
 import { getThemeSetting, saveThemeSetting } from '../utils/themeSetting.js'
 
+import {
+  isTelemetryEnvEnabled,
+  isRemoteEnvEnabled,
+} from '../utils/residualFinalEnvGates.js'
 // densable Ns()=Ht.of(U().host) and gbo k("tengu_event_loop_stall",!1) live
 // inside Ink. Do not bind host or GB after load.
 
@@ -626,15 +630,7 @@ export const init = memoizePerHost(async (): Promise<void> => {
     // function is registered with subprocessEnv.ts so subprocess spawning can
     // inject proxy vars without a static import of the upstreamproxy module.
     // Official REMOTE densable — CCR upstreamproxy only in remote sessions.
-    let isRemote = isEnvTruthy(process.env.CLAUDE_CODE_REMOTE)
-    try {
-      const { isRemoteEnvEnabled } =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js')
-      isRemote = isRemoteEnvEnabled()
-    } catch {
-      // keep raw env fallback
-    }
+    let isRemote = isRemoteEnvEnabled()
     if (isRemote) {
       try {
         const { initUpstreamProxy, getUpstreamProxyEnv } = await import(
@@ -933,15 +929,7 @@ async function doInitializeTelemetry(): Promise<void> {
   // Skip entire OTel initialization when telemetry is not enabled.
   // Prevents PerformanceMeasure accumulation in long-running sessions.
   // Official ENABLE_TELEMETRY densable.
-  let telemetryEnabled = isEnvTruthy(process.env.CLAUDE_CODE_ENABLE_TELEMETRY)
-  try {
-    const { isTelemetryEnvEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js')
-    telemetryEnabled = isTelemetryEnvEnabled()
-  } catch {
-    // keep raw env fallback
-  }
+  let telemetryEnabled = isTelemetryEnvEnabled()
   if (!telemetryEnabled) {
     // Do not latch telemetryInitialized = true when disabled: server-managed
     // settings fetched after first-run login or post-/logout sign-in may enable

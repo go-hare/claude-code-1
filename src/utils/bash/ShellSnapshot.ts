@@ -24,6 +24,7 @@ import { subprocessEnv } from '../subprocessEnv.js'
 import { windowsPathToPosixPath } from '../windowsPaths.js'
 import { quote } from './shellQuote.js'
 
+import { isDontInheritEnvEnabled } from '../residualFinalEnvGates.js'
 const SNAPSHOT_CREATION_TIMEOUT = 10000 // 10 seconds
 
 /**
@@ -1119,9 +1120,6 @@ export const createAndSaveSnapshot = async (
           env: {
             ...(() => {
               try {
-                const { isDontInheritEnvEnabled } =
-                  // eslint-disable-next-line @typescript-eslint/no-require-imports
-                  require('../residualFinalEnvGates.js') as typeof import('../residualFinalEnvGates.js')
                 return isDontInheritEnvEnabled()
                   ? {}
                   : (subprocessEnv() as typeof process.env)

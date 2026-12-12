@@ -3,6 +3,7 @@ import { POWERSHELL_TOOL_NAME } from 'src/tools/PowerShellTool/toolName.js'
 import { isEnvDefinedFalsy } from '../envUtils.js'
 import { getPlatform } from '../platform.js'
 
+import { resolvePowerShellToolEnvOverride } from '../residualFinalEnvGates.js'
 export const SHELL_TOOL_NAMES: string[] = [BASH_TOOL_NAME, POWERSHELL_TOOL_NAME]
 
 /**
@@ -19,15 +20,7 @@ export const SHELL_TOOL_NAMES: string[] = [BASH_TOOL_NAME, POWERSHELL_TOOL_NAME]
 export function isPowerShellToolEnabled(): boolean {
   if (getPlatform() !== 'windows') return false
   // Env force-on / force-off via residual densable helper; unset → default ON.
-  try {
-    const { resolvePowerShellToolEnvOverride } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../residualFinalEnvGates.js') as typeof import('../residualFinalEnvGates.js')
-    const envOverride = resolvePowerShellToolEnvOverride()
-    if (envOverride !== null) return envOverride
-    return true
-  } catch {
-    // Fallback without residual module: treat only explicit falsy as off.
-    return !isEnvDefinedFalsy(process.env.CLAUDE_CODE_USE_POWERSHELL_TOOL)
-  }
+  const envOverride = resolvePowerShellToolEnvOverride()
+  if (envOverride !== null) return envOverride
+  return true
 }

@@ -28,6 +28,11 @@ import { isEnvTruthy } from './envUtils.js'
 import { isEssentialTrafficOnly } from './privacyLevel.js'
 import { getBootstrapSessionHost, HostSlot } from './sessionHost.js'
 
+import {
+  isUseBedrockEnvEnabled,
+  isUseVertexEnvEnabled,
+  isUseFoundryEnvEnabled,
+} from './residualFinalEnvGates.js'
 const preconnectFiredHostSlot = new HostSlot<{ fired: boolean }>(() => ({
   fired: false,
 }))
@@ -46,20 +51,9 @@ export function preconnectAnthropicApi(): void {
   let useBedrock = isEnvTruthy(process.env.CLAUDE_CODE_USE_BEDROCK)
   let useVertex = isEnvTruthy(process.env.CLAUDE_CODE_USE_VERTEX)
   let useFoundry = isEnvTruthy(process.env.CLAUDE_CODE_USE_FOUNDRY)
-  try {
-    const {
-      isUseBedrockEnvEnabled,
-      isUseVertexEnvEnabled,
-      isUseFoundryEnvEnabled,
-    } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js')
-    useBedrock = isUseBedrockEnvEnabled()
-    useVertex = isUseVertexEnvEnabled()
-    useFoundry = isUseFoundryEnvEnabled()
-  } catch {
-    // keep raw env fallback
-  }
+  useBedrock = isUseBedrockEnvEnabled()
+  useVertex = isUseVertexEnvEnabled()
+  useFoundry = isUseFoundryEnvEnabled()
   if (useBedrock || useVertex || useFoundry) {
     return
   }

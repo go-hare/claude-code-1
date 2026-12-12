@@ -35,6 +35,7 @@ import { jsonParse, jsonStringify } from './slowOperations.js'
 import { getAgentId } from './teammate.js'
 import { isDeadMessagingPid } from './udsMessaging.js'
 
+import { getBridgeSessionId } from './residualFinalEnvGates.js'
 /** densable Vu / kp — same fold as `normalizeSessionNameKey` (no import cycle). */
 function vu(name: string): string {
   return name
@@ -275,15 +276,7 @@ export async function registerSession(storageV5?: unknown): Promise<boolean> {
     // Official CLAUDE_CODE_BRIDGE_SESSION_ID densable — seed PID file when
     // child is spawned already attached to a bridge session (peer dedup).
     let envBridgeSessionId: string | undefined
-    try {
-      const { getBridgeSessionId } =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js')
-      envBridgeSessionId = getBridgeSessionId()
-    } catch {
-      const raw = process.env.CLAUDE_CODE_BRIDGE_SESSION_ID?.trim()
-      envBridgeSessionId = raw && raw.length > 0 ? raw : undefined
-    }
+    envBridgeSessionId = getBridgeSessionId()
     // densable 2.1.232 #4 YM_: stamp process-start identity so live holders
     // are only sessions with a real procStart/procStartFt (not PID recycle).
     let processStartFields: { procStart?: string; procStartFt?: string } = {}

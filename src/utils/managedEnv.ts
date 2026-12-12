@@ -39,6 +39,7 @@ import {
   getSettingsForSource,
 } from './settings/settings.js'
 
+import { isProviderManagedByHostEnvEnabled } from './residualFinalEnvGates.js'
 type ManagedEnvHostState = {
   /** densable $Ss — warn once per stripped settings.env key under host-managed. */
   hostManagedStripWarnedKeys: Set<string>
@@ -174,17 +175,7 @@ function withoutSSHTunnelVars(
  * (not HOST_AUTH_ENV_VAR alone; that is managedByHost for provider strip).
  */
 function isProviderManagedByHostFlag(): boolean {
-  let providerManagedByHost = isEnvTruthy(
-    process.env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST,
-  )
-  try {
-    const { isProviderManagedByHostEnvEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js')
-    providerManagedByHost = isProviderManagedByHostEnvEnabled()
-  } catch {
-    // keep raw env fallback
-  }
+  let providerManagedByHost = isProviderManagedByHostEnvEnabled()
   return providerManagedByHost
 }
 

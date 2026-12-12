@@ -8,6 +8,7 @@ import { getPlatform } from '../platform.js'
 import { getBootstrapSessionHost, HostSlot } from '../sessionHost.js'
 import { which } from '../which.js'
 
+import { isTestNoPwsh } from '../residualFinalEnvGates.js'
 /**
  * densable `CKt` — probe a path is a regular file.
  */
@@ -94,12 +95,7 @@ export async function findPowerShell(
   deps?: FindPowerShellDeps,
 ): Promise<string | null> {
   // Official CLAUDE_CODE_TEST_NO_PWSH — force "not found" for tests.
-  if (
-    !deps &&
-    (
-      require('../residualFinalEnvGates.js') as typeof import('../residualFinalEnvGates.js')
-    ).isTestNoPwsh()
-  ) {
+  if (!deps && isTestNoPwsh()) {
     return null
   }
 

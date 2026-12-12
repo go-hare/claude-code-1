@@ -17,6 +17,10 @@ import { isEnvTruthy } from '../utils/envUtils.js'
 import { isForceBridgeEnabled } from '../utils/residualMoreEnvGates.js'
 import { lt } from '../utils/semver.js'
 
+import {
+  isCcrMirrorEnvEnabled,
+  isRemoteControlDisabledBySettings,
+} from '../utils/residualFinalEnvGates.js'
 /**
  * Runtime check for bridge mode entitlement.
  *
@@ -35,9 +39,6 @@ function isRemoteControlDisabledByManagedSettings(): boolean {
     const { getInitialSettings } =
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       require('../utils/settings/settings.js') as typeof import('../utils/settings/settings.js')
-    const { isRemoteControlDisabledBySettings } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js')
     return isRemoteControlDisabledBySettings(
       getInitialSettings().disableRemoteControl,
     )
@@ -669,15 +670,7 @@ export function getCcrAutoConnectDefault(): boolean {
  */
 export function isCcrMirrorEnabled(): boolean {
   // Official CCR_MIRROR densable env force-on.
-  let ccrMirrorEnv = isEnvTruthy(process.env.CLAUDE_CODE_CCR_MIRROR)
-  try {
-    const { isCcrMirrorEnvEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js')
-    ccrMirrorEnv = isCcrMirrorEnvEnabled()
-  } catch {
-    // keep raw env fallback
-  }
+  let ccrMirrorEnv = isCcrMirrorEnvEnabled()
   return feature('CCR_MIRROR')
     ? ccrMirrorEnv ||
         getFeatureValue_CACHED_MAY_BE_STALE('tengu_ccr_mirror', false)

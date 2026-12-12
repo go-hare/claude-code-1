@@ -52,6 +52,7 @@ import {
 import { jsonStringify } from './slowOperations.js'
 import { zodToJsonSchema } from './zodToJsonSchema.js'
 
+import { isExperimentalBetasDisabled } from './residualFinalEnvGates.js'
 /**
  * densable `bL_` — default model substrings that lack tool_reference support.
  * Overridable via GrowthBook `tengu_tool_search_unsupported_models`.
@@ -335,17 +336,7 @@ export function getSearchExtraToolsMode(): SearchExtraToolsMode {
   // Official DISABLE_EXPERIMENTAL_BETAS densable still acts as a kill switch
   // for tool search, even though we no longer send beta headers.
   // Users who set this flag explicitly opt out of tool search.
-  let experimentalBetasDisabled = isEnvTruthy(
-    process.env.CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS,
-  )
-  try {
-    const { isExperimentalBetasDisabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js')
-    experimentalBetasDisabled = isExperimentalBetasDisabled()
-  } catch {
-    // keep raw env fallback
-  }
+  let experimentalBetasDisabled = isExperimentalBetasDisabled()
   if (experimentalBetasDisabled) {
     return 'standard'
   }
@@ -741,14 +732,7 @@ export function getDeferredToolPlaceholderSchema(): {
     if (isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS)) {
       return null
     }
-    try {
-      const { isExperimentalBetasDisabled } =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js')
-      if (isExperimentalBetasDisabled()) return null
-    } catch {
-      // residual helpers optional
-    }
+    if (isExperimentalBetasDisabled()) return null
     const fromGb = getFeatureValue_CACHED_MAY_BE_STALE(
       'tengu_deferred_stub_tool',
       true,

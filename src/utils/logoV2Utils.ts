@@ -24,13 +24,6 @@ import { loadMessageLogs } from './sessionStorage.js'
 import { getInitialSettings } from './settings/settings.js'
 import { plural } from './stringUtils.js'
 
-// Layout constants
-const MAX_LEFT_WIDTH = 50
-const MAX_USERNAME_LENGTH = 20
-const BORDER_PADDING = 4
-const DIVIDER_WIDTH = 1
-const CONTENT_PADDING = 2
-
 export const CHANGELOG_DOCS_URL = 'https://code.claude.com/docs/en/changelog'
 export const CHANGELOG_DOCS_LABEL = CHANGELOG_DOCS_URL.replace(
   /^https:\/\//,
@@ -329,86 +322,6 @@ export function formatProgramBadgeSuffix(
   return ` · ${badge.isWarning ? '⚠ ' : ''}${badge.text}`
 }
 
-export type LayoutMode = 'horizontal' | 'compact'
-
-export type LayoutDimensions = {
-  leftWidth: number
-  rightWidth: number
-  totalWidth: number
-}
-
-/**
- * Determines the layout mode based on terminal width
- */
-export function getLayoutMode(columns: number): LayoutMode {
-  if (columns >= 70) return 'horizontal'
-  return 'compact'
-}
-
-/**
- * Calculates layout dimensions for the LogoV2 component
- */
-export function calculateLayoutDimensions(
-  columns: number,
-  layoutMode: LayoutMode,
-  optimalLeftWidth: number,
-): LayoutDimensions {
-  if (layoutMode === 'horizontal') {
-    const leftWidth = optimalLeftWidth
-    const usedSpace =
-      BORDER_PADDING + CONTENT_PADDING + DIVIDER_WIDTH + leftWidth
-    const availableForRight = columns - usedSpace
-
-    let rightWidth = Math.max(30, availableForRight)
-    const totalWidth = Math.min(
-      leftWidth + rightWidth + DIVIDER_WIDTH + CONTENT_PADDING,
-      columns - BORDER_PADDING,
-    )
-
-    // Recalculate right width if we had to cap the total
-    if (totalWidth < leftWidth + rightWidth + DIVIDER_WIDTH + CONTENT_PADDING) {
-      rightWidth = totalWidth - leftWidth - DIVIDER_WIDTH - CONTENT_PADDING
-    }
-
-    return { leftWidth, rightWidth, totalWidth }
-  }
-
-  // Vertical mode
-  const totalWidth = Math.min(columns - BORDER_PADDING, MAX_LEFT_WIDTH + 20)
-  return {
-    leftWidth: totalWidth,
-    rightWidth: totalWidth,
-    totalWidth,
-  }
-}
-
-/**
- * Calculates optimal left panel width based on content
- */
-export function calculateOptimalLeftWidth(
-  welcomeMessage: string,
-  truncatedCwd: string,
-  modelLine: string,
-): number {
-  const contentWidth = Math.max(
-    stringWidth(welcomeMessage),
-    stringWidth(truncatedCwd),
-    stringWidth(modelLine),
-    20, // Minimum for clawd art
-  )
-  return Math.min(contentWidth + 4, MAX_LEFT_WIDTH) // +4 for padding
-}
-
-/**
- * Formats the welcome message based on username
- */
-export function formatWelcomeMessage(username: string | null): string {
-  if (!username || username.length > MAX_USERNAME_LENGTH) {
-    return 'Welcome back!'
-  }
-  return `Welcome back ${username}!`
-}
-
 /**
  * Truncates a path in the middle if it's too long.
  * Width-aware: uses stringWidth() for correct CJK/emoji measurement.
@@ -539,24 +452,6 @@ export async function getRecentActivity(): Promise<LogOption[]> {
   return state.cachePromise
 }
 
-/**
- * Gets cached activity synchronously
- */
-export function getRecentActivitySync(): LogOption[] {
-  return logoV2SessionSlot.peek(getBootstrapSession())?.cachedActivity ?? []
-}
-
-/**
- * Formats release notes for display, with smart truncation
- */
-export function formatReleaseNoteForDisplay(
-  note: string,
-  maxWidth: number,
-): string {
-  // Simply truncate at the max width, same as Recent Activity descriptions
-  return truncate(note, maxWidth)
-}
-
 // biome-ignore lint/suspicious/noControlCharactersInRegex: official 2.1.325 DLe/NC welcome header sanitization strips C0/C1 control characters
 const WELCOME_CONTROL_CHARS_RE = /[\x00-\x1f\x7f-\x9f]/g
 const WELCOME_HIDDEN_UNICODE_RE =
@@ -668,51 +563,6 @@ export function formatModelAndBilling(
     ),
     truncatedBilling: billingType,
   }
-}
-
-/**
- * Gets recent release notes for Logo v2 display
- * For ants, uses commits bundled at build time
- * For external users, uses public changelog
- */
-export function getRecentReleaseNotesSync(maxItems: number): string[] {
-  // For ants, use bundled changelog
-  if (process.env.USER_TYPE === 'ant') {
-    const changelog = MACRO.VERSION_CHANGELOG
-    if (changelog) {
-      const commits = changelog.trim().split('\n').filter(Boolean)
-      return commits.slice(0, maxItems)
-    }
-    return []
-  }
-
-  const changelog = getStoredChangelogFromMemory()
-  if (!changelog) {
-    return []
-  }
-
-  let parsed
-  try {
-    parsed = parseChangelog(changelog)
-  } catch {
-    return []
-  }
-
-  // Get notes from recent versions
-  const allNotes: string[] = []
-  const versions = Object.keys(parsed)
-    .sort((a, b) => (gt(a, b) ? -1 : 1))
-    .slice(0, 3) // Look at top 3 recent versions
-
-  for (const version of versions) {
-    const notes = parsed[version]
-    if (notes) {
-      allNotes.push(...notes)
-    }
-  }
-
-  // Return raw notes without filtering or premature truncation
-  return allNotes.slice(0, maxItems)
 }
 
 const BUG_FIX_RE =

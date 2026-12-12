@@ -107,6 +107,7 @@ import {
 import { SKILL_TOOL_NAME } from './constants.js'
 import { getPrompt } from './prompt.js'
 
+import { isSyncSkillsEnabled } from 'src/utils/residualFinalEnvGates.js'
 /**
  * densable 2.1.222 #18 — koa + mvn disable_model_invocation message.
  * Tell Claude to ask the user to run /skill (or report to coordinator), and
@@ -1318,9 +1319,6 @@ export const SkillTool = buildTool({
               }
             }
             try {
-              // eslint-disable-next-line @typescript-eslint/no-require-imports
-              const { isSyncSkillsEnabled } =
-                require('src/utils/residualFinalEnvGates.js') as typeof import('src/utils/residualFinalEnvGates.js')
               // eslint-disable-next-line @typescript-eslint/no-require-imports
               const { runSyncSkillMaterialization } =
                 require('src/utils/syncSkillsMaterialization.js') as typeof import('src/utils/syncSkillsMaterialization.js')

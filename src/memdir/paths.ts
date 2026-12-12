@@ -28,6 +28,10 @@ import {
   getSettingsForSource,
 } from '../utils/settings/settings.js'
 
+import {
+  isRemoteEnvEnabled,
+  resolveAutoMemoryEnvOverride,
+} from '../utils/residualFinalEnvGates.js'
 /**
  * Whether auto-memory features are enabled (memdir, agent memory, past session search).
  * Enabled by default. Priority chain (first defined wins):
@@ -74,21 +78,8 @@ export function isAutoMemoryEnabled(): boolean {
     return false
   }
   // Official DISABLE_AUTO_MEMORY densable pure env half.
-  try {
-    const { resolveAutoMemoryEnvOverride } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js')
-    const envOverride = resolveAutoMemoryEnvOverride()
-    if (envOverride !== null) return envOverride
-  } catch {
-    const envVal = process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY
-    if (isEnvTruthy(envVal)) {
-      return false
-    }
-    if (isEnvDefinedFalsy(envVal)) {
-      return true
-    }
-  }
+  const envOverride = resolveAutoMemoryEnvOverride()
+  if (envOverride !== null) return envOverride
   // --bare / SIMPLE: prompts.ts already drops the memory section from the
   // system prompt via its SIMPLE early-return; this gate stops the other half
   // (extractMemories turn-end fork, autoDream, /remember, /dream, team sync).
@@ -97,15 +88,7 @@ export function isAutoMemoryEnabled(): boolean {
     return false
   }
   // Official REMOTE densable — remote without memory dir disables auto-memory.
-  let isRemote = isEnvTruthy(process.env.CLAUDE_CODE_REMOTE)
-  try {
-    const { isRemoteEnvEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js')
-    isRemote = isRemoteEnvEnabled()
-  } catch {
-    // keep raw env fallback
-  }
+  let isRemote = isRemoteEnvEnabled()
   if (isRemote && !process.env.CLAUDE_CODE_REMOTE_MEMORY_DIR) {
     return false
   }

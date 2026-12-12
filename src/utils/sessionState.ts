@@ -1,3 +1,4 @@
+import { isEmitSessionStateEventsEnabled } from './residualFinalEnvGates.js'
 export type SessionState = 'idle' | 'running' | 'requires_action'
 
 import { isProactiveActive } from '../proactive/index.js'
@@ -762,17 +763,7 @@ export function notifySessionStateChanged(
   // their isWorking() last-message heuristics — the trailing idle event
   // currently pins them at "Running...".
   // https://anthropic.slack.com/archives/C093BJBD1CP/p1774152406752229
-  let emitSessionState = isEnvTruthy(
-    process.env.CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS,
-  )
-  try {
-    const { isEmitSessionStateEventsEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js')
-    emitSessionState = isEmitSessionStateEventsEnabled()
-  } catch {
-    // residual helpers optional
-  }
+  let emitSessionState = isEmitSessionStateEventsEnabled()
   if (emitSessionState) {
     enqueueSdkEvent({
       type: 'system',

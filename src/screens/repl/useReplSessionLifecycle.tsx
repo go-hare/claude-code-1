@@ -94,6 +94,7 @@ import { getCurrentWorktreeSession, resolveWorktreeExitTargetDir } from '../../u
 import { extractResumedDanglingReplToolUseIds, extractResumedToolUseIds } from './replHelpers.js';
 import type { InFlightTitleRequest, TitleFallback } from './runReplTurn.js';
 import type { DeferredAdoptResumeRefs, PkeState, SetToolJSXArgs } from './types.js';
+import { isCoordinatorModeEnvEnabled, syncCoordinatorModeEnvFromSession } from '../../utils/residualFinalEnvGates.js';
 
 /**
  * Official 2.1.337 (#385, `chunk-84g9fb67.js@407880` `runSessionStartHooksOfNewPlugins`):
@@ -511,8 +512,6 @@ export function useReplSessionLifecycle(params: {
           /* eslint-disable @typescript-eslint/no-require-imports */
           const coordinatorModule =
             require('../../coordinator/coordinatorMode.js') as typeof import('../../coordinator/coordinatorMode.js');
-          const { syncCoordinatorModeEnvFromSession } =
-            require('../../utils/residualFinalEnvGates.js') as typeof import('../../utils/residualFinalEnvGates.js');
           /* eslint-enable @typescript-eslint/no-require-imports */
           const warning =
             typeof coordinatorModule?.matchSessionMode === 'function'
@@ -748,8 +747,6 @@ export function useReplSessionLifecycle(params: {
         if (feature('COORDINATOR_MODE')) {
           /* eslint-disable @typescript-eslint/no-require-imports */
           const { saveMode } = require('../../utils/sessionStorage.js');
-          const { isCoordinatorModeEnvEnabled } =
-            require('../../utils/residualFinalEnvGates.js') as typeof import('../../utils/residualFinalEnvGates.js');
           /* eslint-enable @typescript-eslint/no-require-imports */
           saveMode(log.mode ?? (isCoordinatorModeEnvEnabled() ? 'coordinator' : 'normal'));
         }

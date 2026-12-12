@@ -29,6 +29,7 @@ import {
 import {
   isCoordinatorModeEnvEnabled,
   syncCoordinatorModeEnvFromSession,
+  isSimpleModeEnvEnabled,
 } from '../utils/residualFinalEnvGates.js'
 import { resolveMaxSubagentSpawnDepth } from '../utils/sessionSpawnCaps.js'
 
@@ -180,15 +181,7 @@ export function getCoordinatorUserContext(
   }
 
   // Official CLAUDE_CODE_SIMPLE densable.
-  let simpleMode = isEnvTruthy(process.env.CLAUDE_CODE_SIMPLE)
-  try {
-    const { isSimpleModeEnvEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js')
-    simpleMode = isSimpleModeEnvEnabled()
-  } catch {
-    // keep raw env fallback
-  }
+  let simpleMode = isSimpleModeEnvEnabled()
 
   const { isArtifactToolEligible, isArtifactToolRegistered } =
     // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -267,15 +260,7 @@ export function getCoordinatorSystemPrompt(
   tools?: ReadonlyArray<{ name: string; aliases?: string[] }>,
 ): string {
   // Official CLAUDE_CODE_SIMPLE densable (worker capabilities text).
-  let simpleModeCaps = isEnvTruthy(process.env.CLAUDE_CODE_SIMPLE)
-  try {
-    const { isSimpleModeEnvEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js')
-    simpleModeCaps = isSimpleModeEnvEnabled()
-  } catch {
-    // keep raw env fallback
-  }
+  let simpleModeCaps = isSimpleModeEnvEnabled()
 
   const { shellNames } = resolveCoordinatorShellNames()
   const includeAgent = resolveMaxSubagentSpawnDepth() > 1

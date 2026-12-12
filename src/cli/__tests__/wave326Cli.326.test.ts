@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import {
   buildClaudeLogsCursorPrefix,
   formatClaudeLogsReplay,
-} from '../bg/logsReplay.js'
+} from '../../daemon/bg/logsReplay.js'
 import {
   formatCliActionSuccess,
   formatCliDetail,

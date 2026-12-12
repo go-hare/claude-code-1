@@ -10,18 +10,10 @@
 import { isEnvDefinedFalsy, isEnvTruthy } from './envUtils.js'
 import { getInitialSettings } from './settings/settings.js'
 
+import { resolveGitInstructionsEnvOverride } from './residualFinalEnvGates.js'
 export function shouldIncludeGitInstructions(): boolean {
   // Official DISABLE_GIT_INSTRUCTIONS densable pure env half.
-  try {
-    const { resolveGitInstructionsEnvOverride } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js')
-    const envOverride = resolveGitInstructionsEnvOverride()
-    if (envOverride !== null) return envOverride
-  } catch {
-    const envVal = process.env.CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS
-    if (isEnvTruthy(envVal)) return false
-    if (isEnvDefinedFalsy(envVal)) return true
-  }
+  const envOverride = resolveGitInstructionsEnvOverride()
+  if (envOverride !== null) return envOverride
   return getInitialSettings().includeGitInstructions ?? true
 }

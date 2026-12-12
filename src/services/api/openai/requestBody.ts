@@ -9,6 +9,7 @@ import type { EffortValue } from '../../../utils/effort.js'
 import { isEnvTruthy, isEnvDefinedFalsy } from '../../../utils/envUtils.js'
 import { getOpenAIPromptCacheKey } from './openaiShared.js'
 
+import { resolveMaxOutputTokensOverride } from '../../../utils/residualFinalEnvGates.js'
 /**
  * Detect whether thinking mode should be enabled for this model.
  *
@@ -50,16 +51,7 @@ export function resolveOpenAIMaxTokens(
 ): number {
   // Official MAX_OUTPUT_TOKENS densable pure parse.
   let maxOutputTokensEnv: number | undefined
-  try {
-    const { resolveMaxOutputTokensOverride } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../../../utils/residualFinalEnvGates.js') as typeof import('../../../utils/residualFinalEnvGates.js')
-    maxOutputTokensEnv = resolveMaxOutputTokensOverride() ?? undefined
-  } catch {
-    maxOutputTokensEnv = process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS
-      ? parseInt(process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS, 10) || undefined
-      : undefined
-  }
+  maxOutputTokensEnv = resolveMaxOutputTokensOverride() ?? undefined
   return (
     maxOutputTokensOverride ??
     (process.env.OPENAI_MAX_TOKENS

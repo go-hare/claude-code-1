@@ -75,6 +75,7 @@ import {
   unsetEmptyAwsBearerTokenBedrock,
 } from './errorsAndKeys.js'
 
+import { resolveShellPrefix } from '../../../utils/residualFinalEnvGates.js'
 export type InProcessMcpServer = {
   connect(t: Transport): Promise<void>
   close(): Promise<void>
@@ -927,16 +928,7 @@ export async function buildInitialMcpTransport(
   ) {
     const stdioRef = serverRef as McpStdioServerConfig
     // Official SHELL_PREFIX densable.
-    let shellPrefix: string | null =
-      process.env.CLAUDE_CODE_SHELL_PREFIX || null
-    try {
-      const { resolveShellPrefix } =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('../../../utils/residualFinalEnvGates.js') as typeof import('../../../utils/residualFinalEnvGates.js')
-      shellPrefix = resolveShellPrefix()
-    } catch {
-      // keep raw env fallback
-    }
+    let shellPrefix: string | null = resolveShellPrefix()
     const finalCommand = shellPrefix || stdioRef.command
     const finalArgs = shellPrefix
       ? [[stdioRef.command, ...stdioRef.args].join(' ')]
@@ -1110,15 +1102,7 @@ export async function recreateMcpTransportForPinnedLegacy(
   }
   // stdio (or untyped stdio)
   const stdioRef = serverRef as McpStdioServerConfig
-  let shellPrefix: string | null = process.env.CLAUDE_CODE_SHELL_PREFIX || null
-  try {
-    const { resolveShellPrefix } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../../../utils/residualFinalEnvGates.js') as typeof import('../../../utils/residualFinalEnvGates.js')
-    shellPrefix = resolveShellPrefix()
-  } catch {
-    // keep raw env fallback
-  }
+  let shellPrefix: string | null = resolveShellPrefix()
   const finalCommand = shellPrefix || stdioRef.command
   const finalArgs = shellPrefix
     ? [[stdioRef.command, ...stdioRef.args].join(' ')]

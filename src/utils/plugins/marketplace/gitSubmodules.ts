@@ -15,6 +15,7 @@ import { isAbsolute, join, posix } from 'path'
 import { marketplaceJsonExistsViaV5 } from './catalogParser.js'
 import type { KnownMarketplacesStorageV5 } from './types.js'
 
+import { resolvePluginGitTimeoutMs } from '../../residualFinalEnvGates.js'
 // densable `h0t` / `Ole` — fail-fast non-interactive git credential env
 export const GIT_NO_PROMPT_ENV = {
   GIT_TERMINAL_PROMPT: '0', // Prevent terminal credential prompts
@@ -74,21 +75,7 @@ export function validateGitShaArg(sha: string): string {
 
 export function getPluginGitTimeoutMs(): number {
   // Official PLUGIN_GIT_TIMEOUT_MS densable pure parse.
-  try {
-    const { resolvePluginGitTimeoutMs } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../../residualFinalEnvGates.js') as typeof import('../../residualFinalEnvGates.js')
-    return resolvePluginGitTimeoutMs()
-  } catch {
-    const envValue = process.env.CLAUDE_CODE_PLUGIN_GIT_TIMEOUT_MS
-    if (envValue) {
-      const parsed = parseInt(envValue, 10)
-      if (!isNaN(parsed) && parsed > 0) {
-        return parsed
-      }
-    }
-    return 120 * 1000
-  }
+  return resolvePluginGitTimeoutMs()
 }
 
 /**

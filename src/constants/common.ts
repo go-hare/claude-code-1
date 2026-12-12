@@ -7,6 +7,7 @@ import {
   RootSessionSlot,
 } from '../utils/sessionHost.js'
 
+import { resolveOverrideDate } from '../utils/residualFinalEnvGates.js'
 type SessionTimezoneState = {
   zone: string | undefined
   assumed: boolean
@@ -50,17 +51,8 @@ export function getSessionTimezone(): string | undefined {
 // This ensures you get the LOCAL date in ISO format
 export function getLocalISODate(): string {
   // Official OVERRIDE_DATE densable (ant-only date override).
-  try {
-    const { resolveOverrideDate } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js')
-    const override = resolveOverrideDate()
-    if (override) return override
-  } catch {
-    if (process.env.CLAUDE_CODE_OVERRIDE_DATE) {
-      return process.env.CLAUDE_CODE_OVERRIDE_DATE
-    }
-  }
+  const override = resolveOverrideDate()
+  if (override) return override
 
   const now = new Date()
   const timeZone = getSessionTimezone()
@@ -122,15 +114,7 @@ export const getSessionStartDate = getSessionStartDateImpl
 // Changes monthly, not daily — used in tool prompts to minimize cache busting.
 export function getLocalMonthYear(): string {
   // Official OVERRIDE_DATE densable.
-  let overrideDate: string | null = null
-  try {
-    const { resolveOverrideDate } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js')
-    overrideDate = resolveOverrideDate()
-  } catch {
-    overrideDate = process.env.CLAUDE_CODE_OVERRIDE_DATE || null
-  }
+  let overrideDate: string | null = resolveOverrideDate()
   const date = overrideDate ? new Date(overrideDate) : new Date()
   return date.toLocaleString('en-US', { month: 'long', year: 'numeric' })
 }

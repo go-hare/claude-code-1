@@ -27,10 +27,10 @@ import { isENOENT } from '../errors.js'
 import { resolveScopeListDirectories } from './listEntriesZa.js'
 import {
   publishValidatedStorageFile,
-  readValueWholeSe,
   resolveValuePublishLockPath,
   type DigestHost,
 } from './digestLog.js'
+import { readValueWholeSe } from './framedStream.js'
 import { withValuePublishLock } from './storageLock.js'
 import {
   getKeyWriteDiscipline,

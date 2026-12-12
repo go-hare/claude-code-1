@@ -13,6 +13,7 @@ import {
   initializeIdeIntegration,
   isSupportedTerminal,
 } from '../utils/ide.js';
+import { isAutoConnectIdeEnvEnabled } from '../utils/residualFinalEnvGates.js';
 
 type UseIDEIntegrationProps = {
   autoConnectIdeFlag?: boolean;
@@ -46,15 +47,7 @@ export function useIDEIntegration({
       }
 
       const globalConfig = getGlobalConfig();
-      let autoConnectIdeEnv = isEnvTruthy(process.env.CLAUDE_CODE_AUTO_CONNECT_IDE);
-      try {
-        const { isAutoConnectIdeEnvEnabled } =
-          // eslint-disable-next-line @typescript-eslint/no-require-imports
-          require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js');
-        autoConnectIdeEnv = isAutoConnectIdeEnvEnabled();
-      } catch {
-        // keep raw env fallback
-      }
+      let autoConnectIdeEnv = isAutoConnectIdeEnvEnabled();
       const autoConnectEnabled =
         (globalConfig.autoConnectIde ||
           autoConnectIdeFlag ||

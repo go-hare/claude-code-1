@@ -37,6 +37,11 @@ import { getFeatureValue_CACHED_MAY_BE_STALE } from 'src/services/analytics/grow
 import {
   isAnthropicAwsProviderEnabled,
   isMantleProviderEnabled,
+  resolveMaxRetriesOverride,
+  isRemoteEnvEnabled,
+  isUseVertexEnvEnabled,
+  isUseBedrockEnvEnabled,
+  isUnattendedRetryEnvEnabled,
 } from 'src/utils/residualFinalEnvGates.js'
 import {
   clearApiKeyHelperCache,
@@ -227,14 +232,7 @@ const RETRY_JITTER_RATIO = 0.25
 function isUnattendedRetryEnabled(): boolean {
   if (!feature('UNATTENDED_RETRY')) return false
   // Official UNATTENDED_RETRY densable.
-  try {
-    const { isUnattendedRetryEnvEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../../utils/residualFinalEnvGates.js') as typeof import('../../utils/residualFinalEnvGates.js')
-    return isUnattendedRetryEnvEnabled()
-  } catch {
-    return isEnvTruthy(process.env.CLAUDE_CODE_UNATTENDED_RETRY)
-  }
+  return isUnattendedRetryEnvEnabled()
 }
 
 /**
@@ -3508,15 +3506,7 @@ function isBedrockAuthError(error: unknown): boolean {
   // Official wLp: Bedrock (and anthropicAws/mantle when present) treat
   // CredentialsProviderError + 403 as auth; 401 only for non-Bedrock AWS hosts.
   // Official USE_BEDROCK densable.
-  let useBedrock = isEnvTruthy(process.env.CLAUDE_CODE_USE_BEDROCK)
-  try {
-    const { isUseBedrockEnvEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../../utils/residualFinalEnvGates.js') as typeof import('../../utils/residualFinalEnvGates.js')
-    useBedrock = isUseBedrockEnvEnabled()
-  } catch {
-    // keep raw env fallback
-  }
+  let useBedrock = isUseBedrockEnvEnabled()
   if (
     useBedrock ||
     isAnthropicAwsProviderEnabled() ||
@@ -3585,14 +3575,7 @@ function isVertexAuthError(error: unknown): boolean {
   const useAnthropicGoogleCloud = isEnvTruthy(
     process.env.CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD,
   )
-  try {
-    const { isUseVertexEnvEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../../utils/residualFinalEnvGates.js') as typeof import('../../utils/residualFinalEnvGates.js')
-    useVertex = isUseVertexEnvEnabled()
-  } catch {
-    // keep raw env fallback
-  }
+  useVertex = isUseVertexEnvEnabled()
   if (useVertex || useAnthropicGoogleCloud) {
     // SDK-level: google-auth-library fails in prepareOptions() before the HTTP call
     if (isGoogleAuthLibraryCredentialError(error)) {
@@ -3842,15 +3825,7 @@ export function shouldRetry(error: APIError): boolean {
   // credentials. Bypass x-should-retry:false — the server assumes we'd retry
   // the same bad key, but our key is fine.
   // Official REMOTE densable.
-  let isRemote = isEnvTruthy(process.env.CLAUDE_CODE_REMOTE)
-  try {
-    const { isRemoteEnvEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../../utils/residualFinalEnvGates.js') as typeof import('../../utils/residualFinalEnvGates.js')
-    isRemote = isRemoteEnvEnabled()
-  } catch {
-    // keep raw env fallback
-  }
+  let isRemote = isRemoteEnvEnabled()
   if (isRemote && (error.status === 401 || error.status === 403)) {
     return true
   }
@@ -4048,18 +4023,7 @@ export function isRetryWatchdogActive(
 export function getDefaultMaxRetries(): number {
   const watchdogActive = isRetryWatchdogActive()
   // Official MAX_RETRIES densable pure parse; clamp remains denser here.
-  let parsed: number | null = null
-  try {
-    const { resolveMaxRetriesOverride } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../../utils/residualFinalEnvGates.js') as typeof import('../../utils/residualFinalEnvGates.js')
-    parsed = resolveMaxRetriesOverride()
-  } catch {
-    if (process.env.CLAUDE_CODE_MAX_RETRIES) {
-      const n = parseEnvInt(process.env.CLAUDE_CODE_MAX_RETRIES, -1)
-      if (n >= 0) parsed = n
-    }
-  }
+  let parsed: number | null = resolveMaxRetriesOverride()
   if (parsed !== null) {
     // Official: if (t > ufa && !oMe()) clamp to ufa
     if (parsed > MAX_RETRIES_CLAMP && !watchdogActive) {

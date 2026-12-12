@@ -29,6 +29,7 @@ import {
 } from '../awaitInitialize.js'
 import { runMigrations } from '../mainBootstrap.js'
 
+import { isTerminalTitleDisabled } from '../../utils/residualFinalEnvGates.js'
 export function registerPreActionHook(program: CommanderCommand): void {
   // Use preAction hook to run initialization only when executing a command,
   // not when displaying help. This avoids the need for env variable signaling.
@@ -57,17 +58,7 @@ export function registerPreActionHook(program: CommanderCommand): void {
     // terminal shell integration may mirror the process name to the tab.
     // After init() so settings.json env can also gate this (gh-4765).
     // Official DISABLE_TERMINAL_TITLE densable.
-    let terminalTitleDisabled = isEnvTruthy(
-      process.env.CLAUDE_CODE_DISABLE_TERMINAL_TITLE,
-    )
-    try {
-      const { isTerminalTitleDisabled } =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('../../utils/residualFinalEnvGates.js') as typeof import('../../utils/residualFinalEnvGates.js')
-      terminalTitleDisabled = isTerminalTitleDisabled()
-    } catch {
-      // residual helpers optional
-    }
+    let terminalTitleDisabled = isTerminalTitleDisabled()
     if (!terminalTitleDisabled) {
       // densable: process.title="claude" (win32 SetConsoleTitle; no OSC invent).
       process.title = 'claude'

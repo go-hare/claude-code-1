@@ -48,6 +48,7 @@ import {
   markNotChainParent,
 } from './sessionState.js'
 
+import { isSaveHookAdditionalContextEnabled } from '../residualFinalEnvGates.js'
 /**
  * Progress entries in transcripts written before PR #24099. They are not
  * in the Entry type union anymore but still exist on disk with uuid and
@@ -2770,17 +2771,7 @@ export function isLoggableMessage(m: Message): boolean {
       return true
     }
     // Official SAVE_HOOK_ADDITIONAL_CONTEXT densable.
-    let saveHookAdditionalContext = isEnvTruthy(
-      process.env.CLAUDE_CODE_SAVE_HOOK_ADDITIONAL_CONTEXT,
-    )
-    try {
-      const { isSaveHookAdditionalContextEnabled } =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('../residualFinalEnvGates.js') as typeof import('../residualFinalEnvGates.js')
-      saveHookAdditionalContext = isSaveHookAdditionalContextEnabled()
-    } catch {
-      // keep raw env fallback
-    }
+    let saveHookAdditionalContext = isSaveHookAdditionalContextEnabled()
     if (
       m.attachment!.type === 'hook_additional_context' &&
       saveHookAdditionalContext

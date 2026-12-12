@@ -16,6 +16,7 @@ import { isBareMode, isEnvTruthy } from './envUtils.js'
 import { errorMessage, getErrnoCode, isENOENT } from './errors.js'
 import { getFsImplementation } from './fsOperations.js'
 
+import { isRemoteEnvEnabled } from './residualFinalEnvGates.js'
 /**
  * Well-known token file locations in CCR. The Go environment-manager creates
  * /home/claude/.claude/remote/ and will (eventually) write these files too.
@@ -57,15 +58,7 @@ function isReviewOriginSession(): boolean {
  * loads.
  */
 function isRemoteSession(): boolean {
-  let isRemote = isEnvTruthy(process.env.CLAUDE_CODE_REMOTE)
-  try {
-    const { isRemoteEnvEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js')
-    isRemote = isRemoteEnvEnabled()
-  } catch {
-    // keep raw env fallback
-  }
+  let isRemote = isRemoteEnvEnabled()
   return isRemote
 }
 

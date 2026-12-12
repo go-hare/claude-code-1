@@ -100,6 +100,7 @@ import { SentryErrorBoundary } from '../SentryErrorBoundary.js';
 import { interpolateColor, parseRGB, toRGBColor } from '../Spinner/utils.js';
 import { TokenWarning } from '../TokenWarning.js';
 import { SandboxPromptFooterHint } from './SandboxPromptFooterHint.js';
+import { isRemoteEnvEnabled } from '../../utils/residualFinalEnvGates.js';
 
 /* eslint-disable @typescript-eslint/no-require-imports */
 const VoiceIndicator: typeof import('./VoiceIndicator.js').VoiceIndicator = feature('VOICE_MODE')
@@ -965,15 +966,7 @@ function NotificationContent({
           <Text color="error" wrap="truncate">
             {(() => {
               // Official REMOTE densable.
-              let isRemote = isEnvTruthy(process.env.CLAUDE_CODE_REMOTE);
-              try {
-                const { isRemoteEnvEnabled } =
-                  // eslint-disable-next-line @typescript-eslint/no-require-imports
-                  require('../../utils/residualFinalEnvGates.js') as typeof import('../../utils/residualFinalEnvGates.js');
-                isRemote = isRemoteEnvEnabled();
-              } catch {
-                // keep raw env fallback
-              }
+              let isRemote = isRemoteEnvEnabled();
               // Official 2.1.336 (#154): do not suggest `/login` when signed into
               // an Enterprise Admin Console organization.
               if (isEnterpriseAdminConsoleSignIn()) {

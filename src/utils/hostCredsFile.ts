@@ -15,6 +15,7 @@ import {
 import { jsonParse } from './slowOperations.js'
 import { getBootstrapSessionHost, HostSlot } from './sessionRoot.js'
 
+import { isProviderManagedByHostEnvEnabled } from './residualFinalEnvGates.js'
 /** Official size cap on host creds file. */
 export const HOST_CREDS_MAX_BYTES = 65_536
 
@@ -479,17 +480,7 @@ export async function applyHostCredsFromFileIfManaged(): Promise<Record<
   // Official mLp: skip if a host auth refresh callback is already installed.
   if (getHostAuthTokenRefreshCallback()) return null
   // Official PROVIDER_MANAGED_BY_HOST densable.
-  let providerManagedByHost = isEnvTruthy(
-    process.env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST,
-  )
-  try {
-    const { isProviderManagedByHostEnvEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js')
-    providerManagedByHost = isProviderManagedByHostEnvEnabled()
-  } catch {
-    // keep raw env fallback
-  }
+  let providerManagedByHost = isProviderManagedByHostEnvEnabled()
   if (!providerManagedByHost) {
     return null
   }

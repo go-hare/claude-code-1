@@ -162,6 +162,7 @@ import {
 } from './turnDrain.js'
 import { shouldSuppressForeignBackgroundShellStoppedNotice } from '../../utils/messages/attachmentNormalizer.js'
 
+import { isResumeInterruptedTurnEnabled } from '../../utils/residualFinalEnvGates.js'
 export { shouldSuppressPrintTaskNotificationCommand }
 
 /**
@@ -562,14 +563,7 @@ export function runHeadlessStreaming<
   let resumeInterruptedTurnEnv = Boolean(
     process.env.CLAUDE_CODE_RESUME_INTERRUPTED_TURN,
   )
-  try {
-    const { isResumeInterruptedTurnEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../../utils/residualFinalEnvGates.js') as typeof import('../../utils/residualFinalEnvGates.js')
-    resumeInterruptedTurnEnv = isResumeInterruptedTurnEnabled()
-  } catch {
-    // keep raw env fallback
-  }
+  resumeInterruptedTurnEnv = isResumeInterruptedTurnEnabled()
   const shouldReplyOnResume =
     resumeInterruptedTurnEnv || Boolean(options.replyOnResume)
   // Official 2.1.323 #2078 & #2144 & 2.1.325 #2316 & 2.1.333 #214: never

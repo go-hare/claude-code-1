@@ -218,7 +218,6 @@ import {
   clearBtwHistory,
   getBtwHistory,
 } from '../sideQuestion.js'
-import { clearStreamingToolJsonPreview } from '../streamingToolJsonPreview.js'
 import {
   dedupeCommandsByName,
   dropShadowedBundledSkills,
@@ -1238,7 +1237,6 @@ describe('2.1.331 Wave 6 Multi-Host Isolation: Misc Runtime Utils, Suggestions, 
       runWithNewHostSession({ id: 'misc-s-a', cwd: dirA }, async () => {
         clearSyncSkillMaterializations()
         stopActiveSyncerForTest()
-        clearStreamingToolJsonPreview()
         clearResolveGitDirCache()
         __resetCloudPeerSessionsMemoForTests()
         dropPreSettingsEnvSnapshot()

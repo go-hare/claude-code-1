@@ -51,6 +51,8 @@ import { getAPIProvider } from 'src/utils/model/providers.js'
 import {
   filterBetasForSimulateProxyUsage,
   shouldSimulateProxyUsage,
+  isThinkingDisabled,
+  isAdaptiveThinkingDisabled,
 } from 'src/utils/residualFinalEnvGates.js'
 import {
   densableExperimentalCapabilityBetas,
@@ -323,15 +325,8 @@ export function createParamsFromContext(deps: {
     let adaptiveThinkingDisabled = isEnvTruthy(
       process.env.CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING,
     )
-    try {
-      const { isThinkingDisabled, isAdaptiveThinkingDisabled } =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('../../../utils/residualFinalEnvGates.js') as typeof import('../../../utils/residualFinalEnvGates.js')
-      thinkingDisabled = isThinkingDisabled()
-      adaptiveThinkingDisabled = isAdaptiveThinkingDisabled()
-    } catch {
-      // residual helpers optional
-    }
+    thinkingDisabled = isThinkingDisabled()
+    adaptiveThinkingDisabled = isAdaptiveThinkingDisabled()
     // densable Kn = r.type !== "disabled" && !bn
     // Local residual env DISABLE_THINKING still wins (even on HQt models).
     const hasThinking = thinkingConfig.type !== 'disabled' && !thinkingDisabled

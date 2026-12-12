@@ -9,6 +9,7 @@ import {
 } from 'src/utils/cronTasks.js'
 import { isEnvTruthy } from 'src/utils/envUtils.js'
 
+import { resolveKairosCronEnabled } from 'src/utils/residualFinalEnvGates.js'
 const KAIROS_CRON_REFRESH_MS = 5 * 60 * 1000
 
 export const DEFAULT_MAX_AGE_DAYS =
@@ -42,9 +43,6 @@ export const DEFAULT_MAX_AGE_DAYS =
 export function isKairosCronEnabled(): boolean {
   // Official T9 densable: !DISABLE_CRON && tengu_kairos_cron GB (default true kill-switch).
   try {
-    const { resolveKairosCronEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('src/utils/residualFinalEnvGates.js') as typeof import('src/utils/residualFinalEnvGates.js')
     return resolveKairosCronEnabled({
       gbValue: getFeatureValue_CACHED_WITH_REFRESH(
         'tengu_kairos_cron',

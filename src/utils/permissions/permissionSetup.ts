@@ -42,7 +42,10 @@ import {
 } from './PermissionMode.js'
 import { isAutoDefaultLaunchEnabled } from '../../services/mcp/vscodeIdeBridgeCallbacks.js'
 import { planHarborWillowAutoFallback } from './autoModeHarborWillow.js'
-import { isBridgeChildAutoDefaultEnabled } from '../residualFinalEnvGates.js'
+import {
+  isBridgeChildAutoDefaultEnabled,
+  isRemoteEnvEnabled,
+} from '../residualFinalEnvGates.js'
 import {
   applyDenyInsteadOfPrompting,
   clearCommandScopedAllowRules,
@@ -1141,15 +1144,7 @@ export function initialPermissionModeFromCLI({
     const settingsMode = configuredDefaultMode as PermissionMode
     // CCR supports acceptEdits, plan, default, and auto (2.1.196+).
     // Official REMOTE densable.
-    let isRemoteModePerms = isEnvTruthy(process.env.CLAUDE_CODE_REMOTE)
-    try {
-      const { isRemoteEnvEnabled } =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('../residualFinalEnvGates.js') as typeof import('../residualFinalEnvGates.js')
-      isRemoteModePerms = isRemoteEnvEnabled()
-    } catch {
-      // keep raw env fallback
-    }
+    let isRemoteModePerms = isRemoteEnvEnabled()
     if (
       isRemoteModePerms &&
       !['acceptEdits', 'plan', 'default', 'auto'].includes(settingsMode)
@@ -1495,15 +1490,7 @@ export async function initializeToolPermissionContext({
   // Variable name kept for return-field compat; contains both shells.
   let overlyBroadBashPermissions: DangerousPermissionInfo[] = []
   // Official REMOTE densable.
-  let isRemoteBroad = isEnvTruthy(process.env.CLAUDE_CODE_REMOTE)
-  try {
-    const { isRemoteEnvEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../residualFinalEnvGates.js') as typeof import('../residualFinalEnvGates.js')
-    isRemoteBroad = isRemoteEnvEnabled()
-  } catch {
-    // keep raw env fallback
-  }
+  let isRemoteBroad = isRemoteEnvEnabled()
   if (
     process.env.USER_TYPE === 'ant' &&
     !isRemoteBroad &&

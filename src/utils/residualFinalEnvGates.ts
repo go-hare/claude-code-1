@@ -111,7 +111,7 @@ export function isExperimentalObserverAgentsEnabled(input?: {
 /** Official y1y default when env unset. */
 export const DEFAULT_FABLE_BRIDGE_DIALOG_TIMEOUT_MS = 60_000
 
-export function resolveFableBridgeDialogTimeoutMs(
+function resolveFableBridgeDialogTimeoutMs(
   env: NodeJS.ProcessEnv = process.env,
 ): number | undefined {
   const raw = env.CLAUDE_CODE_FABLE_BRIDGE_DIALOG_TIMEOUT_MS
@@ -163,13 +163,6 @@ export function resolveGbRefreshIntervalMs(
   const n = Number(raw)
   if (!Number.isFinite(n) || n <= 0) return undefined
   return Math.floor(n)
-}
-
-export function getOpus46FastModeOverride(
-  env: NodeJS.ProcessEnv = process.env,
-): string | undefined {
-  const raw = env.CLAUDE_CODE_OPUS_4_6_FAST_MODE_OVERRIDE?.trim()
-  return raw && raw.length > 0 ? raw : undefined
 }
 
 /**
@@ -230,15 +223,6 @@ export function isRemoteHermeticModeEnabled(
   )
 }
 
-export type RemoteHermeticMode = boolean
-
-export function getRemoteRawEventsFile(
-  env: NodeJS.ProcessEnv = process.env,
-): string | undefined {
-  const raw = env.CLAUDE_CODE_REMOTE_RAW_EVENTS_FILE?.trim()
-  return raw && raw.length > 0 ? raw : undefined
-}
-
 export function getRemoteSettingsPath(
   env: NodeJS.ProcessEnv = process.env,
 ): string | undefined {
@@ -274,7 +258,7 @@ export const SDK_OAUTH_REFRESH_ENTRYPOINTS = new Set([
 /**
  * Official lfm — entrypoints that may register host-auth refresh callback.
  */
-export const SDK_HOST_AUTH_REFRESH_ENTRYPOINTS = new Set([
+const SDK_HOST_AUTH_REFRESH_ENTRYPOINTS = new Set([
   'claude-desktop',
   'claude-desktop-3p',
   'local-agent',
@@ -334,20 +318,6 @@ export function filterBetasForSimulateProxyUsage(
   oauthBetaHeader: string,
 ): string[] {
   return betas.filter(b => b === oauthBetaHeader)
-}
-
-export function getInvokedSkillName(
-  env: NodeJS.ProcessEnv = process.env,
-): string | undefined {
-  const raw = env.CLAUDE_CODE_SKILL_NAME?.trim()
-  return raw && raw.length > 0 ? raw : undefined
-}
-
-export function getInvokedSkillDescription(
-  env: NodeJS.ProcessEnv = process.env,
-): string | undefined {
-  const raw = env.CLAUDE_CODE_SKILL_DESCRIPTION?.trim()
-  return raw && raw.length > 0 ? raw : undefined
 }
 
 export function shouldSkipAnthropicAwsAuth(
@@ -485,9 +455,9 @@ export const DEFAULT_SYNC_PLUGINS_INSTALL_TIMEOUT_MS = 30_000
 /** Official Jbf default. */
 export const DEFAULT_SYNC_PLUGINS_MCP_TIMEOUT_MS = 10_000
 /** Official GXi default download stall. */
-export const DEFAULT_SYNC_PLUGINS_DOWNLOAD_STALL_MS = 60_000
+const DEFAULT_SYNC_PLUGINS_DOWNLOAD_STALL_MS = 60_000
 /** Official Obf default. */
-export const DEFAULT_SYNC_SKILLS_INSTALL_TIMEOUT_MS = 30_000
+const DEFAULT_SYNC_SKILLS_INSTALL_TIMEOUT_MS = 30_000
 /** Official Pbf default. */
 export const DEFAULT_SYNC_SKILLS_WAIT_TIMEOUT_MS = 5_000
 /** Official QXt default — 10-minute cross-session skills list reuse window. */
@@ -593,7 +563,7 @@ export async function raceWithTimeoutMs<T>(
 }
 
 /** Official timeout log prefix for sync plugin install. */
-export const SYNC_PLUGIN_INSTALL_TIMEOUT_LOG_PREFIX =
+const SYNC_PLUGIN_INSTALL_TIMEOUT_LOG_PREFIX =
   'CLAUDE_CODE_SYNC_PLUGIN_INSTALL: plugin installation timed out after '
 
 export function formatSyncPluginInstallTimeoutLog(timeoutMs: number): string {
@@ -687,10 +657,7 @@ export function isBenchLiveCountsEnabled(
   return isEnvTruthy(env.CLAUDE_CODE_BENCH_LIVE_COUNTS)
 }
 
-/** Official Ink LIVE_COUNTS_INTERVAL_MS. */
-export const BENCH_LIVE_COUNTS_INTERVAL_MS = 100
-
-export function getUltrareviewPreflightFixture(
+function getUltrareviewPreflightFixture(
   env: NodeJS.ProcessEnv = process.env,
 ): string | undefined {
   const raw = env.CLAUDE_CODE_ULTRAREVIEW_PREFLIGHT_FIXTURE?.trim()
@@ -846,12 +813,6 @@ export function shouldUseGateway(
   return isEnvTruthy(env.CLAUDE_CODE_USE_GATEWAY)
 }
 
-/**
- * @deprecated Prefer resolveGatewayFromEnv from gatewayEnv.ts for full
- * BASE_URL + AUTH_TOKEN validation (official uRi).
- */
-export { resolveGatewayFromEnv } from './gatewayEnv.js'
-
 /** Optional workflows root / flag (official CLAUDE_CODE_WORKFLOWS). */
 export function getWorkflowsEnvPath(
   env: NodeJS.ProcessEnv = process.env,
@@ -861,13 +822,6 @@ export function getWorkflowsEnvPath(
 }
 
 export const AGENT_VIEW_RELAUNCH_ENV_KEY = 'CLAUDE_CODE_AGENT_VIEW_RELAUNCH'
-
-export function getAgentViewRelaunch(
-  env: NodeJS.ProcessEnv = process.env,
-): string | undefined {
-  const raw = env[AGENT_VIEW_RELAUNCH_ENV_KEY]?.trim()
-  return raw && raw.length > 0 ? raw : undefined
-}
 
 /**
  * Official GRi — truthy CLAUDE_CODE_AGENT_VIEW_RELAUNCH then delete the env
@@ -890,18 +844,6 @@ export function isAgentRuleDisabled(
   env: NodeJS.ProcessEnv = process.env,
 ): boolean {
   return isEnvTruthy(env.CLAUDE_CODE_AGENT_RULE_DISABLED)
-}
-
-/**
- * Official CLAUDE_CODE_ARTIFACT force-enable densable.
- * Prefer {@link isArtifactEnvForceEnabled} from artifactGates (also respects
- * DISABLE_ARTIFACT). This residual helper is the raw env half.
- */
-export function isArtifactEnvEnabled(
-  env: NodeJS.ProcessEnv = process.env,
-): boolean {
-  // CLAUDE_CODE_ARTIFACT without DISABLE_ prefix — force-enable signal.
-  return isEnvTruthy(env.CLAUDE_CODE_ARTIFACT)
 }
 
 export function getRateLimitTier(
@@ -939,31 +881,10 @@ export function getProxyUrl(
   return raw && raw.length > 0 ? raw : undefined
 }
 
-export function getProxyHost(
-  env: NodeJS.ProcessEnv = process.env,
-): string | undefined {
-  const raw = env.CLAUDE_CODE_PROXY_HOST?.trim()
-  return raw && raw.length > 0 ? raw : undefined
-}
-
 export function getProxyAuthenticate(
   env: NodeJS.ProcessEnv = process.env,
 ): string | undefined {
   const raw = env.CLAUDE_CODE_PROXY_AUTHENTICATE?.trim()
-  return raw && raw.length > 0 ? raw : undefined
-}
-
-export function getExecPath(
-  env: NodeJS.ProcessEnv = process.env,
-): string | undefined {
-  const raw = env.CLAUDE_CODE_EXECPATH?.trim()
-  return raw && raw.length > 0 ? raw : undefined
-}
-
-export function getDevRawChangelogUrl(
-  env: NodeJS.ProcessEnv = process.env,
-): string | undefined {
-  const raw = env.CLAUDE_CODE_DEV_RAW_CHANGELOG_URL?.trim()
   return raw && raw.length > 0 ? raw : undefined
 }
 
@@ -996,17 +917,6 @@ export function isByocDatadogEnabled(
   env: NodeJS.ProcessEnv = process.env,
 ): boolean {
   return isEnvTruthy(env.CLAUDE_CODE_BYOC_ENABLE_DATADOG)
-}
-
-/**
- * Raw CLAUDE_CODE_CERT_STORE string (comma-separated sources and/or path).
- * Prefer {@link parseCertStoreSources} for official JEm densable.
- */
-export function getCertStorePath(
-  env: NodeJS.ProcessEnv = process.env,
-): string | undefined {
-  const raw = env.CLAUDE_CODE_CERT_STORE?.trim()
-  return raw && raw.length > 0 ? raw : undefined
 }
 
 export type CertStoreSource = 'bundled' | 'system'
@@ -1244,8 +1154,7 @@ export function resolveSpawnToFirstCheckpointMs(input: {
   return Math.round(input.firstCheckpointMs - spawn)
 }
 
-export const RELAUNCH_TERMINAL_SIZE_ENV_KEY =
-  'CLAUDE_CODE_RELAUNCH_TERMINAL_SIZE'
+const RELAUNCH_TERMINAL_SIZE_ENV_KEY = 'CLAUDE_CODE_RELAUNCH_TERMINAL_SIZE'
 
 /**
  * Official Kro — snapshot current stdout size for child relaunch env inject.
@@ -1304,18 +1213,6 @@ export function applyRelaunchTerminalSizeFromEnv(input?: {
   stdout.columns ||= parsed.columns
   stdout.rows ||= parsed.rows
   return parsed
-}
-
-export function is3pProbeWroteOpusDefault(
-  env: NodeJS.ProcessEnv = process.env,
-): boolean {
-  return isEnvTruthy(env.CLAUDE_CODE_3P_PROBE_WROTE_OPUS_DEFAULT)
-}
-
-export function is3pProbeWroteSonnetDefault(
-  env: NodeJS.ProcessEnv = process.env,
-): boolean {
-  return isEnvTruthy(env.CLAUDE_CODE_3P_PROBE_WROTE_SONNET_DEFAULT)
 }
 
 /** CLAUDE_CODE_INVOKED_SKILLS — comma-separated skill names already invoked. */

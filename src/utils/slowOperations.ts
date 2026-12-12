@@ -20,6 +20,7 @@ import {
   type Session,
 } from './sessionRoot.js'
 
+import { resolveSlowOperationThresholdMs } from './residualFinalEnvGates.js'
 type SlowOperationDebugLogger = (
   message: string,
   options?: { level: 'verbose' | 'debug' | 'info' | 'warn' | 'error' },
@@ -159,27 +160,7 @@ type WriteFileOptionsWithFlush =
  */
 const SLOW_OPERATION_THRESHOLD_MS = (() => {
   // Official SLOW_OPERATION_THRESHOLD_MS densable.
-  try {
-    const { resolveSlowOperationThresholdMs } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js')
-    return resolveSlowOperationThresholdMs()
-  } catch {
-    const envValue = process.env.CLAUDE_CODE_SLOW_OPERATION_THRESHOLD_MS
-    if (envValue !== undefined) {
-      const parsed = Number(envValue)
-      if (!Number.isNaN(parsed) && parsed >= 0) {
-        return parsed
-      }
-    }
-    if (process.env.NODE_ENV === 'development') {
-      return 20
-    }
-    if (process.env.USER_TYPE === 'ant') {
-      return 300
-    }
-    return Infinity
-  }
+  return resolveSlowOperationThresholdMs()
 })()
 
 // Re-export for callers that still need the threshold value directly

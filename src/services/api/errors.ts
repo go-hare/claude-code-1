@@ -95,6 +95,12 @@ import {
   isCertSignatureFailureError,
 } from './errorUtils.js'
 
+import {
+  isUseBedrockEnvEnabled,
+  isAnthropicAwsProviderEnabled,
+  isMantleProviderEnabled,
+  isRemoteEnvEnabled,
+} from '../../utils/residualFinalEnvGates.js'
 export const API_ERROR_MESSAGE_PREFIX = 'API Error'
 
 /** densable GKd / VKd / KKd / YKd — cloud provider auth fail prefixes */
@@ -1145,14 +1151,7 @@ export function getOauthOrgNotAllowedErrorMessage(): string {
  */
 function isCCRMode(): boolean {
   // Official REMOTE densable.
-  try {
-    const { isRemoteEnvEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../../utils/residualFinalEnvGates.js') as typeof import('../../utils/residualFinalEnvGates.js')
-    return isRemoteEnvEnabled()
-  } catch {
-    return isEnvTruthy(process.env.CLAUDE_CODE_REMOTE)
-  }
+  return isRemoteEnvEnabled()
 }
 
 /**
@@ -1587,27 +1586,10 @@ export function formatNameConstraintCertErrorMessage(code: string): string {
 function isBedrockishAuthProvider(): boolean {
   if (getAPIProvider() === 'bedrock') return true
   let useBedrock = isEnvTruthy(process.env.CLAUDE_CODE_USE_BEDROCK)
-  try {
-    const {
-      isUseBedrockEnvEnabled,
-      isAnthropicAwsProviderEnabled,
-      isMantleProviderEnabled,
-    } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../../utils/residualFinalEnvGates.js') as {
-        isUseBedrockEnvEnabled?: () => boolean
-        isAnthropicAwsProviderEnabled?: () => boolean
-        isMantleProviderEnabled?: () => boolean
-      }
-    if (isUseBedrockEnvEnabled) useBedrock = isUseBedrockEnvEnabled()
-    if (useBedrock) return true
-    if (isAnthropicAwsProviderEnabled?.()) return true
-    if (isMantleProviderEnabled?.()) return true
-  } catch {
-    if (useBedrock) return true
-    if (isEnvTruthy(process.env.CLAUDE_CODE_USE_ANTHROPIC_AWS)) return true
-    if (isEnvTruthy(process.env.CLAUDE_CODE_USE_MANTLE)) return true
-  }
+  if (isUseBedrockEnvEnabled) useBedrock = isUseBedrockEnvEnabled()
+  if (useBedrock) return true
+  if (isAnthropicAwsProviderEnabled?.()) return true
+  if (isMantleProviderEnabled?.()) return true
   return (
     isEnvTruthy(process.env.CLAUDE_CODE_USE_ANTHROPIC_AWS) ||
     isEnvTruthy(process.env.CLAUDE_CODE_USE_MANTLE)
@@ -2765,15 +2747,7 @@ function buildAssistantMessageFromError(
   // Bedrock errors like "403 You don't have access to the model with the specified model ID."
   // don't contain the actual model ID
   // Official USE_BEDROCK densable.
-  let useBedrockErr = isEnvTruthy(process.env.CLAUDE_CODE_USE_BEDROCK)
-  try {
-    const { isUseBedrockEnvEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../../utils/residualFinalEnvGates.js') as typeof import('../../utils/residualFinalEnvGates.js')
-    useBedrockErr = isUseBedrockEnvEnabled()
-  } catch {
-    // keep raw env fallback
-  }
+  let useBedrockErr = isUseBedrockEnvEnabled()
   if (
     useBedrockErr &&
     error instanceof Error &&
@@ -3251,15 +3225,7 @@ export function classifyAPIError(error: unknown): string {
 
   // Bedrock-specific errors
   // Official USE_BEDROCK densable.
-  let useBedrockClass = isEnvTruthy(process.env.CLAUDE_CODE_USE_BEDROCK)
-  try {
-    const { isUseBedrockEnvEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../../utils/residualFinalEnvGates.js') as typeof import('../../utils/residualFinalEnvGates.js')
-    useBedrockClass = isUseBedrockEnvEnabled()
-  } catch {
-    // keep raw env fallback
-  }
+  let useBedrockClass = isUseBedrockEnvEnabled()
   if (
     useBedrockClass &&
     error instanceof Error &&

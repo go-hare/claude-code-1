@@ -202,7 +202,7 @@ describe('Wave 2D — official 2.1.339–2.1.345 Dialogs, UI, REPL, Voice & Wave
     expect(src).toContain('copiedSigRef');
   });
 
-  test('#233 computeSlideCapRange keeps viewport items visible & MarkdownList renders tables', () => {
+  test('#233 computeSlideCapRange keeps viewport items visible', () => {
     const offsets = [0, 10, 20, 30, 40, 50, 60];
     const [start, end] = computeSlideCapRange({
       start: 0,
@@ -220,10 +220,6 @@ describe('Wave 2D — official 2.1.339–2.1.345 Dialogs, UI, REPL, Voice & Wave
     // Viewport covers [10, 50) -> items 1..4 must be inside [start, end)
     expect(start).toBeLessThanOrEqual(1);
     expect(end).toBeGreaterThanOrEqual(5);
-
-    const mdList = readSrc('src/components/MarkdownList.tsx');
-    expect(mdList).toContain("kind: 'table'");
-    expect(mdList).toContain('<MarkdownTable');
   });
 
   test('#256 dialog key hints use lowercase formatting', () => {

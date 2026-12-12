@@ -1,6 +1,7 @@
 import { logForDebugging } from './debug.js'
 import { gracefulShutdownSync } from './gracefulShutdown.js'
 
+import { resolveExitAfterStopDelayMs } from './residualFinalEnvGates.js'
 /**
  * Creates an idle timeout manager for SDK mode.
  * Automatically exits the process after the specified idle duration.
@@ -13,17 +14,7 @@ export function createIdleTimeoutManager(isIdle: () => boolean): {
   stop: () => void
 } {
   // Official EXIT_AFTER_STOP_DELAY densable pure parse (positive ms).
-  let delayMs: number | null = null
-  try {
-    const { resolveExitAfterStopDelayMs } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js')
-    delayMs = resolveExitAfterStopDelayMs()
-  } catch {
-    const exitAfterStopDelay = process.env.CLAUDE_CODE_EXIT_AFTER_STOP_DELAY
-    const parsed = exitAfterStopDelay ? parseInt(exitAfterStopDelay, 10) : null
-    delayMs = parsed && !isNaN(parsed) && parsed > 0 ? parsed : null
-  }
+  let delayMs: number | null = resolveExitAfterStopDelayMs()
   const configuredDelayMs = delayMs !== null && delayMs > 0 ? delayMs : null
 
   let timer: NodeJS.Timeout | null = null

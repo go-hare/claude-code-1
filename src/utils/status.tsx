@@ -36,7 +36,13 @@ import { getMTLSConfig } from './mtls.js';
 import { checkInstall } from './nativeInstaller/index.js';
 import { formatProcessWrapperStatusLines, PROCESS_WRAPPER_ENV_KEY } from './processWrapper.js';
 import { getProxyUrl } from './proxy.js';
-import { shouldSkipAnthropicAwsAuth, shouldSkipMantleAuth } from './residualFinalEnvGates.js';
+import {
+  shouldSkipAnthropicAwsAuth,
+  shouldSkipMantleAuth,
+  isSkipFoundryAuthEnvEnabled,
+  isSkipVertexAuthEnvEnabled,
+  isSkipBedrockAuthEnvEnabled,
+} from './residualFinalEnvGates.js';
 import { SandboxManager } from './sandbox/sandbox-adapter.js';
 import { getSettingsWithAllErrors } from './settings/allErrors.js';
 import { getEnabledSettingSources, getSettingSourceDisplayNameCapitalized } from './settings/constants.js';
@@ -1178,15 +1184,7 @@ export function buildAPIProviderProperties(): Property[] {
     });
 
     // Official SKIP_BEDROCK_AUTH densable.
-    let skipBedrockAuth = isEnvTruthy(process.env.CLAUDE_CODE_SKIP_BEDROCK_AUTH);
-    try {
-      const { isSkipBedrockAuthEnvEnabled } =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js');
-      skipBedrockAuth = isSkipBedrockAuthEnvEnabled();
-    } catch {
-      // keep raw env fallback
-    }
+    let skipBedrockAuth = isSkipBedrockAuthEnvEnabled();
     if (skipBedrockAuth) {
       properties.push({
         value: 'AWS auth skipped',
@@ -1215,15 +1213,7 @@ export function buildAPIProviderProperties(): Property[] {
     });
 
     // Official SKIP_VERTEX_AUTH densable.
-    let skipVertexAuth = isEnvTruthy(process.env.CLAUDE_CODE_SKIP_VERTEX_AUTH);
-    try {
-      const { isSkipVertexAuthEnvEnabled } =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js');
-      skipVertexAuth = isSkipVertexAuthEnvEnabled();
-    } catch {
-      // keep raw env fallback
-    }
+    let skipVertexAuth = isSkipVertexAuthEnvEnabled();
     if (skipVertexAuth) {
       properties.push({
         value: 'GCP auth skipped',
@@ -1247,15 +1237,7 @@ export function buildAPIProviderProperties(): Property[] {
     }
 
     // Official SKIP_FOUNDRY_AUTH densable.
-    let skipFoundryAuth = isEnvTruthy(process.env.CLAUDE_CODE_SKIP_FOUNDRY_AUTH);
-    try {
-      const { isSkipFoundryAuthEnvEnabled } =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js');
-      skipFoundryAuth = isSkipFoundryAuthEnvEnabled();
-    } catch {
-      // keep raw env fallback
-    }
+    let skipFoundryAuth = isSkipFoundryAuthEnvEnabled();
     if (skipFoundryAuth) {
       properties.push({
         value: 'Microsoft Foundry auth skipped',

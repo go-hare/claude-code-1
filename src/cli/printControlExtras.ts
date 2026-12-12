@@ -1163,12 +1163,8 @@ export function shouldUseTurnHandoffRelayMarker(input: {
     !shared
   )
 }
-export const DEVICE_HOOKS_NOT_READY =
-  'hook_forwarding_not_ready: internal_error; retry'
 
 export const REMOTE_TOOLS_DISABLED_PREFIX = 'remote_tools_disabled: '
-export const REMOTE_TOOLS_NOT_READY =
-  'remote_tools_not_ready: internal_error; retry'
 
 const ANNOUNCE_HOST_NAME = /^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/
 
@@ -1318,7 +1314,6 @@ export const LIST_DIRECTORY_REFUSAL_OF_ANOTHER_MODULE =
   'list_directory: a refusal of another module'
 
 export const READ_DENIED_PREFIX = 'read denied: '
-export const READ_DENIED_REMOTE = 'read denied: remote read denied'
 
 export const INVALID_SET_CHROME_BROWSER_HINTS_PREFIX =
   'Invalid set_chrome_browser_hints: '
@@ -1382,22 +1377,6 @@ export type ListDirectoryDenyClass =
   | 'os_permission_denied'
   | 'workspace_moved'
   | 'unexpected_error'
-
-export const LIST_DIRECTORY_DENY_CLASSES: Record<
-  ListDirectoryDenyClass,
-  'sad' | 'bad'
-> = {
-  invalid_path: 'sad',
-  unsupported_name: 'sad',
-  symlink_in_path: 'sad',
-  path_not_canonical: 'sad',
-  read_rule: 'sad',
-  not_found: 'sad',
-  not_a_directory: 'sad',
-  os_permission_denied: 'sad',
-  workspace_moved: 'bad',
-  unexpected_error: 'bad',
-}
 
 export function listDenied(kind: ListDirectoryDenyClass): string {
   return `${LIST_DENIED_PREFIX}${kind}`

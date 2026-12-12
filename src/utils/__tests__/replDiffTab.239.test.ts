@@ -29,10 +29,6 @@ import {
 } from '../replDiffTab.js'
 
 const src = readFileSync(join(import.meta.dir, '../replDiffTab.ts'), 'utf8')
-const toggle = readFileSync(
-  join(import.meta.dir, '../../components/diff/ToggleDiffSidebar.tsx'),
-  'utf8',
-)
 const cmd = readFileSync(
   join(import.meta.dir, '../../commands/diff/index.ts'),
   'utf8',
@@ -76,7 +72,6 @@ describe('densable 2.1.239 willow crate source lock', () => {
     expect(call).toContain('dispatchedAsImmediate')
     expect(call).toContain('toggleDiffPanel')
     expect(call).toContain('DiffDialog')
-    expect(toggle).toContain("replTab !== 'diff'")
     expect(src).toContain('toggleDiffPanelForSlash')
   })
 })

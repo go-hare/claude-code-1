@@ -32,7 +32,7 @@ import { isBgSession } from '../utils/concurrentSessions.js';
 import { isEnvTruthy } from '../utils/envUtils.js';
 import { gracefulShutdown } from '../utils/gracefulShutdown.js';
 import { isRestrictedSession, restrictedSpawnEnv } from '../utils/restricted.js';
-import { shouldSkipPromptHistory } from '../utils/residualFinalEnvGates.js';
+import { shouldSkipPromptHistory, isBgExitHandoffDisabled } from '../utils/residualFinalEnvGates.js';
 import { formatSessionFrameLiveCopy } from '../utils/bgCheckpoint.js';
 
 type Props = {
@@ -554,16 +554,7 @@ export function BackgroundAndExit({
  *   s1t() → deriveBackgroundSeed(...)
  */
 export function canOfferBackgroundAndExit(messages: readonly BackgroundSeedMessage[]): boolean {
-  try {
-    const { isBgExitHandoffDisabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js');
-    if (isBgExitHandoffDisabled()) return false;
-  } catch {
-    if (isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_BG_EXIT_HANDOFF)) {
-      return false;
-    }
-  }
+  if (isBgExitHandoffDisabled()) return false;
   // featureEnabled is true here because callers already guard with feature('BG_SESSIONS').
   return canBackgroundSession(messages, {
     featureEnabled: true,

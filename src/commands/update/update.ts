@@ -41,6 +41,7 @@ import {
   isGlobalCommentMonitorActive,
   type TuiRelaunchBlocker,
 } from '../../utils/tuiRelaunchBlocker.js'
+import { isBgExitHandoffDisabled } from '../../utils/residualFinalEnvGates.js'
 function logUpdateRefused(payload: {
   [key: string]: boolean | number | undefined
 }): void {
@@ -308,15 +309,8 @@ export const call: LocalCommandCall = async (_args, context) => {
   }
   const autoRepliesCarried = (() => {
     if (jobDir === undefined) return false
-    try {
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      const { isBgExitHandoffDisabled } =
-        require('../../utils/residualFinalEnvGates.js') as typeof import('../../utils/residualFinalEnvGates.js')
-      // official dxt() = j6() && !DISABLE_BG_EXIT_HANDOFF — leftover: handoff on
-      return !isBgExitHandoffDisabled()
-    } catch {
-      return true
-    }
+    // official dxt() = j6() && !DISABLE_BG_EXIT_HANDOFF — leftover: handoff on
+    return !isBgExitHandoffDisabled()
   })()
   const activeBlocker = (): TuiRelaunchBlocker | undefined =>
     getTuiRelaunchBlocker(tasks, { autoRepliesCarried })

@@ -54,6 +54,7 @@ import {
   WORKSHOP_MD,
 } from './goldSkillMarkdown.js'
 
+import { isBundledSkillsDisabled } from '../../utils/residualFinalEnvGates.js'
 function skillBody(md: string): string {
   return parseFrontmatter(md).content.trimStart()
 }
@@ -201,9 +202,6 @@ function isDesignSkillKilled(): boolean {
     const { getInitialSettings } =
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       require('../../utils/settings/settings.js') as typeof import('../../utils/settings/settings.js')
-    const { isBundledSkillsDisabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../../utils/residualFinalEnvGates.js') as typeof import('../../utils/residualFinalEnvGates.js')
     return isBundledSkillsDisabled({
       settingsDisableBundledSkills:
         getInitialSettings().disableBundledSkills === true,

@@ -1,20 +1,14 @@
 import { isEnvTruthy } from './envUtils.js'
 import { getCanonicalName } from './model/getCanonicalName.js'
 
+import { is1mContextEnvDisabled } from './residualFinalEnvGates.js'
 /**
  * Check if 1M context is disabled via environment variable.
  * Used by C4E admins to disable 1M context for HIPAA compliance.
  */
 export function is1mContextDisabled(): boolean {
   // Official DISABLE_1M_CONTEXT densable.
-  try {
-    const { is1mContextEnvDisabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js')
-    return is1mContextEnvDisabled()
-  } catch {
-    return isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT)
-  }
+  return is1mContextEnvDisabled()
 }
 
 export function has1mContext(model: string): boolean {

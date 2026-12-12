@@ -16,7 +16,10 @@ import {
   RootSessionSlot,
 } from './sessionHost.js'
 import { get3PModelCapabilityOverride } from './model/modelSupportOverrides.js'
-import { isAlwaysEnableEffortEnvEnabled } from './residualFinalEnvGates.js'
+import {
+  isAlwaysEnableEffortEnvEnabled,
+  resolveEffortLevelOverride,
+} from './residualFinalEnvGates.js'
 import type { EffortLevel } from 'src/entrypoints/sdk/runtimeTypes.js'
 import { resolveAntModel } from './model/antModels.js'
 import { getAntModelOverrideConfig } from './model/antModels.js'
@@ -1356,14 +1359,7 @@ export function resolvePickerEffortPersistence(
 export function getEffortEnvOverride(): EffortValue | null | undefined {
   // Official EFFORT_LEVEL densable pure parse (resolveEffortLevelOverride).
   let envOverride: string | null | undefined
-  try {
-    const { resolveEffortLevelOverride } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js')
-    envOverride = resolveEffortLevelOverride()
-  } catch {
-    envOverride = process.env.CLAUDE_CODE_EFFORT_LEVEL?.toLowerCase() ?? null
-  }
+  envOverride = resolveEffortLevelOverride()
   if (envOverride === null || envOverride === undefined || envOverride === '') {
     return undefined
   }

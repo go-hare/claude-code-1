@@ -471,10 +471,9 @@ describe('Wave 1C Domain 5 — Secondary TUI Screens & Interactive Panels', () =
     expect(addSrc).toContain('isLoadingRef');
   });
 
-  test('P2-D5-22, P2-D5-23, P2-D5-27 & P2-D5-28: AgentView rollback/guards, Doctor, Local panels, and Task detail dialogs', () => {
+  test('P2-D5-22, P2-D5-23, P2-D5-27 & P2-D5-28: AgentView rollback/guards, Local panels, and Task detail dialogs', () => {
     const dispatchDefaultsSrc = readSrc('screens/fleetView/fleetDispatchDefaults.ts');
     const agentSrc = readSrc('screens/AgentView.tsx');
-    const doctorSrc = readSrc('screens/Doctor.tsx');
     const localMemSrc = readSrc('commands/local-memory/launchLocalMemory.tsx');
     const localVaultSrc = readSrc('commands/local-vault/launchLocalVault.tsx');
     const shellSrc = readSrc('components/tasks/ShellDetailDialog.tsx');
@@ -485,8 +484,6 @@ describe('Wave 1C Domain 5 — Secondary TUI Screens & Interactive Panels', () =
     expect(agentSrc).toContain('probeSocketsRef');
     expect(agentSrc).toContain('cancelPeekTap()');
     expect(agentSrc).toContain("sock.on('close'");
-    expect(doctorSrc).toContain('diagnosticPromise');
-    expect(doctorSrc).toContain('diagnosticError');
     expect(localMemSrc).toContain("isCancelActive={step.kind === 'menu'}");
     expect(localVaultSrc).toContain("isCancelActive={step.kind === 'menu' && !inFlight}");
     expect(shellSrc).toContain('wasRunningRef');

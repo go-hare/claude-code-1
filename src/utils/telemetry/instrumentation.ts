@@ -80,6 +80,7 @@ import {
   isEnhancedTelemetryEnabled,
 } from './sessionTracing.js'
 
+import { isTelemetryEnvEnabled } from '../residualFinalEnvGates.js'
 const DEFAULT_METRICS_EXPORT_INTERVAL_MS = 60000
 const DEFAULT_LOGS_EXPORT_INTERVAL_MS = 5000
 const DEFAULT_TRACES_EXPORT_INTERVAL_MS = 5000
@@ -772,14 +773,7 @@ async function getOtlpTraceExporters() {
 
 export function isTelemetryEnabled() {
   // Official ENABLE_TELEMETRY densable.
-  try {
-    const { isTelemetryEnvEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../residualFinalEnvGates.js') as typeof import('../residualFinalEnvGates.js')
-    return isTelemetryEnvEnabled()
-  } catch {
-    return isEnvTruthy(process.env.CLAUDE_CODE_ENABLE_TELEMETRY)
-  }
+  return isTelemetryEnvEnabled()
 }
 
 function getBigQueryExportingReader() {

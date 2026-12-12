@@ -14,6 +14,7 @@ import {
   type OpenIdProviderDiscoveryMetadata,
 } from '@modelcontextprotocol/client'
 
+import { isXaaEnvEnabled } from '../../utils/residualFinalEnvGates.js'
 /** Structural OIDC discovery — required token_endpoint for XAA HTTPS gate. */
 function parseOpenIdProviderDiscoveryMetadata(
   value: unknown,
@@ -52,14 +53,7 @@ import { buildRedirectUri, findAvailablePort } from './oauthPort.js'
 
 export function isXaaEnabled(): boolean {
   // Official ENABLE_XAA densable.
-  try {
-    const { isXaaEnvEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../../utils/residualFinalEnvGates.js') as typeof import('../../utils/residualFinalEnvGates.js')
-    return isXaaEnvEnabled()
-  } catch {
-    return isEnvTruthy(process.env.CLAUDE_CODE_ENABLE_XAA)
-  }
+  return isXaaEnvEnabled()
 }
 
 export type XaaIdpSettings = {

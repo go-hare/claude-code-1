@@ -58,6 +58,7 @@ import {
   ULTRA_EFFORT_CONFIG,
 } from './types.js'
 
+import { isTokenUsageAttachmentEnabled } from '../residualFinalEnvGates.js'
 const autoModeStateModule = feature('TRANSCRIPT_CLASSIFIER')
   ? (require('../permissions/autoModeState.js') as typeof import('../permissions/autoModeState.js'))
   : null
@@ -781,17 +782,7 @@ export function getTokenUsageAttachment(
   model: string,
 ): Attachment[] {
   // Official ENABLE_TOKEN_USAGE_ATTACHMENT densable.
-  let tokenUsageAttachmentEnabled = isEnvTruthy(
-    process.env.CLAUDE_CODE_ENABLE_TOKEN_USAGE_ATTACHMENT,
-  )
-  try {
-    const { isTokenUsageAttachmentEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../residualFinalEnvGates.js') as typeof import('../residualFinalEnvGates.js')
-    tokenUsageAttachmentEnabled = isTokenUsageAttachmentEnabled()
-  } catch {
-    // keep raw env fallback
-  }
+  let tokenUsageAttachmentEnabled = isTokenUsageAttachmentEnabled()
   if (!tokenUsageAttachmentEnabled) {
     return []
   }

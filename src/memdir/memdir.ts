@@ -3,6 +3,7 @@ import { join } from 'path'
 import { getFsImplementation } from '../utils/fsOperations.js'
 import { getAutoMemPath, isAutoMemoryEnabled } from './paths.js'
 
+import { resolveAutoMemoryEnvOverride } from '../utils/residualFinalEnvGates.js'
 /* eslint-disable @typescript-eslint/no-require-imports */
 const teamMemPaths = feature('TEAMMEM')
   ? (require('./teamMemPaths.js') as typeof import('./teamMemPaths.js'))
@@ -540,14 +541,7 @@ export async function loadMemoryPrompt(): Promise<string | null> {
   let autoMemoryEnvDisabled = isEnvTruthy(
     process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY,
   )
-  try {
-    const { resolveAutoMemoryEnvOverride } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js')
-    autoMemoryEnvDisabled = resolveAutoMemoryEnvOverride() === false
-  } catch {
-    // keep raw env fallback
-  }
+  autoMemoryEnvDisabled = resolveAutoMemoryEnvOverride() === false
   logEvent('tengu_memdir_disabled', {
     disabled_by_env_var: autoMemoryEnvDisabled,
     disabled_by_setting:

@@ -15,14 +15,6 @@ describe('AskUserQuestion densable no minHeight on content column', () => {
     expect(src).toContain('densable XT4: no minHeight')
   })
 
-  test('PreviewQuestionView does not pin minHeight={minContentHeight}', async () => {
-    const src = await Bun.file(
-      new URL('../PreviewQuestionView.tsx', import.meta.url),
-    ).text()
-    expect(src).not.toContain('minHeight={minContentHeight}')
-    expect(src).toContain('do not\n  // pin minHeight on this column')
-  })
-
   test('SubmitQuestionsView does not pin minHeight={minContentHeight}', async () => {
     const src = await Bun.file(
       new URL('../SubmitQuestionsView.tsx', import.meta.url),

@@ -192,6 +192,7 @@ import {
 import { withTurnAttributionGenerator } from './utils/turnAttribution.js'
 import { messagesEndWithSuccessfulTerminalMcpTool } from './utils/residualUiEnvGates.js'
 
+import { resolveMaxOutputTokensOverride } from './utils/residualFinalEnvGates.js'
 /* eslint-disable @typescript-eslint/no-require-imports */
 const reactiveCompact = feature('REACTIVE_COMPACT')
   ? (require('./services/compact/reactiveCompact.js') as typeof import('./services/compact/reactiveCompact.js'))
@@ -1396,14 +1397,7 @@ async function* queryLoop(
           )
           let hasMaxOutputTokensEnv =
             !!process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS
-          try {
-            const { resolveMaxOutputTokensOverride } =
-              // eslint-disable-next-line @typescript-eslint/no-require-imports
-              require('./utils/residualFinalEnvGates.js') as typeof import('./utils/residualFinalEnvGates.js')
-            hasMaxOutputTokensEnv = resolveMaxOutputTokensOverride() !== null
-          } catch {
-            // keep raw env fallback
-          }
+          hasMaxOutputTokensEnv = resolveMaxOutputTokensOverride() !== null
           if (
             !thinkingResumeRefused &&
             capEnabled &&

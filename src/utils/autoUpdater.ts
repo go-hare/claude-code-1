@@ -49,6 +49,7 @@ import {
 } from './shellConfig.js'
 import { jsonParse } from './slowOperations.js'
 
+import { shouldSkipHfiVersionCheck } from './residualFinalEnvGates.js'
 const GCS_BUCKET_URL = 'https://downloads.claude.ai/claude-code-releases'
 
 class AutoUpdaterError extends ClaudeError {}
@@ -332,15 +333,8 @@ export async function assertMinVersion(): Promise<void> {
   }
 
   // Official HFI densable — skip min-version kill switch for trajectory runners.
-  try {
-    const { shouldSkipHfiVersionCheck } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js')
-    if (shouldSkipHfiVersionCheck()) {
-      return
-    }
-  } catch {
-    // residual helpers optional
+  if (shouldSkipHfiVersionCheck()) {
+    return
   }
 
   try {

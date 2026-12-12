@@ -67,6 +67,7 @@ import type { ThinkingConfig } from '../utils/thinking.js';
 import type { ContentReplacementRecord } from '../utils/toolResultStorage.js';
 import { validateUuid } from '../utils/uuid.js';
 import { REPL } from './REPL.js';
+import { isCoordinatorModeEnvEnabled, syncCoordinatorModeEnvFromSession } from '../utils/residualFinalEnvGates.js';
 
 function parsePrIdentifier(value: string): number | null {
   const directNumber = parseInt(value, 10);
@@ -372,8 +373,6 @@ export function ResumeConversation({
         /* eslint-disable @typescript-eslint/no-require-imports */
         const coordinatorModule =
           require('../coordinator/coordinatorMode.js') as typeof import('../coordinator/coordinatorMode.js');
-        const { syncCoordinatorModeEnvFromSession } =
-          require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js');
         /* eslint-enable @typescript-eslint/no-require-imports */
         const warning =
           typeof coordinatorModule?.matchSessionMode === 'function'
@@ -519,8 +518,6 @@ export function ResumeConversation({
       if (feature('COORDINATOR_MODE')) {
         /* eslint-disable @typescript-eslint/no-require-imports */
         const { saveMode } = require('../utils/sessionStorage.js');
-        const { isCoordinatorModeEnvEnabled } =
-          require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js');
         /* eslint-enable @typescript-eslint/no-require-imports */
         saveMode(result.mode ?? (isCoordinatorModeEnvEnabled() ? 'coordinator' : 'normal'));
       }

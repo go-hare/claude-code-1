@@ -79,6 +79,7 @@ import {
   waitForHeldOAuthRefresh as waitForAuthHeldOAuthRefresh,
 } from './auth.js'
 
+import { isTerminalTitleDisabled } from './residualFinalEnvGates.js'
 const shutdownCleanupBudgetSlot = new HostSlot<{ extraBudgetMs: number }>(
   () => ({ extraBudgetMs: 0 }),
 )
@@ -229,17 +230,7 @@ export function cleanupTerminalModes(): void {
     // Clear terminal title so the tab doesn't show stale session info.
     // Respect CLAUDE_CODE_DISABLE_TERMINAL_TITLE — if the user opted out of
     // title changes, don't clear their existing title on exit either.
-    let terminalTitleDisabled = isEnvTruthy(
-      process.env.CLAUDE_CODE_DISABLE_TERMINAL_TITLE,
-    )
-    try {
-      const { isTerminalTitleDisabled } =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js')
-      terminalTitleDisabled = isTerminalTitleDisabled()
-    } catch {
-      // residual helpers optional
-    }
+    let terminalTitleDisabled = isTerminalTitleDisabled()
     if (!terminalTitleDisabled) {
       // densable: win32 process.title=''; elsewhere CLEAR_TERMINAL_TITLE (OSC 0).
       clearTerminalTitle(data => {

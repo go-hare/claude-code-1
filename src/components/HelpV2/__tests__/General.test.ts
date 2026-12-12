@@ -3,7 +3,10 @@ import { readFileSync } from 'fs'
 import { join } from 'path'
 
 const generalSrc = readFileSync(join(import.meta.dir, '../General.tsx'), 'utf8')
-const helpSrc = readFileSync(join(import.meta.dir, '../HelpV2.tsx'), 'utf8')
+const helpSrc = readFileSync(
+  join(import.meta.dir, '../../../commands/help/help.tsx'),
+  'utf8',
+)
 
 describe('Permission dialog footer hints', () => {
   test('bash permission footer says "reject" instead of "cancel"', () => {
@@ -68,13 +71,6 @@ describe('densable 2.1.289 Help I chrome', () => {
     expect(helpSrc).toContain('title="Custom commands"')
     expect(helpSrc).not.toContain('title="general"')
     expect(helpSrc).not.toMatch(/Claude Code v\$\{MACRO\.VERSION\}/)
-  })
-
-  test('command browse titles have no colon', () => {
-    expect(helpSrc).toContain('title="Browse default commands"')
-    expect(helpSrc).toContain('title="Browse custom commands"')
-    expect(helpSrc).not.toContain('Browse default commands:')
-    expect(helpSrc).not.toContain('Browse custom commands:')
   })
 
   test('footer has docs link, optional feedback, esc to cancel', () => {

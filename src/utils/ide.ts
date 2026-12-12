@@ -29,6 +29,10 @@ import { getPlatform } from './platform.js'
 import { lt } from './semver.js'
 import { getBootstrapSessionHost, HostSlot } from './sessionHost.js'
 
+import {
+  isIdeSkipAutoInstallEnvEnabled,
+  isIdeSkipValidCheckEnvEnabled,
+} from './residualFinalEnvGates.js'
 type HostMemoized<Args extends unknown[], Result> = ((
   ...args: Args
 ) => Result) & {
@@ -812,17 +816,7 @@ export async function detectIDEs(
 
       let matchKind: IdeWorkspaceMatch = 'unrelated'
       // Official IDE_SKIP_VALID_CHECK densable.
-      let skipValidCheck = isEnvTruthy(
-        process.env.CLAUDE_CODE_IDE_SKIP_VALID_CHECK,
-      )
-      try {
-        const { isIdeSkipValidCheckEnvEnabled } =
-          // eslint-disable-next-line @typescript-eslint/no-require-imports
-          require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js')
-        skipValidCheck = isIdeSkipValidCheckEnvEnabled()
-      } catch {
-        // keep raw env fallback
-      }
+      let skipValidCheck = isIdeSkipValidCheckEnvEnabled()
       if (skipValidCheck) {
         matchKind = 'contains-cwd'
       } else if (lockfileInfo.port === envPort) {
@@ -1462,17 +1456,7 @@ export async function initializeIdeIntegration(
 
   const shouldAutoInstall = getGlobalConfig().autoInstallIdeExtension ?? true
   // Official IDE_SKIP_AUTO_INSTALL densable.
-  let skipAutoInstall = isEnvTruthy(
-    process.env.CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL,
-  )
-  try {
-    const { isIdeSkipAutoInstallEnvEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js')
-    skipAutoInstall = isIdeSkipAutoInstallEnvEnabled()
-  } catch {
-    // keep raw env fallback
-  }
+  let skipAutoInstall = isIdeSkipAutoInstallEnvEnabled()
   if (!skipAutoInstall && shouldAutoInstall) {
     const ideType = ideToInstallExtension ?? getTerminalIdeType()
     if (ideType) {

@@ -10,6 +10,7 @@ import { isEnvTruthy } from '../utils/envUtils.js'
 import { getBundledSkillsRoot } from '../utils/permissions/filesystem.js'
 import type { HooksSettings } from '../utils/settings/types.js'
 
+import { isBundledSkillsDisabled } from '../utils/residualFinalEnvGates.js'
 /**
  * Definition for a bundled skill that ships with the CLI.
  * These are registered programmatically at startup.
@@ -273,19 +274,9 @@ export function isBundledSkillKillSwitchOn(): boolean {
   } catch {
     // Settings optional at skill query.
   }
-  try {
-    const { isBundledSkillsDisabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js')
-    return isBundledSkillsDisabled({
-      settingsDisableBundledSkills: settingsDisable,
-    })
-  } catch {
-    return (
-      isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_BUNDLED_SKILLS) ||
-      settingsDisable
-    )
-  }
+  return isBundledSkillsDisabled({
+    settingsDisableBundledSkills: settingsDisable,
+  })
 }
 
 /**

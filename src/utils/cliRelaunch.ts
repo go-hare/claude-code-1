@@ -21,6 +21,7 @@ import { buildCliLaunch } from './cliLaunch.js'
 import { getScreenReaderChildEnv } from './screenReaderGate.js'
 import { getBootstrapSessionHost, HostSlot } from './sessionHost.js'
 
+import { buildRelaunchTerminalSizeEnv } from './residualFinalEnvGates.js'
 /**
  * Official 2.1.328 (#401) `oat` / `o5i`: latch tracking whether a startup
  * relaunch (e.g., gateway sign-in or Code Mode) has already been committed so
@@ -418,14 +419,7 @@ export function buildTuiRelaunchPlan(input: {
   }
   // Official `_G` Yet — always last after extraInjectEnv (not TUI-only).
   // Kro / TUI_JUST_SWITCHED stays gated above; Yet must not.
-  try {
-    const { buildRelaunchTerminalSizeEnv } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js')
-    Object.assign(injectEnv, buildRelaunchTerminalSizeEnv(input.terminalSize))
-  } catch {
-    // densable optional
-  }
+  Object.assign(injectEnv, buildRelaunchTerminalSizeEnv(input.terminalSize))
   // Official 2.1.326 #299: carry active sandbox root-move hold across relaunch
   try {
     const { serializeSandboxRootMoveHoldEnv } =

@@ -37,6 +37,10 @@ import {
 import { getSessionId } from '../bootstrap/state.js'
 import { withTokenCountVCR } from './vcr.js'
 
+import {
+  isUseVertexEnvEnabled,
+  isUseBedrockEnvEnabled,
+} from '../utils/residualFinalEnvGates.js'
 // Minimal values for token counting with thinking enabled
 // API constraint: max_tokens must be greater than thinking.budget_tokens
 const TOKEN_COUNT_THINKING_BUDGET = 1024
@@ -378,15 +382,8 @@ export async function countTokensViaHaikuFallback(
   // Official USE_VERTEX / USE_BEDROCK densables.
   let useVertex = isEnvTruthy(process.env.CLAUDE_CODE_USE_VERTEX)
   let useBedrock = isEnvTruthy(process.env.CLAUDE_CODE_USE_BEDROCK)
-  try {
-    const { isUseVertexEnvEnabled, isUseBedrockEnvEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js')
-    useVertex = isUseVertexEnvEnabled()
-    useBedrock = isUseBedrockEnvEnabled()
-  } catch {
-    // keep raw env fallback
-  }
+  useVertex = isUseVertexEnvEnabled()
+  useBedrock = isUseBedrockEnvEnabled()
   // If we're on Vertex and using global region, always use Sonnet since Haiku is not available there.
   const isVertexGlobalEndpoint =
     useVertex && getVertexRegionForModel(getSmallFastModel()) === 'global'

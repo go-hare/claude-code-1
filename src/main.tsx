@@ -5,6 +5,7 @@
 // 3. startMdmRawRead fires MDM subprocesses (plutil/reg query) so they run in
 //    parallel with the remaining imports
 import { profileCheckpoint, profileReport } from './utils/startupProfiler.js';
+import { isForceInteractiveEnabled } from './utils/residualFinalEnvGates.js';
 
 // eslint-disable-next-line custom-rules/no-top-level-side-effects
 profileCheckpoint('main_tsx_entry');
@@ -247,15 +248,7 @@ export async function main() {
   const hasInitOnlyFlag = cliArgs.includes('--init-only');
   const hasSdkUrl = cliArgs.some(arg => arg.startsWith('--sdk-url'));
   // Official FORCE_INTERACTIVE densable.
-  let forceInteractive = isEnvTruthy(process.env.CLAUDE_CODE_FORCE_INTERACTIVE);
-  try {
-    const { isForceInteractiveEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('./utils/residualFinalEnvGates.js') as typeof import('./utils/residualFinalEnvGates.js');
-    forceInteractive = isForceInteractiveEnabled();
-  } catch {
-    // keep raw env fallback
-  }
+  let forceInteractive = isForceInteractiveEnabled();
   const isNonInteractive = hasPrintFlag || hasInitOnlyFlag || hasSdkUrl || (!forceInteractive && !process.stdout.isTTY);
 
   // Stop capturing early input for non-interactive modes

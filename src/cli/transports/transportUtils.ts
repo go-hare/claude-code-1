@@ -5,6 +5,10 @@ import { SSETransport } from './SSETransport.js'
 import type { Transport } from './Transport.js'
 import { WebSocketTransport } from './WebSocketTransport.js'
 
+import {
+  isPostForSessionIngressV2Enabled,
+  isCcrV2EnvEnabled,
+} from '../../utils/residualFinalEnvGates.js'
 /**
  * Helper function to get the appropriate transport for a URL.
  *
@@ -20,15 +24,7 @@ export function getTransportForUrl(
   refreshHeaders?: () => Record<string, string>,
 ): Transport {
   // Official USE_CCR_V2 densable.
-  let useCcrV2 = isEnvTruthy(process.env.CLAUDE_CODE_USE_CCR_V2)
-  try {
-    const { isCcrV2EnvEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../../utils/residualFinalEnvGates.js') as typeof import('../../utils/residualFinalEnvGates.js')
-    useCcrV2 = isCcrV2EnvEnabled()
-  } catch {
-    // keep raw env fallback
-  }
+  let useCcrV2 = isCcrV2EnvEnabled()
   if (useCcrV2) {
     // v2: SSE for reads, HTTP POST for writes
     // --sdk-url is the session URL (.../sessions/{id});
@@ -46,17 +42,7 @@ export function getTransportForUrl(
 
   if (url.protocol === 'ws:' || url.protocol === 'wss:') {
     // Official POST_FOR_SESSION_INGRESS_V2 densable.
-    let postForSessionIngressV2 = isEnvTruthy(
-      process.env.CLAUDE_CODE_POST_FOR_SESSION_INGRESS_V2,
-    )
-    try {
-      const { isPostForSessionIngressV2Enabled } =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('../../utils/residualFinalEnvGates.js') as typeof import('../../utils/residualFinalEnvGates.js')
-      postForSessionIngressV2 = isPostForSessionIngressV2Enabled()
-    } catch {
-      // keep raw env fallback
-    }
+    let postForSessionIngressV2 = isPostForSessionIngressV2Enabled()
     if (postForSessionIngressV2) {
       return new HybridTransport(url, headers, sessionId, refreshHeaders)
     }

@@ -8,7 +8,11 @@ import { setCommandLifecycleListener } from '../utils/commandLifecycle.js'
 import { isDebugMode, logForDebugging } from '../utils/debug.js'
 import { logForDiagnosticsNoPII } from '../utils/diagLogs.js'
 import { isEnvTruthy } from '../utils/envUtils.js'
-import { shouldTeeSdkStdout } from '../utils/residualFinalEnvGates.js'
+import {
+  shouldTeeSdkStdout,
+  isCcrV2EnvEnabled,
+  resolveEnvironmentRunnerVersion,
+} from '../utils/residualFinalEnvGates.js'
 import { errorMessage } from '../utils/errors.js'
 import { gracefulShutdown } from '../utils/gracefulShutdown.js'
 import { logError } from '../utils/log.js'
@@ -88,16 +92,7 @@ export class RemoteIO extends StructuredIO {
     }
 
     // Official ENVIRONMENT_RUNNER_VERSION densable (set by Environment Manager).
-    let erVersion: string | null =
-      process.env.CLAUDE_CODE_ENVIRONMENT_RUNNER_VERSION || null
-    try {
-      const { resolveEnvironmentRunnerVersion } =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js')
-      erVersion = resolveEnvironmentRunnerVersion()
-    } catch {
-      // keep raw env fallback
-    }
+    let erVersion: string | null = resolveEnvironmentRunnerVersion()
     if (erVersion) {
       headers['x-environment-runner-version'] = erVersion
     }
@@ -111,16 +106,7 @@ export class RemoteIO extends StructuredIO {
       if (freshToken) {
         h['Authorization'] = `Bearer ${freshToken}`
       }
-      let freshErVersion: string | null =
-        process.env.CLAUDE_CODE_ENVIRONMENT_RUNNER_VERSION || null
-      try {
-        const { resolveEnvironmentRunnerVersion } =
-          // eslint-disable-next-line @typescript-eslint/no-require-imports
-          require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js')
-        freshErVersion = resolveEnvironmentRunnerVersion()
-      } catch {
-        // keep raw env fallback
-      }
+      let freshErVersion: string | null = resolveEnvironmentRunnerVersion()
       if (freshErVersion) {
         h['x-environment-runner-version'] = freshErVersion
       }
@@ -169,15 +155,7 @@ export class RemoteIO extends StructuredIO {
     // otherwise early SSE frames hit an unwired onEventCallback and their
     // 'received' delivery acks are silently dropped.
     // Official USE_CCR_V2 densable.
-    let useCcrV2 = isEnvTruthy(process.env.CLAUDE_CODE_USE_CCR_V2)
-    try {
-      const { isCcrV2EnvEnabled } =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js')
-      useCcrV2 = isCcrV2EnvEnabled()
-    } catch {
-      // keep raw env fallback
-    }
+    let useCcrV2 = isCcrV2EnvEnabled()
     if (useCcrV2) {
       // CCR v2 is SSE+POST by definition. getTransportForUrl returns
       // SSETransport under the same env var, but the two checks live in

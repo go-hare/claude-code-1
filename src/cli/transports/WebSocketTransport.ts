@@ -19,6 +19,7 @@ import { jsonStringify } from '../../utils/slowOperations.js'
 import { computeNetworkInterfacesFingerprint } from './SSETransport.js'
 import type { Transport } from './Transport.js'
 
+import { isRemoteEnvEnabled } from '../../utils/residualFinalEnvGates.js'
 const KEEP_ALIVE_FRAME = '{"type":"keep_alive"}\n'
 
 const DEFAULT_MAX_BUFFER_SIZE = 1000
@@ -834,15 +835,7 @@ export class WebSocketTransport implements Transport {
 
     // In CCR sessions, session activity heartbeats handle keep-alives
     // Official REMOTE densable.
-    let isRemote = isEnvTruthy(process.env.CLAUDE_CODE_REMOTE)
-    try {
-      const { isRemoteEnvEnabled } =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('../../utils/residualFinalEnvGates.js') as typeof import('../../utils/residualFinalEnvGates.js')
-      isRemote = isRemoteEnvEnabled()
-    } catch {
-      // keep raw env fallback
-    }
+    let isRemote = isRemoteEnvEnabled()
     if (isRemote) {
       return
     }

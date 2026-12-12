@@ -57,6 +57,10 @@ import {
   shouldProbeGithubAccess,
 } from './githubAccessPrecheck.js'
 
+import {
+  resolveOverageGateFromPreflightFixture,
+  parseUltrareviewPreflightFixtureTyped,
+} from '../../utils/residualFinalEnvGates.js'
 /** densable H1g — default CCR bundle cap (100 MiB) */
 
 /**
@@ -857,28 +861,17 @@ export async function checkOverageGate(options?: {
 
   // Official zlp densable — CLAUDE_CODE_ULTRAREVIEW_PREFLIGHT_FIXTURE short-circuits
   // the network preflight (zko).
-  try {
-    const {
-      parseUltrareviewPreflightFixtureTyped,
-      resolveOverageGateFromPreflightFixture,
-    } = await import('../../utils/residualFinalEnvGates.js')
-    const fromFixture = resolveOverageGateFromPreflightFixture({
-      fixture: parseUltrareviewPreflightFixtureTyped(),
-      sessionOverageConfirmed,
-    })
-    if (fromFixture) return fromFixture
-  } catch {
-    // Fixture parse optional — fall through to live preflight / quota path.
-  }
+  const fromFixture = resolveOverageGateFromPreflightFixture({
+    fixture: parseUltrareviewPreflightFixtureTyped(),
+    sessionOverageConfirmed,
+  })
+  if (fromFixture) return fromFixture
 
   // Official zko densable — live /v1/ultrareview/preflight when available.
   // Falls through to quota/utilization when endpoint missing or errors.
   try {
     const { fetchUltrareviewPreflight } = await import(
       '../../services/api/ultrareviewQuota.js'
-    )
-    const { resolveOverageGateFromPreflightFixture } = await import(
-      '../../utils/residualFinalEnvGates.js'
     )
     const live = await fetchUltrareviewPreflight()
     if (live) {

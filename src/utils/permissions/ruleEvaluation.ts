@@ -77,6 +77,7 @@ import {
   applySplendidHorizonBypassDeny,
 } from './removalWaiver.js'
 
+import { isTestForceDenyEnabled } from '../residualFinalEnvGates.js'
 /**
  * Official 325 `Ivt` / `fpn` (#727) — in Cowork cloud sessions (`remote_cowork`)
  * under auto mode, a `PermissionRequest` hook cannot approve shell commands or
@@ -555,22 +556,15 @@ export async function hasPermissionsToUseToolInner(
   }
 
   // Official CLAUDE_CODE_TEST_FORCE_DENY densable — deny every tool (test harness).
-  try {
-    const { isTestForceDenyEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../residualFinalEnvGates.js') as typeof import('../residualFinalEnvGates.js')
-    if (isTestForceDenyEnabled()) {
-      return {
-        behavior: 'deny',
-        decisionReason: {
-          type: 'other',
-          reason: 'CLAUDE_CODE_TEST_FORCE_DENY',
-        },
-        message: `Permission to use ${tool.name} has been denied (TEST_FORCE_DENY).`,
-      }
+  if (isTestForceDenyEnabled()) {
+    return {
+      behavior: 'deny',
+      decisionReason: {
+        type: 'other',
+        reason: 'CLAUDE_CODE_TEST_FORCE_DENY',
+      },
+      message: `Permission to use ${tool.name} has been denied (TEST_FORCE_DENY).`,
     }
-  } catch {
-    // densable optional
   }
 
   let appState = context.getAppState()

@@ -2,6 +2,10 @@ import { getSessionId } from '../bootstrap/state.js'
 import type { SessionId } from '../types/ids.js'
 import { isEnvTruthy } from '../utils/envUtils.js'
 
+import {
+  isFastModeDisabled,
+  isEmitToolUseSummariesEnabled,
+} from '../utils/residualFinalEnvGates.js'
 // -- config
 
 // Immutable values snapshotted once at query() entry. Separating these from
@@ -33,27 +37,13 @@ export function buildQueryConfig(): QueryConfig {
       // gate removed — StreamingToolExecutor is always enabled.
       streamingToolExecution: true,
       emitToolUseSummaries: (() => {
-        try {
-          const { isEmitToolUseSummariesEnabled } =
-            // eslint-disable-next-line @typescript-eslint/no-require-imports
-            require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js')
-          return isEmitToolUseSummariesEnabled()
-        } catch {
-          return isEnvTruthy(process.env.CLAUDE_CODE_EMIT_TOOL_USE_SUMMARIES)
-        }
+        return isEmitToolUseSummariesEnabled()
       })(),
       isAnt: process.env.USER_TYPE === 'ant',
       // Official DISABLE_FAST_MODE densable. Lazy require keeps residualFinal
       // out of the heavy fastMode graph (axios/settings/auth) for test shards.
       fastModeEnabled: (() => {
-        try {
-          const { isFastModeDisabled } =
-            // eslint-disable-next-line @typescript-eslint/no-require-imports
-            require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js')
-          return !isFastModeDisabled()
-        } catch {
-          return !isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_FAST_MODE)
-        }
+        return !isFastModeDisabled()
       })(),
     },
   }

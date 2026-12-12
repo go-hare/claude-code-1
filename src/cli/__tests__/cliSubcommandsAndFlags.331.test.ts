@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { Command } from '@commander-js/extra-typings'
 import { readMainSourceTree } from './readMainSourceTree.js'
-import { registerMcpXaaIdpCommand } from '../../commands/mcp/xaaIdpCommand.js'
+import { registerMcpXaaCommands } from '../handlers/mcpXaa.js'
 import { registerApplyProjectSettingsCommand } from '../handlers/applyProjectSettings.js'
 import { filterAutoModeRulesByLabel } from '../handlers/autoMode.js'
 import {
@@ -179,7 +179,7 @@ describe('Official 2.1.331 Commander subcommand registration', () => {
 
   test('registers `claude mcp xaa` subcommands (setup, login, show, clear) and flags', () => {
     const mcp = new Command('mcp').exitOverride()
-    registerMcpXaaIdpCommand(mcp)
+    registerMcpXaaCommands(mcp)
     const xaa = mcp.commands.find(c => c.name() === 'xaa')
     expect(xaa).toBeDefined()
     expect(xaa?.commands.map(c => c.name())).toEqual([
@@ -252,7 +252,7 @@ describe('Official 2.1.331 `src/main.tsx` and `src/entrypoints/cli.tsx` wiring',
       'registerWorktreeHookCommand(program)',
       'registerApplyProjectSettingsCommand(program)',
       'registerVscodeExtensionHostCommands(program)',
-      'registerMcpXaaIdpCommand(mcp)',
+      'registerMcpXaaCommands(mcp)',
       "command('purge [path]',",
       "command('project', { hidden: true })",
       // mcp serve / add

@@ -10,6 +10,7 @@ import { isEnvTruthy } from 'src/utils/envUtils.js'
 import { shouldSuppressPushForUserPresence } from 'src/utils/residualUiEnvGates.js'
 import { getBootstrapSession, RootSessionSlot } from 'src/utils/sessionHost.js'
 
+import { isRemoteEnvEnabled } from 'src/utils/residualFinalEnvGates.js'
 const PUSH_NOTIFICATION_TOOL_NAME = 'PushNotification'
 
 const inputSchema = lazySchema(() =>
@@ -205,15 +206,7 @@ Requires Remote Control to be configured. Respects user notification settings (t
         const sentAt = new Date().toISOString()
         const appState = deps.getAppState()
         // Official REMOTE densable.
-        let isRemote = isEnvTruthy(process.env.CLAUDE_CODE_REMOTE)
-        try {
-          const { isRemoteEnvEnabled } =
-            // eslint-disable-next-line @typescript-eslint/no-require-imports
-            require('src/utils/residualFinalEnvGates.js') as typeof import('src/utils/residualFinalEnvGates.js')
-          isRemote = isRemoteEnvEnabled()
-        } catch {
-          // keep raw env fallback
-        }
+        let isRemote = isRemoteEnvEnabled()
 
         // Official 2.1.325: c = isRemote || isRemoteControlSession; f = c || replBridgeActive
         const isRemoteControl =

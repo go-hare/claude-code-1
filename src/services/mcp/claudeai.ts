@@ -16,6 +16,7 @@ import { claudeAiMcpInitProjectionHeaders } from './claudeAiProxyStateless.js'
 import { normalizeNameForMCP } from './normalization.js'
 import type { ScopedMcpServerConfig } from './types.js'
 
+import { isClaudeAiConnectorsDisabledBySources } from '../../utils/residualFinalEnvGates.js'
 type ClaudeAIMcpServerTool = {
   name: string
   /** Official org/admin ceiling: allow | ask | blocked */
@@ -289,9 +290,6 @@ async function fetchClaudeAIMcpConfigsIfEligibleImpl(): Promise<
       )
       const { SETTING_SOURCES } = await import(
         '../../utils/settings/constants.js'
-      )
-      const { isClaudeAiConnectorsDisabledBySources } = await import(
-        '../../utils/residualFinalEnvGates.js'
       )
       const disabled = isClaudeAiConnectorsDisabledBySources(
         SETTING_SOURCES.map(

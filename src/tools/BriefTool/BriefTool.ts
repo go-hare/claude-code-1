@@ -12,6 +12,7 @@ import {
   getBriefEnforceText,
   isPewterOwlBriefEnabled,
   isPewterOwlToolEnabled,
+  isBriefEnvEnabled,
 } from 'src/utils/residualFinalEnvGates.js'
 import { resolveAttachments, validateAttachmentPaths } from './attachments.js'
 import {
@@ -94,15 +95,7 @@ const KAIROS_BRIEF_REFRESH_MS = 5 * 60 * 1000
  */
 export function isBriefEntitled(): boolean {
   // Official CLAUDE_CODE_BRIEF densable force-grants entitlement for dev/testing.
-  let briefEnv = isEnvTruthy(process.env.CLAUDE_CODE_BRIEF)
-  try {
-    const { isBriefEnvEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('src/utils/residualFinalEnvGates.js') as typeof import('src/utils/residualFinalEnvGates.js')
-    briefEnv = isBriefEnvEnabled()
-  } catch {
-    // keep raw env fallback
-  }
+  let briefEnv = isBriefEnvEnabled()
   // Positive ternary — see docs/feature-gating.md. Negative early-return
   // would not eliminate the GB gate string from external builds.
   return feature('KAIROS') || feature('KAIROS_BRIEF')

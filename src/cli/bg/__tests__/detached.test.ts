@@ -1,5 +1,5 @@
 import { describe, test, expect } from 'bun:test'
-import { DetachedEngine } from '../engines/detached.js'
+import { DetachedEngine } from '../../../daemon/bg/engines/detached.js'
 
 describe('DetachedEngine', () => {
   test('name is "detached"', () => {

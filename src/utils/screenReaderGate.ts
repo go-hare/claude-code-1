@@ -18,6 +18,7 @@ import { isEnvTruthy } from './envUtils.js'
 import { getBootstrapSessionHost, HostSlot } from './sessionHost.js'
 import { getSettingsForSource } from './settings/settings.js'
 
+import { isAccessibilityEnvEnabled } from './residualFinalEnvGates.js'
 export const SCREEN_READER_GB_FEATURE = 'tengu_ax_screen_reader'
 export const AX_SCREEN_READER_ENV_KEY = 'CLAUDE_AX_SCREEN_READER'
 export const AX_SCREEN_READER_FLAG = '--ax-screen-reader'
@@ -176,15 +177,7 @@ export function shouldHideNativeCursor(input?: {
 }): boolean {
   const env = input?.env ?? process.env
   // Official ACCESSIBILITY densable (magnifier) — separate from ax screen-reader.
-  let accessibility = isEnvTruthy(env.CLAUDE_CODE_ACCESSIBILITY)
-  try {
-    const { isAccessibilityEnvEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js')
-    accessibility = isAccessibilityEnvEnabled(env)
-  } catch {
-    // keep raw env fallback
-  }
+  let accessibility = isAccessibilityEnvEnabled(env)
   if (accessibility) return false
   const sr = input?.screenReaderEnabled ?? isScreenReaderModeEnabled({ env })
   if (sr) return false

@@ -46,6 +46,7 @@ import {
 } from './agentProxyPrompt.js'
 import { startUpstreamProxyRelay } from './relay.js'
 
+import { isRemoteEnvEnabled } from '../utils/residualFinalEnvGates.js'
 export const SESSION_TOKEN_PATH = '/run/ccr/session_token'
 const SYSTEM_CA_BUNDLE = '/etc/ssl/certs/ca-certificates.crt'
 
@@ -93,15 +94,7 @@ export async function initUpstreamProxy(opts?: {
 }): Promise<UpstreamProxyState> {
   const hostState = getUpstreamProxyHostState()
   // Official REMOTE densable.
-  let isRemote = isEnvTruthy(process.env.CLAUDE_CODE_REMOTE)
-  try {
-    const { isRemoteEnvEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js')
-    isRemote = isRemoteEnvEnabled()
-  } catch {
-    // keep raw env fallback
-  }
+  let isRemote = isRemoteEnvEnabled()
   if (!isRemote) {
     return hostState.state ?? { enabled: false }
   }

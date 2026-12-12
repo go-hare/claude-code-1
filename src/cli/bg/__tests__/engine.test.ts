@@ -2,7 +2,7 @@ import { describe, test, expect } from 'bun:test'
 
 describe('selectEngine', () => {
   test('returns engine with valid BgEngine interface', async () => {
-    const { selectEngine } = await import('../engines/index.js')
+    const { selectEngine } = await import('../../../daemon/bg/engines/index.js')
     const engine = await selectEngine()
     expect(engine.name).toBeDefined()
     expect(['tmux', 'detached']).toContain(engine.name)
@@ -12,7 +12,7 @@ describe('selectEngine', () => {
   })
 
   test('engine.available() returns a boolean', async () => {
-    const { selectEngine } = await import('../engines/index.js')
+    const { selectEngine } = await import('../../../daemon/bg/engines/index.js')
     const engine = await selectEngine()
     const result = await engine.available()
     expect(typeof result).toBe('boolean')

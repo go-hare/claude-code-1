@@ -75,6 +75,7 @@ import { resetUserCache } from '../../utils/user.js';
 import { logSessionTelemetry, logStartupTelemetry } from '../mainBootstrap.js';
 import { getTeammateUtils } from './teammateUtils.js';
 import type { AgentDefinitionsBag, MainSessionConfig, RootCliOptions, StartupNotification } from './types.js';
+import { isSessionDataUploadDisabled } from '../../utils/residualFinalEnvGates.js';
 
 type CodeModeDecision = ReturnType<typeof getCodeModeOptInState>;
 
@@ -869,15 +870,7 @@ export function buildInteractiveInitialStateAndSessionConfig(params: {
   });
 
   // Set up per-turn session environment data uploader (ant-only build).
-  let sessionDataUploadDisabled = false;
-  try {
-    const { isSessionDataUploadDisabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../../utils/residualFinalEnvGates.js') as typeof import('../../utils/residualFinalEnvGates.js');
-    sessionDataUploadDisabled = isSessionDataUploadDisabled();
-  } catch {
-    // densable optional
-  }
+  let sessionDataUploadDisabled = isSessionDataUploadDisabled();
   const sessionUploaderPromise =
     process.env.USER_TYPE === 'ant' && !sessionDataUploadDisabled ? import('../../utils/sessionDataUploader.js') : null;
 

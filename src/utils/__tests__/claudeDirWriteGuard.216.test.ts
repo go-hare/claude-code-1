@@ -7,10 +7,9 @@ import { mkdtemp } from 'fs/promises'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import {
-  ClaudeDirSymlinkEscapeError,
   SymlinkWriteRefusedError,
   assertProjectClaudeDirWritable,
-} from '../claudeDirWriteGuard.js'
+} from '../symlinkWriteGuard.js'
 
 /** Windows without Developer Mode refuses symlink creation (EPERM). */
 async function trySymlink(target: string, path: string): Promise<boolean> {
@@ -55,9 +54,6 @@ describe('assertProjectClaudeDirWritable (densable 2.1.216)', () => {
     if (!(await trySymlink(outside, join(root, '.claude')))) return
     await expect(assertProjectClaudeDirWritable(root)).rejects.toBeInstanceOf(
       SymlinkWriteRefusedError,
-    )
-    await expect(assertProjectClaudeDirWritable(root)).rejects.toBeInstanceOf(
-      ClaudeDirSymlinkEscapeError,
     )
     await expect(assertProjectClaudeDirWritable(root)).rejects.toThrow(
       /symlinked or non-directory path/,

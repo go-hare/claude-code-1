@@ -35,13 +35,6 @@ describe('v2.1.310–314 permissions alignment', () => {
       ),
       'utf8',
     )
-    const pqv = readFileSync(
-      join(
-        ROOT,
-        'components/permissions/AskUserQuestionPermissionRequest/PreviewQuestionView.tsx',
-      ),
-      'utf8',
-    )
     const req = readFileSync(
       join(
         ROOT,
@@ -51,8 +44,6 @@ describe('v2.1.310–314 permissions alignment', () => {
     )
     expect(qv).toContain('updateLastInteractionTime(true)')
     expect(qv).toContain('onExternalEditorClose?.()')
-    expect(pqv).toContain('updateLastInteractionTime(true)')
-    expect(pqv).toContain('onExternalEditorClose?.()')
     expect(req).toContain('<AfkCountdown key={afkResetCount}')
   })
 

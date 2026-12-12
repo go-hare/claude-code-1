@@ -82,6 +82,7 @@ import vim from './commands/vim/index.js'
 import webTools from './commands/web-tools/index.js'
 import { feature } from 'bun:bundle'
 import { isBuddyEnabled } from './buddy/enabled.js'
+import { isSkillModelListable } from './utils/residualFinalEnvGates.js'
 // Dead code elimination: conditional imports
 /* eslint-disable @typescript-eslint/no-require-imports */
 const proactive =
@@ -1252,9 +1253,6 @@ export const getSkillToolCommands = memoizePerHost(
     } catch {
       // Settings optional.
     }
-    const { isSkillModelListable } = await import(
-      './utils/residualFinalEnvGates.js'
-    )
     return allCommands.filter(cmd =>
       isSkillModelListable(cmd, {
         skillOverrides,

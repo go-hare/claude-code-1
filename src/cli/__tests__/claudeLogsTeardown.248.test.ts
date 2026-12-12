@@ -17,7 +17,7 @@ import {
   cursorAddress,
   formatClaudeLogsReplay,
   replayBgLogsStream,
-} from '../bg/logsReplay.js'
+} from '../../daemon/bg/logsReplay.js'
 import * as realLogsSubscribe from '../../daemon/bg/logsSubscribe.js'
 
 const deleteJobSnap = snapshotModuleExports(realDeleteJob)

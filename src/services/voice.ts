@@ -17,6 +17,7 @@ import {
   runWithSession,
 } from '../utils/sessionHost.js'
 
+import { isRemoteEnvEnabled } from '../utils/residualFinalEnvGates.js'
 // Lazy-loaded native audio module. audio-capture.node links against
 // CoreAudio.framework + AudioUnit.framework; dlopen is synchronous and
 // blocks the event loop for ~1s warm, up to ~8s on cold coreaudiod
@@ -303,15 +304,7 @@ export async function requestMicrophonePermission(): Promise<boolean> {
 export async function checkRecordingAvailability(): Promise<RecordingAvailability> {
   // Remote environments have no local microphone
   // Official REMOTE densable.
-  let isRemote = isEnvTruthy(process.env.CLAUDE_CODE_REMOTE)
-  try {
-    const { isRemoteEnvEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js')
-    isRemote = isRemoteEnvEnabled()
-  } catch {
-    // keep raw env fallback
-  }
+  let isRemote = isRemoteEnvEnabled()
   if (isRunningOnHomespace() || isRemote) {
     return {
       available: false,

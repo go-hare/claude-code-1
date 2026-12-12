@@ -29,6 +29,13 @@ import {
 import { isFirstPartyAnthropicBaseUrl } from './model/providers.js'
 import { getBootstrapSession, RootSessionSlot } from './sessionHost.js'
 
+import {
+  UNKNOWN_MODEL_WAIT_FOR_API_WINDOW,
+  resolveMaxContextTokensOverride,
+  formatUnknownModelWindowEnforcementNotice,
+  formatDisable1mContextNotEnforcedWarning,
+  isUnknownModelWindowEnforcementDisabled as gate,
+} from './residualFinalEnvGates.js'
 export { has1mContext, is1mContextDisabled, modelSupports1M }
 
 // Model context window size (200k tokens for all models right now)
@@ -60,16 +67,7 @@ export const ESCALATED_MAX_TOKENS = 64_000
  * densable 2.1.223 #17 — CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT.
  */
 export function isUnknownModelWindowEnforcementDisabled(): boolean {
-  try {
-    const { isUnknownModelWindowEnforcementDisabled: gate } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js')
-    return gate()
-  } catch {
-    return isEnvTruthy(
-      process.env.CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT,
-    )
-  }
+  return gate()
 }
 
 /**
@@ -208,18 +206,10 @@ export function getDisable1mContextNotEnforcedWarning(
   // clamp: if still > 200K, clamp path failed (e.g. ant override).
   const window = getContextWindowForModel(model)
   if (window <= MODEL_CONTEXT_WINDOW_DEFAULT) return null
-  try {
-    const { formatDisable1mContextNotEnforcedWarning } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js')
-    return formatDisable1mContextNotEnforcedWarning(
-      model,
-      MODEL_CONTEXT_WINDOW_DEFAULT,
-    )
-  } catch {
-    const k = MODEL_CONTEXT_WINDOW_DEFAULT / 1000
-    return `CLAUDE_CODE_DISABLE_1M_CONTEXT is set, but the ${k}K limit isn't enforced for ${model}, so this session can grow past it. To enforce it, set CLAUDE_CODE_AUTO_COMPACT_WINDOW=${MODEL_CONTEXT_WINDOW_DEFAULT} (or the autoCompactWindow setting)`
-  }
+  return formatDisable1mContextNotEnforcedWarning(
+    model,
+    MODEL_CONTEXT_WINDOW_DEFAULT,
+  )
 }
 
 /**
@@ -230,17 +220,10 @@ export function getUnknownModelWindowEnforcementNotice(
 ): string | null {
   if (isUnknownModelWindowEnforcementDisabled()) return null
   if (isRecognizedModelForWindowEnforcement(model)) return null
-  try {
-    const { formatUnknownModelWindowEnforcementNotice } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js')
-    return formatUnknownModelWindowEnforcementNotice(
-      model,
-      MODEL_CONTEXT_WINDOW_DEFAULT,
-    )
-  } catch {
-    return `"${model}" is not a model this version of Claude Code recognizes, so auto-compact will keep this session within ${MODEL_CONTEXT_WINDOW_DEFAULT} tokens (the context window it assumes). map it in the modelOverrides setting or update Claude Code; CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT=1 restores the previous wait-for-the-API behavior.`
-  }
+  return formatUnknownModelWindowEnforcementNotice(
+    model,
+    MODEL_CONTEXT_WINDOW_DEFAULT,
+  )
 }
 
 /**
@@ -291,9 +274,6 @@ export function getContextWindowForModel(
   // Official MAX_CONTEXT_TOKENS densable — ant-only override.
   if (process.env.USER_TYPE === 'ant') {
     try {
-      const { resolveMaxContextTokensOverride } =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js')
       const override = resolveMaxContextTokensOverride()
       if (override !== null) return override
     } catch {
@@ -313,14 +293,7 @@ export function getContextWindowForModel(
   // CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT disables enforcement.
   if (!isRecognizedModelForWindowEnforcement(model)) {
     if (isUnknownModelWindowEnforcementDisabled()) {
-      try {
-        const { UNKNOWN_MODEL_WAIT_FOR_API_WINDOW } =
-          // eslint-disable-next-line @typescript-eslint/no-require-imports
-          require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js')
-        return UNKNOWN_MODEL_WAIT_FOR_API_WINDOW
-      } catch {
-        return 100_000_000
-      }
+      return UNKNOWN_MODEL_WAIT_FOR_API_WINDOW
     }
     if (process.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS) {
       const override = parsePositiveEnvInt(

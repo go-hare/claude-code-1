@@ -111,6 +111,16 @@ import { generateTempFilePath } from '../utils/tempfile.js'
 import type { ThinkingConfig } from '../utils/thinking.js'
 import { initUser } from '../utils/user.js'
 
+import {
+  isBriefEnvEnabled,
+  isProactiveEnvEnabled,
+  isActionEnvEnabled,
+  isUseBedrockEnvEnabled,
+  isUseVertexEnvEnabled,
+  isSkipBedrockAuthEnvEnabled,
+  isSkipVertexAuthEnvEnabled,
+  isExitAfterFirstRenderEnabled,
+} from '../utils/residualFinalEnvGates.js'
 // Dead code elimination: conditional import for COORDINATOR_MODE.
 // Do NOT top-level require() this module during main.tsx evaluation — Bun can
 // hand back an incomplete ESM exports object; reading `.isCoordinatorMode`
@@ -337,17 +347,7 @@ export function startDeferredPrefetches(): void {
   // loop time, which skews startup benchmarks (CPU profiles, time-to-first-render
   // measurements). Skip all of it when we're only measuring startup performance.
   // Official EXIT_AFTER_FIRST_RENDER densable — skip prefetches for startup bench.
-  let exitAfterFirstRender = false
-  try {
-    const { isExitAfterFirstRenderEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js')
-    exitAfterFirstRender = isExitAfterFirstRenderEnabled()
-  } catch {
-    exitAfterFirstRender = isEnvTruthy(
-      process.env.CLAUDE_CODE_EXIT_AFTER_FIRST_RENDER,
-    )
-  }
+  let exitAfterFirstRender = isExitAfterFirstRenderEnabled()
   if (
     exitAfterFirstRender ||
     // --bare: skip ALL prefetches. These are cache-warms for the REPL's
@@ -375,22 +375,10 @@ export function startDeferredPrefetches(): void {
   let useVertex = isEnvTruthy(process.env.CLAUDE_CODE_USE_VERTEX)
   let skipBedrockAuth = isEnvTruthy(process.env.CLAUDE_CODE_SKIP_BEDROCK_AUTH)
   let skipVertexAuth = isEnvTruthy(process.env.CLAUDE_CODE_SKIP_VERTEX_AUTH)
-  try {
-    const {
-      isUseBedrockEnvEnabled,
-      isUseVertexEnvEnabled,
-      isSkipBedrockAuthEnvEnabled,
-      isSkipVertexAuthEnvEnabled,
-    } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js')
-    useBedrock = isUseBedrockEnvEnabled()
-    useVertex = isUseVertexEnvEnabled()
-    skipBedrockAuth = isSkipBedrockAuthEnvEnabled()
-    skipVertexAuth = isSkipVertexAuthEnvEnabled()
-  } catch {
-    // keep raw env fallback
-  }
+  useBedrock = isUseBedrockEnvEnabled()
+  useVertex = isUseVertexEnvEnabled()
+  skipBedrockAuth = isSkipBedrockAuthEnvEnabled()
+  skipVertexAuth = isSkipVertexAuthEnvEnabled()
   if (useBedrock && !skipBedrockAuth) {
     void prefetchAwsCredentialsAndBedRockInfoIfSafe()
   }
@@ -682,15 +670,7 @@ export function initializeEntrypoint(isNonInteractive: boolean): void {
   }
 
   // Official CLAUDE_CODE_ACTION densable (GitHub Action entrypoint).
-  let isAction = isEnvTruthy(process.env.CLAUDE_CODE_ACTION)
-  try {
-    const { isActionEnvEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js')
-    isAction = isActionEnvEnabled()
-  } catch {
-    // keep raw env fallback
-  }
+  let isAction = isActionEnvEnabled()
   if (isAction) {
     process.env.CLAUDE_CODE_ENTRYPOINT = 'claude-code-github-action'
     return
@@ -855,15 +835,7 @@ export async function logTenguInit({
 
 export function maybeActivateProactive(options: unknown): void {
   // Official PROACTIVE densable.
-  let proactiveEnv = isEnvTruthy(process.env.CLAUDE_CODE_PROACTIVE)
-  try {
-    const { isProactiveEnvEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js')
-    proactiveEnv = isProactiveEnvEnabled()
-  } catch {
-    // keep raw env fallback
-  }
+  let proactiveEnv = isProactiveEnvEnabled()
   if (
     (feature('PROACTIVE') || feature('KAIROS')) &&
     ((options as { proactive?: boolean }).proactive || proactiveEnv)
@@ -880,15 +852,7 @@ export function maybeActivateBrief(options: unknown): void {
   if (!(feature('KAIROS') || feature('KAIROS_BRIEF'))) return
   const briefFlag = (options as { brief?: boolean }).brief
   // Official CLAUDE_CODE_BRIEF densable.
-  let briefEnv = isEnvTruthy(process.env.CLAUDE_CODE_BRIEF)
-  try {
-    const { isBriefEnvEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js')
-    briefEnv = isBriefEnvEnabled()
-  } catch {
-    // keep raw env fallback
-  }
+  let briefEnv = isBriefEnvEnabled()
   if (!briefFlag && !briefEnv) return
   // --brief / CLAUDE_CODE_BRIEF are explicit opt-ins: check entitlement,
   // then set userMsgOptIn to activate the tool + prompt section. The env

@@ -23,6 +23,11 @@ import { errorMessage } from '../../../utils/errors.js'
 import { safeParseJSON } from '../../../utils/json.js'
 import { jsonStringify } from '../../../utils/slowOperations.js'
 
+import {
+  resolveMaxOutputTokensOverride,
+  clampMaxOutputTokensOverride,
+  isRemoteEnvEnabled,
+} from '../../../utils/residualFinalEnvGates.js'
 /**
  * densable 2.1.219 zie — network-down codes (no route / refuse / DNS).
  * Mid-stream: cause=network_down when finalizing partial content.
@@ -279,15 +284,7 @@ export function getNonstreamingFallbackTimeoutMs(): number {
   const override = parsePositiveEnvInt(process.env.API_TIMEOUT_MS)
   if (override !== undefined) return override
   // Official REMOTE densable — shorter non-streaming timeout under CCR.
-  let isRemote = isEnvTruthy(process.env.CLAUDE_CODE_REMOTE)
-  try {
-    const { isRemoteEnvEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../../../utils/residualFinalEnvGates.js') as typeof import('../../../utils/residualFinalEnvGates.js')
-    isRemote = isRemoteEnvEnabled()
-  } catch {
-    // keep raw env fallback
-  }
+  let isRemote = isRemoteEnvEnabled()
   return isRemote ? 120_000 : 300_000
 }
 
@@ -356,9 +353,6 @@ export function getMaxOutputTokensForModel(model: string): number {
   // Official MAX_OUTPUT_TOKENS densable: pure parse + bounded clamp, with
   // validateBoundedIntEnvVar fallback for logging side effects.
   try {
-    const { resolveMaxOutputTokensOverride, clampMaxOutputTokensOverride } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../../../utils/residualFinalEnvGates.js') as typeof import('../../../utils/residualFinalEnvGates.js')
     const override = resolveMaxOutputTokensOverride()
     if (override === null) {
       return defaultTokens

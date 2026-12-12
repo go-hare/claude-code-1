@@ -14,6 +14,8 @@ import {
   raceWithTimeoutMs,
   resolveSyncPluginsInstallTimeoutMs,
   resolveSyncSkillsInstallTimeoutMs,
+  isRemoteEnvEnabled,
+  isAdditionalDirectoriesClaudeMdEnabled,
 } from 'src/utils/residualFinalEnvGates.js'
 import { isEnvTruthy } from '../../utils/envUtils.js'
 import { feature } from 'bun:bundle'
@@ -142,15 +144,7 @@ export async function handleMcpAndWorkspaceControlRequest(
         )
       }
       // Official REMOTE densable.
-      let isRemoteReload = isEnvTruthy(process.env.CLAUDE_CODE_REMOTE)
-      try {
-        const { isRemoteEnvEnabled } =
-          // eslint-disable-next-line @typescript-eslint/no-require-imports
-          require('../../utils/residualFinalEnvGates.js') as typeof import('../../utils/residualFinalEnvGates.js')
-        isRemoteReload = isRemoteEnvEnabled()
-      } catch {
-        // keep raw env fallback
-      }
+      let isRemoteReload = isRemoteEnvEnabled()
       if (
         feature('DOWNLOAD_USER_SETTINGS') &&
         (isRemoteReload || getIsRemoteMode())
@@ -904,9 +898,6 @@ export async function handleMcpAndWorkspaceControlRequest(
       try {
         const { stageFile, addDirectoryDestFromMountPath } = await import(
           'src/utils/stageFile.js'
-        )
-        const { isAdditionalDirectoriesClaudeMdEnabled } = await import(
-          'src/utils/residualFinalEnvGates.js'
         )
         const mountPath =
           typeof req.mount_path === 'string' ? req.mount_path : ''

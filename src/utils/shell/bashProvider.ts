@@ -31,6 +31,7 @@ import {
   wrapEvalForWindowsGitBashCwdTracking,
 } from './windowsBashCommandSplit.js'
 
+import { resolveShellPrefix } from '../residualFinalEnvGates.js'
 /**
  * Official 2.1.323 #2024: delegate shell option hardening (bash extglob + zsh
  * EXTENDED_GLOB / BARE_GLOB_QUAL / BRACE_CCL / MAGIC_EQUAL_SUBST / EQUALS) to
@@ -205,16 +206,7 @@ export async function createBashShellProvider(
       let commandString = commandParts.join(' && ')
 
       // Official SHELL_PREFIX densable.
-      let shellPrefixApply: string | null =
-        process.env.CLAUDE_CODE_SHELL_PREFIX || null
-      try {
-        const { resolveShellPrefix } =
-          // eslint-disable-next-line @typescript-eslint/no-require-imports
-          require('../residualFinalEnvGates.js') as typeof import('../residualFinalEnvGates.js')
-        shellPrefixApply = resolveShellPrefix()
-      } catch {
-        // keep raw env fallback
-      }
+      let shellPrefixApply: string | null = resolveShellPrefix()
       if (shellPrefixApply) {
         commandString = formatShellPrefixCommand(
           shellPrefixApply,

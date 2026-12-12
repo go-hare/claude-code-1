@@ -15,6 +15,7 @@ import {
 } from './cronTasks.js'
 import { getBgJobDirectory } from './sessionNameJobSidecar.js'
 
+import { resolveKairosCronEnabled } from './residualFinalEnvGates.js'
 const CRON_CREATE_NAMES = new Set(['CronCreate'])
 const CRON_DELETE_NAMES = new Set(['CronDelete'])
 
@@ -173,15 +174,8 @@ export function resurrectSessionCronsFromScan(
   }
   // Official c6 default: !DISABLE_CRON && GB true
   if (opts?.cronEnabled === undefined) {
-    try {
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      const { resolveKairosCronEnabled } =
-        require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js')
-      if (!resolveKairosCronEnabled()) {
-        return { resurrected: 0, skipped: 0 }
-      }
-    } catch {
-      /* default allow */
+    if (!resolveKairosCronEnabled()) {
+      return { resurrected: 0, skipped: 0 }
     }
   }
 

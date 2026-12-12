@@ -22,6 +22,7 @@ import {
 import type { Session } from './sessionRoot.js'
 import type { GlobalConfig } from './config.js'
 
+import { isNoFlickerEnabled } from './residualFinalEnvGates.js'
 export const FULLSCREEN_UPSELL_MAX_SESSIONS = 3
 
 /** densable Qbw — sticky strike threshold. */
@@ -567,14 +568,7 @@ export function isFullscreenEnvEnabled(): boolean {
   if (isEnvDefinedFalsy(process.env.CLAUDE_CODE_NO_FLICKER)) return false
   // Explicit opt-in overrides auto-detection (escape hatch).
   // Official isNoFlickerEnabled densable force-on.
-  try {
-    const { isNoFlickerEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js')
-    if (isNoFlickerEnabled()) return true
-  } catch {
-    if (isEnvTruthy(process.env.CLAUDE_CODE_NO_FLICKER)) return true
-  }
+  if (isNoFlickerEnabled()) return true
   const state = getFullscreenHostState()
   // densable Ps: crashAutoOff session latch (sticky NDn honoured via iIh/aIh → latch).
   if (state.crashAutoOff) return false
@@ -625,14 +619,7 @@ export function isFullscreenFeatureGateEnabled(): boolean {
   if (process.env.CLAUDE_CODE_SESSION_KIND === 'bg') return true
   if (isAlternateScreenDisabled()) return false
   if (isEnvDefinedFalsy(process.env.CLAUDE_CODE_NO_FLICKER)) return false
-  try {
-    const { isNoFlickerEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js')
-    if (isNoFlickerEnabled()) return true
-  } catch {
-    if (isEnvTruthy(process.env.CLAUDE_CODE_NO_FLICKER)) return true
-  }
+  if (isNoFlickerEnabled()) return true
   // densable bQt: crashAutoOff || NDn() force-off before host/settings/GB.
   if (getCrashAutoOff() || isFullscreenStickyAutoDisabled()) return false
   if (isTmuxControlMode()) return false
@@ -688,14 +675,7 @@ export function getFullscreenGateReason(opts?: {
   if (process.env.CLAUDE_CODE_SESSION_KIND === 'bg') return 'bg_forced_on'
   if (isAlternateScreenDisabled()) return 'env_off'
   if (isEnvDefinedFalsy(process.env.CLAUDE_CODE_NO_FLICKER)) return 'env_off'
-  try {
-    const { isNoFlickerEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js')
-    if (isNoFlickerEnabled()) return 'env_on'
-  } catch {
-    if (isEnvTruthy(process.env.CLAUDE_CODE_NO_FLICKER)) return 'env_on'
-  }
+  if (isNoFlickerEnabled()) return 'env_on'
   // densable xse: crashAutoOff before host auto-offs.
   if (getCrashAutoOff()) return 'crash_auto_off'
   if (isTmuxControlMode()) return 'tmux_cc_auto_off'

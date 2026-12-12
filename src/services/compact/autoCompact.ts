@@ -68,6 +68,10 @@ import {
 import { runPostCompactCleanup } from './postCompactCleanup.js'
 import { trySessionMemoryCompaction } from './sessionMemoryCompact.js'
 
+import {
+  resolveBlockingLimitOverride,
+  resolveAutoCompactWindowOverride,
+} from '../../utils/residualFinalEnvGates.js'
 // Reserve this many tokens for output during compaction
 // Based on p99.99 of compact summary output being 17,387 tokens.
 const MAX_OUTPUT_TOKENS_FOR_SUMMARY = 20_000
@@ -90,9 +94,6 @@ export function getEffectiveContextWindowSize(model: string): number {
     contextWindow = Math.min(contextWindow, resolved.window)
   } catch {
     try {
-      const { resolveAutoCompactWindowOverride } =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('../../utils/residualFinalEnvGates.js') as typeof import('../../utils/residualFinalEnvGates.js')
       const parsed = resolveAutoCompactWindowOverride()
       if (parsed !== null) {
         contextWindow = Math.min(contextWindow, parsed)
@@ -1139,9 +1140,6 @@ export function calculateTokenWarningState(
   // Official BLOCKING_LIMIT_OVERRIDE densable pure parse.
   let blockingLimit = defaultBlockingLimit
   try {
-    const { resolveBlockingLimitOverride } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../../utils/residualFinalEnvGates.js') as typeof import('../../utils/residualFinalEnvGates.js')
     const parsedOverride = resolveBlockingLimitOverride()
     if (parsedOverride !== null) blockingLimit = parsedOverride
   } catch {

@@ -3,6 +3,7 @@ import { getAWSRegion, isEnvTruthy } from './envUtils.js'
 import { logForDebugging } from './debug.js'
 import { resolveAwsChainResolveTimeoutMs } from './residualMsEnvGates.js'
 
+import { isProviderManagedByHostEnvEnabled } from './residualFinalEnvGates.js'
 /** AWS short-term credentials format. */
 export type AwsCredentials = {
   AccessKeyId: string
@@ -368,14 +369,7 @@ export async function clearAwsIniCache(): Promise<void> {
  */
 export function isHostManagedProviderAuth(): boolean {
   // Official PROVIDER_MANAGED_BY_HOST densable.
-  try {
-    const { isProviderManagedByHostEnvEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js')
-    return isProviderManagedByHostEnvEnabled()
-  } catch {
-    return isEnvTruthy(process.env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST)
-  }
+  return isProviderManagedByHostEnvEnabled()
 }
 
 /**

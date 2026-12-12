@@ -82,6 +82,12 @@ import { RemoteIO } from 'src/cli/remoteIO.js'
 import {
   shouldRegisterSdkOauthRefreshCallback,
   shouldRegisterSdkHostAuthRefreshCallback,
+  isStreamlinedOutputEnabled,
+  isResumeInterruptedTurnEnabled,
+  resolveWorkerEpoch,
+  isProactiveEnvEnabled,
+  isRemoteEnvEnabled,
+  isExitAfterFirstRenderEnabled,
 } from 'src/utils/residualFinalEnvGates.js'
 import { setSdkOauthTokenRefreshCallback } from 'src/utils/sdkOauthTokenRefresh.js'
 import {
@@ -294,9 +300,6 @@ export async function runHeadless<TState extends HeadlessAppState = AppState>(
   ) => void
   // Official EXIT_AFTER_FIRST_RENDER densable — ant-only startup bench exit.
   try {
-    const { isExitAfterFirstRenderEnabled } = await import(
-      '../utils/residualFinalEnvGates.js'
-    )
     if (process.env.USER_TYPE === 'ant' && isExitAfterFirstRenderEnabled()) {
       process.stderr.write(
         `\nStartup time: ${Math.round(process.uptime() * 1000)}ms\n`,
@@ -306,17 +309,7 @@ export async function runHeadless<TState extends HeadlessAppState = AppState>(
     }
   } catch {
     // Official EXIT_AFTER_FIRST_RENDER densable.
-    let exitAfterFirstRender = isEnvTruthy(
-      process.env.CLAUDE_CODE_EXIT_AFTER_FIRST_RENDER,
-    )
-    try {
-      const { isExitAfterFirstRenderEnabled } =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js')
-      exitAfterFirstRender = isExitAfterFirstRenderEnabled()
-    } catch {
-      // keep raw env fallback
-    }
+    let exitAfterFirstRender = isExitAfterFirstRenderEnabled()
     if (process.env.USER_TYPE === 'ant' && exitAfterFirstRender) {
       process.stderr.write(
         `\nStartup time: ${Math.round(process.uptime() * 1000)}ms\n`,
@@ -386,15 +379,7 @@ export async function runHeadless<TState extends HeadlessAppState = AppState>(
   // installPluginsAndApplyMcpInBackground before plugin install reads
   // enabledPlugins.
   // Official REMOTE densable.
-  let isRemoteDownload = isEnvTruthy(process.env.CLAUDE_CODE_REMOTE)
-  try {
-    const { isRemoteEnvEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js')
-    isRemoteDownload = isRemoteEnvEnabled()
-  } catch {
-    // keep raw env fallback
-  }
+  let isRemoteDownload = isRemoteEnvEnabled()
   if (
     feature('DOWNLOAD_USER_SETTINGS') &&
     (isRemoteDownload || getIsRemoteMode())
@@ -428,15 +413,7 @@ export async function runHeadless<TState extends HeadlessAppState = AppState>(
     // where CLAUDE_CODE_PROACTIVE is set but main.tsx's check didn't fire
     // (e.g. env was injected by the SDK transport after argv parsing).
     // Official PROACTIVE densable.
-    let proactiveEnv = isEnvTruthy(process.env.CLAUDE_CODE_PROACTIVE)
-    try {
-      const { isProactiveEnvEnabled } =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js')
-      proactiveEnv = isProactiveEnvEnabled()
-    } catch {
-      // keep raw env fallback
-    }
+    let proactiveEnv = isProactiveEnvEnabled()
     if (
       (feature('PROACTIVE') || feature('KAIROS')) &&
       proactiveModule &&
@@ -1133,9 +1110,6 @@ export async function runHeadless<TState extends HeadlessAppState = AppState>(
     // Official XWy — enable worker_permission_mode record; skip when this is a
     // restarted worker with no restored CCR metadata.
     try {
-      const { resolveWorkerEpoch } =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js')
       syncWorkerPermissionModeRecord({
         enable: enableWorkerPermissionModeRecord,
         notifyInternal: notifyInternalMetadataChanged,
@@ -1166,14 +1140,7 @@ export async function runHeadless<TState extends HeadlessAppState = AppState>(
       let resumeInterruptedTurnForOrphans = Boolean(
         process.env.CLAUDE_CODE_RESUME_INTERRUPTED_TURN,
       )
-      try {
-        const { isResumeInterruptedTurnEnabled } =
-          // eslint-disable-next-line @typescript-eslint/no-require-imports
-          require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js')
-        resumeInterruptedTurnForOrphans = isResumeInterruptedTurnEnabled()
-      } catch {
-        // keep raw env fallback
-      }
+      resumeInterruptedTurnForOrphans = isResumeInterruptedTurnEnabled()
       if (resumeInterruptedTurnForOrphans) {
         const internal = restoredWorker?.internal ?? null
         const {
@@ -1275,17 +1242,7 @@ export async function runHeadless<TState extends HeadlessAppState = AppState>(
     // Streamlined mode transforms messages when CLAUDE_CODE_STREAMLINED_OUTPUT=true and using stream-json
     // Build flag gates this out of external builds; env var is the runtime opt-in for ant builds.
     // Official STREAMLINED_OUTPUT densable.
-    let streamlinedOutput = isEnvTruthy(
-      process.env.CLAUDE_CODE_STREAMLINED_OUTPUT,
-    )
-    try {
-      const { isStreamlinedOutputEnabled } =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js')
-      streamlinedOutput = isStreamlinedOutputEnabled()
-    } catch {
-      // keep raw env fallback
-    }
+    let streamlinedOutput = isStreamlinedOutputEnabled()
     const transformToStreamlined =
       feature('STREAMLINED_OUTPUT') &&
       streamlinedOutput &&

@@ -91,6 +91,7 @@ import {
   userFacingName,
 } from './UI.js'
 
+import { isRemoteEnvEnabled } from 'src/utils/residualFinalEnvGates.js'
 // SEA #1318 (`eei`, `gIa`, `_Ia` @281327668): prevent Write from overwriting a large
 // CLAUDE.md, rules file, or @-included file after seeing only its start.
 const WRITE_START_ONLY_FILE_MESSAGE =
@@ -916,15 +917,7 @@ export const FileWriteTool = buildTool({
 
         let gitDiff: ToolUseDiff | undefined
         // Official REMOTE densable for remote git-diff side channel.
-        let isRemote = isEnvTruthy(process.env.CLAUDE_CODE_REMOTE)
-        try {
-          const { isRemoteEnvEnabled } =
-            // eslint-disable-next-line @typescript-eslint/no-require-imports
-            require('src/utils/residualFinalEnvGates.js') as typeof import('src/utils/residualFinalEnvGates.js')
-          isRemote = isRemoteEnvEnabled()
-        } catch {
-          // keep raw env fallback
-        }
+        let isRemote = isRemoteEnvEnabled()
         // densable: skip remote gitDiff when omit-large (`!_`)
         if (
           isRemote &&

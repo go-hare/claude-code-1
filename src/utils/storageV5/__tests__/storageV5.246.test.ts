@@ -33,10 +33,10 @@ import {
 import {
   loadDigestIndex,
   publishFileSerialized,
-  readValueWholeSe,
   resolveDigestStreamLayout,
   syncDigestStream,
 } from '../digestLog.js'
+import { readValueWholeSe } from '../framedStream.js'
 import {
   CREDENTIALS_STORE_HANDLE,
   credentialsStoreFor,
@@ -77,6 +77,7 @@ describe('storageV5 factory / pin (2.1.246)', () => {
       readFileSync(join(import.meta.dir, '../index.ts'), 'utf8'),
       readFileSync(join(import.meta.dir, '../createLocalFsBackend.ts'), 'utf8'),
       readFileSync(join(import.meta.dir, '../digestLog.ts'), 'utf8'),
+      readFileSync(join(import.meta.dir, '../framedStream.ts'), 'utf8'),
       readFileSync(join(import.meta.dir, '../storageLock.ts'), 'utf8'),
       readFileSync(join(import.meta.dir, '../writeValidate.ts'), 'utf8'),
       readFileSync(join(import.meta.dir, '../storageLease.ts'), 'utf8'),

@@ -31,19 +31,10 @@ import {
 } from '../analytics/index.js'
 import { currentLimits } from '../claudeAiLimits.js'
 
+import { resolvePromptSuggestionEnvOverride } from '../../utils/residualFinalEnvGates.js'
 export function shouldEnablePromptSuggestion(): boolean {
   // Official ENABLE_PROMPT_SUGGESTION densable pure env half.
-  let envOverride: boolean | null = null
-  try {
-    const { resolvePromptSuggestionEnvOverride } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../../utils/residualFinalEnvGates.js') as typeof import('../../utils/residualFinalEnvGates.js')
-    envOverride = resolvePromptSuggestionEnvOverride()
-  } catch {
-    const raw = process.env.CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION
-    if (isEnvDefinedFalsy(raw)) envOverride = false
-    else if (isEnvTruthy(raw)) envOverride = true
-  }
+  let envOverride: boolean | null = resolvePromptSuggestionEnvOverride()
   if (envOverride === false) {
     logEvent('tengu_prompt_suggestion_init', {
       enabled: false,
@@ -254,17 +245,7 @@ export function getPromptVariant(): PromptVariant {
  * before GrowthBook and settings.
  */
 export function shouldAllowPromptSuggestionInSdk(): boolean {
-  let envOverride: boolean | null = null
-  try {
-    const { resolvePromptSuggestionEnvOverride } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../../utils/residualFinalEnvGates.js') as typeof import('../../utils/residualFinalEnvGates.js')
-    envOverride = resolvePromptSuggestionEnvOverride()
-  } catch {
-    const raw = process.env.CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION
-    if (isEnvDefinedFalsy(raw)) envOverride = false
-    else if (isEnvTruthy(raw)) envOverride = true
-  }
+  let envOverride: boolean | null = resolvePromptSuggestionEnvOverride()
   if (envOverride !== null) {
     return envOverride
   }
@@ -304,16 +285,7 @@ export function getSuggestionSuppressReason(
   if (process.env.USER_TYPE === 'external') {
     const { status, overageInUse } = currentLimits
     let envPromptSuggestionOn = false
-    try {
-      const { resolvePromptSuggestionEnvOverride } =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('../../utils/residualFinalEnvGates.js') as typeof import('../../utils/residualFinalEnvGates.js')
-      envPromptSuggestionOn = resolvePromptSuggestionEnvOverride() === true
-    } catch {
-      envPromptSuggestionOn = isEnvTruthy(
-        process.env.CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION,
-      )
-    }
+    envPromptSuggestionOn = resolvePromptSuggestionEnvOverride() === true
     const warningAllowed = status === 'allowed_warning' && envPromptSuggestionOn
     if (status !== 'allowed' && !warningAllowed) return 'rate_limit'
     if (billedToUsageCredits ?? overageInUse === true) return 'usage_credits'

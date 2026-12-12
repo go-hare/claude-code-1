@@ -1717,7 +1717,6 @@ async function getMessagesForSlashCommand(
   // Official IJ densable — skillOverrides "off" blocks slash invocation.
   try {
     const { getInitialSettings } = await import('../settings/settings.js');
-    const { resolveSkillOverrideMode, isSkillFullyDisabledByOverride } = await import('../residualFinalEnvGates.js');
     const settings = getInitialSettings();
     const mode = resolveSkillOverrideMode(command, {
       skillOverrides: settings.skillOverrides,

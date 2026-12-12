@@ -207,19 +207,6 @@ describe('2.1.328 auto-update CLI alignment', () => {
       )
       expect(formatLastUpdateResult(undefined)).toBe('none recorded')
     })
-
-    test('Doctor.tsx uses formatAutoUpdatesChannelDisplay and formatLastUpdateResult', () => {
-      const doctorSrc = readFileSync(
-        join(import.meta.dir, '../../screens/Doctor.tsx'),
-        'utf8',
-      )
-      expect(doctorSrc).toContain(
-        'Auto-update channel: {formatAutoUpdatesChannelDisplay(autoUpdatesChannel)}',
-      )
-      expect(doctorSrc).toContain(
-        'Last update attempt: {formatLastUpdateResult(diagnostic.lastUpdateResult)}',
-      )
-    })
   })
 
   describe('semver comparison & policy skip in updateCCB', () => {

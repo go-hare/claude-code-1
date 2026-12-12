@@ -2,7 +2,6 @@ import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createSelectionClearKeyDownCapture } from '../ScrollKeybindingHandler.js'
-import { computePreviewNotesColumns } from '../permissions/AskUserQuestionPermissionRequest/PreviewQuestionView.js'
 import {
   formatRateLimitNotice,
   parseRetryAfterHeldUntilMs,
@@ -26,22 +25,6 @@ describe('Components 2.1.304–2.1.309 alignment', () => {
     expect(approveSrc).toContain('refreshPolicyLimits()')
     const configSrc = readConfigSourceTree()
     expect(configSrc).toContain('refreshPolicyLimits()')
-  })
-
-  test('#993 computePreviewNotesColumns adapts to narrow terminals instead of hardcoding 60', () => {
-    // 80 cols: 80 - 30 - 4 - 6 ("Notes:") - 1 = 39
-    expect(computePreviewNotesColumns(80)).toBe(39)
-    // Very narrow terminal floors at 1
-    expect(computePreviewNotesColumns(30)).toBe(1)
-    const src = readFileSync(
-      join(
-        import.meta.dir,
-        '../permissions/AskUserQuestionPermissionRequest/PreviewQuestionView.tsx',
-      ),
-      'utf8',
-    )
-    expect(src).toContain('maxVisibleLines={5}')
-    expect(src).toContain('columns={notesColumns}')
   })
 
   test('#997 VirtualMessageList uses getScrollTop() (no HEADROOM) and getFirstContentMarginTop', () => {

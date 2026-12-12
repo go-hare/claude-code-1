@@ -1,6 +1,5 @@
 import { describe, expect, test } from 'bun:test'
 import { join } from 'node:path'
-import { isAutoModeEnvEnabled } from '../autoModeEnv.js'
 import {
   getCoordinatorExtraTools,
   shouldPropagateNestedMemory,
@@ -27,10 +26,6 @@ import {
   isMemoryPeriodicResyncDisabled,
 } from '../memoryStoreGates.js'
 import { shouldUseMidConversationSystem } from '../midConversationSystem.js'
-import {
-  getMorningBriefPromptOverride,
-  isMorningBriefEnabled,
-} from '../morningBriefGate.js'
 import {
   getPerforceModePromptAddendum,
   isPerforceModeEnabled,
@@ -594,12 +589,9 @@ describe('forkSubagentGate densable 232 #1 Drb/FDd', () => {
   })
 })
 
-describe('workflow/auto mode gates', () => {
+describe('workflow gates', () => {
   test('flags', () => {
     expect(isWorkflowsDisabled({ CLAUDE_CODE_DISABLE_WORKFLOWS: '1' })).toBe(
-      true,
-    )
-    expect(isAutoModeEnvEnabled({ CLAUDE_CODE_ENABLE_AUTO_MODE: '1' })).toBe(
       true,
     )
   })
@@ -626,7 +618,7 @@ describe('midConversationSystem', () => {
   })
 })
 
-describe('remoteRecap / morningBrief / perforce / scriptCaps / coordinator', () => {
+describe('remoteRecap / perforce / scriptCaps / coordinator', () => {
   test('remote recap env', () => {
     expect(
       isRemoteRecapEnabled({
@@ -634,16 +626,6 @@ describe('remoteRecap / morningBrief / perforce / scriptCaps / coordinator', () 
         gbValue: false,
       }),
     ).toBe(true)
-  })
-  test('morning brief', () => {
-    expect(
-      isMorningBriefEnabled({ CLAUDE_CODE_ENABLE_MORNING_BRIEF: '1' }),
-    ).toBe(true)
-    expect(
-      getMorningBriefPromptOverride({
-        CLAUDE_CODE_MORNING_BRIEF_PROMPT: 'hi',
-      }),
-    ).toBe('hi')
   })
   test('perforce', () => {
     expect(isPerforceModeEnabled({ CLAUDE_CODE_PERFORCE_MODE: '1' })).toBe(true)

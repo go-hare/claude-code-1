@@ -26,6 +26,7 @@ import {
   RootSessionSlot,
 } from '../../utils/sessionHost.js'
 
+import { isBgShellPressureReapDisabled as densable } from '../../utils/residualFinalEnvGates.js'
 /** Official h1o — 30 minutes of idle interaction before reaping is allowed. */
 export const SHELL_PRESSURE_IDLE_MS = 1_800_000
 /** Official lUi — 30-minute anti-churn window after an earlier pressure reap. */
@@ -118,14 +119,7 @@ export function isBgShellPressureReapDisabled(
   env: NodeJS.ProcessEnv = process.env,
 ): boolean {
   // Official DISABLE_BG_SHELL_PRESSURE_REAP densable.
-  try {
-    const { isBgShellPressureReapDisabled: densable } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../../utils/residualFinalEnvGates.js') as typeof import('../../utils/residualFinalEnvGates.js')
-    return densable(env)
-  } catch {
-    return isEnvTruthy(env.CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP)
-  }
+  return densable(env)
 }
 
 /**

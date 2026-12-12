@@ -1,6 +1,7 @@
 import { isEnvTruthy } from '../envUtils.js'
 import { getErrnoCode } from '../errors.js'
 
+import { isRemoteEnvEnabled } from '../residualFinalEnvGates.js'
 export type ApiKeySource =
   | 'ANTHROPIC_API_KEY'
   | 'apiKeyHelper'
@@ -17,15 +18,7 @@ export type ApiKeySource =
  */
 export function isManagedOAuthContext(): boolean {
   // Official REMOTE densable.
-  let isRemote = isEnvTruthy(process.env.CLAUDE_CODE_REMOTE)
-  try {
-    const { isRemoteEnvEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../residualFinalEnvGates.js') as typeof import('../residualFinalEnvGates.js')
-    isRemote = isRemoteEnvEnabled()
-  } catch {
-    // keep raw env fallback
-  }
+  let isRemote = isRemoteEnvEnabled()
   return isRemote || process.env.CLAUDE_CODE_ENTRYPOINT === 'claude-desktop'
 }
 

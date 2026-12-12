@@ -25,6 +25,7 @@ import {
 import { getManagedFilePath } from './settings/managedPath.js'
 import { isRestrictedToPluginOnly } from './settings/pluginOnlyPolicy.js'
 
+import { isNativeFileSearchEnvEnabled } from './residualFinalEnvGates.js'
 // Claude configuration directory names
 export const CLAUDE_CONFIG_DIRECTORIES = [
   'commands',
@@ -627,15 +628,7 @@ async function loadMarkdownFiles(dir: string): Promise<
   //
   // Why both? Ripgrep has poor startup performance in native builds.
   // Official USE_NATIVE_FILE_SEARCH densable.
-  let useNative = isEnvTruthy(process.env.CLAUDE_CODE_USE_NATIVE_FILE_SEARCH)
-  try {
-    const { isNativeFileSearchEnvEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js')
-    useNative = isNativeFileSearchEnvEnabled()
-  } catch {
-    // keep raw env fallback
-  }
+  let useNative = isNativeFileSearchEnvEnabled()
   const signal = AbortSignal.timeout(3000)
   let files: string[]
   try {

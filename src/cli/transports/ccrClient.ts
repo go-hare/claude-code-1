@@ -35,6 +35,7 @@ import {
 } from './SerialBatchEventUploader.js'
 import type { SSETransport, StreamClientEvent } from './SSETransport.js'
 
+import { resolveWorkerEpoch } from '../../utils/residualFinalEnvGates.js'
 /** Default interval between heartbeat events (20s; server TTL is 60s). */
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 20_000
 
@@ -1272,15 +1273,7 @@ export class CCRClient {
     }
     if (epoch === undefined) {
       // Official WORKER_EPOCH densable pure parse.
-      try {
-        const { resolveWorkerEpoch } =
-          // eslint-disable-next-line @typescript-eslint/no-require-imports
-          require('../../utils/residualFinalEnvGates.js') as typeof import('../../utils/residualFinalEnvGates.js')
-        epoch = resolveWorkerEpoch() ?? NaN
-      } catch {
-        const rawEpoch = process.env.CLAUDE_CODE_WORKER_EPOCH
-        epoch = rawEpoch ? parseInt(rawEpoch, 10) : NaN
-      }
+      epoch = resolveWorkerEpoch() ?? NaN
     }
     if (isNaN(epoch)) {
       throw new CCRInitError('missing_epoch')

@@ -244,6 +244,7 @@ import { useReplToolUseContext } from './repl/useReplToolUseContext.js';
 import { useReplTranscriptMode } from './repl/useReplTranscriptMode.js';
 import { useReplTurnOrchestration } from './repl/useReplTurnOrchestration.js';
 import { ViewController } from './repl/ViewController.js';
+import { isMessageActionsDisabled, isVirtualScrollDisabled } from '../utils/residualFinalEnvGates.js';
 
 // 100% backwards-compatible re-export barrel
 export { RewindBackupsStillCopyingError, type Props, type Screen } from './repl/types.js';
@@ -379,24 +380,10 @@ function REPLInner({
     [],
   );
   const disableVirtualScroll = useMemo(() => {
-    try {
-      const { isVirtualScrollDisabled } =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js');
-      return isVirtualScrollDisabled();
-    } catch {
-      return isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_VIRTUAL_SCROLL);
-    }
+    return isVirtualScrollDisabled();
   }, []);
   const disableMessageActionsRaw = useMemo(() => {
-    try {
-      const { isMessageActionsDisabled } =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js');
-      return isMessageActionsDisabled();
-    } catch {
-      return isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_MESSAGE_ACTIONS);
-    }
+    return isMessageActionsDisabled();
   }, []);
   const disableMessageActions = feature('MESSAGE_ACTIONS') ? disableMessageActionsRaw : false;
   const buddyEnabled = isBuddyEnabled();

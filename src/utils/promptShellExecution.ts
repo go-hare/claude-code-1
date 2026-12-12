@@ -43,6 +43,10 @@ import {
 } from '../services/codeMode/optIn.js'
 import { isSkillInlineCommandHandoffEnabled } from './skills/skillInlineCommandHandoff.js'
 
+import {
+  isSkillShellExecutionDisabled,
+  stripSkillShellCommands,
+} from './residualFinalEnvGates.js'
 // Narrow structural slice both BashTool and PowerShellTool satisfy. We can't
 // use the base Tool type: it marks call()'s canUseTool/parentMessage as
 // required, but both concrete tools have them optional and the original code
@@ -682,16 +686,11 @@ export async function executeShellCommandsInPrompt(
 ): Promise<string> {
   // densable `nue`: coordinator Skill-tool load strips instead of executing.
   if (context.options.readOnlySkillLoad) {
-    const { stripSkillShellCommands } = await import(
-      './residualFinalEnvGates.js'
-    )
     return stripSkillShellCommands(text)
   }
 
   // Official cYn/uYn densable — cowork / policy / settings disable skill shell.
   try {
-    const { isSkillShellExecutionDisabled, stripSkillShellCommands } =
-      await import('./residualFinalEnvGates.js')
     let policyDisable = false
     let settingsDisable = false
     try {

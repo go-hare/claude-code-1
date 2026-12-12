@@ -70,6 +70,10 @@ import { classifyStopHookErrorHeadline } from '../utils/hooks/hookErrorDisplay.j
 import { isHookEqual } from '../utils/hooks/hooksSettings.js'
 import { getSessionHooks } from '../utils/hooks/sessionHooks.js'
 
+import {
+  resolvePromptSuggestionEnvOverride,
+  resolveBriefModeStopHookEnforce,
+} from '../utils/residualFinalEnvGates.js'
 /** Internal forks must not run extractMemories (gold stopHooks is !agentId). */
 function isInternalExtractQuerySource(querySource: QuerySource): boolean {
   return (
@@ -241,14 +245,7 @@ export async function* handleStopHooks(
     let promptSuggestionEnvOff = isEnvDefinedFalsy(
       process.env.CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION,
     )
-    try {
-      const { resolvePromptSuggestionEnvOverride } =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js')
-      promptSuggestionEnvOff = resolvePromptSuggestionEnvOverride() === false
-    } catch {
-      // keep raw env fallback
-    }
+    promptSuggestionEnvOff = resolvePromptSuggestionEnvOverride() === false
     if (!promptSuggestionEnvOff) {
       void executePromptSuggestion(stopHookContext)
     }
@@ -302,9 +299,6 @@ export async function* handleStopHooks(
       await import('src/tools/BriefTool/BriefTool.js')
     const { BRIEF_TOOL_NAME, LEGACY_BRIEF_TOOL_NAME } = await import(
       'src/tools/BriefTool/prompt.js'
-    )
-    const { resolveBriefModeStopHookEnforce } = await import(
-      '../utils/residualFinalEnvGates.js'
     )
     const { toolMatchesName } = await import('../Tool.js')
     // Official cOd densable: slice after last non-meta non-tool_result user msg.

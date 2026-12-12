@@ -60,6 +60,7 @@ import type {
 } from './queryTypes.js'
 import type { Terminal } from './transitions.js'
 
+import { resolveFableBridgeDialogTimeoutMsOrDefault } from '../utils/residualFinalEnvGates.js'
 /**
  * densable `OS` @186864583 sha=`97e1299be7b26e5e`.
  * Gold: `let o=cT(e); if(!Jh||!o||!t.startsWith("repl_main_thread")||e.agentId)return;
@@ -819,9 +820,6 @@ export async function* runFableOverageConsentGate(deps: {
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       const { getDefaultMainLoopModel } =
         require('../utils/model/model.js') as typeof import('../utils/model/model.js')
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      const { resolveFableBridgeDialogTimeoutMsOrDefault } =
-        require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js')
       const oauth = getOauthAccountInfo()
       const defaultFallbackModel = getDefaultMainLoopModel()
       const fallbackAllowed =

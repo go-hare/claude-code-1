@@ -99,6 +99,7 @@ import {
   isSyncPluginsOrInstallEnabled,
   raceWithTimeoutMs,
   resolveSyncPluginsMcpTimeoutMs,
+  isRemoteEnvEnabled,
 } from 'src/utils/residualFinalEnvGates.js'
 import { refreshActivePlugins } from '../../utils/plugins/refresh.js'
 import { getCommands, clearCommandsCache } from '../../commands.js'
@@ -1067,15 +1068,7 @@ export function initializeStreamingMcpAndPlugins(
       // settings (fired in main.tsx preAction). downloadUserSettings() caches
       // its promise so this awaits the same in-flight request.
       // Official REMOTE densable.
-      let isRemotePlugins = isEnvTruthy(process.env.CLAUDE_CODE_REMOTE)
-      try {
-        const { isRemoteEnvEnabled } =
-          // eslint-disable-next-line @typescript-eslint/no-require-imports
-          require('../../utils/residualFinalEnvGates.js') as typeof import('../../utils/residualFinalEnvGates.js')
-        isRemotePlugins = isRemoteEnvEnabled()
-      } catch {
-        // keep raw env fallback
-      }
+      let isRemotePlugins = isRemoteEnvEnabled()
       // Official 2.1.325 #2328: hold connector MCP tool auto-approval in cloud
       // sessions while startup plugins are still loading.
       if (isRemotePlugins || getIsRemoteMode()) {

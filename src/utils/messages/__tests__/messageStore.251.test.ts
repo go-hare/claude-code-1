@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import type { UUID } from 'crypto'
 import type { Message } from '../../../types/message.js'
-import { applyRemainingMessageStoreAction } from '../messageStore.js'
+import { applyMessageStoreAction as applyRemainingMessageStoreAction } from '../../messageStore.js'
 
 function msg(uuid: string, type: Message['type'] = 'user'): Message {
   return { type, uuid: uuid as UUID }

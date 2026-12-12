@@ -11,6 +11,7 @@ import { refreshActivePlugins } from '../../utils/plugins/refresh.js'
 import { settingsChangeDetector } from '../../utils/settings/changeDetector.js'
 import { plural } from '../../utils/stringUtils.js'
 
+import { isRemoteEnvEnabled } from '../../utils/residualFinalEnvGates.js'
 export const call: LocalCommandCall = async (args, context) => {
   const force = args.includes('--force')
   // CCR: re-pull user settings before the cache sweep so enabledPlugins /
@@ -27,15 +28,7 @@ export const call: LocalCommandCall = async (args, context) => {
   // No retries: user-initiated command, one attempt + fail-open. The user
   // can re-run /reload-plugins to retry. Startup path keeps its retries.
   // Official REMOTE densable.
-  let isRemote = isEnvTruthy(process.env.CLAUDE_CODE_REMOTE)
-  try {
-    const { isRemoteEnvEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../../utils/residualFinalEnvGates.js') as typeof import('../../utils/residualFinalEnvGates.js')
-    isRemote = isRemoteEnvEnabled()
-  } catch {
-    // keep raw env fallback
-  }
+  let isRemote = isRemoteEnvEnabled()
   if (feature('DOWNLOAD_USER_SETTINGS') && (isRemote || getIsRemoteMode())) {
     const applied = await redownloadUserSettings()
     // applyRemoteEntriesToLocal uses markInternalWrite to suppress the

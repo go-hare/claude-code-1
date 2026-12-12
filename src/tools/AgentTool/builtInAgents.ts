@@ -13,18 +13,13 @@ import {
 } from './built-in/webFetchAgent.js'
 import type { AgentDefinition } from './types.js'
 
+import {
+  isCoordinatorModeEnvEnabled,
+  isExplorePlanAgentsDisabled,
+} from 'src/utils/residualFinalEnvGates.js'
 export function areExplorePlanAgentsEnabled(): boolean {
   // Official DISABLE_EXPLORE_PLAN_AGENTS densable force-off.
-  try {
-    const { isExplorePlanAgentsDisabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('src/utils/residualFinalEnvGates.js') as typeof import('src/utils/residualFinalEnvGates.js')
-    if (isExplorePlanAgentsDisabled()) return false
-  } catch {
-    if (isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS)) {
-      return false
-    }
-  }
+  if (isExplorePlanAgentsDisabled()) return false
   if (feature('BUILTIN_EXPLORE_PLAN_AGENTS')) {
     return true
   }
@@ -46,15 +41,7 @@ export function getBuiltInAgents(): AgentDefinition[] {
   // which depend on AgentTool which imports this file.
   if (feature('COORDINATOR_MODE')) {
     // Official COORDINATOR_MODE densable.
-    let coordinatorMode = isEnvTruthy(process.env.CLAUDE_CODE_COORDINATOR_MODE)
-    try {
-      const { isCoordinatorModeEnvEnabled } =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('src/utils/residualFinalEnvGates.js') as typeof import('src/utils/residualFinalEnvGates.js')
-      coordinatorMode = isCoordinatorModeEnvEnabled()
-    } catch {
-      // keep raw env fallback
-    }
+    let coordinatorMode = isCoordinatorModeEnvEnabled()
     if (coordinatorMode) {
       /* eslint-disable @typescript-eslint/no-require-imports */
       const { getCoordinatorAgents } =

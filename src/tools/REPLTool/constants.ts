@@ -1,5 +1,6 @@
 import { isEnvDefinedFalsy, isEnvTruthy } from 'src/utils/envUtils.js'
 
+import { resolveReplModeEnabled } from 'src/utils/residualFinalEnvGates.js'
 export const REPL_TOOL_NAME = 'REPL'
 
 /**
@@ -15,26 +16,12 @@ export const REPL_TOOL_NAME = 'REPL'
 export function isReplModeEnabled(): boolean {
   // Official KO densable: defined-falsy REPL → off; truthy REPL → on; else
   // legacy CLAUDE_REPL_MODE; else cli|remote + ant/GB.
-  try {
-    const { resolveReplModeEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('src/utils/residualFinalEnvGates.js') as typeof import('src/utils/residualFinalEnvGates.js')
-    return resolveReplModeEnabled({
-      antDefault:
-        process.env.USER_TYPE === 'ant' &&
-        (process.env.CLAUDE_CODE_ENTRYPOINT === 'cli' ||
-          process.env.CLAUDE_CODE_ENTRYPOINT === 'remote'),
-    })
-  } catch {
-    if (isEnvDefinedFalsy(process.env.CLAUDE_CODE_REPL)) return false
-    if (isEnvTruthy(process.env.CLAUDE_CODE_REPL)) return true
-    if (isEnvTruthy(process.env.CLAUDE_REPL_MODE)) return true
-    return (
+  return resolveReplModeEnabled({
+    antDefault:
       process.env.USER_TYPE === 'ant' &&
       (process.env.CLAUDE_CODE_ENTRYPOINT === 'cli' ||
-        process.env.CLAUDE_CODE_ENTRYPOINT === 'remote')
-    )
-  }
+        process.env.CLAUDE_CODE_ENTRYPOINT === 'remote'),
+  })
 }
 
 /**

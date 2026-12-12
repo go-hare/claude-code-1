@@ -120,8 +120,8 @@ describe('kgn Uht wiring (251 #12)', () => {
       join(import.meta.dir, '../permissionSetup.ts'),
       'utf8',
     )
-    expect(src).toContain(
-      "import { isBridgeChildAutoDefaultEnabled } from '../residualFinalEnvGates.js'",
+    expect(src).toMatch(
+      /import\s*\{[^}]*\bisBridgeChildAutoDefaultEnabled\b[^}]*\}\s*from\s*'\.\.\/residualFinalEnvGates\.js'/,
     )
     expect(src).toContain(
       'bridgeChildAutoDefault: isBridgeChildAutoDefaultEnabled()',

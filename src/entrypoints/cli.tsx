@@ -6,6 +6,7 @@ import '../utils/performanceShim.js';
 import { feature } from 'bun:bundle';
 import { expandTildeInEqualsPathFlags, isEnvTruthy } from '../utils/envUtils.js';
 import { getStartupCwdError } from '../utils/startupCwd.js';
+import { isForceInteractiveEnabled, consumeAgentViewRelaunch } from '../utils/residualFinalEnvGates.js';
 
 export { expandTildeInEqualsPathFlags };
 
@@ -55,15 +56,7 @@ if (typeof globalThis.MACRO === 'undefined') {
 }
 
 // Official FORCE_INTERACTIVE densable.
-let forceInteractiveEarly = isEnvTruthy(process.env.CLAUDE_CODE_FORCE_INTERACTIVE);
-try {
-  const { isForceInteractiveEnabled } =
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js');
-  forceInteractiveEarly = isForceInteractiveEnabled();
-} catch {
-  // keep raw env fallback
-}
+let forceInteractiveEarly = isForceInteractiveEnabled();
 if (forceInteractiveEarly) {
   for (const stream of [process.stdin, process.stdout, process.stderr]) {
     if (!stream.isTTY) {
@@ -527,7 +520,6 @@ async function main(): Promise<void> {
       return;
     }
     // Official GRi — one-shot CLAUDE_CODE_AGENT_VIEW_RELAUNCH flag (consumed).
-    const { consumeAgentViewRelaunch } = await import('../utils/residualFinalEnvGates.js');
     const agentViewRelaunch = consumeAgentViewRelaunch();
     if (agentViewRelaunch) {
       // denser fleetview analytics still blocked; keep debug breadcrumb only

@@ -56,6 +56,7 @@ import {
   convertOutputToLangfuse,
   convertToolsToLangfuse,
 } from '../../../services/langfuse/convert.js'
+import { resolveEffortLevelOverride } from '../../../utils/residualFinalEnvGates.js'
 export {
   isOpenAIThinkingEnabled,
   resolveOpenAIMaxTokens,
@@ -91,14 +92,7 @@ function getChatGPTResponsesReasoningEffort(
 ): ResponsesReasoningEffort | undefined {
   // Official EFFORT_LEVEL densable pure parse.
   let envOverride: string | undefined
-  try {
-    const { resolveEffortLevelOverride } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../../../utils/residualFinalEnvGates.js') as typeof import('../../../utils/residualFinalEnvGates.js')
-    envOverride = resolveEffortLevelOverride() ?? undefined
-  } catch {
-    envOverride = process.env.CLAUDE_CODE_EFFORT_LEVEL?.toLowerCase()
-  }
+  envOverride = resolveEffortLevelOverride() ?? undefined
   if (envOverride === 'auto' || envOverride === 'unset') return undefined
   return (
     convertToResponsesReasoningEffort(envOverride) ??

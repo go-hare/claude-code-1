@@ -10,6 +10,7 @@ import { setMockBillingAccessOverride } from '../utils/billing.js'
 import { getBootstrapSessionHost, HostSlot } from '../utils/sessionHost.js'
 import type { OverageDisabledReason } from './claudeAiLimits.js'
 
+import { isMockTrialEnabled } from '../utils/residualFinalEnvGates.js'
 type MockHeaders = {
   'anthropic-ratelimit-unified-status'?:
     | 'allowed'
@@ -893,15 +894,8 @@ export function getMockSubscriptionType(): SubscriptionType | null {
 // Export a function that checks if we should use mock subscription
 export function shouldUseMockSubscription(): boolean {
   // Official CLAUDE_CODE_MOCK_TRIAL densable — force mock subscription path.
-  try {
-    const { isMockTrialEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js')
-    if (isMockTrialEnabled() && process.env.USER_TYPE === 'ant') {
-      return true
-    }
-  } catch {
-    // densable optional
+  if (isMockTrialEnabled() && process.env.USER_TYPE === 'ant') {
+    return true
   }
   const state = getMockRateLimitState()
   return (

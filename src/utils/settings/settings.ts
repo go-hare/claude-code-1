@@ -109,22 +109,16 @@ import {
   validateSandboxSettingValues,
 } from './validation.js'
 
+import {
+  isCoworkPluginsEnvEnabled,
+  isProviderManagedByHostEnvEnabled,
+} from '../residualFinalEnvGates.js'
 /**
  * densable hostManagedProvider / P4 hostManagedProvider:te.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST
  * — truthy gate via residualFinalEnvGates (falls back to isEnvTruthy).
  */
 function isHostManagedProviderFlag(): boolean {
-  let hostManaged = isEnvTruthy(
-    process.env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST,
-  )
-  try {
-    const { isProviderManagedByHostEnvEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../residualFinalEnvGates.js') as typeof import('../residualFinalEnvGates.js')
-    hostManaged = isProviderManagedByHostEnvEnabled()
-  } catch {
-    // keep raw env fallback
-  }
+  let hostManaged = isProviderManagedByHostEnvEnabled()
   return hostManaged
 }
 
@@ -1118,15 +1112,7 @@ export function getSettingsRootPathForSource(source: SettingSource): string {
  */
 function getUserSettingsFilePath(): string {
   // Official USE_COWORK_PLUGINS densable.
-  let coworkPluginsEnv = isEnvTruthy(process.env.CLAUDE_CODE_USE_COWORK_PLUGINS)
-  try {
-    const { isCoworkPluginsEnvEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../residualFinalEnvGates.js') as typeof import('../residualFinalEnvGates.js')
-    coworkPluginsEnv = isCoworkPluginsEnvEnabled()
-  } catch {
-    // keep raw env fallback
-  }
+  let coworkPluginsEnv = isCoworkPluginsEnvEnabled()
   if (getUseCoworkPlugins() || coworkPluginsEnv) {
     return 'cowork_settings.json'
   }

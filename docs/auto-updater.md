@@ -280,7 +280,7 @@ React hook `useUpdateNotification(updatedVersion)` — 确保每次 semver 变�
 | `src/utils/doctorDiagnostic.ts` | 安装类型检测与健康诊断 |
 | `src/utils/config/autoUpdater.ts:137` | `getAutoUpdaterDisabledReason()` — 禁用检查逻辑 |
 | `src/utils/config/migrations.ts:7` → `migrateConfigFields()` | 旧版 `autoUpdaterStatus` 读时迁移 |
-| `src/screens/Doctor.tsx` | Doctor 命令 UI，展示自动更新状态 |
+| `src/cli/handlers/util.tsx` | `claude doctor` 命令输出，展示自动更新状态与诊断摘要 |
 
 ---
 

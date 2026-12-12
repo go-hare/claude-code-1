@@ -10,7 +10,7 @@ import { describe, test, expect } from 'bun:test'
 import { resolve, relative } from 'path'
 
 const PROJECT_ROOT = resolve(__dirname, '..', '..', '..')
-const RUNNER_ABS = resolve(__dirname, '..', 'promptEngineeringAudit.runner.ts')
+const RUNNER_ABS = resolve(__dirname, 'promptEngineeringAudit.runner.ts')
 const RUNNER_REL = './' + relative(PROJECT_ROOT, RUNNER_ABS).replace(/\\/g, '/')
 
 describe('Opus 4.7 Prompt Engineering Audit', () => {

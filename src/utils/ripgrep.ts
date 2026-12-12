@@ -20,6 +20,7 @@ import { getBootstrapSessionHost, HostSlot } from './sessionHost.js'
 import { countCharInString, truncateCodeUnitsSafe } from './stringUtils.js'
 import { internalToolSubprocessEnv } from './subprocessEnv.js'
 
+import { resolveGlobTimeoutSeconds } from './residualFinalEnvGates.js'
 type HostMemoized<Args extends unknown[], Result> = ((
   ...args: Args
 ) => Result) & {
@@ -569,9 +570,6 @@ function ripGrepRaw(
   const defaultTimeout = getPlatform() === 'wsl' ? 60_000 : 20_000
   let timeout = defaultTimeout
   try {
-    const { resolveGlobTimeoutSeconds } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js')
     const parsedSeconds = resolveGlobTimeoutSeconds()
     if (parsedSeconds !== null) timeout = parsedSeconds * 1000
   } catch {

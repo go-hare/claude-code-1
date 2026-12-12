@@ -8,7 +8,7 @@ import {
   mayDispatchSubcommand,
   respawnHandler,
 } from '../../cli/bg.js'
-import { stalledSubscribeMessage } from '../../cli/bg/logsSubscribe.js'
+import { stalledSubscribeMessage } from '../bg/logsSubscribe.js'
 import {
   classifyBetweenTurnCrashRespawn,
   isSessionPinned,

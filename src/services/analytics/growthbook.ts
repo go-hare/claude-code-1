@@ -29,7 +29,10 @@ import { getAuthHeaders } from '../../utils/http.js'
 import { getProxyFetchOptions } from '../../utils/proxy.js'
 import { getClaudeCodeUserAgent } from '../../utils/userAgent.js'
 import { logError } from '../../utils/log.js'
-import { resolveGbRefreshIntervalMsOrDefault } from '../../utils/residualFinalEnvGates.js'
+import {
+  resolveGbRefreshIntervalMsOrDefault,
+  isLocalGatesDisabled,
+} from '../../utils/residualFinalEnvGates.js'
 import { createSignal, type Signal } from '../../utils/signal.js'
 import { withTimeout } from '../../utils/sleep.js'
 import { profileCheckpoint } from '../../utils/startupProfiler.js'
@@ -750,16 +753,7 @@ const LOCAL_GATE_DEFAULTS: Record<string, unknown> = {
  */
 function getLocalGateDefault(feature: string): unknown | undefined {
   // Official DISABLE_LOCAL_GATES densable.
-  try {
-    const { isLocalGatesDisabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../../utils/residualFinalEnvGates.js') as typeof import('../../utils/residualFinalEnvGates.js')
-    if (isLocalGatesDisabled()) return undefined
-  } catch {
-    if (process.env.CLAUDE_CODE_DISABLE_LOCAL_GATES) {
-      return undefined
-    }
-  }
+  if (isLocalGatesDisabled()) return undefined
   return LOCAL_GATE_DEFAULTS[feature]
 }
 

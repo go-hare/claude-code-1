@@ -128,6 +128,7 @@ import {
   hasMixedLineEndings,
 } from './utils.js'
 
+import { isRemoteEnvEnabled } from 'src/utils/residualFinalEnvGates.js'
 // Official 2.1.341 (#213): bound retained `originalFile` in Edit tool results
 // so repeated edits to large files in one turn (Desktop, VS Code, `claude -p`)
 // do not retain multi-gigabyte copies in memory.
@@ -1080,15 +1081,7 @@ export const FileEditTool = buildTool({
 
         let gitDiff: ToolUseDiff | undefined
         // Official REMOTE densable for remote git-diff side channel.
-        let isRemote = isEnvTruthy(process.env.CLAUDE_CODE_REMOTE)
-        try {
-          const { isRemoteEnvEnabled } =
-            // eslint-disable-next-line @typescript-eslint/no-require-imports
-            require('src/utils/residualFinalEnvGates.js') as typeof import('src/utils/residualFinalEnvGates.js')
-          isRemote = isRemoteEnvEnabled()
-        } catch {
-          // keep raw env fallback
-        }
+        let isRemote = isRemoteEnvEnabled()
         if (
           isRemote &&
           getFeatureValue_CACHED_MAY_BE_STALE('tengu_quartz_lantern', false)

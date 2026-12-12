@@ -56,6 +56,7 @@ import {
   isChromeExtensionInstalledPortable,
 } from './setupPortable.js'
 
+import { isCfcEnvEnabled } from '../residualFinalEnvGates.js'
 export const CHROME_EXTENSION_RECONNECT_URL = 'https://clau.de/chrome/reconnect'
 
 const NATIVE_HOST_IDENTIFIER = 'com.anthropic.claude_code_browser_extension'
@@ -235,15 +236,7 @@ export function shouldEnableClaudeInChrome(chromeFlag?: boolean): boolean {
   }
 
   // Official ENABLE_CFC densable (before non-interactive gate).
-  let cfcEnabled = isEnvTruthy(process.env.CLAUDE_CODE_ENABLE_CFC)
-  try {
-    const { isCfcEnvEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../residualFinalEnvGates.js') as typeof import('../residualFinalEnvGates.js')
-    cfcEnabled = isCfcEnvEnabled()
-  } catch {
-    // keep raw env fallback
-  }
+  let cfcEnabled = isCfcEnvEnabled()
   if (cfcEnabled) {
     return true
   }

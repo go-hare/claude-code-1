@@ -123,6 +123,7 @@ import {
   ToolSearchRefusalError,
 } from './types.js'
 
+import { isNonstreamingFallbackDisabled } from '../../../utils/residualFinalEnvGates.js'
 export async function verifyApiKey(
   apiKey: string,
   isNonInteractiveSession: boolean,
@@ -1055,17 +1056,7 @@ export async function* handleStreamingError(deps: {
   }
 
   // Official DISABLE_NONSTREAMING_FALLBACK densable.
-  let nonstreamingFallbackDisabled = isEnvTruthy(
-    process.env.CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK,
-  )
-  try {
-    const { isNonstreamingFallbackDisabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../../../utils/residualFinalEnvGates.js') as typeof import('../../../utils/residualFinalEnvGates.js')
-    nonstreamingFallbackDisabled = isNonstreamingFallbackDisabled()
-  } catch {
-    // residual helpers optional
-  }
+  let nonstreamingFallbackDisabled = isNonstreamingFallbackDisabled()
   const watchdogSkipNonstreaming =
     getFeatureValue_CACHED_MAY_BE_STALE(
       'tengu_watchdog_skip_nonstreaming_fallback',

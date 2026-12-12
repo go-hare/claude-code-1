@@ -25,6 +25,11 @@ import { registerPlatformErrorLogger } from './platform.js'
 import { isEssentialTrafficOnly } from './privacyLevel.js'
 import { jsonParse } from './safeJson.js'
 
+import {
+  isUseBedrockEnvEnabled,
+  isUseVertexEnvEnabled,
+  isUseFoundryEnvEnabled,
+} from './residualFinalEnvGates.js'
 /**
  * Gets the display title for a log/session with fallback logic.
  * Skips firstPrompt if it starts with a tick/goal tag (autonomous mode auto-prompt).
@@ -181,20 +186,9 @@ export function logError(error: unknown): void {
     let useBedrock = isEnvTruthy(process.env.CLAUDE_CODE_USE_BEDROCK)
     let useVertex = isEnvTruthy(process.env.CLAUDE_CODE_USE_VERTEX)
     let useFoundry = isEnvTruthy(process.env.CLAUDE_CODE_USE_FOUNDRY)
-    try {
-      const {
-        isUseBedrockEnvEnabled,
-        isUseVertexEnvEnabled,
-        isUseFoundryEnvEnabled,
-      } =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js')
-      useBedrock = isUseBedrockEnvEnabled()
-      useVertex = isUseVertexEnvEnabled()
-      useFoundry = isUseFoundryEnvEnabled()
-    } catch {
-      // keep raw env fallback
-    }
+    useBedrock = isUseBedrockEnvEnabled()
+    useVertex = isUseVertexEnvEnabled()
+    useFoundry = isUseFoundryEnvEnabled()
     if (
       useBedrock ||
       useVertex ||

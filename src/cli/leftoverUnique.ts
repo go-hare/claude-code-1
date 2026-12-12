@@ -1278,12 +1278,8 @@ export function repositoryTrustStateCopyKey(e: RepositoryTrustState): string {
   return REPOSITORY_TRUST_STATE_COPY_KEYS[e]
 }
 
-/** gold `Hkn` @191133048 — notice map cap */
-const HEADLESS_CLOUD_NOTICE_MAP_CAP = 8
 /** gold `qje` @191133048 — notice / Hoe cap */
 const HEADLESS_CLOUD_NOTICE_TEXT_CAP = 200
-/** gold `F` @191133048 — Fbe cap */
-const HEADLESS_CLOUD_EXIT_MESSAGE_CAP = 2048
 /** gold `H` @191133048 — Sh default cap */
 const HEADLESS_CLOUD_SCRUB_CAP = 512
 const HEADLESS_CLOUD_ZWJ_KEEP = 8
@@ -1305,28 +1301,9 @@ export const SERVED_TOOLS_MUTED_NOTICE_KEY = 'served-tools-muted'
 export const SERVED_TOOLS_UNMUTED_NOTICE_KEY = 'served-tools-unmuted'
 /** gold `_` @191134376 */
 export const CLOUD_SESSION_DISCONNECTED_PREFIX = 'Cloud session disconnected'
-const DIR_SYNC_ENGINE_REASONS = [
-  'not_seeded',
-  'not_opted_in',
-  'lookup_failed',
-  'seeded_elsewhere',
-  'engine_declined',
-  'engine_unavailable',
-  'created_empty_unfilled',
-] as const
 
 function headlessCloudTruncate(text: string, max: number): string {
   return text.length <= max ? text : text.slice(0, max)
-}
-
-/**
- * gold `Le` @202419370 — `[headlessCloud] ${e}` plus TTY stderr write.
- */
-export function logHeadlessCloudLine(e: string): void {
-  logForDebugging(`[headlessCloud] ${e}`)
-  if (process.stderr.isTTY) {
-    process.stderr.write(`${e}\n`)
-  }
 }
 
 /** gold `Hoe` @195753406 */
@@ -1347,26 +1324,6 @@ function Sh(value: unknown, max = HEADLESS_CLOUD_SCRUB_CAP): string {
       .trim(),
     max,
   )
-}
-
-/** gold `Fbe` @191133277 */
-function Fbe(value: unknown): string {
-  return Sh(value, HEADLESS_CLOUD_EXIT_MESSAGE_CAP)
-}
-
-/** gold `Be` @202307676 — notice text trim at sentence/word. */
-function Be(text: string): string {
-  if (headlessCloudTruncate(text, HEADLESS_CLOUD_NOTICE_TEXT_CAP) === text) {
-    return text
-  }
-  const n = headlessCloudTruncate(text, HEADLESS_CLOUD_NOTICE_TEXT_CAP)
-  const s = Math.max(
-    n.lastIndexOf(' — '),
-    n.lastIndexOf('; '),
-    n.lastIndexOf('. '),
-  )
-  const r = s > 0 ? s : n.lastIndexOf(' ')
-  return (r > 0 ? n.slice(0, r) : n).trimEnd()
 }
 
 export type CloudDisconnectCode =
@@ -1391,26 +1348,6 @@ export function cloudDisconnectCode(
   }
 }
 
-/** gold `Dkn` @191134605 */
-export function cloudDisconnectCopy(
-  code:
-    | 'stream_closed'
-    | 'untrusted_device'
-    | 'session_stale_relogin'
-    | 'attach_rejected',
-): string {
-  switch (code) {
-    case 'stream_closed':
-      return `${CLOUD_SESSION_DISCONNECTED_PREFIX} (stream_closed): this machine is no longer attached. If the session still exists it keeps running in the cloud; open it again to re-attach.`
-    case 'untrusted_device':
-      return `${CLOUD_SESSION_DISCONNECTED_PREFIX} (untrusted_device): the server no longer accepts this machine's device proof. Sign in again on this machine, then open the session again.`
-    case 'session_stale_relogin':
-      return `${CLOUD_SESSION_DISCONNECTED_PREFIX} (session_stale_relogin): the sign-in on this machine has expired. Sign in again on this machine, then open the session again.`
-    case 'attach_rejected':
-      return `${CLOUD_SESSION_DISCONNECTED_PREFIX} (attach_rejected): this cloud session can no longer be attached to (it may have been archived). Start a new cloud session instead.`
-  }
-}
-
 /**
  * gold `Xt` @202401109
  * `Cloud session ${e} no longer uses this computer${s}; stopping.`
@@ -1430,42 +1367,6 @@ export type HeadlessCloudDialogArm =
   | 'declare_dialog_kinds'
   | 'rearm_parked_prompt'
 
-/**
- * gold `mo` @202401343 — create without initialPrompt + kinds → declare_dialog_kinds;
- * attach with workerAwaitsAnswer → rearm_parked_prompt.
- */
-export function headlessCloudDialogArm(
-  opened: {
-    entry: 'create' | 'attach'
-    initialPrompt?: unknown
-    workerAwaitsAnswer?: boolean
-  },
-  kinds: readonly string[],
-): HeadlessCloudDialogArm | null {
-  if (opened.entry === 'create') {
-    return opened.initialPrompt === undefined && kinds.length > 0
-      ? 'declare_dialog_kinds'
-      : null
-  }
-  return opened.workerAwaitsAnswer === true ? 'rearm_parked_prompt' : null
-}
-
-/**
- * gold `go` @202401514 — retryable http 5xx/429/408.
- */
-export function isRetryableHeadlessHttp(event: {
-  outcome?: string
-  cause?: string
-  status?: number
-}): boolean {
-  return (
-    event.outcome === 'failed' &&
-    event.cause === 'http' &&
-    event.status !== undefined &&
-    (event.status >= 500 || event.status === 429 || event.status === 408)
-  )
-}
-
 export type HeadlessCloudExitReason =
   | 'stdin_eof'
   | 'end_session'
@@ -1483,41 +1384,6 @@ export type HeadlessCloudExit = {
 }
 
 /**
- * gold `_o` @202401624 — stdin_eof / end_session exit 0; disconnect 1.
- */
-export function headlessCloudExit(
-  reason: HeadlessCloudExitReason,
-  message?: string,
-  disconnectCode?: CloudDisconnectCode,
-): HeadlessCloudExit {
-  const r =
-    disconnectCode === undefined
-      ? cloudDisconnectCode(undefined)
-      : cloudDisconnectCode(disconnectCode)
-  switch (reason) {
-    case 'stdin_eof':
-    case 'end_session':
-      return message === undefined
-        ? { exitCode: 0, reason }
-        : { exitCode: 0, reason, message }
-    case 'tool_host_ended':
-      return { exitCode: 0, reason, message: Fbe(message ?? reason) }
-    case 'disconnected':
-      return {
-        exitCode: 1,
-        reason,
-        disconnectCode: r,
-        message: Sh(message ?? cloudDisconnectCopy(r)),
-      }
-    case 'rejected_options':
-    case 'open_failed':
-      return { exitCode: 1, reason, message: Fbe(message ?? reason) }
-    case 'output_failed':
-      return { exitCode: 1, reason, message: Sh(message ?? reason) }
-  }
-}
-
-/**
  * gold `yo` @202402087 — request subtype.
  */
 export function controlRequestSubtype(item: object): unknown {
@@ -1527,56 +1393,7 @@ export function controlRequestSubtype(item: object): unknown {
     : undefined
 }
 
-/**
- * gold `Co` @202402514 — engine parse; unknown → `"engine"`.
- */
-export function parseDirSyncEngineReason(
-  reason: string | undefined,
-): string | undefined {
-  if (reason === undefined) return
-  return DIR_SYNC_ENGINE_REASONS.find(known => known === reason) ?? 'engine'
-}
-
 export type HeadlessCloudNoticeRow = { key: string; text: string }
-
-/**
- * gold `nn` @202402594 — notice map, cap 8, muted/unmuted exclusive.
- */
-export function createHeadlessCloudNoticeMap(): {
-  add: (key: string, text: string) => void
-  list: () => HeadlessCloudNoticeRow[]
-  onChanged: (listener: () => void) => () => void
-} {
-  const e = new Map<string, string>()
-  const listeners = new Set<() => void>()
-  const emit = () => {
-    for (const listener of listeners) listener()
-  }
-  return {
-    add(key, text) {
-      const h = Be(text)
-      if (e.get(key) === h) return
-      if (key === SERVED_TOOLS_MUTED_NOTICE_KEY) {
-        e.delete(SERVED_TOOLS_UNMUTED_NOTICE_KEY)
-      } else if (key === SERVED_TOOLS_UNMUTED_NOTICE_KEY) {
-        e.delete(SERVED_TOOLS_MUTED_NOTICE_KEY)
-      }
-      e.set(key, h)
-      const g = e.keys().next()
-      if (e.size > HEADLESS_CLOUD_NOTICE_MAP_CAP && g.done !== true) {
-        e.delete(g.value)
-      }
-      emit()
-    },
-    list: () => [...e].map(([key, text]) => ({ key, text })),
-    onChanged: listener => {
-      listeners.add(listener)
-      return () => {
-        listeners.delete(listener)
-      }
-    },
-  }
-}
 
 /**
  * gold `wo` @202403574 — Fe-like path/error scrub then Hoe.
@@ -1686,29 +1503,8 @@ export class HeadlessCloudControlTimeoutError extends Error {
   }
 }
 
-/**
- * gold `pt` @202374487 — unique empty Error subclass.
- */
-export class HeadlessCloudForwardCancelledError extends Error {}
-
-/** leftover `eo` @202373966 unique `po` copy — keep timeout `headlessCloudForwardError`. */
+/** leftover `eo` @202373966 unique `po` copy. */
 export const CLOUD_CLIENT_IS_CLOSING = 'the cloud client is closing'
-
-/**
- * gold `eo` @202373966
- * `the cloud session did not answer ${e.subtype} in time; it may still apply it`
- */
-export function headlessCloudForwardError(err: unknown): string {
-  if (err instanceof HeadlessCloudControlTimeoutError) {
-    return `the cloud session did not answer ${err.subtype} in time; it may still apply it`
-  }
-  const n = errorMessage(err)
-  if (n.startsWith('[RemoteSessionManager]')) {
-    logForDebugging(`[headlessCloudClient] forward failed: ${n}`)
-    return 'the cloud session is not connected'
-  }
-  return Sh(n)
-}
 
 export {
   FORWARDED_HOOK_INTERNAL_ERROR_RETRY,

@@ -195,15 +195,7 @@ export function parsePositiveEnvInt(
  */
 export function isBareMode(): boolean {
   // Official CLAUDE_CODE_SIMPLE densable (+ --bare argv).
-  let simpleEnv = isEnvTruthy(process.env.CLAUDE_CODE_SIMPLE)
-  try {
-    const { isSimpleModeEnvEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js')
-    simpleEnv = isSimpleModeEnvEnabled()
-  } catch {
-    // keep raw env fallback
-  }
+  const simpleEnv = isEnvTruthy(process.env.CLAUDE_CODE_SIMPLE)
   // Gold Or `i("--bare")`: scan argv only before `--`.
   const cut = process.argv.indexOf('--')
   const flags = cut === -1 ? process.argv : process.argv.slice(0, cut)

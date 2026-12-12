@@ -48,6 +48,7 @@ import { safeParseJSON } from './json.js'
 import type { ProcessUserInputContext } from './processUserInput/processUserInput.js'
 import { recordTranscript } from './sessionStorage.js'
 
+import { isRemoteEnvEnabled } from './residualFinalEnvGates.js'
 export type PermissionPromptTool = Tool<
   ReturnType<typeof permissionToolInputSchema>,
   ReturnType<typeof permissionToolOutputSchema>
@@ -325,15 +326,7 @@ export function* normalizeMessage(message: Message): Generator<SDKMessage> {
         // Filter bash progress to send only one per minute
         // Only emit for Claude Code Remote for now
         // Official REMOTE densable.
-        let isRemoteProgress = isEnvTruthy(process.env.CLAUDE_CODE_REMOTE)
-        try {
-          const { isRemoteEnvEnabled } =
-            // eslint-disable-next-line @typescript-eslint/no-require-imports
-            require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js')
-          isRemoteProgress = isRemoteEnvEnabled()
-        } catch {
-          // keep raw env fallback
-        }
+        let isRemoteProgress = isRemoteEnvEnabled()
         if (!isRemoteProgress && !process.env.CLAUDE_CODE_CONTAINER_ID) {
           break
         }

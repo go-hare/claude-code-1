@@ -38,7 +38,11 @@ import type {
 import { processSessionStartHooks } from 'src/utils/sessionStart.js'
 import { logEvent } from 'src/services/analytics/index.js'
 import { feature } from 'bun:bundle'
-import { syncCoordinatorModeEnvFromSession } from 'src/utils/residualFinalEnvGates.js'
+import {
+  syncCoordinatorModeEnvFromSession,
+  isCoordinatorModeEnvEnabled,
+  isCcrV2EnvEnabled,
+} from 'src/utils/residualFinalEnvGates.js'
 import { getCwd } from 'src/utils/cwd.js'
 import { asSessionId } from 'src/types/ids.js'
 import { dirname } from 'path'
@@ -572,9 +576,6 @@ export async function loadInitialMessages<
         // Write mode entry for the resumed session — align sessionRestore:
         // result.mode ?? env; do not skip when coordinator module is null.
         if (feature('COORDINATOR_MODE')) {
-          const { isCoordinatorModeEnvEnabled } =
-            // eslint-disable-next-line @typescript-eslint/no-require-imports
-            require('../../utils/residualFinalEnvGates.js') as typeof import('../../utils/residualFinalEnvGates.js')
           saveMode(
             result.mode ??
               (isCoordinatorModeEnvEnabled() ? 'coordinator' : 'normal'),
@@ -760,15 +761,7 @@ export async function loadInitialMessages<
 
       // Hydrate local transcript from remote before loading
       // Official USE_CCR_V2 densable.
-      let useCcrV2 = isEnvTruthy(process.env.CLAUDE_CODE_USE_CCR_V2)
-      try {
-        const { isCcrV2EnvEnabled } =
-          // eslint-disable-next-line @typescript-eslint/no-require-imports
-          require('../../utils/residualFinalEnvGates.js') as typeof import('../../utils/residualFinalEnvGates.js')
-        useCcrV2 = isCcrV2EnvEnabled()
-      } catch {
-        // keep raw env fallback
-      }
+      let useCcrV2 = isCcrV2EnvEnabled()
       if (useCcrV2) {
         // densable Q0a(sessionId, prefetch, w3i(), C3i()) — tip-validated
         // delta rehydrate when tengu_ccr_delta_rehydrate is on (#10).
@@ -1069,9 +1062,6 @@ export async function loadInitialMessages<
       // Write mode entry for the resumed session — align sessionRestore:
       // result.mode ?? env; do not skip when coordinator module is null.
       if (feature('COORDINATOR_MODE')) {
-        const { isCoordinatorModeEnvEnabled } =
-          // eslint-disable-next-line @typescript-eslint/no-require-imports
-          require('../../utils/residualFinalEnvGates.js') as typeof import('../../utils/residualFinalEnvGates.js')
         saveMode(
           result.mode ??
             (isCoordinatorModeEnvEnabled() ? 'coordinator' : 'normal'),

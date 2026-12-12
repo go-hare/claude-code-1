@@ -79,6 +79,10 @@ import { isPowerShellToolEnabled } from '../shell/shellToolUtils.js'
 import { fetchAutoModeGitStatus } from './autoModeGitStatus.js'
 import { fetchAutoModeRepoVisibility } from './autoModeRepoVisibility.js'
 
+import {
+  isDumpAutoModeEnvEnabled,
+  isAutoModeExternalPermissionsEnvEnabled,
+} from '../residualFinalEnvGates.js'
 // Dead code elimination: conditional imports for auto mode classifier prompts.
 // At build time, the bundler inlines .txt files as string literals. At test
 // time, require() returns {default: string} — txtRequire normalizes both.
@@ -179,17 +183,7 @@ export function classifierRetryAfterMs(error: unknown): number | undefined {
 
 function isUsingExternalPermissions(): boolean {
   // Official CLAUDE_CODE_AUTO_MODE_EXTERNAL_PERMISSIONS densable — force external template.
-  let autoModeExternalPermissions = isEnvTruthy(
-    process.env.CLAUDE_CODE_AUTO_MODE_EXTERNAL_PERMISSIONS,
-  )
-  try {
-    const { isAutoModeExternalPermissionsEnvEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../residualFinalEnvGates.js') as typeof import('../residualFinalEnvGates.js')
-    autoModeExternalPermissions = isAutoModeExternalPermissionsEnvEnabled()
-  } catch {
-    // keep raw env fallback
-  }
+  let autoModeExternalPermissions = isAutoModeExternalPermissionsEnvEnabled()
   if (autoModeExternalPermissions) {
     return true
   }
@@ -334,15 +328,7 @@ async function maybeDumpAutoMode(
 ): Promise<void> {
   if (process.env.USER_TYPE !== 'ant') return
   // Official DUMP_AUTO_MODE densable.
-  let dumpAutoMode = isEnvTruthy(process.env.CLAUDE_CODE_DUMP_AUTO_MODE)
-  try {
-    const { isDumpAutoModeEnvEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../residualFinalEnvGates.js') as typeof import('../residualFinalEnvGates.js')
-    dumpAutoMode = isDumpAutoModeEnvEnabled()
-  } catch {
-    // keep raw env fallback
-  }
+  let dumpAutoMode = isDumpAutoModeEnvEnabled()
   if (!dumpAutoMode) return
   const base = suffix ? `${timestamp}.${suffix}` : `${timestamp}`
   try {

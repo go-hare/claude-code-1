@@ -8,7 +8,6 @@ import { join } from 'path'
 import { Readable } from 'stream'
 import { pipeline } from 'stream/promises'
 import { zstdCompressSync } from 'zlib'
-import { migrateSonnet1mToSonnet45 } from '../../../migrations/migrateSonnet1mToSonnet45.js'
 import {
   getContextWindowForModel,
   isRecognizedModelForWindowEnforcement,
@@ -209,11 +208,7 @@ describe('Wave 325 Group 2 — #2265 third-party gateway & Foundry context lengt
   })
 })
 
-describe('Wave 325 Group 2 — #2269 & #2368 & #2341 & #2264/#2293', () => {
-  test('#2269: migrateSonnet1mToSonnet45 is a no-op and does not throw or rewrite', () => {
-    expect(() => migrateSonnet1mToSonnet45()).not.toThrow()
-  })
-
+describe('Wave 325 Group 2 — #2368 & #2341 & #2264/#2293', () => {
   test('#2368: CLAUDE_CODE_MAX_CONTEXT_TOKENS sets context window for unrecognized claude-* IDs', () => {
     delete process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT
     delete process.env.CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT

@@ -107,6 +107,10 @@ import {
 import { createSignal, type Signal } from '../utils/signal.js'
 import { registerMCPSkillBuilders } from './mcpSkillBuilders.js'
 
+import {
+  stripSkillShellCommands,
+  isPolicySkillsDisabled,
+} from '../utils/residualFinalEnvGates.js'
 type FailedLandingRecord = {
   version: string
   failures: number
@@ -730,12 +734,7 @@ export function createSkillCommand({
         )
       } else {
         // densable: strip shell patterns rather than leaving raw !` in the prompt
-        try {
-          const gates = await import('../utils/residualFinalEnvGates.js')
-          finalContent = gates.stripSkillShellCommands(finalContent)
-        } catch {
-          // leave content if gate module unavailable
-        }
+        finalContent = stripSkillShellCommands(finalContent)
       }
 
       return [{ type: 'text', text: finalContent }]
@@ -1204,14 +1203,7 @@ async function loadSkillDirCommandsImpl(cwd: string): Promise<Command[]> {
       : null
 
   const policySkillsDisabled = await (async () => {
-    try {
-      const { isPolicySkillsDisabled } = await import(
-        '../utils/residualFinalEnvGates.js'
-      )
-      return isPolicySkillsDisabled()
-    } catch {
-      return isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_POLICY_SKILLS)
-    }
+    return isPolicySkillsDisabled()
   })()
 
   const [

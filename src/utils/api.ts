@@ -84,6 +84,10 @@ import {
 import { windowsPathToPosixPath } from './windowsPaths.js'
 import { zodToJsonSchema } from './zodToJsonSchema.js'
 
+import {
+  isExperimentalBetasDisabled,
+  isFineGrainedToolStreamingEnvEnabled,
+} from './residualFinalEnvGates.js'
 // Extended BetaTool type with strict mode and defer_loading support
 type BetaToolWithExtras = BetaTool & {
   strict?: boolean
@@ -305,17 +309,7 @@ export async function toolToAPISchema(
     const fgtsExplicitOff = isEnvDefinedFalsy(
       process.env.CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING,
     )
-    let fineGrainedToolStreaming = isEnvTruthy(
-      process.env.CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING,
-    )
-    try {
-      const { isFineGrainedToolStreamingEnvEnabled } =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js')
-      fineGrainedToolStreaming = isFineGrainedToolStreamingEnvEnabled()
-    } catch {
-      // keep raw env fallback
-    }
+    let fineGrainedToolStreaming = isFineGrainedToolStreamingEnvEnabled()
     const provider = getAPIProvider()
     const eagerSupport = getModelEagerInputStreamingSupport(options.model)
     if (
@@ -366,17 +360,7 @@ export async function toolToAPISchema(
   // which independently respects this kill switch.
   // github.com/anthropics/claude-code/issues/20031
   // Official DISABLE_EXPERIMENTAL_BETAS densable.
-  let experimentalBetasDisabled = isEnvTruthy(
-    process.env.CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS,
-  )
-  try {
-    const { isExperimentalBetasDisabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js')
-    experimentalBetasDisabled = isExperimentalBetasDisabled()
-  } catch {
-    // residual helpers optional
-  }
+  let experimentalBetasDisabled = isExperimentalBetasDisabled()
   if (experimentalBetasDisabled) {
     const allowed = new Set([
       'name',

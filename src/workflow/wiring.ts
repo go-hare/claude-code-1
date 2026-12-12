@@ -17,6 +17,7 @@ import { getBootstrapSessionHost, HostSlot } from '../utils/sessionHost.js'
 import { getWorkflowService } from './service.js'
 import { workflowReadableRoots } from './readableRoots.js'
 
+import { resolveEnableWorkflowsSetting } from '../utils/residualFinalEnvGates.js'
 /**
  * densable dLs(xt().workflowSizeGuideline) — session /config value with
  * settings-file precedence inside resolveSessionWorkflowSizeGuideline.
@@ -71,9 +72,6 @@ function buildWorkflowTool(): Tool {
         const { getInitialSettings } =
           // eslint-disable-next-line @typescript-eslint/no-require-imports
           require('../utils/settings/settings.js') as typeof import('../utils/settings/settings.js')
-        const { resolveEnableWorkflowsSetting } =
-          // eslint-disable-next-line @typescript-eslint/no-require-imports
-          require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js')
         const settings = getInitialSettings()
         if (
           isWorkflowsDisabled(process.env, {

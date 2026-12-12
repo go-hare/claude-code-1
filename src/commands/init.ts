@@ -4,6 +4,7 @@ import { maybeMarkProjectOnboardingComplete } from '../projectOnboardingState.js
 import { AUTONOMY_AGENTS_PATH_POSIX } from '../utils/autonomyAuthority.js'
 import { isEnvTruthy } from '../utils/envUtils.js'
 
+import { resolveNewInitEnabled } from '../utils/residualFinalEnvGates.js'
 const OLD_INIT_PROMPT = `Please analyze this codebase and create a CLAUDE.md file, which will be given to future instances of Claude Code to operate in this repository.
 
 What to add:
@@ -258,9 +259,6 @@ function isNewInitActive(): boolean {
   if (process.env.USER_TYPE === 'ant') return true
   // Official NEW_INIT densable env half, then GB.
   try {
-    const { resolveNewInitEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js')
     const { getFeatureValue_CACHED_MAY_BE_STALE } =
       require('../services/analytics/growthbook.js') as typeof import('../services/analytics/growthbook.js')
     return resolveNewInitEnabled({

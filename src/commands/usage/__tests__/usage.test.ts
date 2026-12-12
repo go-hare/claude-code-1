@@ -4,7 +4,6 @@
  *   - /usage is primary command with aliases ["cost", "stats"]
  *   - description covers cost + stats
  *   - availability restriction removed (not claude-ai only)
- *   - cost/stats index files emit commands with matching name
  */
 
 import { afterAll, mock, describe, test, expect } from 'bun:test'
@@ -120,27 +119,5 @@ describe('usage command — metadata', () => {
     const cmd = await loadUsageCommand()
     const desc = cmd.description.toLowerCase()
     expect(desc.includes('usage') || desc.includes('plan')).toBe(true)
-  })
-})
-
-describe('usage command — cost index is no longer standalone', () => {
-  test('cost/index default name is "usage" (delegated) OR it has aliases', async () => {
-    const mod = await import('../../cost/index.js')
-    const cmd = mod.default
-    // After the fix: cost/index either exports name='usage' with aliases,
-    // or the cost command has aliases set (it's been demoted to alias)
-    const isUnifiedOrAliased =
-      cmd.name === 'usage' || (cmd.aliases?.includes('cost') ?? false)
-    expect(isUnifiedOrAliased).toBe(true)
-  })
-})
-
-describe('usage command — stats index is no longer standalone', () => {
-  test('stats/index default name is "usage" (delegated) OR it has aliases', async () => {
-    const mod = await import('../../stats/index.js')
-    const cmd = mod.default
-    const isUnifiedOrAliased =
-      cmd.name === 'usage' || (cmd.aliases?.includes('stats') ?? false)
-    expect(isUnifiedOrAliased).toBe(true)
   })
 })

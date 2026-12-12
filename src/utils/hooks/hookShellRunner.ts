@@ -79,6 +79,7 @@ import { realpathSync } from 'fs'
 import type { HookEvent } from 'src/entrypoints/agentSdkTypes.js'
 import stripAnsi from 'strip-ansi'
 
+import { resolveShellPrefix } from '../residualFinalEnvGates.js'
 /** Official 2.1.332/333 (#14, #235 `mNe`/`M_n`/`I_n`): bound runaway hook output. */
 export const HOOK_OUTPUT_MAX_CHARS = 8_000_000
 export const HOOK_OUTPUT_HARD_CAP_CHARS = 12_000_000
@@ -688,12 +689,7 @@ export async function execCommandHook(
     : subprocessEnv()
   let shellPrefix: string | null =
     baseEnvForHook.CLAUDE_CODE_SHELL_PREFIX || null
-  try {
-    const { resolveShellPrefix } = await import('../residualFinalEnvGates.js')
-    shellPrefix = resolveShellPrefix(baseEnvForHook)
-  } catch {
-    // keep raw env fallback
-  }
+  shellPrefix = resolveShellPrefix(baseEnvForHook)
   const finalCommand =
     !isPowerShell && shellPrefix
       ? formatShellPrefixCommand(shellPrefix, command)

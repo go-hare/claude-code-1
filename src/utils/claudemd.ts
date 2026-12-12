@@ -122,6 +122,7 @@ import {
 import { isSafeGlobPattern } from './settings/validation.js'
 import type { ToolPermissionContext } from '../Tool.js'
 
+import { isAdditionalDirectoriesClaudeMdEnabled } from './residualFinalEnvGates.js'
 /* eslint-disable @typescript-eslint/no-require-imports */
 const teamMemPaths = feature('TEAMMEM')
   ? (require('../memdir/teamMemPaths.js') as typeof import('../memdir/teamMemPaths.js'))
@@ -1790,17 +1791,7 @@ export const getMemoryFiles = memoizePerRootSession(
     // Process CLAUDE.md from additional directories (--add-dir) if env var is enabled
     // or if specific added directories were opted in via `--instruction-dirs <json>`
     // (official 2.1.334 `Ahe` / `HUe` / `ABn`).
-    let includeAdditionalDirsClaudeMd = isEnvTruthy(
-      process.env.CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD,
-    )
-    try {
-      const { isAdditionalDirectoriesClaudeMdEnabled } =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js')
-      includeAdditionalDirsClaudeMd = isAdditionalDirectoriesClaudeMdEnabled()
-    } catch {
-      // residual helpers optional
-    }
+    let includeAdditionalDirsClaudeMd = isAdditionalDirectoriesClaudeMdEnabled()
     const extraDirs = includeAdditionalDirsClaudeMd
       ? getAdditionalDirectoriesForClaudeMd()
       : getEligibleInstructionDirectories()

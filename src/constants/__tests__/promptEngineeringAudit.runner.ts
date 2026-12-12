@@ -186,12 +186,12 @@ import {
   prependBullets,
   computeSimpleEnvInfo,
   getScratchpadInstructions,
-} from './prompts.js'
+} from '../prompts.js'
 import { z } from 'zod/v4'
-import type { Tool, Tools } from '../Tool.js'
-import { bunBundleMock } from '../../tests/mocks/bunBundle.js'
-import { debugMock } from '../../tests/mocks/debug.js'
-import { growthbookMock } from '../../tests/mocks/growthbook.js'
+import type { Tool, Tools } from '../../Tool.js'
+import { bunBundleMock } from '../../../tests/mocks/bunBundle.js'
+import { debugMock } from '../../../tests/mocks/debug.js'
+import { growthbookMock } from '../../../tests/mocks/growthbook.js'
 
 // --- 辅助 ---
 

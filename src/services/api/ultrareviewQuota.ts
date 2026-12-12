@@ -5,6 +5,7 @@ import { logForDebugging } from '../../utils/debug.js'
 import { getOAuthHeaders, prepareApiRequest } from '../../utils/teleport/api.js'
 import type { UltrareviewPreflightFixture } from '../../utils/residualFinalEnvGates.js'
 
+import { parseUltrareviewPreflightFixtureTyped } from '../../utils/residualFinalEnvGates.js'
 export type UltrareviewQuotaResponse = {
   reviews_used: number
   reviews_limit: number
@@ -79,9 +80,6 @@ export async function fetchUltrareviewPreflight(input?: {
       data = response.data
     }
     // Reuse typed fixture parse (same shape as CLAUDE_CODE_ULTRAREVIEW_PREFLIGHT_FIXTURE).
-    const { parseUltrareviewPreflightFixtureTyped } = await import(
-      '../../utils/residualFinalEnvGates.js'
-    )
     return parseUltrareviewPreflightFixtureTyped({
       raw: JSON.stringify(data ?? null),
     })

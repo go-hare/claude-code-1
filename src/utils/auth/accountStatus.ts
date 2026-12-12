@@ -32,6 +32,15 @@ import {
 import { getClaudeAIOAuthTokens } from './oauthTokens.js'
 import { type ApiKeySource, isManagedOAuthContext } from './shared.js'
 
+import {
+  isUseBedrockEnvEnabled,
+  isUseVertexEnvEnabled,
+  isUseFoundryEnvEnabled,
+  isUseOpenAIEnvEnabled,
+  isUseGeminiEnvEnabled,
+  isUseGrokEnvEnabled,
+  resolveApiKeyFileDescriptor,
+} from '../residualFinalEnvGates.js'
 /**
  * Whether a non-Anthropic provider is configured, using the same precedence as
  * `getAPIProvider()`: the cloud `CLAUDE_CODE_USE_*` flags outrank `modelType`,
@@ -55,26 +64,12 @@ export function isThirdPartyProviderConfigured(
   let useOpenAI = isEnvTruthy(env.CLAUDE_CODE_USE_OPENAI)
   let useGemini = isEnvTruthy(env.CLAUDE_CODE_USE_GEMINI)
   let useGrok = isEnvTruthy(env.CLAUDE_CODE_USE_GROK)
-  try {
-    const {
-      isUseBedrockEnvEnabled,
-      isUseVertexEnvEnabled,
-      isUseFoundryEnvEnabled,
-      isUseOpenAIEnvEnabled,
-      isUseGeminiEnvEnabled,
-      isUseGrokEnvEnabled,
-    } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../residualFinalEnvGates.js') as typeof import('../residualFinalEnvGates.js')
-    useBedrock = isUseBedrockEnvEnabled(env)
-    useVertex = isUseVertexEnvEnabled(env)
-    useFoundry = isUseFoundryEnvEnabled(env)
-    useOpenAI = isUseOpenAIEnvEnabled(env)
-    useGemini = isUseGeminiEnvEnabled(env)
-    useGrok = isUseGrokEnvEnabled(env)
-  } catch {
-    // keep raw env fallback
-  }
+  useBedrock = isUseBedrockEnvEnabled(env)
+  useVertex = isUseVertexEnvEnabled(env)
+  useFoundry = isUseFoundryEnvEnabled(env)
+  useOpenAI = isUseOpenAIEnvEnabled(env)
+  useGemini = isUseGeminiEnvEnabled(env)
+  useGrok = isUseGrokEnvEnabled(env)
 
   const pinnedToThirdPartyModel =
     settings.modelType === 'openai' ||
@@ -125,16 +120,7 @@ export function isAnthropicAuthEnabled(): boolean {
   })
   const apiKeyHelper = settings.apiKeyHelper
   // Official API_KEY_FILE_DESCRIPTOR densable.
-  let apiKeyFileDescriptor: string | null =
-    process.env.CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR || null
-  try {
-    const { resolveApiKeyFileDescriptor } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../residualFinalEnvGates.js') as typeof import('../residualFinalEnvGates.js')
-    apiKeyFileDescriptor = resolveApiKeyFileDescriptor()
-  } catch {
-    // keep raw env fallback
-  }
+  let apiKeyFileDescriptor: string | null = resolveApiKeyFileDescriptor()
   const hasExternalAuthToken =
     process.env.ANTHROPIC_AUTH_TOKEN || apiKeyHelper || apiKeyFileDescriptor
 
@@ -393,20 +379,9 @@ export function is1PApiCustomer(): boolean {
   let useBedrock1P = isEnvTruthy(process.env.CLAUDE_CODE_USE_BEDROCK)
   let useVertex1P = isEnvTruthy(process.env.CLAUDE_CODE_USE_VERTEX)
   let useFoundry1P = isEnvTruthy(process.env.CLAUDE_CODE_USE_FOUNDRY)
-  try {
-    const {
-      isUseBedrockEnvEnabled,
-      isUseVertexEnvEnabled,
-      isUseFoundryEnvEnabled,
-    } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../residualFinalEnvGates.js') as typeof import('../residualFinalEnvGates.js')
-    useBedrock1P = isUseBedrockEnvEnabled()
-    useVertex1P = isUseVertexEnvEnabled()
-    useFoundry1P = isUseFoundryEnvEnabled()
-  } catch {
-    // keep raw env fallback
-  }
+  useBedrock1P = isUseBedrockEnvEnabled()
+  useVertex1P = isUseVertexEnvEnabled()
+  useFoundry1P = isUseFoundryEnvEnabled()
   if (useBedrock1P || useVertex1P || useFoundry1P) {
     return false
   }
@@ -601,26 +576,12 @@ export function isUsing3PServices(): boolean {
   let useOpenAI = isEnvTruthy(process.env.CLAUDE_CODE_USE_OPENAI)
   let useGemini = isEnvTruthy(process.env.CLAUDE_CODE_USE_GEMINI)
   let useGrok = isEnvTruthy(process.env.CLAUDE_CODE_USE_GROK)
-  try {
-    const {
-      isUseBedrockEnvEnabled,
-      isUseVertexEnvEnabled,
-      isUseFoundryEnvEnabled,
-      isUseOpenAIEnvEnabled,
-      isUseGeminiEnvEnabled,
-      isUseGrokEnvEnabled,
-    } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../residualFinalEnvGates.js') as typeof import('../residualFinalEnvGates.js')
-    useBedrock = isUseBedrockEnvEnabled()
-    useVertex = isUseVertexEnvEnabled()
-    useFoundry = isUseFoundryEnvEnabled()
-    useOpenAI = isUseOpenAIEnvEnabled()
-    useGemini = isUseGeminiEnvEnabled()
-    useGrok = isUseGrokEnvEnabled()
-  } catch {
-    // keep raw env fallback
-  }
+  useBedrock = isUseBedrockEnvEnabled()
+  useVertex = isUseVertexEnvEnabled()
+  useFoundry = isUseFoundryEnvEnabled()
+  useOpenAI = isUseOpenAIEnvEnabled()
+  useGemini = isUseGeminiEnvEnabled()
+  useGrok = isUseGrokEnvEnabled()
   return !!(
     useBedrock ||
     useVertex ||

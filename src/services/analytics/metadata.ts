@@ -44,6 +44,10 @@ import {
 } from '../../utils/teammate.js'
 import { feature } from 'bun:bundle'
 
+import {
+  isRemoteEnvEnabled,
+  isActionEnvEnabled,
+} from '../../utils/residualFinalEnvGates.js'
 /**
  * Marker type for verifying analytics metadata doesn't contain sensitive data
  *
@@ -682,15 +686,8 @@ async function buildEnvContextUncached(): Promise<EnvContext> {
     ...(() => {
       let isClaudeCodeRemote = isEnvTruthy(process.env.CLAUDE_CODE_REMOTE)
       let isClaudeCodeAction = isEnvTruthy(process.env.CLAUDE_CODE_ACTION)
-      try {
-        const { isRemoteEnvEnabled, isActionEnvEnabled } =
-          // eslint-disable-next-line @typescript-eslint/no-require-imports
-          require('../../utils/residualFinalEnvGates.js') as typeof import('../../utils/residualFinalEnvGates.js')
-        isClaudeCodeRemote = isRemoteEnvEnabled()
-        isClaudeCodeAction = isActionEnvEnabled()
-      } catch {
-        // keep raw env fallback
-      }
+      isClaudeCodeRemote = isRemoteEnvEnabled()
+      isClaudeCodeAction = isActionEnvEnabled()
       return { isClaudeCodeRemote, isClaudeCodeAction }
     })(),
     isLocalAgentMode: process.env.CLAUDE_CODE_ENTRYPOINT === 'local-agent',

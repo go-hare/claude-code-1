@@ -87,6 +87,7 @@ import {
   isPluginRulesConfigured,
 } from './plugins/pluginRules.js'
 
+import { isAttachmentsDisabled } from './residualFinalEnvGates.js'
 export type {
   AgentMentionAttachment,
   HookAttachment,
@@ -177,17 +178,7 @@ export async function getAttachments(
   querySource?: QuerySource,
   options?: GetAttachmentsOptions,
 ): Promise<Attachment[]> {
-  let attachmentsDisabled = isEnvTruthy(
-    process.env.CLAUDE_CODE_DISABLE_ATTACHMENTS,
-  )
-  try {
-    const { isAttachmentsDisabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js')
-    attachmentsDisabled = isAttachmentsDisabled()
-  } catch {
-    // residual helpers optional
-  }
+  let attachmentsDisabled = isAttachmentsDisabled()
   if (attachmentsDisabled || isEnvTruthy(process.env.CLAUDE_CODE_SIMPLE)) {
     // densable gn Are: inputMentionsOnly + attachments off → [].
     if (options?.inputMentionsOnly === true) {

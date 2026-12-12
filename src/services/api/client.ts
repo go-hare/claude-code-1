@@ -68,7 +68,25 @@ import {
   isGatewayAuthExpired,
   resolveGatewayFromEnv,
 } from '../../utils/gatewayEnv.js'
-import { extractAuthorizationHeader } from '../../utils/residualFinalEnvGates.js'
+import {
+  extractAuthorizationHeader,
+  isAnthropicGoogleCloudProviderEnabled,
+  shouldSkipAnthropicGoogleCloudAuth,
+  isAnthropicAwsProviderEnabled,
+  isMantleProviderEnabled,
+  shouldSkipAnthropicAwsAuth,
+  shouldSkipMantleAuth,
+  apiKeyFromAuthorizationHeader as apiKeyFromAuthorizationHeaderGate,
+  getHfiBearerToken,
+  isUseBedrockEnvEnabled,
+  isUseFoundryEnvEnabled,
+  isUseVertexEnvEnabled,
+  isSkipBedrockAuthEnvEnabled,
+  isSkipFoundryAuthEnvEnabled,
+  isSkipVertexAuthEnvEnabled,
+  isSkipAwsCredCacheEnvEnabled,
+  isAdditionalProtectionEnabled,
+} from '../../utils/residualFinalEnvGates.js'
 import { shouldPropagateTraceparent } from '../../utils/propagateTraceparent.js'
 import { assertValidOutgoingHeaders } from './invalidRequestHeader.js'
 import {
@@ -637,17 +655,7 @@ export async function getAnthropicClient({
   )
 
   // Official ADDITIONAL_PROTECTION densable — x-anthropic-additional-protection.
-  let additionalProtectionEnabled = isEnvTruthy(
-    process.env.CLAUDE_CODE_ADDITIONAL_PROTECTION,
-  )
-  try {
-    const { isAdditionalProtectionEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../../utils/residualFinalEnvGates.js') as typeof import('../../utils/residualFinalEnvGates.js')
-    additionalProtectionEnabled = isAdditionalProtectionEnabled()
-  } catch {
-    // residual helpers optional
-  }
+  let additionalProtectionEnabled = isAdditionalProtectionEnabled()
   if (additionalProtectionEnabled) {
     defaultHeaders['x-anthropic-additional-protection'] = 'true'
   }
@@ -893,28 +901,13 @@ export async function getAnthropicClient({
   let skipAwsCredCache = isEnvTruthy(
     process.env.CLAUDE_CODE_SKIP_AWS_CRED_CACHE,
   )
-  try {
-    const {
-      isUseBedrockEnvEnabled,
-      isUseFoundryEnvEnabled,
-      isUseVertexEnvEnabled,
-      isSkipBedrockAuthEnvEnabled,
-      isSkipFoundryAuthEnvEnabled,
-      isSkipVertexAuthEnvEnabled,
-      isSkipAwsCredCacheEnvEnabled,
-    } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../../utils/residualFinalEnvGates.js') as typeof import('../../utils/residualFinalEnvGates.js')
-    useBedrock = isUseBedrockEnvEnabled()
-    useFoundry = isUseFoundryEnvEnabled()
-    useVertex = isUseVertexEnvEnabled()
-    skipBedrockAuth = isSkipBedrockAuthEnvEnabled()
-    skipFoundryAuth = isSkipFoundryAuthEnvEnabled()
-    skipVertexAuth = isSkipVertexAuthEnvEnabled()
-    skipAwsCredCache = isSkipAwsCredCacheEnvEnabled()
-  } catch {
-    // keep raw env fallback
-  }
+  useBedrock = isUseBedrockEnvEnabled()
+  useFoundry = isUseFoundryEnvEnabled()
+  useVertex = isUseVertexEnvEnabled()
+  skipBedrockAuth = isSkipBedrockAuthEnvEnabled()
+  skipFoundryAuth = isSkipFoundryAuthEnvEnabled()
+  skipVertexAuth = isSkipVertexAuthEnvEnabled()
+  skipAwsCredCache = isSkipAwsCredCacheEnvEnabled()
   // Only construct cloud clients when getAPIProvider selected that provider.
   // Gateway / firstParty fall through past these branches.
   if (requestProvider === 'bedrock' && useBedrock) {
@@ -1290,19 +1283,12 @@ export async function getAnthropicClient({
     const m = authorization.match(/^Bearer (.+)$/i)
     return m?.[1] ?? authorization
   }
-  try {
-    const residual =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../../utils/residualFinalEnvGates.js') as typeof import('../../utils/residualFinalEnvGates.js')
-    useAnthropicAws = residual.isAnthropicAwsProviderEnabled()
-    useMantle = residual.isMantleProviderEnabled()
-    skipAnthropicAwsAuth = residual.shouldSkipAnthropicAwsAuth()
-    skipMantleAuth = residual.shouldSkipMantleAuth()
-    peelAuth = residual.extractAuthorizationHeader
-    apiKeyFromAuthorizationHeader = residual.apiKeyFromAuthorizationHeader
-  } catch {
-    // keep raw env fallbacks + local peel helpers
-  }
+  useAnthropicAws = isAnthropicAwsProviderEnabled()
+  useMantle = isMantleProviderEnabled()
+  skipAnthropicAwsAuth = shouldSkipAnthropicAwsAuth()
+  skipMantleAuth = shouldSkipMantleAuth()
+  peelAuth = extractAuthorizationHeader
+  apiKeyFromAuthorizationHeader = apiKeyFromAuthorizationHeaderGate
 
   if (requestProvider === 'anthropicAws' && useAnthropicAws) {
     const { AnthropicAwsClient } = await import('./anthropicAwsClient.js')
@@ -1364,15 +1350,8 @@ export async function getAnthropicClient({
   let skipAnthropicGoogleCloudAuth = isEnvTruthy(
     process.env.CLAUDE_CODE_SKIP_ANTHROPIC_GOOGLE_CLOUD_AUTH,
   )
-  try {
-    const residual =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../../utils/residualFinalEnvGates.js') as typeof import('../../utils/residualFinalEnvGates.js')
-    useAnthropicGoogleCloud = residual.isAnthropicGoogleCloudProviderEnabled()
-    skipAnthropicGoogleCloudAuth = residual.shouldSkipAnthropicGoogleCloudAuth()
-  } catch {
-    // keep raw env fallbacks
-  }
+  useAnthropicGoogleCloud = isAnthropicGoogleCloudProviderEnabled()
+  skipAnthropicGoogleCloudAuth = shouldSkipAnthropicGoogleCloudAuth()
 
   if (requestProvider === 'anthropicGoogleCloud' && useAnthropicGoogleCloud) {
     ensureHomeEnvForCloudCredentials()
@@ -1663,17 +1642,10 @@ async function configureApiKeyHeaders(
   isNonInteractiveSession: boolean,
 ): Promise<string | null> {
   // Official HFI densable — trajectory runner injects bearer via env.
-  try {
-    const { getHfiBearerToken } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../../utils/residualFinalEnvGates.js') as typeof import('../../utils/residualFinalEnvGates.js')
-    const hfi = getHfiBearerToken()
-    if (hfi) {
-      headers['Authorization'] = `Bearer ${hfi}`
-      return null
-    }
-  } catch {
-    // residual helpers optional
+  const hfi = getHfiBearerToken()
+  if (hfi) {
+    headers['Authorization'] = `Bearer ${hfi}`
+    return null
   }
   // densable GMo: env AUTH_TOKEN wins; else apiKeyHelper. Return source for FTn.
   const fromEnv = process.env.ANTHROPIC_AUTH_TOKEN

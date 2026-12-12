@@ -106,6 +106,10 @@ import { getAntModelOverrideConfig } from '../utils/model/antModels.js'
 import { isMcpInstructionsDeltaEnabled } from '../utils/mcpInstructionsDelta.js'
 import { getCurrentMode } from 'src/modes/store.js'
 
+import {
+  isSimpleModeEnvEnabled,
+  isAttachmentsDisabled,
+} from '../utils/residualFinalEnvGates.js'
 // Dead code elimination: conditional imports for feature-gated modules
 /* eslint-disable @typescript-eslint/no-require-imports */
 const proactiveModule =
@@ -734,15 +738,7 @@ export async function getSystemPrompt(
     'prompt.section': clearSystemPromptSections,
   })
   // Official CLAUDE_CODE_SIMPLE densable.
-  let simpleMode = isEnvTruthy(process.env.CLAUDE_CODE_SIMPLE)
-  try {
-    const { isSimpleModeEnvEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js')
-    simpleMode = isSimpleModeEnvEnabled()
-  } catch {
-    // keep raw env fallback
-  }
+  let simpleMode = isSimpleModeEnvEnabled()
   const promptHooks = getPromptFunctionHooks()
   const hasSectionHook =
     promptHooks?.hasMatchingFunctionHook('prompt.section') === true
@@ -963,27 +959,9 @@ ${CYBER_RISK_INSTRUCTION}`,
     [
       'total_tokens_reminder',
       systemPromptSection('total_tokens_reminder', () => {
-        let attachmentsDisabled = isEnvTruthy(
-          process.env.CLAUDE_CODE_DISABLE_ATTACHMENTS,
-        )
-        try {
-          const { isAttachmentsDisabled } =
-            // eslint-disable-next-line @typescript-eslint/no-require-imports
-            require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js')
-          attachmentsDisabled = isAttachmentsDisabled()
-        } catch {
-          // keep raw env fallback
-        }
+        let attachmentsDisabled = isAttachmentsDisabled()
         // Official CLAUDE_CODE_SIMPLE densable (same path as getSystemPrompt).
-        let simpleModeEnv = isEnvTruthy(process.env.CLAUDE_CODE_SIMPLE)
-        try {
-          const { isSimpleModeEnvEnabled } =
-            // eslint-disable-next-line @typescript-eslint/no-require-imports
-            require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js')
-          simpleModeEnv = isSimpleModeEnvEnabled()
-        } catch {
-          // keep raw env fallback
-        }
+        let simpleModeEnv = isSimpleModeEnvEnabled()
         return buildTotalTokensSystemPromptSection({
           contextWindowTokens: getEffectiveContextWindowSize(model),
           simpleMode:

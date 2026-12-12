@@ -10,7 +10,6 @@ import {
   buildLeanSimpleSystemPrompt,
   CODE_MODE_STATIC_MCP_GUIDANCE,
 } from '../../../utils/simpleSystemPrompt.js'
-import { isReplStreamingPreviewEnabled } from '../../../utils/streamingToolJsonPreview.js'
 import { shouldEnableClaudeInChrome } from '../../../utils/claudeInChrome/setup.js'
 import { getChicagoEnabled } from '../../../utils/computerUse/gates.js'
 import {
@@ -57,20 +56,6 @@ describe('Code Mode host integrations (2.1.328)', () => {
       cyberRiskInstruction: 'Be safe.',
     })
     expect(onPrompt).toContain(CODE_MODE_STATIC_MCP_GUIDANCE)
-  })
-
-  test('isReplStreamingPreviewEnabled honors Code Mode when CLAUDE_REPL_VERBOSE is set', () => {
-    expect(isReplStreamingPreviewEnabled({ CLAUDE_REPL_VERBOSE: '1' })).toBe(
-      false,
-    )
-
-    enableCodeModeForTest()
-    expect(isReplStreamingPreviewEnabled({ CLAUDE_REPL_VERBOSE: '1' })).toBe(
-      true,
-    )
-    expect(isReplStreamingPreviewEnabled({ CLAUDE_REPL_VERBOSE: '0' })).toBe(
-      false,
-    )
   })
 
   test('Chrome and Computer Use are disabled when Code Mode is active', () => {

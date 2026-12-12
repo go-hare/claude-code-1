@@ -10,6 +10,7 @@ import { createHmac, randomBytes } from 'crypto'
 import type { PeerReceiptDropReason } from './peerReceipts.js'
 import { getBootstrapSessionHost, HostSlot } from './sessionHost.js'
 
+import { isRemoteEnvEnabled } from './residualFinalEnvGates.js'
 export type { PeerReceiptDropReason }
 import {
   type HarborKiteLimits,
@@ -441,13 +442,7 @@ export function setOwnBridgeHopAddressResolver(
 
 /** Gold `spe` — remote session id → `bridge:${id}` then HMAC in K2r. */
 function remoteSessionHopAddress(): string | undefined {
-  try {
-    const { isRemoteEnvEnabled } =
-      require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js')
-    if (!isRemoteEnvEnabled()) return undefined
-  } catch {
-    if (process.env.CLAUDE_CODE_REMOTE !== 'true') return undefined
-  }
+  if (!isRemoteEnvEnabled()) return undefined
   const id = process.env.CLAUDE_CODE_REMOTE_SESSION_ID ?? ''
   if (!(id.startsWith('session_') || id.startsWith('cse_'))) return undefined
   if (id.length === 0) return undefined

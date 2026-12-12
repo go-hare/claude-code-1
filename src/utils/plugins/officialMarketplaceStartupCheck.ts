@@ -30,6 +30,7 @@ import {
 } from './officialMarketplace.js'
 import { fetchOfficialMarketplaceFromGcs } from './officialMarketplaceGcs.js'
 
+import { isOfficialMarketplaceAutoinstallDisabled } from '../residualFinalEnvGates.js'
 /**
  * Reason why the official marketplace was not installed
  */
@@ -46,16 +47,7 @@ export type OfficialMarketplaceSkipReason =
  */
 export function isOfficialMarketplaceAutoInstallDisabled(): boolean {
   // Official DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL densable.
-  try {
-    const { isOfficialMarketplaceAutoinstallDisabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../residualFinalEnvGates.js') as typeof import('../residualFinalEnvGates.js')
-    return isOfficialMarketplaceAutoinstallDisabled()
-  } catch {
-    return isEnvTruthy(
-      process.env.CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL,
-    )
-  }
+  return isOfficialMarketplaceAutoinstallDisabled()
 }
 
 /**

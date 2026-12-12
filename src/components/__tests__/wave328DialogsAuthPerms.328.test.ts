@@ -123,7 +123,6 @@ describe('Wave 327-328 Dialogs / Auth / Permissions / Terminal Setup', () => {
 
   test('#471: question and plan approval dialogs use ConfigurableShortcutHint for chat:externalEditor', async () => {
     for (const rel of [
-      '../permissions/AskUserQuestionPermissionRequest/PreviewQuestionView.tsx',
       '../permissions/AskUserQuestionPermissionRequest/QuestionView.tsx',
       '../permissions/ExitPlanModePermissionRequest/ExitPlanModePermissionRequest.tsx',
     ]) {
