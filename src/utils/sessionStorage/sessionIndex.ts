@@ -1,5 +1,5 @@
 import { getOriginalCwd } from '../../bootstrap/state.js'
-import { builtInCommandNames } from '../../commands.js'
+import { getBuiltInCommandNames } from '../commandRegistry.js'
 import { COMMAND_NAME_TAG, TICK_TAG } from '../../constants/xml.js'
 import { type LogOption, sortLogs } from '../../types/logs.js'
 import { logForDebugging } from '../debug.js'
@@ -934,7 +934,7 @@ function extractFirstPromptFromChunk(chunk: string): string {
         if (commandNameTag) {
           const name = commandNameTag.replace(/^\//, '')
           const commandArgs = extractTag(result, 'command-args')?.trim() || ''
-          if (builtInCommandNames().has(name) || !commandArgs) {
+          if (getBuiltInCommandNames().has(name) || !commandArgs) {
             if (!firstCommandFallback) {
               firstCommandFallback = commandNameTag
             }

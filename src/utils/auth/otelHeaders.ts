@@ -7,7 +7,7 @@ import {
   logEvent,
 } from 'src/services/analytics/index.js'
 import { getIsNonInteractiveSession } from '../../bootstrap/state.js'
-import { checkHasTrustDialogAccepted } from '../config.js'
+import { checkHasTrustDialogAccepted } from '../config/trust.js'
 import { getCwd } from '../cwd.js'
 import { logForDebugging } from '../debug.js'
 import { errorMessage } from '../errors.js'

@@ -6,7 +6,6 @@
 // Always validate against actual API responses before relying on this for production features.
 
 import type { SubscriptionType } from '../services/oauth/types.js'
-import { setMockBillingAccessOverride } from '../utils/billing.js'
 import { getBootstrapSessionHost, HostSlot } from '../utils/sessionHost.js'
 import type { OverageDisabledReason } from './claudeAiLimits.js'
 
@@ -97,6 +96,7 @@ type MockRateLimitHostState = {
   mockSubscriptionType: SubscriptionType | null
   mockFastModeRateLimitDurationMs: number | null
   mockFastModeRateLimitExpiresAt: number | null
+  mockBillingAccessOverride: boolean | null
   exceededLimits: ExceededLimit[]
 }
 
@@ -107,6 +107,7 @@ const mockRateLimitHostSlot = new HostSlot<MockRateLimitHostState>(() => ({
   mockSubscriptionType: null,
   mockFastModeRateLimitDurationMs: null,
   mockFastModeRateLimitExpiresAt: null,
+  mockBillingAccessOverride: null,
   exceededLimits: [],
 }))
 
@@ -903,6 +904,14 @@ export function shouldUseMockSubscription(): boolean {
     state.mockSubscriptionType !== null &&
     process.env.USER_TYPE === 'ant'
   )
+}
+
+export function setMockBillingAccessOverride(value: boolean | null): void {
+  getMockRateLimitState().mockBillingAccessOverride = value
+}
+
+export function getMockBillingAccessOverride(): boolean | null {
+  return getMockRateLimitState().mockBillingAccessOverride
 }
 
 // Mock billing access (admin vs non-admin)

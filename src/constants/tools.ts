@@ -1,51 +1,52 @@
 // biome-ignore-all assist/source/organizeImports: ANT-ONLY import markers must not be reordered
 import { feature } from 'bun:bundle'
-import { EXIT_PLAN_MODE_V2_TOOL_NAME } from 'src/tools/ExitPlanModeTool/constants.js'
-import { ENTER_PLAN_MODE_TOOL_NAME } from 'src/tools/EnterPlanModeTool/constants.js'
-import { AGENT_TOOL_NAME } from 'src/tools/AgentTool/constants.js'
-import { ASK_USER_QUESTION_TOOL_NAME } from 'src/tools/AskUserQuestionTool/prompt.js'
-import { TASK_STOP_TOOL_NAME } from 'src/tools/TaskStopTool/prompt.js'
-import { FILE_READ_TOOL_NAME } from 'src/tools/FileReadTool/prompt.js'
-import { WEB_SEARCH_TOOL_NAME } from 'src/tools/WebSearchTool/prompt.js'
-import { TODO_WRITE_TOOL_NAME } from 'src/tools/TodoWriteTool/constants.js'
-import { GREP_TOOL_NAME } from 'src/tools/GrepTool/prompt.js'
-import { WEB_FETCH_TOOL_NAME } from 'src/tools/WebFetchTool/prompt.js'
-import { GLOB_TOOL_NAME } from 'src/tools/GlobTool/prompt.js'
-import { SHELL_TOOL_NAMES } from '../utils/shell/shellToolUtils.js'
-import { FILE_EDIT_TOOL_NAME } from 'src/tools/FileEditTool/constants.js'
-import { FILE_WRITE_TOOL_NAME } from 'src/tools/FileWriteTool/prompt.js'
-import { NOTEBOOK_EDIT_TOOL_NAME } from 'src/tools/NotebookEditTool/constants.js'
-import { SKILL_TOOL_NAME } from 'src/tools/SkillTool/constants.js'
-import { SEND_MESSAGE_TOOL_NAME } from 'src/tools/SendMessageTool/constants.js'
-import { TASK_CREATE_TOOL_NAME } from 'src/tools/TaskCreateTool/constants.js'
-import { TASK_GET_TOOL_NAME } from 'src/tools/TaskGetTool/constants.js'
-import { TASK_LIST_TOOL_NAME } from 'src/tools/TaskListTool/constants.js'
-import { TASK_UPDATE_TOOL_NAME } from 'src/tools/TaskUpdateTool/constants.js'
-import { SEARCH_EXTRA_TOOLS_TOOL_NAME } from 'src/tools/SearchExtraToolsTool/constants.js'
-import { SYNTHETIC_OUTPUT_TOOL_NAME } from 'src/tools/SyntheticOutputTool/SyntheticOutputTool.js'
-import { SLEEP_TOOL_NAME } from 'src/tools/SleepTool/prompt.js'
-import { LSP_TOOL_NAME } from 'src/tools/LSPTool/prompt.js'
-import { EXECUTE_TOOL_NAME } from 'src/tools/ExecuteTool/constants.js'
-import { ENTER_WORKTREE_TOOL_NAME } from 'src/tools/EnterWorktreeTool/constants.js'
-import { EXIT_WORKTREE_TOOL_NAME } from 'src/tools/ExitWorktreeTool/constants.js'
 import { WORKFLOW_TOOL_NAME } from '@claude-code/workflow-engine'
+import { GET_TASK_TOOL_NAME } from '../utils/bashTaskDeliveryOutcomes.js'
+import { SHELL_TOOL_NAMES } from '../utils/shell/shellToolUtils.js'
 import {
+  AGENT_TOOL_NAME,
+  ARTIFACT_TOOL_NAME,
+  ASK_USER_QUESTION_TOOL_NAME,
   CRON_CREATE_TOOL_NAME,
   CRON_DELETE_TOOL_NAME,
   CRON_LIST_TOOL_NAME,
-} from 'src/tools/ScheduleCronTool/prompt.js'
-import { OBSERVER_REPORT_TOOL_NAME } from 'src/tools/ObserverReportTool/constants.js'
-import { SUBAGENT_HANDBACK_TOOL_NAME } from 'src/tools/SubagentHandbackTool/constants.js'
-import { ARTIFACT_TOOL_NAME } from 'src/tools/ArtifactTool/prompt.js'
-import { OFFER_CHROME_SETUP_TOOL_NAME } from 'src/tools/OfferChromeSetupTool/OfferChromeSetupTool.js'
-import { SHOW_ONBOARDING_ROLE_PICKER_TOOL_NAME } from 'src/tools/ShowOnboardingRolePickerTool/ShowOnboardingRolePickerTool.js'
-import { GET_TASK_TOOL_NAME } from '../utils/bashTaskDeliveryOutcomes.js'
+  ENTER_PLAN_MODE_TOOL_NAME,
+  ENTER_WORKTREE_TOOL_NAME,
+  EXECUTE_TOOL_NAME,
+  EXIT_PLAN_MODE_V2_TOOL_NAME,
+  EXIT_WORKTREE_TOOL_NAME,
+  FILE_EDIT_TOOL_NAME,
+  FILE_READ_TOOL_NAME,
+  FILE_WRITE_TOOL_NAME,
+  GLOB_TOOL_NAME,
+  GREP_TOOL_NAME,
+  LSP_TOOL_NAME,
+  NOTEBOOK_EDIT_TOOL_NAME,
+  OBSERVER_REPORT_TOOL_NAME,
+  OFFER_CHROME_SETUP_TOOL_NAME,
+  SEARCH_EXTRA_TOOLS_TOOL_NAME,
+  SEND_MESSAGE_TOOL_NAME,
+  SHOW_ONBOARDING_ROLE_PICKER_TOOL_NAME,
+  SKILL_TOOL_NAME,
+  SLEEP_TOOL_NAME,
+  SUBAGENT_HANDBACK_TOOL_NAME,
+  SYNTHETIC_OUTPUT_TOOL_NAME,
+  TASK_CREATE_TOOL_NAME,
+  TASK_GET_TOOL_NAME,
+  TASK_LIST_TOOL_NAME,
+  TASK_OUTPUT_TOOL_NAME,
+  TASK_STOP_TOOL_NAME,
+  TASK_UPDATE_TOOL_NAME,
+  TEAM_CREATE_TOOL_NAME,
+  TEAM_DELETE_TOOL_NAME,
+  TODO_WRITE_TOOL_NAME,
+  WEB_FETCH_TOOL_NAME,
+  WEB_SEARCH_TOOL_NAME,
+} from './toolNames.js'
 
 // Legacy retired tool names retained for backwards-compatible filtering and
 // orchestration exclusions.
-export const TASK_OUTPUT_TOOL_NAME = 'TaskOutput'
-export const TEAM_CREATE_TOOL_NAME = 'TeamCreate'
-export const TEAM_DELETE_TOOL_NAME = 'TeamDelete'
+export { TASK_OUTPUT_TOOL_NAME, TEAM_CREATE_TOOL_NAME, TEAM_DELETE_TOOL_NAME }
 
 export const ALL_AGENT_DISALLOWED_TOOLS = new Set([
   TASK_OUTPUT_TOOL_NAME,

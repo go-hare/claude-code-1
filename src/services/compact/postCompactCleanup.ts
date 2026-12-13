@@ -5,7 +5,7 @@ import {
   getUserContext,
   prefetchGitStatusForCompaction,
 } from '../../context.js'
-import { clearSpeculativeChecks } from 'src/tools/BashTool/bashPermissions.js'
+import { clearRegisteredSpeculativeChecks } from '../../utils/bash/speculativeClassifierRegistry.js'
 import { resetSentSkillNames } from '../../utils/attachments.js'
 import { clearClassifierApprovals } from '../../utils/classifierApprovals.js'
 import { resetGetMemoryFilesCache } from '../../utils/claudemd.js'
@@ -105,7 +105,7 @@ export function runPostCompactCleanup(querySource?: QuerySource): void {
     )
   }
   clearClassifierApprovals()
-  clearSpeculativeChecks()
+  clearRegisteredSpeculativeChecks()
   // 2.1.304 #1016: reset sentSkillNames so skill_listing is re-sent post-compact.
   resetSentSkillNames()
   clearBetaTracingState()

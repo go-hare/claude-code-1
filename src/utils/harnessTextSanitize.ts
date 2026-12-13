@@ -26,7 +26,7 @@ import {
 import { createHash } from 'node:crypto'
 import { neutralizeConfusableTagOpens } from './confusableTagScrub.js'
 import { AGENT_TOOL_NAME } from 'src/tools/AgentTool/constants.js'
-import { formatWebFetchSavedFilesNote } from 'src/tools/AgentTool/built-in/webFetchAgent.js'
+import { formatWebFetchSavedFilesNote } from './webFetchAgentHelpers.js'
 import {
   countHandbackProvenanceLines,
   frameHandbackReport,

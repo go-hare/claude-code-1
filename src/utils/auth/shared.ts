@@ -1,3 +1,4 @@
+import { CLAUDE_AI_INFERENCE_SCOPE } from '../../constants/oauth.js'
 import { isEnvTruthy } from '../envUtils.js'
 import { getErrnoCode } from '../errors.js'
 
@@ -69,4 +70,23 @@ export class OAuthRefreshDiskFullError extends Error {
     )
     this.name = 'OAuthRefreshDiskFullError'
   }
+}
+
+/**
+ * Check if the user has Claude.ai authentication scope
+ * @private Only call this if you're OAuth / auth related code!
+ */
+export function shouldUseClaudeAIAuth(scopes: string[] | undefined): boolean {
+  return Boolean(scopes?.includes(CLAUDE_AI_INFERENCE_SCOPE))
+}
+
+export function isOAuthTokenExpired(expiresAt: number | null): boolean {
+  if (expiresAt === null) {
+    return false
+  }
+
+  const bufferTime = 5 * 60 * 1000
+  const now = Date.now()
+  const expiresWithBuffer = now + bufferTime
+  return expiresWithBuffer >= expiresAt
 }

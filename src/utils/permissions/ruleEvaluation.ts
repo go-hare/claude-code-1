@@ -17,10 +17,10 @@ import {
   didAccountMemoryHookRewriteInput,
   accountMemoryHookRewriteDenied,
 } from '../hooks/toolCallManagedPass.js'
-import {
-  recordSandboxStateAtHookRewrite,
-  shouldUseSandbox,
-} from 'src/tools/BashTool/shouldUseSandbox.js'
+function getShouldUseSandboxMod(): typeof import('src/tools/BashTool/shouldUseSandbox.js') {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  return require('src/tools/BashTool/shouldUseSandbox.js') as typeof import('src/tools/BashTool/shouldUseSandbox.js')
+}
 import {
   persistPermissionUpdates,
   applyPermissionUpdates,
@@ -258,10 +258,11 @@ export async function runPermissionRequestHooksForHeadlessAgent(
             }),
             shellType: shellType as 'bash' | 'powershell',
           }
-          recordSandboxStateAtHookRewrite(
+          const sandboxMod = getShouldUseSandboxMod()
+          sandboxMod.recordSandboxStateAtHookRewrite(
             toolUseID,
             rewrittenSandboxInput,
-            shouldUseSandbox(rewrittenSandboxInput),
+            sandboxMod.shouldUseSandbox(rewrittenSandboxInput),
           )
         }
         // Persist permission updates if provided
@@ -411,7 +412,7 @@ export async function checkRuleBasedPermissions(
       !isSandboxAutoAllowSuspended(toolPermissionContext, context) &&
       SandboxManager.isSandboxingEnabled() &&
       SandboxManager.isAutoAllowBashIfSandboxedEnabled() &&
-      shouldUseSandbox(input)
+      getShouldUseSandboxMod().shouldUseSandbox(input)
 
     if (!canSandboxAutoAllow) {
       return {
@@ -609,7 +610,7 @@ export async function hasPermissionsToUseToolInner(
       !isSandboxAutoAllowSuspended(toolPermissionContext, context) &&
       SandboxManager.isSandboxingEnabled() &&
       SandboxManager.isAutoAllowBashIfSandboxedEnabled() &&
-      shouldUseSandbox(input)
+      getShouldUseSandboxMod().shouldUseSandbox(input)
 
     if (!canSandboxAutoAllow) {
       return {

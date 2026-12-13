@@ -24,7 +24,7 @@ import {
   parsePositiveIntFromFrontmatter,
   recordFrontmatterTooLargeFile,
 } from '../frontmatterParser.js'
-import { validateAgentMarkdownName } from 'src/tools/AgentTool/loadAgentsDir.js'
+import { validateAgentMarkdownName } from '../agents/agentHelpers.js'
 import { parseAgentFrontmatterCacheTtl } from '../promptCacheTtl.js'
 import { getFsImplementation, isDuplicatePath } from '../fsOperations.js'
 import {

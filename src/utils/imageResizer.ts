@@ -228,12 +228,8 @@ function hashString(str: string): number {
   return hash >>> 0
 }
 
-export type ImageDimensions = {
-  originalWidth?: number
-  originalHeight?: number
-  displayWidth?: number
-  displayHeight?: number
-}
+import type { ImageDimensions } from '../types/textInputTypes.js'
+export type { ImageDimensions } from '../types/textInputTypes.js'
 
 export interface ResizeResult {
   buffer: Buffer

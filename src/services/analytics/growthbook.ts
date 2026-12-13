@@ -7,10 +7,10 @@ import {
 } from '../../bootstrap/state.js'
 import { getGrowthBookClientKey } from '../../constants/keys.js'
 import {
-  checkHasTrustDialogAccepted,
   getGlobalConfig,
   saveGlobalConfig,
-} from '../../utils/config.js'
+} from '../../utils/config/storage.js'
+import { checkHasTrustDialogAccepted } from '../../utils/config/trust.js'
 import { logForDebugging } from '../../utils/debug.js'
 import { toError } from '../../utils/errors.js'
 import { checkAndRefreshOAuthTokenIfNeeded } from '../../utils/auth.js'

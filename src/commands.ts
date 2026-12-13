@@ -1383,35 +1383,17 @@ export function filterCommandsForRemoteMode(commands: Command[]): Command[] {
   return commands.filter(cmd => REMOTE_SAFE_COMMANDS.has(cmd))
 }
 
-export function findCommand(
-  commandName: string,
-  commands: Command[],
-): Command | undefined {
-  return commands.find(
-    _ =>
-      _.name === commandName ||
-      getCommandName(_) === commandName ||
-      _.aliases?.includes(commandName),
-  )
-}
-
-export function hasCommand(commandName: string, commands: Command[]): boolean {
-  return findCommand(commandName, commands) !== undefined
-}
-
-// biome-ignore lint/suspicious/noControlCharactersInRegex: intentional ASCII-range check for mYe comparator
-const ASCII_NAME_RE = /^[\x00-\x7f]*$/
-
-/**
- * Official `mYe` (2.1.293 #330) — sort ASCII names before non-ASCII names.
- */
-export function compareAsciiFirst(a: string, b: string): number {
-  const aAscii = ASCII_NAME_RE.test(a)
-  if (aAscii !== ASCII_NAME_RE.test(b)) return aAscii ? -1 : 1
-  if (aAscii) return a.localeCompare(b)
-  if (a === b) return 0
-  return a < b ? -1 : 1
-}
+import {
+  compareAsciiFirst,
+  findCommand,
+  hasCommand,
+  registerCommandRegistryHooks,
+} from './utils/commandRegistry.js'
+export {
+  compareAsciiFirst,
+  findCommand,
+  hasCommand,
+} from './utils/commandRegistry.js'
 
 export function getCommand(commandName: string, commands: Command[]): Command {
   const command = findCommand(commandName, commands)
@@ -1471,3 +1453,9 @@ export function formatDescriptionWithSource(cmd: Command): string {
 
   return `${cmd.description} (${getSettingSourceName(cmd.source)})`
 }
+
+registerCommandRegistryHooks({
+  builtInCommandNames,
+  clearCommandsCache,
+  getBridgeCommandSafety,
+})

@@ -5,7 +5,7 @@ import type {
   ToolResultBlockParam,
 } from '@anthropic-ai/sdk/resources/index.mjs'
 import { BASH_TOOL_NAME } from 'src/tools/BashTool/toolName.js'
-import { formatOutput } from 'src/tools/BashTool/utils.js'
+import { formatOutput } from './shell/formatOutput.js'
 import type {
   NotebookCell,
   NotebookCellOutput,

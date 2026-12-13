@@ -11,7 +11,7 @@ import {
   isMcpTask,
   McpTaskQuestionController,
   type McpTaskQuestionSurfaceState,
-} from '../../tasks/McpTask/McpTask.js'
+} from '../../utils/task/mcpTaskElicitation.js'
 import type { ElicitRequestParams, ElicitResult } from './types.js'
 import type { AppState } from '../../state/AppState.js'
 import {

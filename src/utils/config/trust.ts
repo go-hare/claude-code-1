@@ -5,7 +5,10 @@ import {
 } from '../../bootstrap/state.js'
 import { getCwd } from '../cwd.js'
 import { isEnvTruthy } from '../envUtils.js'
-import { findCanonicalGitRootUncached, findGitRootUncached } from '../git.js'
+import {
+  findCanonicalGitRootUncached,
+  findGitRootUncached,
+} from '../git/gitRoot.js'
 import { logError } from '../log.js'
 import { normalizePathForConfigKey } from '../path.js'
 import { HostSlot } from '../sessionHost.js'

@@ -23,7 +23,6 @@ import {
   getCanonicalName,
   getMarketingNameForModel,
 } from '../utils/model/model.js'
-import { getSkillToolCommands } from 'src/commands.js'
 import { SKILL_TOOL_NAME } from 'src/tools/SkillTool/constants.js'
 import { getOutputStyleConfig } from './outputStyles.js'
 import type {
@@ -37,7 +36,7 @@ import {
   EXPLORE_AGENT,
   EXPLORE_AGENT_MIN_QUERIES,
 } from 'src/tools/AgentTool/built-in/exploreAgent.js'
-import { areExplorePlanAgentsEnabled } from 'src/tools/AgentTool/builtInAgents.js'
+import { areExplorePlanAgentsEnabled } from '../utils/explorePlanAgentsGate.js'
 import {
   isScratchpadEnabled,
   getScratchpadDir,
@@ -62,7 +61,12 @@ import { getFeatureValue_CACHED_MAY_BE_STALE } from 'src/services/analytics/grow
 import { getEffectiveContextWindowSize } from '../services/compact/autoCompact.js'
 import { buildTotalTokensSystemPromptSection } from '../utils/totalTokensReminder.js'
 import { shouldUseGlobalCacheScope } from '../utils/betas.js'
-import { isForkSubagentProductEnabled } from 'src/tools/AgentTool/forkSubagent.js'
+function isForkSubagentProductEnabled(): boolean {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  return (
+    require('src/tools/AgentTool/forkSubagent.js') as typeof import('src/tools/AgentTool/forkSubagent.js')
+  ).isForkSubagentProductEnabled()
+}
 import {
   getActDontRederiveSection,
   getInvestigateFirstSection,
@@ -805,7 +809,7 @@ export async function getSystemPrompt(
 
   const cwd = getCwd()
   const [skillToolCommands, outputStyleConfig, envInfo] = await Promise.all([
-    getSkillToolCommands(cwd),
+    import('src/commands.js').then(m => m.getSkillToolCommands(cwd)),
     getOutputStyleConfig(),
     computeSimpleEnvInfo(model, additionalWorkingDirectories),
   ])

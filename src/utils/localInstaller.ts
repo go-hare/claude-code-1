@@ -7,7 +7,7 @@ import { join } from 'path'
 import {
   type InstallOutcome,
   classifyNpmInstallFailure,
-} from './autoUpdater.js'
+} from './npmInstallClassifier.js'
 import { type ReleaseChannel, saveGlobalConfig } from './config.js'
 import { getClaudeConfigHomeDir } from './envUtils.js'
 import { getErrnoCode } from './errors.js'

@@ -5,7 +5,6 @@ import {
   getMockSubscriptionType,
   shouldUseMockSubscription,
 } from '../../services/mockRateLimits.js'
-import { shouldUseClaudeAIAuth } from '../../services/oauth/client.js'
 import type {
   OAuthTokens,
   SubscriptionType,
@@ -16,11 +15,8 @@ import {
   rateLimitTierFromTokenOrDispatcher,
   subscriptionFromTokenOrDispatcher,
 } from '../bgDispatcherAccount.js'
-import {
-  type AccountInfo,
-  getGlobalConfig,
-  readGlobalConfigFromDisk,
-} from '../config.js'
+import type { AccountInfo } from '../config/schema.js'
+import { getGlobalConfig, readGlobalConfigFromDisk } from '../config/storage.js'
 import { logForDebugging } from '../debug.js'
 import { isBareMode, isEnvTruthy } from '../envUtils.js'
 import { getSettings_DEPRECATED } from '../settings/settings.js'
@@ -30,7 +26,11 @@ import {
   hasAnthropicApiKeyAuth,
 } from './apiKey.js'
 import { getClaudeAIOAuthTokens } from './oauthTokens.js'
-import { type ApiKeySource, isManagedOAuthContext } from './shared.js'
+import {
+  type ApiKeySource,
+  isManagedOAuthContext,
+  shouldUseClaudeAIAuth,
+} from './shared.js'
 
 import {
   isUseBedrockEnvEnabled,

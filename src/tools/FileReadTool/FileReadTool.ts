@@ -415,18 +415,15 @@ function wrapAllowLargeError(
  * Survives toolExecution so a `read_truncation_notice` attachment can be
  * emitted without polluting file content (content stays pure page bytes).
  */
-const tokenCapBannerByOutput = new WeakMap<object, string>()
+import {
+  getTokenCapBanner,
+  storeTokenCapBanner,
+} from 'src/utils/fileReadTokenCap.js'
+export {
+  getTokenCapBanner,
+  storeTokenCapBanner,
+} from 'src/utils/fileReadTokenCap.js'
 const nonTextReadNoticeByOutput = new WeakMap<object, NonTextReason>()
-
-/** densable YAu */
-export function storeTokenCapBanner(data: object, banner: string): void {
-  tokenCapBannerByOutput.set(data, banner)
-}
-
-/** densable XAu */
-export function getTokenCapBanner(data: object): string | undefined {
-  return tokenCapBannerByOutput.get(data)
-}
 
 /** densable P3e — banner prefix for token-cap auto-page */
 const TOKEN_CAP_BANNER_PREFIX = '[Truncated: PARTIAL view — '

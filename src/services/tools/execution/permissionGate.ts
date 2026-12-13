@@ -7,9 +7,9 @@
  *   speculative Bash classifier startup
  */
 
+import { BASH_TOOL_NAME } from 'src/constants/toolNames.js'
 import type { BashToolInput } from 'src/tools/BashTool/BashTool.js'
-import { startSpeculativeClassifierCheck } from 'src/tools/BashTool/bashPermissions.js'
-import { BASH_TOOL_NAME } from 'src/tools/BashTool/toolName.js'
+import { startRegisteredSpeculativeClassifierCheck } from 'src/utils/bash/speculativeClassifierRegistry.js'
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
@@ -671,7 +671,7 @@ export async function validateAndPrepareToolInput(opts: {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const { getToolPermissionContextFromLayers } =
       require('../../../engine/permissionLayerReaders.js') as typeof import('../../../engine/permissionLayerReaders.js')
-    startSpeculativeClassifierCheck(
+    startRegisteredSpeculativeClassifierCheck(
       (parsedInput.data as BashToolInput).command,
       getToolPermissionContextFromLayers(toolUseContext),
       toolUseContext.abortController.signal,

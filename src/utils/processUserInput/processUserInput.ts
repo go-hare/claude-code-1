@@ -8,10 +8,12 @@ import { logEvent } from 'src/services/analytics/index.js'
 import { getContentText } from 'src/utils/messages.js'
 import {
   findCommand,
-  getBridgeCommandSafety,
+  getRegisteredBridgeCommandSafety,
+} from '../commandRegistry.js'
+import {
   getCommandName,
   type LocalJSXCommandContext,
-} from '../../commands.js'
+} from '../../types/command.js'
 import type { CanUseToolFn } from '../../hooks/useCanUseTool.js'
 import type { IDESelection } from '../../hooks/useIdeSelection.js'
 import type { SetToolJSXFn, ToolUseContext } from '../../Tool.js'
@@ -1688,7 +1690,7 @@ async function processUserInputBase(
       ? findCommand(parsed.commandName, context.options.commands)
       : undefined
     if (cmd) {
-      const safety = getBridgeCommandSafety(cmd, parsed?.args ?? '')
+      const safety = getRegisteredBridgeCommandSafety(cmd, parsed?.args ?? '')
       if (safety.ok) {
         effectiveSkipSlash = false
       } else {

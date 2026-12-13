@@ -3,98 +3,8 @@ import { colorize } from '@anthropic/ink'
 import { env } from './env.js'
 import { getBootstrapSessionHost, HostSlot } from './sessionHost.js'
 
-export type Theme = {
-  autoAccept: string
-  autoAcceptShimmer: string
-  skill: string
-  bashBorder: string
-  claude: string
-  claudeShimmer: string // Lighter version of claude color for shimmer effect
-  claudeBlue_FOR_SYSTEM_SPINNER: string
-  claudeBlueShimmer_FOR_SYSTEM_SPINNER: string
-  permission: string
-  permissionShimmer: string // Lighter version of permission color for shimmer effect
-  planMode: string
-  ide: string
-  promptBorder: string
-  promptBorderShimmer: string // Lighter version of promptBorder color for shimmer effect
-  text: string
-  inverseText: string
-  inactive: string
-  inactiveShimmer: string // Lighter version of inactive color for shimmer effect
-  subtle: string
-  suggestion: string
-  remember: string
-  background: string
-  // Semantic colors
-  success: string
-  error: string
-  warning: string
-  merged: string
-  warningShimmer: string // Lighter version of warning color for shimmer effect
-  // Diff colors
-  diffAdded: string
-  diffRemoved: string
-  diffAddedDimmed: string
-  diffRemovedDimmed: string
-  // Word-level diff highlighting
-  diffAddedWord: string
-  diffRemovedWord: string
-  // Agent colors
-  red_FOR_SUBAGENTS_ONLY: string
-  blue_FOR_SUBAGENTS_ONLY: string
-  green_FOR_SUBAGENTS_ONLY: string
-  yellow_FOR_SUBAGENTS_ONLY: string
-  purple_FOR_SUBAGENTS_ONLY: string
-  orange_FOR_SUBAGENTS_ONLY: string
-  pink_FOR_SUBAGENTS_ONLY: string
-  cyan_FOR_SUBAGENTS_ONLY: string
-  // Grove colors
-  professionalBlue: string
-  // Chrome colors
-  chromeYellow: string
-  // TUI V2 colors
-  clawd_body: string
-  clawd_background: string
-  userMessageBackground: string
-  userMessageBackgroundHover: string
-  /** densable Tyn `Hr` sidebar fill — gold palette, not invented. */
-  composerSidebarBackground: string
-  /** Message-actions selection. Cool shift toward `suggestion` blue; distinct from default AND userMessageBackground. */
-  messageActionsBackground: string
-  /** Text-selection highlight background (alt-screen mouse selection). Solid
-   *  bg that REPLACES the cell's bg while preserving its fg — matches native
-   *  terminal selection. Previously SGR-7 inverse (swapped fg/bg per cell),
-   *  which fragmented badly over syntax highlighting. */
-  selectionBg: string
-  bashMessageBackgroundColor: string
-
-  memoryBackgroundColor: string
-  rate_limit_fill: string
-  rate_limit_empty: string
-  fastMode: string
-  fastModeShimmer: string
-  /** densable effortUltra — ultracode border chip (electric violet). */
-  effortUltra: string
-  // Brief/assistant mode label colors
-  briefLabelYou: string
-  briefLabelClaude: string
-  // Rainbow colors for ultrathink keyword highlighting
-  rainbow_red: string
-  rainbow_orange: string
-  rainbow_yellow: string
-  rainbow_green: string
-  rainbow_blue: string
-  rainbow_indigo: string
-  rainbow_violet: string
-  rainbow_red_shimmer: string
-  rainbow_orange_shimmer: string
-  rainbow_yellow_shimmer: string
-  rainbow_green_shimmer: string
-  rainbow_blue_shimmer: string
-  rainbow_indigo_shimmer: string
-  rainbow_violet_shimmer: string
-}
+import type { Theme, ThemeName } from '../types/theme.js'
+export type { Theme, ThemeName } from '../types/theme.js'
 
 export const THEME_NAMES = [
   'dark',
@@ -103,10 +13,7 @@ export const THEME_NAMES = [
   'dark-daltonized',
   'light-ansi',
   'dark-ansi',
-] as const
-
-/** A renderable theme. Always resolvable to a concrete color palette. */
-export type ThemeName = (typeof THEME_NAMES)[number]
+] as const satisfies readonly ThemeName[]
 
 export const THEME_SETTINGS = ['auto', ...THEME_NAMES] as const
 

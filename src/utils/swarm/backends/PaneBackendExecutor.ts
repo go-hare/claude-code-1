@@ -23,7 +23,7 @@ import {
   recordSpawnedTeammatePane,
   untrackSpawnedTeammatePane,
 } from '../teamHelpers.js'
-import { assignTeammateColor } from '../teammateLayoutManager.js'
+import { assignTeammateColor } from '../teammateColor.js'
 import { isInsideTmux } from './detection.js'
 import type {
   BackendType,

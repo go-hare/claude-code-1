@@ -10,6 +10,9 @@ export const FLAG_SETTINGS_MAX_BYTES = 2 * 1024 * 1024
  * All possible sources where settings can come from
  * Order matters - later sources override earlier ones
  */
+import type { SettingSource } from '../../types/settings.js'
+export type { SettingSource } from '../../types/settings.js'
+
 export const SETTING_SOURCES = [
   // User settings (global)
   'userSettings',
@@ -25,9 +28,7 @@ export const SETTING_SOURCES = [
 
   // Policy settings (managed-settings.json or remote settings from API)
   'policySettings',
-] as const
-
-export type SettingSource = (typeof SETTING_SOURCES)[number]
+] as const satisfies readonly SettingSource[]
 
 export function getSettingSourceName(source: SettingSource): string {
   switch (source) {

@@ -8,14 +8,13 @@ import type { QuerySource } from '../constants/querySource.js'
 import { isEnvTruthy } from './envUtils.js'
 import { createAbortController } from './abortController.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../services/analytics/growthbook.js'
-import { SKILL_TOOL_NAME } from 'src/tools/SkillTool/constants.js'
+import { SKILL_TOOL_NAME } from '../constants/toolNames.js'
 import { getIsNonInteractiveSession, getSessionId } from '../bootstrap/state.js'
 import { shouldSurfaceFailedMcpServers } from './surfaceFailedMcpServers.js'
 import { mapFailedMcpServersForDelta } from './searchExtraTools.js'
 import { getCompanionIntroAttachment } from '../buddy/prompt.js'
 import { isTodoV2Enabled } from './tasks.js'
 import { isAgentSwarmsEnabled } from './agentSwarmsEnabled.js'
-import { getAgentAskNoticeAttachment } from '../tasks/LocalAgentTask/LocalAgentTask.js'
 import { getMessagesAfterCompactBoundary } from './messages.js'
 import {
   logEvent,
@@ -625,16 +624,17 @@ export async function getAttachments(
           getUnifiedTaskAttachments(toolUseContext),
         ),
         // Official 2.1.327 (#426): surface background agents waiting >=30s on permission prompts.
-        maybe('agent_ask_notice', () => {
+        maybe('agent_ask_notice', async () => {
+          const { getAgentAskNoticeAttachment } = await import(
+            '../tasks/LocalAgentTask/LocalAgentTask.js'
+          )
           const registry = toolUseContext.taskRegistry ?? {
             get: (id: string) => toolUseContext.getAppState().tasks[id],
           }
-          return Promise.resolve(
-            getAgentAskNoticeAttachment(
-              getSessionId(),
-              registry,
-              getMessagesAfterCompactBoundary(messages ?? []),
-            ),
+          return getAgentAskNoticeAttachment(
+            getSessionId(),
+            registry,
+            getMessagesAfterCompactBoundary(messages ?? []),
           )
         }),
         maybe('async_hook_responses', async () =>

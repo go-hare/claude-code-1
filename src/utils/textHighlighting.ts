@@ -7,20 +7,8 @@ import {
   tokenize,
   undoAnsiCodes,
 } from '@alcalzone/ansi-tokenize'
-import type { Color } from '@anthropic/ink'
-import type { Theme } from './theme.js'
-
-export type TextHighlight = {
-  start: number
-  end: number
-  /** Theme key or raw Ink Color (densable spellcheck underline uses either). */
-  color: keyof Theme | Color | undefined
-  dimColor?: boolean
-  inverse?: boolean
-  underline?: boolean
-  shimmerColor?: keyof Theme
-  priority: number
-}
+import type { TextHighlight } from '../types/textInputTypes.js'
+export type { TextHighlight } from '../types/textInputTypes.js'
 
 export type TextSegment = {
   text: string

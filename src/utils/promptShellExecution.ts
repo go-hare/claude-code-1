@@ -9,8 +9,7 @@ import {
 import { dirname, isAbsolute, join, resolve, sep } from 'path'
 import { getSessionId } from '../bootstrap/state.js'
 import type { Tool, ToolUseContext } from '../Tool.js'
-import { BashTool } from 'src/tools/BashTool/BashTool.js'
-import { BASH_TOOL_NAME } from 'src/tools/BashTool/toolName.js'
+import { BASH_TOOL_NAME } from '../constants/toolNames.js'
 import { parseForSecurity } from './bash/ast.js'
 import { getCwd } from './cwd.js'
 import { logForDebugging } from './debug.js'
@@ -150,7 +149,7 @@ export function validatePromptShellCommands(
   return extractPromptShellCommands(text).map(entry => {
     const parsed = shellTool.inputSchema.safeParse({ command: entry.command })
     const hasInvisibleChar =
-      shellTool !== BashTool &&
+      shellTool.name !== BASH_TOOL_NAME &&
       INVISIBLE_PROMPT_SHELL_CHAR_RE.test(entry.command)
     if (parsed.success && !hasInvisibleChar) {
       return entry
@@ -724,7 +723,7 @@ export async function executeShellCommandsInPrompt(
   const shellTool: PromptShellTool =
     shell === 'powershell' && isPowerShellToolEnabled()
       ? getPowerShellTool()
-      : BashTool
+      : (await import('src/tools/BashTool/BashTool.js')).BashTool
 
   const commands = validatePromptShellCommands(
     text,
@@ -792,7 +791,7 @@ export async function executeShellCommandsInPrompt(
         // stop until explicitly allowed (outside auto mode and bypass).
         const currentMode = context.getAppState().toolPermissionContext.mode
         const withholdBareGitGrants =
-          shellTool === BashTool &&
+          shellTool.name === BASH_TOOL_NAME &&
           currentMode !== 'auto' &&
           currentMode !== 'bypassPermissions' &&
           (await shouldWithholdSkillInlineGitGrants(command))

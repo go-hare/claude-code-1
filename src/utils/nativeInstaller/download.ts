@@ -41,7 +41,7 @@ import {
   jsonStringify,
   writeFileSync_DEPRECATED,
 } from '../slowOperations.js'
-import { getBinaryName, getPlatform } from './installer.js'
+import { getBinaryName, getPlatform } from './platform.js'
 
 const GCS_BUCKET_URL = 'https://downloads.claude.ai/claude-code-releases'
 export const ARTIFACTORY_REGISTRY_URL =

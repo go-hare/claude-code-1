@@ -49,24 +49,22 @@ import {
 } from './shellConfig.js'
 import { jsonParse } from './slowOperations.js'
 
+import {
+  type AutoUpdateFailureHint,
+  classifyNpmInstallFailure,
+  type InstallOutcome,
+  type InstallStatus,
+} from './npmInstallClassifier.js'
+export {
+  type AutoUpdateFailureHint,
+  classifyNpmInstallFailure,
+  type InstallOutcome,
+  type InstallStatus,
+} from './npmInstallClassifier.js'
 import { shouldSkipHfiVersionCheck } from './residualFinalEnvGates.js'
 const GCS_BUCKET_URL = 'https://downloads.claude.ai/claude-code-releases'
 
 class AutoUpdaterError extends ClaudeError {}
-
-export type InstallStatus =
-  | 'success'
-  | 'no_permissions'
-  | 'install_failed'
-  | 'in_progress'
-  /** Newer version on registry; auto-install skipped (config/env). UI should prompt. */
-  | 'available'
-
-/** Official 2.1.328 failureHint values (see `KKt`). */
-export type AutoUpdateFailureHint =
-  | 'windows_running_exe_lock'
-  | 'native_binary_missing'
-  | 'registry_session_refused'
 
 export function mapFailureHintToErrorCode(
   hint: AutoUpdateFailureHint | undefined,
@@ -85,13 +83,6 @@ export function mapFailureHintToErrorCode(
 
 /** densable Vpg — damp further AutoUpdater polls after this many exe-lock fails. */
 export const EXE_LOCK_FAILURE_DAMP_THRESHOLD = 2
-
-/** densable installGlobalPackage / Zfr outcome (status + optional failureHint). */
-export type InstallOutcome = {
-  status: InstallStatus
-  failureHint?: AutoUpdateFailureHint
-  probeDurationMs?: number
-}
 
 /** Official 2.1.328 `l9n` / `d9n`: placeholder stub detection thresholds. */
 export const PLACEHOLDER_STUB_MAX_BYTES = 65536
@@ -123,33 +114,6 @@ export function getAutoUpdaterFailureFooterMessage(
     return null
   }
   return null
-}
-
-/**
- * densable npm/bun install stderr classifier (windows exe lock + permissions).
- */
-export function classifyNpmInstallFailure(
-  combinedOutput: string,
-  platform: NodeJS.Platform = process.platform,
-): InstallOutcome {
-  if (
-    platform === 'win32' &&
-    /\b(?:claude|cli)\.exe\b/i.test(combinedOutput) &&
-    (/\bEBUSY\b|resource busy or locked/i.test(combinedOutput) ||
-      (/\bEPERM\b|operation not permitted/i.test(combinedOutput) &&
-        /\b(?:rename|copyfile|unlink)\b[^\r\n]*\b(?:claude|cli)\.exe\b/i.test(
-          combinedOutput,
-        )))
-  ) {
-    return { status: 'install_failed', failureHint: 'windows_running_exe_lock' }
-  }
-  if (/\b(EACCES|EPERM|permission denied)\b/i.test(combinedOutput)) {
-    return { status: 'no_permissions' }
-  }
-  if (/postinstall\] Native package "[^"]*" not found/.test(combinedOutput)) {
-    return { status: 'install_failed', failureHint: 'native_binary_missing' }
-  }
-  return { status: 'install_failed' }
 }
 
 /**

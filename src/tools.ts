@@ -18,6 +18,7 @@ import { WebFetchTool } from 'src/tools/WebFetchTool/WebFetchTool.js'
 import { TaskStopTool } from 'src/tools/TaskStopTool/TaskStopTool.js'
 import { BriefTool } from 'src/tools/BriefTool/BriefTool.js'
 import { PollTool } from 'src/tools/PollTool/PollTool.js'
+import 'src/tools/REPLTool/primitiveTools.js'
 import { getBootstrapSession, RootSessionSlot } from './utils/sessionHost.js'
 // Dead code elimination: conditional import for ant-only / Code Mode REPL tool
 /* eslint-disable custom-rules/no-process-env-top-level, @typescript-eslint/no-require-imports */
@@ -215,20 +216,17 @@ const getPowerShellTool = () => {
 }
 /* eslint-enable @typescript-eslint/no-require-imports */
 
-/**
- * Predefined tool presets that can be used with --tools flag
- */
-export const TOOL_PRESETS = ['default'] as const
-
-export type ToolPreset = (typeof TOOL_PRESETS)[number]
-
-export function parseToolPreset(preset: string): ToolPreset | null {
-  const presetString = preset.toLowerCase()
-  if (!TOOL_PRESETS.includes(presetString as ToolPreset)) {
-    return null
-  }
-  return presetString as ToolPreset
-}
+import {
+  parseToolPreset,
+  registerToolRegistryHooks,
+  TOOL_PRESETS,
+  type ToolPreset,
+} from './utils/toolRegistry.js'
+export {
+  parseToolPreset,
+  TOOL_PRESETS,
+  type ToolPreset,
+} from './utils/toolRegistry.js'
 
 /**
  * Get the list of tool names for a given preset
@@ -675,3 +673,9 @@ registerDefaultCodeModePrimitiveToolsResolver<Tool>(
     return merged
   },
 )
+
+registerToolRegistryHooks({
+  getAllBaseTools,
+  getToolsForDefaultPreset,
+  getTools,
+})

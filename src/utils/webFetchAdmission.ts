@@ -6,16 +6,21 @@
  * storageV5 is not used.
  */
 
-import { AGENT_TOOL_NAME } from 'src/tools/AgentTool/constants.js'
+import { AGENT_TOOL_NAME, WEB_FETCH_TOOL_NAME } from '../constants/toolNames.js'
 import {
   hasBuiltInWebFetchAgent,
   isBuiltInWebFetchAgent,
   isWebFetchAgentEnabled,
   shouldSkipTeammateSpawnForWebFetch,
   WEB_FETCH_AGENT_TYPE,
-} from 'src/tools/AgentTool/built-in/webFetchAgent.js'
-import { WebFetchTool } from 'src/tools/WebFetchTool/WebFetchTool.js'
-import { WEB_FETCH_TOOL_NAME } from 'src/tools/WebFetchTool/prompt.js'
+} from './webFetchAgentHelpers.js'
+
+function getWebFetchTool(): typeof import('src/tools/WebFetchTool/WebFetchTool.js').WebFetchTool {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  return (
+    require('src/tools/WebFetchTool/WebFetchTool.js') as typeof import('src/tools/WebFetchTool/WebFetchTool.js')
+  ).WebFetchTool
+}
 import {
   toolMatchesName,
   type ToolPermissionContext,
@@ -131,14 +136,15 @@ export function admitWebFetchTool(
         (wildcard.allowedAgentTypes !== undefined &&
           !wildcard.allowedAgentTypes.includes(WEB_FETCH_AGENT_TYPE)) ||
         (opts.depth ?? 0) >= resolveMaxSubagentSpawnDepth()))
+  const webFetchTool = getWebFetchTool()
   if (
     !needsReadmission ||
     tools.some(tool => tool.name === WEB_FETCH_TOOL_NAME) ||
     !canAdmitWebFetchViaAgent(tools, permissionContext, {
       activeAgents: opts.activeAgents,
     }) ||
-    getDenyRuleForTool(permissionContext, WebFetchTool) ||
-    !WebFetchTool.isEnabled()
+    getDenyRuleForTool(permissionContext, webFetchTool) ||
+    !webFetchTool.isEnabled()
   ) {
     return tools
   }
@@ -149,7 +155,7 @@ export function admitWebFetchTool(
       tool.name.localeCompare(WEB_FETCH_TOOL_NAME) > 0,
   )
   if (insertAt === -1) insertAt = tools.length
-  return tools.toSpliced(insertAt, 0, WebFetchTool)
+  return tools.toSpliced(insertAt, 0, webFetchTool)
 }
 
 /**

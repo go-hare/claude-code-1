@@ -7,7 +7,7 @@ import { TASK_NOTIFICATION_TAG } from '../../constants/xml.js';
 import { useMinDisplayTime } from '../../hooks/useMinDisplayTime.js';
 import { Ansi, Box, Text, useTheme, useTerminalSize, type DOMElement } from '@anthropic/ink';
 import { filterToolProgressMessages, findToolByName, type Tools } from '../../Tool.js';
-import { getReplPrimitiveTools } from 'src/tools/REPLTool/primitiveTools.js';
+import { getRegisteredReplPrimitiveTools } from '../../utils/collapseReadSearch/replPrimitiveToolsRegistry.js';
 import type { CollapsedReadSearchGroup, NormalizedAssistantMessage, ProgressMessage } from '../../types/message.js';
 import { uniq } from '../../utils/array.js';
 import {
@@ -345,7 +345,7 @@ function VerboseToolUse({
   const isErrorLookup = lookups.erroredToolUseIDs.has(content.id);
   const tool =
     findToolByName(tools, content.name) ??
-    findToolByName(getReplPrimitiveTools(), content.name) ??
+    findToolByName(getRegisteredReplPrimitiveTools(), content.name) ??
     getDisplayOnlyMcpTool(content.name, { isErrored: isErrorLookup });
   // densable Xc: `if(!le||le.isTransparentWrapper?.()) return null`
   if (!tool || tool.isTransparentWrapper?.()) return null;

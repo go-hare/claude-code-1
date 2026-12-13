@@ -337,19 +337,16 @@ const GIT_PUSH_DRY_RUN_RE = /(?:^|\s)(?:-n|--dry-run)(?=\s|$)/
 /** densable gc_ — `gh pr checkout <n>` links via ndn(prNumber) */
 const GH_PR_CHECKOUT_RE = /\bgh\s+pr\s+checkout\b[^&|;]*\s(\d+)(?=\s|$|[&|;])/
 
-export type CommitKind = 'committed' | 'amended' | 'cherry-picked'
-export type BranchAction = 'merged' | 'rebased'
-export type PrAction =
-  | 'created'
-  | 'edited'
-  | 'merged'
-  | 'commented'
-  | 'closed'
-  | 'ready'
-  | 'reopened'
-  | 'draft'
-  | 'auto-merge-enabled'
-  | 'auto-merge-disabled'
+import type {
+  BranchAction,
+  CommitKind,
+  PrAction,
+} from 'src/types/gitOperationTracking.js'
+export type {
+  BranchAction,
+  CommitKind,
+  PrAction,
+} from 'src/types/gitOperationTracking.js'
 
 const GH_PR_ACTIONS: readonly { re: RegExp; action: PrAction; op: string }[] = [
   { re: /\bgh\s+pr\s+create\b/, action: 'created', op: 'pr_create' },

@@ -1,5 +1,5 @@
 import { getSessionId, getMainThreadAgentType } from '../bootstrap/state.js'
-import { clearCommandsCache } from '../commands.js'
+import { clearRegisteredCommandsCache } from './commandRegistry.js'
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
@@ -199,7 +199,7 @@ export function applyHookSessionTitle(title: string | undefined): void {
 function reloadSkillsFromSessionStartHook(): void {
   // Official: YN() + Zee() + sV.emit() equivalent — clear skill/command caches
   // so skills installed by SessionStart hooks are visible this session.
-  clearCommandsCache()
+  clearRegisteredCommandsCache()
   resetSentSkillNames()
   logEvent('hook_session_start_reload_skills', {
     source:

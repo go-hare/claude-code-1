@@ -47,60 +47,15 @@ export type AgentPromptAvailability = {
   delegationCostsFirstText?: string
 }
 
-function getToolsDescription(agent: AgentDefinition): string {
-  const { tools, disallowedTools } = agent
-  const hasAllowlist = tools && tools.length > 0
-  const hasDenylist = disallowedTools && disallowedTools.length > 0
-
-  if (hasAllowlist && hasDenylist) {
-    // Both defined: filter allowlist by denylist to match runtime behavior
-    const denySet = new Set(disallowedTools)
-    const effectiveTools = tools.filter(t => !denySet.has(t))
-    if (effectiveTools.length === 0) {
-      return 'None'
-    }
-    return effectiveTools.join(', ')
-  } else if (hasAllowlist) {
-    // Allowlist only: show the specific tools available
-    return tools.join(', ')
-  } else if (hasDenylist) {
-    // Denylist only: show "All tools except X, Y, Z"
-    return `All tools except ${disallowedTools.join(', ')}`
-  }
-  // No restrictions
-  return 'All tools'
-}
-
-/**
- * Format one agent line for the agent_listing_delta attachment message:
- * `- type: whenToUse (Tools: ...)`.
- */
-export function formatAgentLine(
-  agent: AgentDefinition & { whenToUseLean?: string },
-  lean?: boolean,
-): string {
-  const toolsDescription = getToolsDescription(agent)
-  const description = (lean && agent.whenToUseLean) || agent.whenToUse
-  return `- ${agent.agentType}: ${description} (Tools: ${toolsDescription})`
-}
-
-/**
- * Whether the agent list should be injected as an attachment message instead
- * of embedded in the tool description. When true, getPrompt() returns a static
- * description and attachments.ts emits an agent_listing_delta attachment.
- *
- * The dynamic agent list was ~10.2% of fleet cache_creation tokens: MCP async
- * connect, /reload-plugins, or permission-mode changes mutate the list →
- * description changes → full tool-schema cache bust.
- *
- * Override with CLAUDE_CODE_AGENT_LIST_IN_MESSAGES=true/false for testing.
- */
-export function shouldInjectAgentListInMessages(): boolean {
-  // Official AGENT_LIST_IN_MESSAGES densable env half, then GB.
-  const envOverride = resolveAgentListInMessagesEnvOverride()
-  if (envOverride !== null) return envOverride
-  return getFeatureValue_CACHED_MAY_BE_STALE('tengu_agent_list_attach', false)
-}
+import {
+  formatAgentLine,
+  getToolsDescription,
+  shouldInjectAgentListInMessages,
+} from 'src/utils/agents/agentPromptHelpers.js'
+export {
+  formatAgentLine,
+  shouldInjectAgentListInMessages,
+} from 'src/utils/agents/agentPromptHelpers.js'
 
 /**
  * densable Ix({model, leanPrompt}) — never minify-export `Ix`.

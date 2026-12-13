@@ -42,7 +42,7 @@ import {
   type Tool,
   type ToolUseContext,
 } from '../../Tool.js'
-import { getAllBaseTools } from '../../tools.js'
+import { getRegisteredAllBaseTools } from '../../utils/toolRegistry.js'
 import type { AssistantMessage, StopHookInfo } from '../../types/message.js'
 import { getAbortReasonMessage } from '../../utils/abortController.js'
 import {
@@ -211,7 +211,7 @@ export async function* runToolUse(
   // (e.g., old transcripts calling "KillShell" which is now an alias for "TaskStop")
   // Only fall back for tools where the name matches an alias, not the primary name
   if (!tool) {
-    const fallbackTool = findToolByName(getAllBaseTools(), toolName)
+    const fallbackTool = findToolByName(getRegisteredAllBaseTools(), toolName)
     // Only use fallback if the tool was found via alias (deprecated name)
     if (fallbackTool && fallbackTool.aliases?.includes(toolName)) {
       tool = fallbackTool

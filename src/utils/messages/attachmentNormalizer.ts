@@ -6,21 +6,32 @@ import type {
   ContentBlockParam,
   TextBlockParam,
 } from '@anthropic-ai/sdk/resources/index.mjs'
-import { BashTool } from 'src/tools/BashTool/BashTool.js'
-import { ExitPlanModeV2Tool } from 'src/tools/ExitPlanModeTool/ExitPlanModeV2Tool.js'
+import type { Output as FileReadToolOutput } from 'src/tools/FileReadTool/FileReadTool.js'
+import { MAX_LINES_TO_READ } from 'src/tools/FileReadTool/prompt.js'
 import {
-  FileReadTool,
-  type Output as FileReadToolOutput,
-} from 'src/tools/FileReadTool/FileReadTool.js'
-import {
+  BASH_TOOL_NAME,
+  EXIT_PLAN_MODE_V2_TOOL_NAME,
   FILE_READ_TOOL_NAME,
-  MAX_LINES_TO_READ,
-} from 'src/tools/FileReadTool/prompt.js'
-import { SEARCH_EXTRA_TOOLS_TOOL_NAME } from 'src/tools/SearchExtraToolsTool/constants.js'
-import { SEND_MESSAGE_TOOL_NAME } from 'src/tools/SendMessageTool/constants.js'
-import { SKILL_TOOL_NAME } from 'src/tools/SkillTool/constants.js'
-import { TASK_CREATE_TOOL_NAME } from 'src/tools/TaskCreateTool/constants.js'
-import { TASK_UPDATE_TOOL_NAME } from 'src/tools/TaskUpdateTool/constants.js'
+  SEARCH_EXTRA_TOOLS_TOOL_NAME,
+  SEND_MESSAGE_TOOL_NAME,
+  SKILL_TOOL_NAME,
+  TASK_CREATE_TOOL_NAME,
+  TASK_UPDATE_TOOL_NAME,
+} from '../../constants/toolNames.js'
+
+function getBashTool(): typeof import('src/tools/BashTool/BashTool.js').BashTool {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  return (
+    require('src/tools/BashTool/BashTool.js') as typeof import('src/tools/BashTool/BashTool.js')
+  ).BashTool
+}
+
+function getFileReadTool(): typeof import('src/tools/FileReadTool/FileReadTool.js').FileReadTool {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  return (
+    require('src/tools/FileReadTool/FileReadTool.js') as typeof import('src/tools/FileReadTool/FileReadTool.js')
+  ).FileReadTool
+}
 import { feature } from 'bun:bundle'
 import { companionIntroText } from '../../buddy/prompt.js'
 import { OUTPUT_STYLE_NAME_MAX } from '../../constants/outputStyles.js'
@@ -365,11 +376,11 @@ Read the team config to discover your teammates' names. Check the task list peri
   switch (attachment.type) {
     case 'directory': {
       return wrapMessagesInSystemReminder([
-        createToolUseMessage(BashTool.name, {
+        createToolUseMessage(BASH_TOOL_NAME, {
           command: `ls ${quote([attachment.path])}`,
           description: `Lists files in ${attachment.path}`,
         }),
-        createToolResultMessage(BashTool, {
+        createToolResultMessage(getBashTool(), {
           stdout: attachment.content,
           stderr: '',
           interrupted: false,
@@ -388,22 +399,22 @@ Read the team config to discover your teammates' names. Check the task list peri
       switch (fileContent.type) {
         case 'image': {
           return wrapMessagesInSystemReminder([
-            createToolUseMessage(FileReadTool.name, {
+            createToolUseMessage(FILE_READ_TOOL_NAME, {
               file_path: attachment.filename,
             }),
-            createToolResultMessage(FileReadTool, fileContent),
+            createToolResultMessage(getFileReadTool(), fileContent),
           ])
         }
         case 'text': {
           return wrapMessagesInSystemReminder([
-            createToolUseMessage(FileReadTool.name, {
+            createToolUseMessage(FILE_READ_TOOL_NAME, {
               file_path: attachment.filename,
             }),
-            createToolResultMessage(FileReadTool, fileContent),
+            createToolResultMessage(getFileReadTool(), fileContent),
             ...(attachment.truncated
               ? [
                   createUserMessage({
-                    content: `Note: The file ${attachment.filename} was too large and has been truncated to the first ${MAX_LINES_TO_READ} lines. Don't tell the user about this truncation. Use ${FileReadTool.name} to read more of the file if you need.`,
+                    content: `Note: The file ${attachment.filename} was too large and has been truncated to the first ${MAX_LINES_TO_READ} lines. Don't tell the user about this truncation. Use ${FILE_READ_TOOL_NAME} to read more of the file if you need.`,
                     isMeta: true, // only claude will see this
                   }),
                 ]
@@ -412,19 +423,19 @@ Read the team config to discover your teammates' names. Check the task list peri
         }
         case 'notebook': {
           return wrapMessagesInSystemReminder([
-            createToolUseMessage(FileReadTool.name, {
+            createToolUseMessage(FILE_READ_TOOL_NAME, {
               file_path: attachment.filename,
             }),
-            createToolResultMessage(FileReadTool, fileContent),
+            createToolResultMessage(getFileReadTool(), fileContent),
           ])
         }
         case 'pdf': {
           // PDFs are handled via supplementalContent in the tool result
           return wrapMessagesInSystemReminder([
-            createToolUseMessage(FileReadTool.name, {
+            createToolUseMessage(FILE_READ_TOOL_NAME, {
               file_path: attachment.filename,
             }),
-            createToolResultMessage(FileReadTool, fileContent),
+            createToolResultMessage(getFileReadTool(), fileContent),
           ])
         }
       }
@@ -433,7 +444,7 @@ Read the team config to discover your teammates' names. Check the task list peri
     case 'compact_file_reference': {
       return wrapMessagesInSystemReminder([
         createUserMessage({
-          content: `Note: ${attachment.filename} was read before the last conversation was summarized, but the contents are too large to include. Use ${FileReadTool.name} tool if you need to access it.`,
+          content: `Note: ${attachment.filename} was read before the last conversation was summarized, but the contents are too large to include. Use ${FILE_READ_TOOL_NAME} tool if you need to access it.`,
           isMeta: true,
         }),
       ])
@@ -811,7 +822,7 @@ You are returning to plan mode after having previously exited it. A plan file ex
 3. Decide how to proceed:
    - **Different task**: If the user's request is for a different task—even if it's similar or related—start fresh by overwriting the existing plan
    - **Same task, continuing**: If this is explicitly a continuation or refinement of the exact same task, modify the existing plan while cleaning up outdated or irrelevant sections
-4. Continue on with the plan process and most importantly you should always edit the plan file one way or the other before calling ${ExitPlanModeV2Tool.name}
+4. Continue on with the plan process and most importantly you should always edit the plan file one way or the other before calling ${EXIT_PLAN_MODE_V2_TOOL_NAME}
 
 Treat this as a fresh planning session. Do not assume the existing plan is relevant without evaluating it first.`
 

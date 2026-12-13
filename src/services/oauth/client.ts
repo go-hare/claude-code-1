@@ -11,14 +11,20 @@ import {
   getOauthConfig,
 } from '../../constants/oauth.js'
 import {
-  checkAndRefreshOAuthTokenIfNeeded,
-  getClaudeAIOAuthTokens,
   hasProfileScope,
   isClaudeAISubscriber,
-  saveApiKey,
-} from '../../utils/auth.js'
-import type { AccountInfo } from '../../utils/config.js'
-import { getGlobalConfig, saveGlobalConfig } from '../../utils/config.js'
+} from '../../utils/auth/accountStatus.js'
+import { saveApiKey } from '../../utils/auth/apiKey.js'
+import { getClaudeAIOAuthTokens } from '../../utils/auth/oauthTokens.js'
+import {
+  isOAuthTokenExpired,
+  shouldUseClaudeAIAuth,
+} from '../../utils/auth/shared.js'
+import type { AccountInfo } from '../../utils/config/schema.js'
+import {
+  getGlobalConfig,
+  saveGlobalConfig,
+} from '../../utils/config/storage.js'
 import { logForDebugging } from '../../utils/debug.js'
 import { getBootstrapSessionHost, HostSlot } from '../../utils/sessionHost.js'
 import { getOauthProfileFromOauthToken } from './getOauthProfile.js'
@@ -32,13 +38,7 @@ import type {
   UserRolesResponse,
 } from './types.js'
 
-/**
- * Check if the user has Claude.ai authentication scope
- * @private Only call this if you're OAuth / auth related code!
- */
-export function shouldUseClaudeAIAuth(scopes: string[] | undefined): boolean {
-  return Boolean(scopes?.includes(CLAUDE_AI_INFERENCE_SCOPE))
-}
+export { isOAuthTokenExpired, shouldUseClaudeAIAuth }
 
 export function parseScopes(scopeString?: string): string[] {
   return scopeString?.split(' ').filter(Boolean) ?? []
@@ -546,17 +546,6 @@ export async function createAndStoreApiKey(
   }
 }
 
-export function isOAuthTokenExpired(expiresAt: number | null): boolean {
-  if (expiresAt === null) {
-    return false
-  }
-
-  const bufferTime = 5 * 60 * 1000
-  const now = Date.now()
-  const expiresWithBuffer = now + bufferTime
-  return expiresWithBuffer >= expiresAt
-}
-
 export async function fetchProfileInfo(accessToken: string): Promise<{
   subscriptionType: SubscriptionType | null
   displayName?: string
@@ -702,6 +691,9 @@ async function populateOAuthAccountInfoIfNeededImpl(): Promise<boolean> {
 
   // Wait for any in-flight token refresh to complete first, since
   // refreshOAuthToken already fetches and stores profile info
+  const { checkAndRefreshOAuthTokenIfNeeded } = await import(
+    '../../utils/auth/oauthRefresh.js'
+  )
   await checkAndRefreshOAuthTokenIfNeeded()
 
   const config = getGlobalConfig()

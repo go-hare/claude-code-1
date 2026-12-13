@@ -5,7 +5,8 @@ import {
   getRateLimitTier,
   getSubscriptionType,
 } from './auth.js'
-import { getGlobalConfig, getOrCreateUserID } from './config.js'
+import { getOrCreateUserID } from './config/accountAndFeedback.js'
+import { getGlobalConfig } from './config/storage.js'
 import { getCwd } from './cwd.js'
 import { type env, getHostPlatformForAnalytics } from './env.js'
 import { isEnvTruthy } from './envUtils.js'

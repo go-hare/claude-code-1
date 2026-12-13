@@ -23,7 +23,14 @@ import {
 import zipObject from 'lodash-es/zipObject.js'
 import type { Command } from '../../../commands.js'
 import type { Tool, ToolCallProgress } from '../../../Tool.js'
-import { type MCPProgress, MCPTool } from 'src/tools/MCPTool/MCPTool.js'
+import type { MCPProgress } from 'src/tools/MCPTool/MCPTool.js'
+
+function getMcpTool(): typeof import('src/tools/MCPTool/MCPTool.js').MCPTool {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  return (
+    require('src/tools/MCPTool/MCPTool.js') as typeof import('src/tools/MCPTool/MCPTool.js')
+  ).MCPTool
+}
 import { logForDebugging } from '../../../utils/debug.js'
 import { isEnvTruthy } from '../../../utils/envUtils.js'
 import {
@@ -296,7 +303,7 @@ export function composeMcpToolsFromRawListing(
         permissionCheckFailureDecision: _mcpPermFail,
         deriveObservableInput: _mcpDeriveObs,
         ...mcpToolTemplate
-      } = MCPTool
+      } = getMcpTool()
       const chromeToolOverrides =
         isClaudeInChromeMCPServer(client.name) &&
         (client.config.type === 'stdio' || !client.config.type)

@@ -18,9 +18,7 @@ import type { QuerySource } from '../../constants/querySource.js'
 import type { CanUseToolFn } from '../../hooks/useCanUseTool.js'
 import type { Tool, ToolUseContext } from '../../Tool.js'
 import type { LocalAgentTaskState } from '../../tasks/LocalAgentTask/LocalAgentTask.js'
-import { FileReadTool } from 'src/tools/FileReadTool/FileReadTool.js'
-import { FILE_READ_TOOL_NAME } from 'src/tools/FileReadTool/prompt.js'
-import { SearchExtraToolsTool } from 'src/tools/SearchExtraToolsTool/SearchExtraToolsTool.js'
+import { FILE_READ_TOOL_NAME } from '../../constants/toolNames.js'
 import type { AgentId } from '../../types/ids.js'
 import type {
   AssistantMessage,
@@ -3087,18 +3085,27 @@ async function streamCompactSummary({
           context.options.agentDefinitions.activeAgents,
           'compact',
         ))
-      const tools: Tool[] = stripNonEssential
-        ? []
-        : useSearchExtraTools
-          ? uniqBy(
-              [
-                FileReadTool,
-                SearchExtraToolsTool,
-                ...context.options.tools.filter(t => t.isMcp),
-              ],
-              'name',
-            )
-          : [FileReadTool]
+      let tools: Tool[] = []
+      if (!stripNonEssential) {
+        const { FileReadTool } = await import(
+          'src/tools/FileReadTool/FileReadTool.js'
+        )
+        if (useSearchExtraTools) {
+          const { SearchExtraToolsTool } = await import(
+            'src/tools/SearchExtraToolsTool/SearchExtraToolsTool.js'
+          )
+          tools = uniqBy(
+            [
+              FileReadTool,
+              SearchExtraToolsTool,
+              ...context.options.tools.filter(t => t.isMcp),
+            ],
+            'name',
+          )
+        } else {
+          tools = [FileReadTool]
+        }
+      }
 
       // densable qjt: stripNonEssential → tools []. Else SearchExtraTools + MCP
       // when enabled (defer_loading), else FileReadTool only.

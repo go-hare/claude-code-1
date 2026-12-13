@@ -99,10 +99,10 @@ import {
   RESTRICTED_BYPASS_REFUSE,
 } from '../restricted.js'
 import {
-  getAllBaseTools,
-  getToolsForDefaultPreset,
+  getRegisteredAllBaseTools as getAllBaseTools,
+  getRegisteredToolsForDefaultPreset as getToolsForDefaultPreset,
   parseToolPreset,
-} from '../../tools.js'
+} from '../toolRegistry.js'
 import {
   getFsImplementation,
   safeResolvePath,

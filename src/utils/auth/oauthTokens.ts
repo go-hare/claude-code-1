@@ -12,7 +12,6 @@ import {
   setOauthTokenFromBgSnapshot,
   setOauthTokenFromFd,
 } from '../../bootstrap/state.js'
-import { shouldUseClaudeAIAuth } from '../../services/oauth/client.js'
 import type { OAuthTokens } from '../../services/oauth/types.js'
 import {
   getOAuthTokenFromFileDescriptor,
@@ -28,7 +27,7 @@ import { clearKeychainCache } from '../secureStorage/macOsKeychainHelpers.js'
 import { getBootstrapSessionHost, HostSlot } from '../sessionHost.js'
 import { isHoverRestOn } from '../storageV5/hoverRestPin.js'
 import { Ip } from '../toolSchemaCache.js'
-import { WeakOwnerCache } from './shared.js'
+import { shouldUseClaudeAIAuth, WeakOwnerCache } from './shared.js'
 
 // Function to store OAuth tokens in secure storage
 export function saveOAuthTokensIfNeeded(tokens: OAuthTokens): {

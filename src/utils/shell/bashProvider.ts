@@ -21,7 +21,7 @@ import {
   getClaudeTmuxEnv,
   hasTmuxToolBeenUsed,
 } from '../tmuxSocket.js'
-import { getShellOptionHardeningCommand } from '../Shell.js'
+import { getShellOptionHardeningCommand } from './hardening.js'
 import { windowsPathToPosixPath } from '../windowsPaths.js'
 import type { ShellProvider } from './shellProvider.js'
 import {

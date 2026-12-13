@@ -71,7 +71,6 @@ import {
   registerRemoteAgentTask,
   type BackgroundRemoteSessionPrecondition,
 } from 'src/tasks/RemoteAgentTask/RemoteAgentTask.js';
-import { assembleToolPool } from 'src/tools.js';
 import { asAgentId } from 'src/types/ids.js';
 import {
   getAgentContext,
@@ -1307,6 +1306,7 @@ async function executeAgentCall(
     ...appState.toolPermissionContext,
     mode: selectedAgent.permissionMode ?? permissionMode,
   };
+  const { assembleToolPool } = await import('src/tools.js');
   const workerTools = assembleToolPool(workerPermissionContext, appState.mcp.tools);
 
   // Create a stable agent ID early so it can be used for worktree slug

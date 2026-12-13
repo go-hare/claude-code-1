@@ -14,7 +14,7 @@ import {
   isTerminalTaskStatus,
   type TaskStatus,
   type TaskType,
-} from '../../Task.js'
+} from './taskIds.js'
 import type { TaskState } from '../../tasks/types.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../../services/analytics/growthbook.js'
 import { isAgentKillLoopSettled } from '../agentStopBag.js'

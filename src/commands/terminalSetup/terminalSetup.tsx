@@ -300,13 +300,10 @@ export async function setupTerminal(theme: ThemeName): Promise<string> {
   return result;
 }
 
-export function isShiftEnterKeyBindingInstalled(): boolean {
-  return getGlobalConfig().shiftEnterKeyBindingInstalled === true;
-}
-
-export function hasUsedBackslashReturn(): boolean {
-  return getGlobalConfig().hasUsedBackslashReturn === true;
-}
+export {
+  hasUsedBackslashReturn,
+  isShiftEnterKeyBindingInstalled,
+} from '../../utils/terminalSetupState.js';
 
 export async function call(
   onDone: LocalJSXCommandOnDone,

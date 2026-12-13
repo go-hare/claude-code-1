@@ -700,11 +700,8 @@ export function provisionContentReplacementState(
  * derived on resume so code changes to the preview template, size formatting,
  * or path layout can't silently break prompt cache.
  */
-export type ContentReplacementRecord = {
-  kind: 'tool-result'
-  toolUseId: string
-  replacement: string
-}
+import type { ContentReplacementRecord } from '../types/fileHistory.js'
+export type { ContentReplacementRecord } from '../types/fileHistory.js'
 
 export type ToolResultReplacementRecord = Extract<
   ContentReplacementRecord,

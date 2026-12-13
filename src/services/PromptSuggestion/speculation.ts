@@ -10,8 +10,6 @@ import {
   type SpeculationResult,
   type SpeculationState,
 } from '../../state/AppStateStore.js'
-import { commandHasAnyCd } from 'src/tools/BashTool/bashPermissions.js'
-import { checkReadOnlyConstraints } from 'src/tools/BashTool/readOnlyValidation.js'
 import type { SpeculationAcceptMessage } from '../../types/logs.js'
 import type { Message } from '../../types/message.js'
 import { createChildAbortController } from '../../utils/abortController.js'
@@ -581,6 +579,11 @@ export async function startSpeculation(
             'command' in input && typeof input.command === 'string'
               ? input.command
               : ''
+          const [{ commandHasAnyCd }, { checkReadOnlyConstraints }] =
+            await Promise.all([
+              import('src/tools/BashTool/bashPermissions.js'),
+              import('src/tools/BashTool/readOnlyValidation.js'),
+            ])
           if (
             !command ||
             checkReadOnlyConstraints({ command }, commandHasAnyCd(command))

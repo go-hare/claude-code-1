@@ -14,7 +14,7 @@ import {
   useModalOrTerminalSize,
   useTerminalSize,
 } from '@anthropic/ink';
-import { executeEffort } from '../../commands/effort/effort.js';
+import { executeEffort } from '../../commands/effort/executeEffort.js';
 import { CacheMissConfirmDialog } from '../../commands/model/model.js';
 import { getTotalOutputTokens } from '../../cost-tracker.js';
 import { useExitOnCtrlCDWithKeybindings } from '../../hooks/useExitOnCtrlCDWithKeybindings.js';

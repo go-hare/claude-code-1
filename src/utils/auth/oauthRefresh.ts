@@ -4,11 +4,7 @@ import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
 } from 'src/services/analytics/index.js'
-import {
-  isOAuthTokenExpired,
-  refreshOAuthToken,
-  shouldUseClaudeAIAuth,
-} from '../../services/oauth/client.js'
+import { refreshOAuthToken } from '../../services/oauth/client.js'
 import {
   getOAuthRefreshAccountOnHoldUrl,
   isOAuthRefreshAccountOnHoldError,
@@ -52,7 +48,9 @@ import {
 } from './oauthTokens.js'
 import {
   isDiskFullError,
+  isOAuthTokenExpired,
   OAuthRefreshDiskFullError,
+  shouldUseClaudeAIAuth,
   WeakOwnerCache,
 } from './shared.js'
 

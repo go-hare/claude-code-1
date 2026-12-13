@@ -28,9 +28,23 @@ import {
 import { readClientProtocolEra } from '../channelPermissions.js'
 import type { Command } from '../../../commands.js'
 import { type Tool, toolMatchesName } from '../../../Tool.js'
-import { ListMcpResourcesTool } from 'src/tools/ListMcpResourcesTool/ListMcpResourcesTool.js'
-import { createMcpAuthTools } from 'src/tools/McpAuthTool/McpAuthTool.js'
-import { ReadMcpResourceTool } from 'src/tools/ReadMcpResourceTool/ReadMcpResourceTool.js'
+
+async function loadMcpResourceTools(): Promise<[Tool, Tool]> {
+  const [{ ListMcpResourcesTool }, { ReadMcpResourceTool }] = await Promise.all(
+    [
+      import('src/tools/ListMcpResourcesTool/ListMcpResourcesTool.js'),
+      import('src/tools/ReadMcpResourceTool/ReadMcpResourceTool.js'),
+    ],
+  )
+  return [ListMcpResourcesTool, ReadMcpResourceTool]
+}
+
+async function loadCreateMcpAuthTools(): Promise<
+  typeof import('src/tools/McpAuthTool/McpAuthTool.js').createMcpAuthTools
+> {
+  return (await import('src/tools/McpAuthTool/McpAuthTool.js'))
+    .createMcpAuthTools
+}
 import { count } from '../../../utils/array.js'
 import { errorMessage } from '../../../utils/errors.js'
 import { logMCPDebug, logMCPError } from '../../../utils/log.js'
@@ -293,6 +307,8 @@ export async function reconnectMcpServerImpl(
     // Check if we need to add resource tools
     const resourceTools: Tool[] = []
     if (supportsResources) {
+      const [ListMcpResourcesTool, ReadMcpResourceTool] =
+        await loadMcpResourceTools()
       // Only add resource tools if no other server has them
       const hasResourceTools = [ListMcpResourcesTool, ReadMcpResourceTool].some(
         tool => tools.some(t => toolMatchesName(t, tool.name)),
@@ -424,6 +440,7 @@ export async function getMcpToolsCommandsAndResources(
             hasMcpDiscoveryButNoToken(name, config)))
       ) {
         logMCPDebug(name, `Skipping connection (cached needs-auth)`)
+        const createMcpAuthTools = await loadCreateMcpAuthTools()
         report({
           client: { name, type: 'needs-auth' as const, config },
           tools: createMcpAuthTools(name, config),
@@ -464,6 +481,8 @@ export async function getMcpToolsCommandsAndResources(
         const cachedResourceTools: Tool[] = []
         if (cachedSupportsResources && !resourceToolsAdded) {
           resourceToolsAdded = true
+          const [ListMcpResourcesTool, ReadMcpResourceTool] =
+            await loadMcpResourceTools()
           cachedResourceTools.push(ListMcpResourcesTool, ReadMcpResourceTool)
         }
         logMcpDiscoverySource({
@@ -609,12 +628,13 @@ export async function getMcpToolsCommandsAndResources(
       const client = await connectToServer(name, config, serverStats)
 
       if (client.type !== 'connected') {
+        const authTools =
+          client.type === 'needs-auth'
+            ? (await loadCreateMcpAuthTools())(name, config)
+            : []
         report({
           client,
-          tools:
-            client.type === 'needs-auth'
-              ? createMcpAuthTools(name, config)
-              : [],
+          tools: authTools,
           commands: [],
         })
         return
@@ -666,6 +686,8 @@ export async function getMcpToolsCommandsAndResources(
       const resourceTools: Tool[] = []
       if (supportsResources && !resourceToolsAdded) {
         resourceToolsAdded = true
+        const [ListMcpResourcesTool, ReadMcpResourceTool] =
+          await loadMcpResourceTools()
         resourceTools.push(ListMcpResourcesTool, ReadMcpResourceTool)
       }
 
@@ -935,6 +957,8 @@ export async function setupSdkMcpClients(
         connection.type === 'connected' && !!connection.capabilities?.resources,
     )
   ) {
+    const [ListMcpResourcesTool, ReadMcpResourceTool] =
+      await loadMcpResourceTools()
     const hasResourceTools = [ListMcpResourcesTool, ReadMcpResourceTool].some(
       tool => tools.some(t => toolMatchesName(t, tool.name)),
     )

@@ -1,7 +1,7 @@
 import { feature } from 'bun:bundle'
 import { getIsNonInteractiveSession } from 'src/bootstrap/state.js'
 import { prependBullets } from 'src/constants/prompts.js'
-import { formatNonInteractiveBgTimeoutGuidance } from 'src/QueryEngine.js'
+import { formatNonInteractiveBgTimeoutGuidance } from 'src/queryEngine/sdkHelpers.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from 'src/services/analytics/growthbook.js'
 import * as attributionMod from 'src/utils/attribution.js'
 import { hasEmbeddedSearchTools } from 'src/utils/embeddedTools.js'

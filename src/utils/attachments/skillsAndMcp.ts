@@ -9,16 +9,14 @@ import {
   getDeferredToolsDelta,
 } from '../searchExtraTools.js'
 import {
-  shouldInjectAgentListInMessages,
   formatAgentLine,
-} from 'src/tools/AgentTool/prompt.js'
-import { AGENT_TOOL_NAME } from 'src/tools/AgentTool/constants.js'
+  shouldInjectAgentListInMessages,
+} from '../agents/agentPromptHelpers.js'
+import { AGENT_TOOL_NAME } from '../../constants/toolNames.js'
 import { mcpInfoFromString } from '../../services/mcp/mcpStringUtils.js'
 import { filterDeniedAgents } from '../permissions/permissions.js'
-import {
-  filterAgentsByMcpRequirements,
-  type AgentDefinition,
-} from 'src/tools/AgentTool/loadAgentsDir.js'
+import type { AgentDefinition } from 'src/tools/AgentTool/loadAgentsDir.js'
+import { filterAgentsByMcpRequirements } from '../agents/agentHelpers.js'
 import { asStringArray } from '../stringUtils.js'
 import { shouldUseSimpleSystemPrompt } from '../simpleSystemPrompt.js'
 import { getSubscriptionType } from '../auth.js'
@@ -44,13 +42,10 @@ import { getCwd } from 'src/utils/cwd.js'
 import { RootSessionSlot, getBootstrapSession } from '../sessionRoot.js'
 import type { Command } from '../../types/command.js'
 import { hashContent } from '../hash.js'
-import { SKILL_TOOL_NAME } from 'src/tools/SkillTool/constants.js'
-import { mergeSkillToolCommands } from '../../commands.js'
+import { BASH_TOOL_NAME, SKILL_TOOL_NAME } from '../../constants/toolNames.js'
 import { logForDebugging } from '../debug.js'
 import { getContextWindowForModel } from '../context.js'
 import { getSdkBetas } from '../../bootstrap/state.js'
-import { formatCommandsWithinBudget } from 'src/tools/SkillTool/prompt.js'
-import { BASH_TOOL_NAME } from 'src/tools/BashTool/toolName.js'
 import { SandboxManager } from '../sandbox/sandbox-adapter.js'
 import { jsonStringify } from '../slowOperations.js'
 import { uniq } from '../array.js'
@@ -804,6 +799,7 @@ export async function getSkillListingAttachments(
     return []
   }
 
+  const { mergeSkillToolCommands } = await import('../../commands.js')
   const { included } = await mergeSkillToolCommands(
     toolUseContext.getAppState().mcp.commands,
   )
@@ -872,6 +868,9 @@ export async function getSkillListingAttachments(
   const contextWindowTokens = getContextWindowForModel(
     toolUseContext.options.mainLoopModel,
     getSdkBetas(),
+  )
+  const { formatCommandsWithinBudget } = await import(
+    'src/tools/SkillTool/prompt.js'
   )
   const content = formatCommandsWithinBudget(newSkills, contextWindowTokens)
 

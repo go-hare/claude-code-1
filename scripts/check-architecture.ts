@@ -4,7 +4,7 @@
  *
  * 永久锁定核心架构红线，接入 CI（`bun run check:arch`）防止后续 PR 回退：
  *   [1] packages/* → src/ 跨界反向引用（静态值 + 静态类型 + 动态，含 .d.ts 与 workspace 自引）必须为 0
- *   [2] 32 大核心子域内部静态值循环依赖（Tarjan SCC）必须为 0 + 全库跨子域 SCC 数量与节点体积双重棘轮锁定（≤ [632, 37]）
+ *   [2] 32 大核心子域内部静态值循环依赖（Tarjan SCC）必须为 0 + 全库跨子域 SCC 数量与节点体积双重棘轮锁定（≤ [268]）
  *   [3] 层间向上倒挂守卫（静态 + 动态全 0 违例）：
  *       - {src/utils, src/services, src/components, src/tools, src/commands, src/hooks, src/daemon, src/state} → src/cli 必须为 0
  *       - {src/utils, src/services, src/hooks, src/state} → src/commands 必须为 0
@@ -54,7 +54,7 @@ const MAX_NON_TEST_FILE_LINES = 5000
 /** 全库手写生产代码 AnyKeyword 注解上限棘轮（只允许持平或下降，禁止新增 `any` 注解） */
 const MAX_PROD_ANY_KEYWORD_COUNT = 68
 /** 全库跨子域静态 SCC 数量 + 各 SCC 节点体积双重降序棘轮上限（禁止数量增加或任一既有环膨胀） */
-const MAX_GLOBAL_SRC_SCC_SIZES = [632, 37] as const
+const MAX_GLOBAL_SRC_SCC_SIZES = [268] as const
 const AUTO_GENERATED_STUB_RE = /Auto-generated(?:\s+\w+)?\s+stub/i
 
 const ZERO_SCC_SUBSYSTEMS = [

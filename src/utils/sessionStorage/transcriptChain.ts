@@ -1,4 +1,4 @@
-import { builtInCommandNames } from '../../commands.js'
+import { getBuiltInCommandNames } from '../commandRegistry.js'
 import { COMMAND_NAME_TAG } from '../../constants/xml.js'
 import { toAgentId } from '../../types/ids.js'
 import type {
@@ -351,7 +351,7 @@ export function getFirstMeaningfulUserMessageTextContent<T extends Message>(
 
         // If it's a built-in command, then it's unlikely to provide
         // meaningful context (e.g. `/model sonnet`)
-        if (builtInCommandNames().has(commandName)) {
+        if (getBuiltInCommandNames().has(commandName)) {
           continue
         } else {
           // Otherwise, for custom commands, then keep it only if it has

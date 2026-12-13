@@ -138,24 +138,22 @@ const AgentsJsonSchema = lazySchema(() =>
   z.record(z.string(), AgentJsonSchema()),
 )
 
-// Type guards for runtime type checking
-export function isBuiltInAgent(
-  agent: AgentDefinition,
-): agent is BuiltInAgentDefinition {
-  return agent.source === 'built-in'
-}
-
-export function isCustomAgent(
-  agent: AgentDefinition,
-): agent is CustomAgentDefinition {
-  return agent.source !== 'built-in' && agent.source !== 'plugin'
-}
-
-export function isPluginAgent(
-  agent: AgentDefinition,
-): agent is PluginAgentDefinition {
-  return agent.source === 'plugin'
-}
+import {
+  filterAgentsByMcpRequirements,
+  hasRequiredMcpServers,
+  isBuiltInAgent,
+  isCustomAgent,
+  isPluginAgent,
+  validateAgentMarkdownName,
+} from 'src/utils/agents/agentHelpers.js'
+export {
+  filterAgentsByMcpRequirements,
+  hasRequiredMcpServers,
+  isBuiltInAgent,
+  isCustomAgent,
+  isPluginAgent,
+  validateAgentMarkdownName,
+} from 'src/utils/agents/agentHelpers.js'
 
 export function getActiveAgentsFromList(
   allAgents: AgentDefinition[],
@@ -194,40 +192,6 @@ export function getActiveAgentsFromList(
   return Array.from(agentMap.values()).sort((a, b) =>
     a.agentType.localeCompare(b.agentType),
   )
-}
-
-/**
- * Checks if an agent's required MCP servers are available.
- * Returns true if no requirements or all requirements are met.
- * @param agent The agent to check
- * @param availableServers List of available MCP server names (e.g., from mcp.clients)
- */
-export function hasRequiredMcpServers(
-  agent: AgentDefinition,
-  availableServers: string[],
-): boolean {
-  if (!agent.requiredMcpServers || agent.requiredMcpServers.length === 0) {
-    return true
-  }
-  // Each required pattern must match at least one available server (case-insensitive)
-  return agent.requiredMcpServers.every(pattern =>
-    availableServers.some(server =>
-      server.toLowerCase().includes(pattern.toLowerCase()),
-    ),
-  )
-}
-
-/**
- * Filters agents based on MCP server requirements.
- * Only returns agents whose required MCP servers are available.
- * @param agents List of agents to filter
- * @param availableServers List of available MCP server names
- */
-export function filterAgentsByMcpRequirements(
-  agents: AgentDefinition[],
-  availableServers: string[],
-): AgentDefinition[] {
-  return agents.filter(agent => hasRequiredMcpServers(agent, availableServers))
 }
 
 /**
@@ -448,25 +412,6 @@ registerStrictPluginOnlyChangeCallback(() => {
  * densable 2.1.218: agent markdown `name` must not start with "-" or contain
  * ":" (reserved for plugin namespacing). NFKC-normalize before checks.
  */
-export function validateAgentMarkdownName(
-  name: string,
-): { ok: true; name: string } | { ok: false; error: string } {
-  const normalized = name.normalize('NFKC')
-  if (normalized.startsWith('-')) {
-    return {
-      ok: false,
-      error: 'Invalid "name": names must not start with "-"',
-    }
-  }
-  if (normalized.includes(':')) {
-    return {
-      ok: false,
-      error:
-        'Invalid "name": names must not contain ":" (reserved for plugin namespacing)',
-    }
-  }
-  return { ok: true, name: normalized }
-}
 
 /**
  * Helper to determine the specific parsing error for an agent file

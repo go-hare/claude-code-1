@@ -2,12 +2,30 @@ import type { ContentBlockParam } from '@anthropic-ai/sdk/resources/messages.mjs
 import type { UUID } from 'crypto'
 import type React from 'react'
 import type { PermissionResult } from '../entrypoints/agentSdkTypes.js'
-import type { InputEvent, Key, KeyboardEvent } from '@anthropic/ink'
+import type { Color, InputEvent, Key, KeyboardEvent } from '@anthropic/ink'
 import type { PastedContent } from '../utils/config.js'
-import type { ImageDimensions } from '../utils/imageResizer.js'
-import type { TextHighlight } from '../utils/textHighlighting.js'
 import type { AgentId } from './ids.js'
 import type { AssistantMessage, MessageOrigin } from './message.js'
+import type { Theme } from './theme.js'
+
+export type ImageDimensions = {
+  originalWidth?: number
+  originalHeight?: number
+  displayWidth?: number
+  displayHeight?: number
+}
+
+export type TextHighlight = {
+  start: number
+  end: number
+  /** Theme key or raw Ink Color (densable spellcheck underline uses either). */
+  color: keyof Theme | Color | undefined
+  dimColor?: boolean
+  inverse?: boolean
+  underline?: boolean
+  shimmerColor?: keyof Theme
+  priority: number
+}
 
 /**
  * Inline ghost text for mid-input command autocomplete

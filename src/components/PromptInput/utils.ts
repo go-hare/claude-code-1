@@ -1,7 +1,7 @@
 import {
   hasUsedBackslashReturn,
   isShiftEnterKeyBindingInstalled,
-} from '../../commands/terminalSetup/terminalSetup.js'
+} from '../../utils/terminalSetupState.js'
 import type { Key } from '@anthropic/ink'
 import { resolveUserIntentSetting } from '../../utils/config.js'
 import { env } from '../../utils/env.js'

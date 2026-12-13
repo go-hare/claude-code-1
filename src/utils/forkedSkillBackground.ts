@@ -14,7 +14,7 @@ import {
   getMainThreadAgentId,
   getSdkAgentProgressSummariesEnabled,
 } from '../bootstrap/state.js'
-import { getCommandName } from '../commands.js'
+import { getCommandName } from '../types/command.js'
 import { FORKED_SKILL_LAUNCH_TAG } from '../constants/xml.js'
 import type { CanUseToolFn } from '../hooks/useCanUseTool.js'
 import type { AppState } from '../state/AppState.js'
@@ -23,9 +23,9 @@ import {
   registerAsyncAgent,
   resolvePanelOwnerAgentId,
 } from '../tasks/LocalAgentTask/LocalAgentTask.js'
-import { isTerminalTaskStatus } from '../Task.js'
+import { isTerminalTaskStatus } from './task/taskIds.js'
 import type { AgentDefinition } from 'src/tools/AgentTool/loadAgentsDir.js'
-import { isBuiltInAgent } from 'src/tools/AgentTool/loadAgentsDir.js'
+import { isBuiltInAgent } from './agents/agentHelpers.js'
 import { runAsyncAgentLifecycle } from 'src/tools/AgentTool/agentToolUtils.js'
 import { runAgent } from 'src/tools/AgentTool/runAgent.js'
 import type { ToolUseContext } from '../Tool.js'

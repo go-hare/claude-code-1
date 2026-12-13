@@ -10,7 +10,7 @@ import {
   DEFAULT_BG_TIMEOUT_MAX_MS,
   formatNonInteractiveBgTimeoutToolDescription,
   resolveNonInteractiveBgTimeoutMs,
-} from 'src/QueryEngine.js';
+} from 'src/queryEngine/sdkHelpers.js';
 import { getCwd, runWithCwd } from 'src/utils/cwd.js';
 import { TOOL_SUMMARY_MAX_LENGTH } from 'src/constants/toolLimits.js';
 import {

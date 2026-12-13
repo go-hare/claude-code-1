@@ -6,7 +6,7 @@ import {
 } from 'src/constants/prompts.js'
 import { microcompactMessages } from 'src/services/compact/microCompact.js'
 import { getSdkBetas } from '../bootstrap/state.js'
-import { getCommandName } from '../commands.js'
+import { getCommandName } from '../types/command.js'
 import { getSystemContext } from '../context.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../services/analytics/growthbook.js'
 import {
@@ -33,11 +33,7 @@ import type {
   AgentDefinition,
   AgentDefinitionsResult,
 } from 'src/tools/AgentTool/loadAgentsDir.js'
-import { SKILL_TOOL_NAME } from 'src/tools/SkillTool/constants.js'
-import {
-  getLimitedSkillToolCommands,
-  getSkillToolInfo as getSlashCommandInfo,
-} from 'src/tools/SkillTool/prompt.js'
+import { SKILL_TOOL_NAME } from '../constants/toolNames.js'
 import type {
   AssistantMessage,
   AttachmentMessage,
@@ -617,6 +613,9 @@ async function countSlashCommandTokens(
   slashCommandTokens: number
   commandInfo: { totalCommands: number; includedCommands: number }
 }> {
+  const { getSkillToolInfo: getSlashCommandInfo } = await import(
+    'src/tools/SkillTool/prompt.js'
+  )
   const info = await getSlashCommandInfo(getCwd())
 
   const slashCommandTool = findSkillTool(tools)
@@ -655,6 +654,9 @@ async function countSkillTokens(
   }
 }> {
   try {
+    const { getLimitedSkillToolCommands } = await import(
+      'src/tools/SkillTool/prompt.js'
+    )
     const skills = await getLimitedSkillToolCommands(getCwd())
 
     const slashCommandTool = findSkillTool(tools)

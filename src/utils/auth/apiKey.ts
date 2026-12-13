@@ -12,11 +12,8 @@ import {
   normalizeApiKeyForConfig,
 } from '../authPortable.js'
 import { isHostManagedProviderAuth } from '../aws.js'
-import {
-  checkHasTrustDialogAccepted,
-  getGlobalConfig,
-  saveGlobalConfig,
-} from '../config.js'
+import { getGlobalConfig, saveGlobalConfig } from '../config/storage.js'
+import { checkHasTrustDialogAccepted } from '../config/trust.js'
 import { logAntError, logForDebugging } from '../debug.js'
 import { isBareMode, isEnvTruthy, isRunningOnHomespace } from '../envUtils.js'
 import { errorMessage } from '../errors.js'

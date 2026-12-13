@@ -13,18 +13,9 @@ import {
 } from './built-in/webFetchAgent.js'
 import type { AgentDefinition } from './types.js'
 
-import {
-  isCoordinatorModeEnvEnabled,
-  isExplorePlanAgentsDisabled,
-} from 'src/utils/residualFinalEnvGates.js'
-export function areExplorePlanAgentsEnabled(): boolean {
-  // Official DISABLE_EXPLORE_PLAN_AGENTS densable force-off.
-  if (isExplorePlanAgentsDisabled()) return false
-  if (feature('BUILTIN_EXPLORE_PLAN_AGENTS')) {
-    return true
-  }
-  return false
-}
+import { areExplorePlanAgentsEnabled } from 'src/utils/explorePlanAgentsGate.js'
+export { areExplorePlanAgentsEnabled } from 'src/utils/explorePlanAgentsGate.js'
+import { isCoordinatorModeEnvEnabled } from 'src/utils/residualFinalEnvGates.js'
 
 export function getBuiltInAgents(): AgentDefinition[] {
   // Allow disabling all built-in agents via env var (useful for SDK users who want a blank slate)

@@ -4,7 +4,6 @@ import { execa } from 'execa'
 import { homedir } from 'os'
 import { join } from 'path'
 import { logEvent } from 'src/services/analytics/index.js'
-import { getModelStrings } from 'src/utils/model/modelStrings.js'
 import { getIsNonInteractiveSession } from '../../bootstrap/state.js'
 import {
   type AwsResolvedCredentials,
@@ -18,7 +17,7 @@ import {
   resolveWithStallGuard,
 } from '../aws.js'
 import { AwsAuthStatusManager } from '../awsAuthStatusManager.js'
-import { checkHasTrustDialogAccepted } from '../config.js'
+import { checkHasTrustDialogAccepted } from '../config/trust.js'
 import { logAntError, logForDebugging } from '../debug.js'
 import { isDisklessActive } from '../disklessGuards.js'
 import { getClaudeConfigHomeDir, parsePositiveEnvInt } from '../envUtils.js'
@@ -1367,5 +1366,9 @@ export function prefetchAwsCredentialsAndBedRockInfoIfSafe(): void {
 
   // Safe to prefetch - either not from project settings or trust already established
   void refreshAndGetAwsCredentials()
-  getModelStrings()
+  void import('../model/modelStrings.js')
+    .then(({ getModelStrings }) => {
+      getModelStrings()
+    })
+    .catch(() => {})
 }

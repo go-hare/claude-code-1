@@ -19,7 +19,7 @@ import { waitForScrollIdle } from '../../bootstrap/state.js'
 import { registerCleanup } from '../cleanupRegistry.js'
 import { getCwd } from '../cwd.js'
 import { execFileNoThrowWithCwd } from '../execFileNoThrow.js'
-import { findGitRoot, gitExe } from '../git.js'
+import { findGitRoot, gitExe } from './gitRoot.js'
 import {
   getActiveSessionFromAls,
   getBootstrapSessionHost,

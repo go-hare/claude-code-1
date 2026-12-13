@@ -52,14 +52,9 @@ import {
   rollbackConsolidationLock,
 } from './consolidationLock.js'
 import {
-  registerDreamTask,
-  addDreamTurn,
-  completeDreamTask,
-  failDreamTask,
-  isDreamTask,
-} from '../../tasks/DreamTask/DreamTask.js'
-import { FILE_EDIT_TOOL_NAME } from 'src/tools/FileEditTool/constants.js'
-import { FILE_WRITE_TOOL_NAME } from 'src/tools/FileWriteTool/prompt.js'
+  FILE_EDIT_TOOL_NAME,
+  FILE_WRITE_TOOL_NAME,
+} from '../../constants/toolNames.js'
 
 // Scan throttle: when time-gate passes but session-gate doesn't, the lock
 // mtime doesn't advance, so the time-gate keeps passing every turn.
@@ -236,6 +231,13 @@ export function createAutoDreamRunner(deps?: AutoDreamDeps): AutoDreamRunner {
       const setAppState =
         context.toolUseContext.setAppStateForTasks ??
         context.toolUseContext.setAppState
+      const {
+        registerDreamTask,
+        addDreamTurn,
+        completeDreamTask,
+        failDreamTask,
+        isDreamTask,
+      } = await import('../../tasks/DreamTask/DreamTask.js')
       const abortController = new AbortController()
       const taskId = registerDreamTask(setAppState, {
         sessionsReviewing: sessionIds.length,
@@ -271,7 +273,11 @@ ${sessionIds.map(id => `- ${id}`).join('\n')}`
           maxTurns: 20,
           skipTranscript: true,
           overrides: { abortController },
-          onMessage: makeDreamProgressWatcher(taskId, setAppState),
+          onMessage: makeDreamProgressWatcher(
+            taskId,
+            setAppState,
+            addDreamTurn,
+          ),
         })
 
         completeDreamTask(taskId, setAppState)
@@ -405,6 +411,7 @@ export function resetAutoDreamForTests(): void {
 function makeDreamProgressWatcher(
   taskId: string,
   setAppState: import('../../Task.js').SetAppState,
+  addDreamTurn: typeof import('../../tasks/DreamTask/DreamTask.js').addDreamTurn,
 ): (msg: Message) => void {
   return msg => {
     if (msg.type !== 'assistant') return

@@ -10,16 +10,13 @@ import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
 } from '../services/analytics/index.js'
-import { FILE_EDIT_TOOL_NAME } from 'src/tools/FileEditTool/constants.js'
-import { inputSchema as editInputSchema } from 'src/tools/FileEditTool/types.js'
-import { FileReadTool } from 'src/tools/FileReadTool/FileReadTool.js'
-import { FILE_READ_TOOL_NAME } from 'src/tools/FileReadTool/prompt.js'
-import { FileWriteTool } from 'src/tools/FileWriteTool/FileWriteTool.js'
-import { FILE_WRITE_TOOL_NAME } from 'src/tools/FileWriteTool/prompt.js'
-import { GlobTool } from 'src/tools/GlobTool/GlobTool.js'
-import { GLOB_TOOL_NAME } from 'src/tools/GlobTool/prompt.js'
-import { GrepTool } from 'src/tools/GrepTool/GrepTool.js'
-import { GREP_TOOL_NAME } from 'src/tools/GrepTool/prompt.js'
+import {
+  FILE_EDIT_TOOL_NAME,
+  FILE_READ_TOOL_NAME,
+  FILE_WRITE_TOOL_NAME,
+  GLOB_TOOL_NAME,
+  GREP_TOOL_NAME,
+} from '../constants/toolNames.js'
 import type { HookCallback } from '../types/hooks.js'
 import {
   detectSessionFileType,
@@ -46,23 +43,23 @@ import { getSubagentLogName } from './agentContext.js'
  * Extract the file path from a tool input for memdir detection.
  * Covers Read (file_path), Edit (file_path), and Write (file_path).
  */
+function asRecord(input: unknown): Record<string, unknown> | null {
+  return typeof input === 'object' && input !== null
+    ? (input as Record<string, unknown>)
+    : null
+}
+
 function getFilePathFromInput(
   toolName: string,
   toolInput: unknown,
 ): string | null {
+  const obj = asRecord(toolInput)
+  if (!obj) return null
   switch (toolName) {
-    case FILE_READ_TOOL_NAME: {
-      const parsed = FileReadTool.inputSchema.safeParse(toolInput)
-      return parsed.success ? parsed.data.file_path : null
-    }
-    case FILE_EDIT_TOOL_NAME: {
-      const parsed = editInputSchema().safeParse(toolInput)
-      return parsed.success ? parsed.data.file_path : null
-    }
-    case FILE_WRITE_TOOL_NAME: {
-      const parsed = FileWriteTool.inputSchema.safeParse(toolInput)
-      return parsed.success ? parsed.data.file_path : null
-    }
+    case FILE_READ_TOOL_NAME:
+    case FILE_EDIT_TOOL_NAME:
+    case FILE_WRITE_TOOL_NAME:
+      return typeof obj.file_path === 'string' ? obj.file_path : null
     default:
       return null
   }
@@ -76,37 +73,36 @@ function getSessionFileTypeFromInput(
   toolName: string,
   toolInput: unknown,
 ): 'session_memory' | 'session_transcript' | null {
+  const obj = asRecord(toolInput)
+  if (!obj) return null
   switch (toolName) {
     case FILE_READ_TOOL_NAME: {
-      const parsed = FileReadTool.inputSchema.safeParse(toolInput)
-      if (!parsed.success) return null
-      return detectSessionFileType(parsed.data.file_path)
+      if (typeof obj.file_path !== 'string') return null
+      return detectSessionFileType(obj.file_path)
     }
     case GREP_TOOL_NAME: {
-      const parsed = GrepTool.inputSchema.safeParse(toolInput)
-      if (!parsed.success) return null
+      if (typeof obj.pattern !== 'string') return null
       // Check path if provided
-      if (parsed.data.path) {
-        const pathType = detectSessionFileType(parsed.data.path)
+      if (typeof obj.path === 'string' && obj.path) {
+        const pathType = detectSessionFileType(obj.path)
         if (pathType) return pathType
       }
       // Check glob pattern
-      if (parsed.data.glob) {
-        const globType = detectSessionPatternType(parsed.data.glob)
+      if (typeof obj.glob === 'string' && obj.glob) {
+        const globType = detectSessionPatternType(obj.glob)
         if (globType) return globType
       }
       return null
     }
     case GLOB_TOOL_NAME: {
-      const parsed = GlobTool.inputSchema.safeParse(toolInput)
-      if (!parsed.success) return null
+      if (typeof obj.pattern !== 'string') return null
       // Check path if provided
-      if (parsed.data.path) {
-        const pathType = detectSessionFileType(parsed.data.path)
+      if (typeof obj.path === 'string' && obj.path) {
+        const pathType = detectSessionFileType(obj.path)
         if (pathType) return pathType
       }
       // Check pattern
-      const patternType = detectSessionPatternType(parsed.data.pattern)
+      const patternType = detectSessionPatternType(obj.pattern)
       if (patternType) return patternType
       return null
     }

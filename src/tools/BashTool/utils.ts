@@ -47,12 +47,8 @@ export function stripEmptyLines(content: string): string {
   return lines.slice(startIndex, endIndex + 1).join('\n')
 }
 
-/**
- * Check if content is a base64 encoded image data URL
- */
-export function isImageOutput(content: string): boolean {
-  return /^data:image\/[a-z0-9.+_-]+;base64,/i.test(content)
-}
+import { formatOutput, isImageOutput } from 'src/utils/shell/formatOutput.js'
+export { formatOutput, isImageOutput } from 'src/utils/shell/formatOutput.js'
 
 const DATA_URI_RE = /^data:([^;]+);base64,(.+)$/
 
@@ -132,40 +128,6 @@ export async function resizeShellImageOutput(
     ext,
   )
   return `data:image/${resized.mediaType};base64,${resized.buffer.toString('base64')}`
-}
-
-export function formatOutput(content: string): {
-  totalLines: number
-  truncatedContent: string
-  isImage?: boolean
-} {
-  const isImage = isImageOutput(content)
-  if (isImage) {
-    return {
-      totalLines: 1,
-      truncatedContent: content,
-      isImage,
-    }
-  }
-
-  const maxOutputLength = getMaxOutputLength()
-  if (content.length <= maxOutputLength) {
-    return {
-      totalLines: countCharInString(content, '\n') + 1,
-      truncatedContent: content,
-      isImage,
-    }
-  }
-
-  const truncatedPart = sliceWithoutPartialAnsi(content, maxOutputLength)
-  const remainingLines = countCharInString(content, '\n', maxOutputLength) + 1
-  const truncated = `${truncatedPart}\n\n... [${remainingLines} lines truncated] ...`
-
-  return {
-    totalLines: countCharInString(content, '\n') + 1,
-    truncatedContent: truncated,
-    isImage,
-  }
 }
 
 export const stdErrAppendShellResetMessage = (stderr: string): string =>

@@ -19,14 +19,16 @@ import {
 } from 'src/services/analytics/index.js'
 import { prefetchAllMcpResources } from 'src/services/mcp/client.js'
 import type { ScopedMcpServerConfig } from 'src/services/mcp/types.js'
-import { BashTool } from 'src/tools/BashTool/BashTool.js'
-import { FileEditTool } from 'src/tools/FileEditTool/FileEditTool.js'
+import {
+  BASH_TOOL_NAME,
+  FILE_EDIT_TOOL_NAME,
+  FILE_WRITE_TOOL_NAME,
+} from '../constants/toolNames.js'
 import {
   normalizeFileEditInput,
   stripTrailingWhitespace,
 } from 'src/tools/FileEditTool/utils.js'
-import { FileWriteTool } from 'src/tools/FileWriteTool/FileWriteTool.js'
-import { getTools } from 'src/tools.js'
+import { getRegisteredTools } from './toolRegistry.js'
 import type { AgentId } from 'src/types/ids.js'
 import type { z } from 'zod/v4'
 import { CLI_SYSPROMPT_PREFIXES } from '../constants/system.js'
@@ -717,7 +719,7 @@ export async function logContextMetrics(
   const [{ tools: mcpTools }, tools, userContext, systemContext] =
     await Promise.all([
       prefetchAllMcpResources(mcpConfigs),
-      getTools(toolPermissionContext),
+      getRegisteredTools(toolPermissionContext),
       getUserContext(),
       getSystemContext(),
     ])
@@ -808,7 +810,10 @@ export function normalizeToolInput<T extends Tool>(
       void persistFileSnapshotIfRemote()
       return plan !== null ? { ...input, plan, planFilePath } : input
     }
-    case BashTool.name: {
+    case BASH_TOOL_NAME: {
+      const { BashTool } =
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        require('src/tools/BashTool/BashTool.js') as typeof import('src/tools/BashTool/BashTool.js')
       // Validated upstream, won't throw
       const parsed = BashTool.inputSchema.parse(input)
       const { command, timeout, description } = parsed
@@ -849,7 +854,10 @@ export function normalizeToolInput<T extends Tool>(
           }),
       } as z.infer<T['inputSchema']>
     }
-    case FileEditTool.name: {
+    case FILE_EDIT_TOOL_NAME: {
+      const { FileEditTool } =
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        require('src/tools/FileEditTool/FileEditTool.js') as typeof import('src/tools/FileEditTool/FileEditTool.js')
       // Validated upstream, won't throw
       const parsedInput = FileEditTool.inputSchema.parse(input)
 
@@ -873,7 +881,10 @@ export function normalizeToolInput<T extends Tool>(
         new_string: edits[0]!.new_string,
       } as z.infer<T['inputSchema']>
     }
-    case FileWriteTool.name: {
+    case FILE_WRITE_TOOL_NAME: {
+      const { FileWriteTool } =
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        require('src/tools/FileWriteTool/FileWriteTool.js') as typeof import('src/tools/FileWriteTool/FileWriteTool.js')
       // Validated upstream, won't throw
       const parsedInput = FileWriteTool.inputSchema.parse(input)
 
@@ -929,7 +940,7 @@ export function normalizeToolInputForAPI<T extends Tool>(
       }
       return input
     }
-    case FileEditTool.name: {
+    case FILE_EDIT_TOOL_NAME: {
       // Strip synthetic old_string/new_string/replace_all from OLD sessions
       // that were resumed from transcripts written before PR #20357, where
       // normalizeToolInput used to synthesize these. Needed so old --resume'd

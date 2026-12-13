@@ -68,7 +68,6 @@
     "src/tasks/LocalAgentTask/__tests__/stopCascade.test.ts -> src/services/PromptSuggestion/speculation.ts",
     "src/tasks/LocalAgentTask/__tests__/stopCascade.test.ts -> src/utils/cleanupRegistry.ts",
     "src/tasks/LocalShellTask/__tests__/shellKeepalive.test.ts -> src/services/PromptSuggestion/speculation.ts",
-    "src/tasks/LocalShellTask/__tests__/shellKeepalive.test.ts -> src/utils/cleanupRegistry.ts",
     "src/tools/AgentTool/__tests__/maxTurnsPartial.246.test.ts -> src/services/analytics/index.ts",
     "src/tools/AgentTool/__tests__/subagentApiError.247.test.ts -> src/services/analytics/index.ts",
     "src/tools/EndConversationTool/__tests__/endConversationGate.test.ts -> src/services/analytics/growthbook.ts",

@@ -1,4 +1,5 @@
 import type { Tool } from 'src/Tool.js'
+import { registerReplPrimitiveToolsGetter } from 'src/utils/collapseReadSearch/replPrimitiveToolsRegistry.js'
 import { AgentTool } from '../AgentTool/AgentTool.js'
 import { BashTool } from '../BashTool/BashTool.js'
 import { FileEditTool } from '../FileEditTool/FileEditTool.js'
@@ -39,3 +40,5 @@ export function getReplPrimitiveTools(): readonly Tool[] {
     AgentTool,
   ])
 }
+
+registerReplPrimitiveToolsGetter(getReplPrimitiveTools)

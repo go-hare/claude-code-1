@@ -23,11 +23,9 @@ import {
   getFileModificationTimeAsync,
   isFileWithinReadSizeLimit,
 } from '../file.js'
-import {
-  FileReadTool,
-  readImageWithTokenBudget,
-  MaxFileReadTokenExceededError,
-} from 'src/tools/FileReadTool/FileReadTool.js'
+async function loadFileReadToolModule() {
+  return import('src/tools/FileReadTool/FileReadTool.js')
+}
 import { getSnippetForTwoFileDiff } from 'src/tools/FileEditTool/utils.js'
 import { logError } from '../log.js'
 import { getMainLoopModel } from '../model/model.js'
@@ -536,6 +534,8 @@ export async function getChangedFiles(
           return null
         }
 
+        const { FileReadTool, readImageWithTokenBudget } =
+          await loadFileReadToolModule()
         const fileInput = { file_path: normalizedPath }
 
         // Validate file path is valid
@@ -915,6 +915,8 @@ export async function generateFileAttachment(
 
       try {
         // Read only the first MAX_LINES_TO_READ lines for files that are too large
+        const { FileReadTool, MaxFileReadTokenExceededError } =
+          await loadFileReadToolModule()
         const truncatedInput = {
           file_path: filename,
           offset: offset ?? 1,
@@ -963,6 +965,8 @@ export async function generateFileAttachment(
       }
     }
 
+    const { FileReadTool, MaxFileReadTokenExceededError } =
+      await loadFileReadToolModule()
     // Validate file path is valid
     const isValid = await FileReadTool.validateInput(fileInput, toolUseContext)
     if (!isValid.result) {

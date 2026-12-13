@@ -209,25 +209,11 @@ export async function deduplicateIdeLockfileDirs(
   return result
 }
 
-export type IdeType =
-  | 'cursor'
-  | 'windsurf'
-  | 'vscode'
-  | 'pycharm'
-  | 'intellij'
-  | 'webstorm'
-  | 'phpstorm'
-  | 'rubymine'
-  | 'clion'
-  | 'goland'
-  | 'rider'
-  | 'datagrip'
-  | 'appcode'
-  | 'dataspell'
-  | 'aqua'
-  | 'gateway'
-  | 'fleet'
-  | 'androidstudio'
+import type { IDEExtensionInstallationStatus, IdeType } from '../types/ide.js'
+export type {
+  IDEExtensionInstallationStatus,
+  IdeType,
+} from '../types/ide.js'
 
 type IdeConfig = {
   ideKind: 'vscode' | 'jetbrains'
@@ -690,13 +676,6 @@ export async function cleanupStaleIdeLockfiles(): Promise<void> {
   } catch (error) {
     logError(error as Error)
   }
-}
-
-export interface IDEExtensionInstallationStatus {
-  installed: boolean
-  error: string | null
-  installedVersion: string | null
-  ideType: IdeType | null
 }
 
 export async function maybeInstallIDEExtension(

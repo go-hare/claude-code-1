@@ -49,7 +49,7 @@ import type {
   BranchAction,
   CommitKind,
   PrAction,
-} from 'src/tools/shared/gitOperationTracking.js'
+} from './gitOperationTracking.js'
 import type {
   AssistantMessage,
   CollapsibleMessage,

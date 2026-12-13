@@ -26,7 +26,7 @@ import { getBootstrapSession, RootSessionSlot } from './sessionRoot.js'
 import type { WorkerCheckinBag } from './sessionSlots.js'
 import { plural } from './stringUtils.js'
 import { isParkedKeepaliveAgent } from './task/framework.js'
-import { isTerminalTaskStatus, type TaskStatus } from '../Task.js'
+import { isTerminalTaskStatus, type TaskStatus } from './task/taskIds.js'
 
 const WEB_FETCH_AGENT_TYPE = 'web-fetch'
 

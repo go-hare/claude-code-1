@@ -14,7 +14,10 @@
  */
 
 import { isEnvTruthy } from '../envUtils.js'
-import * as pluginPolicyModule from '../plugins/pluginPolicy.js'
+import {
+  buildHostOverlayManagedSettings,
+  mergeManagedSettingsWithHostOverlay,
+} from '../plugins/hostOverlayPolicy.js'
 import { parseAutoCompactWindowEnvValue } from '../residualFinalEnvGates.js'
 import type { SettingsJson } from './types.js'
 
@@ -551,8 +554,7 @@ export function applyHostManagedPolicyModelPrecedence(
  * (`allowManagedHooksOnly`, `disableAllHooks`, `disableCommandPluginSources`,
  * `pluginConfigs['policy@builtin'].options.allowManagedModsOnly` /
  * `forceHotReloadPrompt`) onto admin managed settings while ensuring admin's
- * explicit settings always win. Uses lazy require to stay cycle-free with
- * `pluginPolicy.ts -> settings.ts -> hostModelOverlay.ts`.
+ * explicit settings always win.
  */
 export function applyHostPolicyOverlay(
   adminManagedSettings: SettingsJson | null,
@@ -560,10 +562,6 @@ export function applyHostPolicyOverlay(
 ): SettingsJson | null {
   if (!parentManaged) return adminManagedSettings
   try {
-    const {
-      buildHostOverlayManagedSettings,
-      mergeManagedSettingsWithHostOverlay,
-    } = pluginPolicyModule
     const hostOverlay = buildHostOverlayManagedSettings(
       parentManaged as Record<string, unknown>,
     )

@@ -182,9 +182,16 @@ export function consumeSpeculativeClassifierCheck(
   return entry.promise
 }
 
+import { registerSpeculativeClassifierHooks } from 'src/utils/bash/speculativeClassifierRegistry.js'
+
 export function clearSpeculativeChecks(): void {
   getSpeculativeChecks().clear()
 }
+
+registerSpeculativeClassifierHooks({
+  clearSpeculativeChecks,
+  startSpeculativeClassifierCheck,
+})
 
 /**
  * Await a pending classifier check and return a PermissionDecisionReason if

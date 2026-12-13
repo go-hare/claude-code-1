@@ -5,7 +5,7 @@ import {
 } from '../services/analytics/index.js'
 import type { ToolUseContext } from '../Tool.js'
 import type { AgentDefinition } from 'src/tools/AgentTool/loadAgentsDir.js'
-import { isBuiltInAgent } from 'src/tools/AgentTool/loadAgentsDir.js'
+import { isBuiltInAgent } from './agents/agentHelpers.js'
 import { isEnvTruthy } from './envUtils.js'
 import {
   getChromeSystemPrompt,

@@ -38,7 +38,7 @@ import {
   diagnoseLinuxSandboxStartupFailure,
   resolveSandboxRuntimeOnPath,
 } from './sandbox/adapter/diagnostics.js'
-import { detectOtelMissingEndpointNotices } from './status.js'
+import { detectOtelMissingEndpointNotices } from './otelNotices.js'
 import { getManagedFilePath } from './settings/managedPath.js'
 import { CUSTOMIZATION_SURFACES } from './settings/types.js'
 import {

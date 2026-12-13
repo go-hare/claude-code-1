@@ -10,7 +10,7 @@ import type {
 import type { BashToolInput } from 'src/tools/BashTool/BashTool.js'
 import { BASH_TOOL_NAME } from 'src/tools/BashTool/toolName.js'
 import { FILE_EDIT_TOOL_NAME } from 'src/tools/FileEditTool/constants.js'
-import { getTokenCapBanner } from 'src/tools/FileReadTool/FileReadTool.js'
+import { getTokenCapBanner } from 'src/utils/fileReadTokenCap.js'
 import { FILE_READ_TOOL_NAME } from 'src/tools/FileReadTool/prompt.js'
 import { FILE_WRITE_TOOL_NAME } from 'src/tools/FileWriteTool/prompt.js'
 import { NOTEBOOK_EDIT_TOOL_NAME } from 'src/tools/NotebookEditTool/constants.js'

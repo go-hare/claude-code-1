@@ -9,17 +9,19 @@ import {
   getScratchpadDir,
   isScratchpadFile,
 } from '../permissions/filesystem.js'
-import { BASH_TOOL_NAME } from 'src/tools/BashTool/toolName.js'
-import { FILE_EDIT_TOOL_NAME } from 'src/tools/FileEditTool/constants.js'
-import { FILE_WRITE_TOOL_NAME } from 'src/tools/FileWriteTool/prompt.js'
-import { REPL_TOOL_NAME } from 'src/tools/REPLTool/constants.js'
-import { getReplPrimitiveTools } from 'src/tools/REPLTool/primitiveTools.js'
-import { SEARCH_EXTRA_TOOLS_TOOL_NAME } from 'src/tools/SearchExtraToolsTool/prompt.js'
-import { TASK_CREATE_TOOL_NAME } from 'src/tools/TaskCreateTool/constants.js'
-import { TASK_GET_TOOL_NAME } from 'src/tools/TaskGetTool/constants.js'
-import { TASK_LIST_TOOL_NAME } from 'src/tools/TaskListTool/constants.js'
-import { TASK_UPDATE_TOOL_NAME } from 'src/tools/TaskUpdateTool/constants.js'
-import { TODO_WRITE_TOOL_NAME } from 'src/tools/TodoWriteTool/constants.js'
+import {
+  BASH_TOOL_NAME,
+  FILE_EDIT_TOOL_NAME,
+  FILE_WRITE_TOOL_NAME,
+  REPL_TOOL_NAME,
+  SEARCH_EXTRA_TOOLS_TOOL_NAME,
+  TASK_CREATE_TOOL_NAME,
+  TASK_GET_TOOL_NAME,
+  TASK_LIST_TOOL_NAME,
+  TASK_UPDATE_TOOL_NAME,
+  TODO_WRITE_TOOL_NAME,
+} from '../../constants/toolNames.js'
+import { getRegisteredReplPrimitiveTools } from './replPrimitiveToolsRegistry.js'
 import type {
   CollapsedReadSearchGroup,
   CollapsibleMessage,
@@ -421,7 +423,7 @@ export function getSearchExtraToolsOrReadInfo(
   // vanish from the summary line.
   const tool =
     findToolByName(tools, toolName) ??
-    findToolByName(getReplPrimitiveTools(), toolName)
+    findToolByName(getRegisteredReplPrimitiveTools(), toolName)
   // densable ULt: non-minted MCP is collapsible before the search/read check.
   const minted =
     tool?.mcpInfo !== undefined &&

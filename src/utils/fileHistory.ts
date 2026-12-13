@@ -48,24 +48,15 @@ import {
   isSdkFileCheckpointingEnabled,
   isFileCheckpointingDisabled,
 } from './residualFinalEnvGates.js'
-type BackupFileName = string | null // The null value means the file does not exist in this version
-
-export type FileHistoryBackup = {
-  backupFileName: BackupFileName
-  version: number
-  backupTime: Date
-  /**
-   * densable realParentDir — realpath of parent dir at backup create time.
-   * Q3g/Z3g refuse restore when parent has moved since the checkpoint.
-   */
-  realParentDir?: string
-}
-
-export type FileHistorySnapshot = {
-  messageId: UUID // The associated message ID for this snapshot
-  trackedFileBackups: Record<string, FileHistoryBackup> // Map of file paths to backup versions
-  timestamp: Date
-}
+import type {
+  BackupFileName,
+  FileHistoryBackup,
+  FileHistorySnapshot,
+} from '../types/fileHistory.js'
+export type {
+  FileHistoryBackup,
+  FileHistorySnapshot,
+} from '../types/fileHistory.js'
 
 export type FileHistoryState = {
   snapshots: FileHistorySnapshot[]

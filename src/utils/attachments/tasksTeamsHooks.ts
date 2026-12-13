@@ -18,15 +18,16 @@ import { logError } from '../log.js'
 import { toError } from '../errors.js'
 import { extractTextContent, isThinkingMessage } from '../messages.js'
 import { type ToolUseContext, toolMatchesName } from '../../Tool.js'
-import { drainPendingMessages } from '../../tasks/LocalAgentTask/LocalAgentTask.js'
 import { randomUUID, type UUID } from 'crypto'
 import type { MessageOrigin, Message } from 'src/types/message.js'
 import type { PastedContent } from '../config.js'
 import { isTodoReminderEnabled } from '../todoReminderMode.js'
-import { TODO_WRITE_TOOL_NAME } from 'src/tools/TodoWriteTool/constants.js'
+import {
+  TASK_CREATE_TOOL_NAME,
+  TASK_UPDATE_TOOL_NAME,
+  TODO_WRITE_TOOL_NAME,
+} from '../../constants/toolNames.js'
 import { getSessionId } from '../../bootstrap/state.js'
-import { TASK_CREATE_TOOL_NAME } from 'src/tools/TaskCreateTool/constants.js'
-import { TASK_UPDATE_TOOL_NAME } from 'src/tools/TaskUpdateTool/constants.js'
 import {
   isTodoV2Enabled,
   listTasks,
@@ -205,6 +206,9 @@ export function getAgentPendingMessageAttachments(
   const agentId = toolUseContext.agentId
   if (!agentId) return []
   // densable Fxd/pts: Qeo → map {type:queued_command, prompt:n.text, origin, isMeta}
+  const { drainPendingMessages } =
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    require('../../tasks/LocalAgentTask/LocalAgentTask.js') as typeof import('../../tasks/LocalAgentTask/LocalAgentTask.js')
   const drained = drainPendingMessages(
     agentId,
     toolUseContext.getAppState,
