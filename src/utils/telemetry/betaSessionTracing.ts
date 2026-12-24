@@ -31,7 +31,7 @@ import { getIsNonInteractiveSession } from '../../bootstrap/state.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../../services/analytics/growthbook.js'
 import { sanitizeToolNameForAnalytics } from '../../services/analytics/metadata.js'
 import type { AssistantMessage, UserMessage } from '../../types/message.js'
-import { isEnvTruthy } from '../envUtils.js'
+import { isEnvDefinedFalsy, isEnvTruthy } from '../envUtils.js'
 import { RootSessionSlot } from '../hostSlot.js'
 import { getBootstrapSession } from '../sessionRoot.js'
 import { jsonParse, jsonStringify } from '../slowOperations.js'
@@ -434,8 +434,14 @@ export function addBetaLLMResponseAttributes(
     return
   }
 
+  // Official 2.1.354 (#136): OTEL_LOG_ASSISTANT_RESPONSES=0 also leaves
+  // response.model_output off detailed beta tracing request spans; unset or 1 keeps it.
+  const assistantResponsesDisabled = isEnvDefinedFalsy(
+    process.env.OTEL_LOG_ASSISTANT_RESPONSES,
+  )
+
   // Add model_output (text content) - visible to all users
-  if (metadata.modelOutput !== undefined) {
+  if (metadata.modelOutput !== undefined && !assistantResponsesDisabled) {
     const { content: modelOutput, truncated: outputTruncated } =
       truncateContent(metadata.modelOutput)
     endAttributes['response.model_output'] = modelOutput

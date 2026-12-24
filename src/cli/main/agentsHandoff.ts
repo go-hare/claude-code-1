@@ -60,6 +60,7 @@ export function createReplHandoffLauncher(
             memoryToggledOff: replResult.memoryToggledOff,
             replyOnResume: replResult.replyOnResume,
             abortAfterFlush: replResult.abortAfterFlush,
+            requireSavedTranscript: true,
           }))
         // densable kEo: qpe vHy already cleared wXr; unmount cleanup may
         // have rewritten it. Re-clear before FleetView so the parent cannot

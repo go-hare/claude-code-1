@@ -532,7 +532,10 @@ describe('Auditor D — H1: resume-head pre-compact blind spot + METADATA_TYPE_M
     expect(loaded.relocatedCwds.get(sid as UUID)).toBe('/new/relocated/cwd')
     expect(loaded.replModes.get(sid as UUID)).toBe(true)
     expect(loaded.costStates.has(sid as UUID)).toBe(true)
-    expect(loaded.contentReplacements.get(sid as UUID)?.length).toBe(1)
+    // Official 2.1.352 (#289): pre-boundary content-replacement rows are still
+    // indexed in resume-head (verified above), while loadTranscriptFile prunes
+    // stale pre-boundary replacements on non-preserved compact_boundary.
+    expect(loaded.contentReplacements.get(sid as UUID)).toBeUndefined()
 
     // 3. Stale rules: 1 resume-head sidecar is rejected as 'other_rules'
     expect(RESUME_HEAD_RULES).toBeGreaterThanOrEqual(2)

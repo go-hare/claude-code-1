@@ -88,6 +88,18 @@ export const inputSchema = lazySchema(() =>
       .optional()
       .describe('Lifetime in days. Must be 7 or 30. Default 7.'),
     limit: z.number().int().min(1).max(200).optional(),
+    page_token: z
+      .string()
+      .optional()
+      .describe(
+        'list only: the `next_page_token` a listing of the same scope gave, to list the artifacts after it.',
+      ),
+    search: z
+      .string()
+      .optional()
+      .describe(
+        "list only: words to look for. Returns the artifacts whose title has all of them and, where this account can search text, those whose text matches. The default `scope` is then 'all'. Not with `page_token`.",
+      ),
     scope: z.enum(['mine', 'shared', 'all']).optional(),
     url: z
       .string()

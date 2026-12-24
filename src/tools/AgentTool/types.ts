@@ -53,6 +53,11 @@ export type BaseAgentDefinition = {
   fromAdditionalDirectory?: boolean
 }
 
+export type AgentSystemPromptParams = {
+  toolUseContext?: Pick<ToolUseContext, 'options'> & { agentWorktree?: string }
+  isolation?: 'worktree' | 'remote'
+}
+
 // Built-in agents - dynamic prompts only, no static systemPrompt field
 export type BuiltInAgentDefinition = BaseAgentDefinition & {
   source: 'built-in'
@@ -60,12 +65,13 @@ export type BuiltInAgentDefinition = BaseAgentDefinition & {
   callback?: () => void
   getSystemPrompt: (params: {
     toolUseContext: Pick<ToolUseContext, 'options'>
+    isolation?: 'worktree' | 'remote'
   }) => string
 }
 
 // Custom agents from user/project/policy settings - prompt stored via closure
 export type CustomAgentDefinition = BaseAgentDefinition & {
-  getSystemPrompt: () => string
+  getSystemPrompt: (params?: AgentSystemPromptParams) => string
   source: SettingSource
   filename?: string
   baseDir?: string
@@ -73,7 +79,7 @@ export type CustomAgentDefinition = BaseAgentDefinition & {
 
 // Plugin agents - similar to custom but with plugin metadata, prompt stored via closure
 export type PluginAgentDefinition = BaseAgentDefinition & {
-  getSystemPrompt: () => string
+  getSystemPrompt: (params?: AgentSystemPromptParams) => string
   source: 'plugin'
   filename?: string
   plugin: string

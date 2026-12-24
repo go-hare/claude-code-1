@@ -35,6 +35,8 @@ type GoalStatusDialogProps = {
 
 type AchievedGoal = {
   condition: string;
+  unfinished?: boolean;
+  reason?: string;
   iterations?: number;
   durationMs?: number;
   tokens?: number;
@@ -51,6 +53,8 @@ function findLastAchievedGoal(messages: readonly Message[]): AchievedGoal | null
     if (typeof condition !== 'string' || condition.length === 0) continue;
     return {
       condition,
+      unfinished: attachment.unfinished === true ? true : undefined,
+      reason: typeof attachment.reason === 'string' ? attachment.reason : undefined,
       iterations: typeof attachment.iterations === 'number' ? attachment.iterations : undefined,
       durationMs: typeof attachment.durationMs === 'number' ? attachment.durationMs : undefined,
       tokens: typeof attachment.tokens === 'number' ? attachment.tokens : undefined,
@@ -144,12 +148,12 @@ function GoalStatusDialog({ messages, onDone }: GoalStatusDialogProps): React.Re
       <Dialog
         title={
           <>
-            <StatusIcon status="success" withSpace />
-            Goal achieved
+            <StatusIcon status={achieved.unfinished ? 'warning' : 'success'} withSpace />
+            {achieved.unfinished ? 'Goal ended by its own stop rule' : 'Goal achieved'}
           </>
         }
         subtitle={bits.join(' · ')}
-        color="success"
+        color={achieved.unfinished ? 'warning' : 'success'}
         onCancel={onDone}
         inputGuide={() => (
           <Byline>
@@ -158,7 +162,10 @@ function GoalStatusDialog({ messages, onDone }: GoalStatusDialogProps): React.Re
           </Byline>
         )}
       >
-        <GoalField label="Goal">{achieved.condition}</GoalField>
+        <Box flexDirection="column">
+          <GoalField label="Goal">{achieved.condition}</GoalField>
+          {achieved.unfinished && achieved.reason ? <GoalField label="Reason">{achieved.reason}</GoalField> : null}
+        </Box>
       </Dialog>
     );
   }

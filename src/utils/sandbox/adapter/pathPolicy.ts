@@ -1186,3 +1186,143 @@ export function maskCredentialInjectionWarning(
     'sentinel value and the proxy cannot substitute the real credential on egress, so tools needing these will fail to authenticate. Enable sandbox.network.tlsTerminate, or remove the mask entries'
   )
 }
+
+const BROAD_SYSTEM_BIN_DIRS = new Set([
+  '/',
+  '/bin',
+  '/sbin',
+  '/usr',
+  '/usr/bin',
+  '/usr/sbin',
+  '/usr/local',
+  '/usr/local/bin',
+  '/usr/local/lib',
+  '/opt',
+  '/opt/homebrew',
+  '/opt/homebrew/bin',
+  '/opt/homebrew/lib',
+  '/tmp',
+  '/var',
+  '/private',
+  '/private/tmp',
+])
+
+const CLAUDE_INSTALL_ROOT_MARKERS = [
+  '/@anthropic-ai/claude-code',
+  '/@go-hare/claude-code',
+  '/Caskroom/claude-code',
+  '/.local/share/claude',
+  '/.claude/local',
+  '/Claude.app',
+] as const
+
+function extractClaudeInstallRoot(candidatePath: string): string | null {
+  const normalized = candidatePath.replace(/\/+$/, '')
+  for (const marker of CLAUDE_INSTALL_ROOT_MARKERS) {
+    const idx = normalized.indexOf(marker)
+    if (idx !== -1) {
+      const end = normalized.indexOf('/', idx + marker.length)
+      return end === -1 ? normalized : normalized.slice(0, end)
+    }
+  }
+  return null
+}
+
+/**
+ * Official 2.1.346 (#655): Keep Claude Code's own program / installation
+ * directory read-only inside the macOS and Linux sandbox so sandboxed commands
+ * cannot tamper with the running Claude Code binary, bundled assets, or
+ * installer directory. Skips protecting the current working directory (or an
+ * ancestor of it) so developing Claude Code inside its own checkout still works.
+ */
+export function getClaudeCodeInstallDenyWritePaths(opts?: {
+  execPath?: string
+  argv1?: string
+  home?: string
+  platform?: Platform
+  cwd?: string
+  env?: NodeJS.ProcessEnv
+}): string[] {
+  const platform = opts?.platform ?? getPlatform()
+  if (platform !== 'macos' && platform !== 'linux' && platform !== 'wsl') {
+    return []
+  }
+  const home = opts?.home ?? homedir()
+  const env = opts?.env ?? process.env
+  const cwd = opts?.cwd ?? getOriginalCwd()
+  const normCwd = resolve(cwd).replace(/\/+$/, '')
+  const normHome = resolve(home).replace(/\/+$/, '')
+
+  const candidates = new Set<string>()
+  const addCandidate = (p: string | undefined): void => {
+    if (!p || !isAbsolute(p)) return
+    const norm = resolve(p).replace(/\/+$/, '')
+    if (!norm || norm === normHome || BROAD_SYSTEM_BIN_DIRS.has(norm)) return
+    // Never write-protect the user's own working directory or an ancestor of it.
+    if (norm === normCwd || normCwd.startsWith(`${norm}/`)) return
+    candidates.add(norm)
+    try {
+      // eslint-disable-next-line custom-rules/no-sync-fs -- refreshConfig() must be sync
+      const real = realpathSync(norm).replace(/\/+$/, '')
+      if (
+        real &&
+        real !== norm &&
+        real !== normHome &&
+        !BROAD_SYSTEM_BIN_DIRS.has(real) &&
+        real !== normCwd &&
+        !normCwd.startsWith(`${real}/`)
+      ) {
+        candidates.add(real)
+      }
+    } catch {
+      // Path may not exist yet; literal denyWrite still protects it
+    }
+  }
+
+  // 1. Standard Claude Code native & local installation directories
+  const xdgDataHome = env.XDG_DATA_HOME
+  if (xdgDataHome && isAbsolute(xdgDataHome)) {
+    addCandidate(join(xdgDataHome, 'claude'))
+  }
+  addCandidate(join(home, '.local', 'share', 'claude'))
+  addCandidate(join(home, '.claude', 'local'))
+
+  // 2. Running program / script installation directory (or binary file itself if
+  //    installed directly inside a shared system bin directory).
+  const runtimePaths = [
+    opts?.execPath ?? process.execPath,
+    opts?.argv1 ?? process.argv[1],
+  ].filter((p): p is string => typeof p === 'string' && isAbsolute(p))
+
+  for (const rawPath of runtimePaths) {
+    const resolvedPaths = [resolve(rawPath)]
+    try {
+      // eslint-disable-next-line custom-rules/no-sync-fs -- refreshConfig() must be sync
+      const real = realpathSync(rawPath)
+      if (!resolvedPaths.includes(real)) resolvedPaths.push(real)
+    } catch {
+      // Ignore unresolvable path
+    }
+    for (const p of resolvedPaths) {
+      const installRoot = extractClaudeInstallRoot(p)
+      if (installRoot) {
+        addCandidate(installRoot)
+      } else {
+        const parentDir = dirname(p).replace(/\/+$/, '')
+        const base = p.slice(p.lastIndexOf('/') + 1).toLowerCase()
+        const isClaudeBinary =
+          base === 'claude' ||
+          base.startsWith('claude-') ||
+          base.includes('claude-code')
+        if (isClaudeBinary) {
+          addCandidate(p)
+          if (parentDir && !BROAD_SYSTEM_BIN_DIRS.has(parentDir)) {
+            addCandidate(parentDir)
+          }
+        }
+      }
+    }
+  }
+
+  return [...candidates]
+}

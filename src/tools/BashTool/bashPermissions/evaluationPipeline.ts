@@ -73,6 +73,8 @@ import {
   evaluateBashTooLongExpansion,
 } from './constantsAndEnv.js'
 import {
+  filterBenignStandaloneVarAssignments,
+  isOutsideReadsBlockedAndUnfencedForBash,
   isSandboxFencingOutsideReadsForCall,
   upgradeUnanalyzableAskForOutsideReads,
 } from './outsideReadsHelpers.js'
@@ -367,9 +369,7 @@ async function bashToolHasPermissionInner(
     )
     if (earlyExit !== null) return earlyExit
     const outsideReadsBlockedAndUnfenced =
-      appState.toolPermissionContext.blockReadsOutsideWorkingDirectories ===
-        true &&
-      !isSandboxFencingOutsideReadsForCall(
+      isOutsideReadsBlockedAndUnfencedForBash(
         input,
         appState.toolPermissionContext,
       )
@@ -464,18 +464,16 @@ async function bashToolHasPermissionInner(
     // or a pipeline (`idx > 0 && command.includes('|')`) cannot be checked against
     // the read block. Must run before checkSemantics / bashSecurity newline checks.
     if (
-      appState.toolPermissionContext.blockReadsOutsideWorkingDirectories ===
-        true &&
+      isOutsideReadsBlockedAndUnfencedForBash(
+        input,
+        appState.toolPermissionContext,
+      ) &&
       astResult.commands.some(
         (sc, idx) =>
           isStdinCodeInterpreterArgv(sc.argv) &&
           (/<<</.test(input.command) ||
             /<<(?!<)/.test(input.command) ||
             (idx > 0 && input.command.includes('|'))),
-      ) &&
-      !isSandboxFencingOutsideReadsForCall(
-        input,
-        appState.toolPermissionContext,
       )
     ) {
       return buildOutsideReadUnanalyzableAsk(
@@ -496,9 +494,7 @@ async function bashToolHasPermissionInner(
       if (earlyExit !== null) return earlyExit
       const semReason = (sem as { ok: false; reason: string }).reason
       if (
-        appState.toolPermissionContext.blockReadsOutsideWorkingDirectories ===
-          true &&
-        !isSandboxFencingOutsideReadsForCall(
+        isOutsideReadsBlockedAndUnfencedForBash(
           input,
           appState.toolPermissionContext,
         )
@@ -543,9 +539,7 @@ async function bashToolHasPermissionInner(
     if (!parseResult.success) {
       const parseReason = `Command contains malformed syntax that cannot be parsed: ${(parseResult as { success: false; error: string }).error}`
       if (
-        appState.toolPermissionContext.blockReadsOutsideWorkingDirectories ===
-          true &&
-        !isSandboxFencingOutsideReadsForCall(
+        isOutsideReadsBlockedAndUnfencedForBash(
           input,
           appState.toolPermissionContext,
         )
@@ -569,9 +563,7 @@ async function bashToolHasPermissionInner(
     // bashSecurity.ts newline checks so `circuitBreaker: 'outsideReadsBlocked'`
     // is preserved.
     if (
-      appState.toolPermissionContext.blockReadsOutsideWorkingDirectories ===
-        true &&
-      !isSandboxFencingOutsideReadsForCall(
+      isOutsideReadsBlockedAndUnfencedForBash(
         input,
         appState.toolPermissionContext,
       ) &&
@@ -947,7 +939,9 @@ async function bashToolHasPermissionInner(
   const cwdMingw =
     getPlatform() === 'windows' ? windowsPathToPosixPath(cwd) : cwd
   const rawSubcommands =
-    astSubcommands ?? shadowLegacySubs ?? splitCommand(input.command)
+    astSubcommands ??
+    shadowLegacySubs ??
+    filterBenignStandaloneVarAssignments(splitCommand(input.command))
   const { subcommands, astCommandsByIdx } = filterCdCwdSubcommands(
     rawSubcommands,
     astCommands,

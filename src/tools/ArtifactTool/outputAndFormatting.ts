@@ -35,6 +35,12 @@ export const outputSchema = lazySchema(() =>
     total: z.number().int().optional(),
     total_at_least: z.boolean().optional(),
     scope: z.string().optional(),
+    search: z
+      .object({
+        text: z.string().optional(),
+        foreign: z.literal(true).optional(),
+      })
+      .optional(),
     threads: z.array(z.unknown()).optional(),
     scoped_dispatch: z.boolean().optional(),
     threads_dropped: z.boolean().optional(),

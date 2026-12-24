@@ -20,6 +20,7 @@ import {
 } from '../tasks/LocalAgentTask/LocalAgentTask.js'
 import type { TaskState } from '../tasks/types.js'
 import { IDLE_WINDOW_KEEPALIVE_REASON } from './task/framework.js'
+import { isWebFetchLocalAgentTask } from './webFetchAgentHelpers.js'
 
 /** densable cIa — show this many idle rows before collapsing the rest. */
 export const IDLE_COLLAPSE_THRESHOLD = 3
@@ -54,6 +55,7 @@ export function isIdleSummaryRow(
  * local_agent (non main-session) OR in_process_teammate; exclude immediate dismiss.
  */
 export function isPanelListTask(t: unknown): t is PanelAgentTask {
+  if (isWebFetchLocalAgentTask(t)) return false
   if (isPanelAgentTask(t)) return t.evictAfter !== 0
   if (isInProcessTeammateTask(t)) return t.evictAfter !== 0
   return false

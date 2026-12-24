@@ -38,6 +38,7 @@ import {
 } from './constantsAndState.js'
 import {
   assertHookWorktreePathSafe,
+  checkWorktreeForMountedPaths,
   isExistingDirectorySync,
   isLinkedWorktreeCwd,
   isWorktreePathRemovable,
@@ -65,6 +66,56 @@ import {
 import { getOrCreateWorktree } from './creationAndSetup.js'
 import { removeWorktreeDirectoryNonBlocking } from './cleanupAndReaping.js'
 
+export const CANNOT_ENTER_EXISTING_WORKTREE_NOT_GIT_REPO =
+  'Cannot enter an existing worktree: the current directory is not in a git repository.'
+
+/**
+ * Official 2.1.354 (#80): validate BEFORE permission approval whether entering
+ * an existing worktree at `targetPath` is possible from `cwd`.
+ *
+ * Allowed when:
+ * - `cwd` is inside a git repository, OR
+ * - on first entry (`!getCurrentWorktreeSession()`), `targetPath` belongs to a
+ *   git repository nested inside `cwd` (launch directory).
+ * Otherwise fail fast in `validateInput` with `"Cannot enter an existing
+ * worktree: the current directory is not in a git repository."` so the user is
+ * never prompted to approve a call that will immediately fail.
+ */
+export async function validateEnterExistingWorktreeCwd(
+  targetPath: string,
+  cwd: string = getCwd(),
+): Promise<{ ok: true } | { ok: false; message: string }> {
+  const cwdGitRoot = findCanonicalGitRoot(cwd) ?? findGitRoot(cwd)
+  if (cwdGitRoot !== null) {
+    return { ok: true }
+  }
+  if (!getCurrentWorktreeSession()) {
+    const targetGitRoot =
+      findCanonicalGitRoot(targetPath) ?? findGitRoot(targetPath)
+    if (targetGitRoot !== null) {
+      const [cwdReal, targetRootReal] = await Promise.all([
+        realpath(cwd).catch(() => resolve(cwd)),
+        realpath(targetGitRoot).catch(() => resolve(targetGitRoot)),
+      ])
+      const normCwd =
+        cwdReal.length > 1 && (cwdReal.endsWith('/') || cwdReal.endsWith('\\'))
+          ? cwdReal.slice(0, -1)
+          : cwdReal
+      const isNestedRepo =
+        targetRootReal === normCwd ||
+        targetRootReal.startsWith(`${normCwd}/`) ||
+        targetRootReal.startsWith(`${normCwd}\\`)
+      if (isNestedRepo) {
+        return { ok: true }
+      }
+    }
+  }
+  return {
+    ok: false,
+    message: CANNOT_ENTER_EXISTING_WORKTREE_NOT_GIT_REPO,
+  }
+}
+
 /**
  * Enter an existing worktree directory without creating a new one.
  * Does not run create/sparse setup — only session state + chdir are owned
@@ -75,6 +126,13 @@ export async function enterExistingWorktreeSession(
   sessionId: string,
 ): Promise<WorktreeSession> {
   const originalCwd = getCwd()
+  const cwdCheck = await validateEnterExistingWorktreeCwd(
+    worktreePath,
+    originalCwd,
+  )
+  if (!cwdCheck.ok) {
+    throw new Error(cwdCheck.message)
+  }
   const prev = getCurrentWorktreeSession()
   const preEnter = prev?.originalCwd ?? originalCwd
   let extraRoot: string | undefined =
@@ -646,6 +704,15 @@ export async function cleanupWorktree(persist?: {
               }
             }
           }
+        }
+        const mountCheck = await checkWorktreeForMountedPaths(worktreePath)
+        if (!mountCheck.safe) {
+          logForDebugging(
+            `Kept linked worktree — ${mountCheck.errorSummary} (${worktreePath})`,
+            { level: 'warn' },
+          )
+          clearActiveWorktreeSession()
+          return false
         }
         if (!skipReparse && !(await isWorktreePathRemovable(worktreePath))) {
           logForDebugging(

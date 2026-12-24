@@ -42,6 +42,7 @@ import { formatPluginPromptOriginName, UserPromptMessage } from './UserPromptMes
 import { UserResourceUpdateMessage } from './UserResourceUpdateMessage.js';
 import { UserTeammateMessage } from './UserTeammateMessage.js';
 import { UserCrossSessionMessage } from './UserCrossSessionMessage.js';
+import { isWebFetchAgentInboundMessage } from '../../utils/webFetchAgentHelpers.js';
 
 const ARTIFACT_ROOM_VIEW_NOTIFICATION_PREFIX = `<${TASK_NOTIFICATION_TAG}>\n<task-type>artifact-room-view</task-type>\n`;
 
@@ -109,6 +110,11 @@ export function UserTextMessage({
 
   // densable Fg/zX — uM(origin) OR fme envelope (first-frame origin may lag).
   if (shouldPaintAgentInboundRow(origin, param.text)) {
+    // Official 2.1.353 (#249): web fetches render as a single tool call
+    // without a separate "Message from @web-fetch" line outside transcript/verbose mode.
+    if (!isTranscriptMode && !verbose && isWebFetchAgentInboundMessage(origin, param.text)) {
+      return null;
+    }
     return (
       <UserCrossSessionMessage
         addMargin={addMargin}

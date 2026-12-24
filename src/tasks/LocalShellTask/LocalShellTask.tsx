@@ -3,6 +3,7 @@ import { stat } from 'fs/promises';
 import stripAnsi from 'strip-ansi';
 import {
   getIsInteractive,
+  getIsNonInteractiveSession,
   getLastInteractionTime,
   getMainLoopBusy,
   getMainThreadAgentId,
@@ -25,6 +26,8 @@ import { createTaskStateBase } from '../../Task.js';
 import type { AgentId } from '../../types/ids.js';
 import { registerCleanup } from '../../utils/cleanupRegistry.js';
 import { isDisklessActive } from '../../utils/disklessGuards.js';
+import { isEnvTruthy } from '../../utils/envUtils.js';
+import { isBackgroundTasksDisabled as isBackgroundTasksDisabledEnv } from '../../utils/residualFinalEnvGates.js';
 import { tailFile } from '../../utils/fsOperations.js';
 import { logForDebugging } from '../../utils/debug.js';
 import { logError } from '../../utils/log.js';
@@ -2183,6 +2186,123 @@ export function maybeMoveBashWaitForCompletedJobs(params: {
 
     const registry = createTaskRegistry(getAppState, setAppState);
     return backgroundTask(foregroundWait.id, registry, {
+      backgroundedToDeliverMessage: true,
+    });
+  } catch (err) {
+    logError(err);
+    return false;
+  }
+}
+
+/**
+ * Official 2.1.352 (#344): minimum elapsed age (1 minute) before a foreground
+ * command moves to the background to deliver a queued subagent message.
+ */
+export const SUBAGENT_MESSAGE_BACKGROUND_MIN_AGE_MS = 60_000;
+
+const SUBAGENT_TASK_TYPES = new Set(['local_agent', 'remote_agent', 'in_process_teammate', 'local_workflow']);
+
+/**
+ * Official 2.1.352 (#344): enabled across all providers (including Bedrock,
+ * Vertex and Foundry) and with telemetry off — disabled in `claude -p`
+ * (non-interactive), on self-hosted runners, or when
+ * `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` turns off background tasks.
+ */
+export function isBackgroundCommandForSubagentMessageEnabled(options?: {
+  isNonInteractive?: boolean;
+  isSelfHostedRunner?: boolean;
+  disableBackgroundTasks?: boolean;
+  env?: NodeJS.ProcessEnv;
+}): boolean {
+  const env = options?.env ?? process.env;
+  const disableBg =
+    options?.disableBackgroundTasks ??
+    (options?.env ? isEnvTruthy(env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS) : isBackgroundTasksDisabledEnv());
+  if (disableBg) return false;
+  const isNonInteractive = options?.isNonInteractive ?? getIsNonInteractiveSession();
+  if (isNonInteractive) return false;
+  const isSelfHostedRunner =
+    options?.isSelfHostedRunner ??
+    (isEnvTruthy(env.CLAUDE_CODE_SELF_HOSTED_RUNNER) || env.CLAUDE_CODE_ENTRYPOINT === 'self-hosted-runner');
+  if (isSelfHostedRunner) return false;
+  return true;
+}
+
+/**
+ * Official 2.1.352 (#344): true when the command queue holds a waiting message
+ * or completion notification from a subagent.
+ */
+export function hasQueuedSubagentMessage(
+  queuedCommands: ReadonlyArray<QueuedCommand>,
+  tasks: AppState['tasks'],
+): boolean {
+  return queuedCommands.some(cmd => {
+    if (cmd.mode === 'task-notification' && cmd.taskId) {
+      const notifiedTask = tasks[cmd.taskId];
+      if (notifiedTask && SUBAGENT_TASK_TYPES.has(notifiedTask.type)) {
+        return true;
+      }
+    }
+    const origin = cmd.origin as { kind?: string; senderTaskId?: unknown } | undefined;
+    if (origin?.kind === 'peer' && origin.senderTaskId !== undefined) {
+      return true;
+    }
+    if (origin?.kind === 'observer') {
+      return true;
+    }
+    if (typeof cmd.value === 'string' && /^<agent-message(?:\s|>)/.test(cmd.value.trimStart())) {
+      return true;
+    }
+    return false;
+  });
+}
+
+/**
+ * Official 2.1.352 (#344): move a foreground shell command over a minute old
+ * to the background when a subagent has a queued message, including on
+ * Bedrock/Vertex/Foundry or with telemetry off (not in `claude -p` or on
+ * self-hosted runners).
+ */
+export function maybeMoveForegroundCommandForSubagentMessage(params: {
+  toolUseId: string | undefined;
+  agentId: string | undefined;
+  getAppState: () => AppState;
+  setAppState: SetAppState;
+  now?: number;
+  queuedCommands?: ReadonlyArray<QueuedCommand>;
+  isNonInteractive?: boolean;
+  isSelfHostedRunner?: boolean;
+  disableBackgroundTasks?: boolean;
+  env?: NodeJS.ProcessEnv;
+}): boolean {
+  const { toolUseId, agentId, getAppState, setAppState, now = Date.now() } = params;
+  if (toolUseId === undefined || agentId !== undefined) return false;
+  if (
+    !isBackgroundCommandForSubagentMessageEnabled({
+      isNonInteractive: params.isNonInteractive,
+      isSelfHostedRunner: params.isSelfHostedRunner,
+      disableBackgroundTasks: params.disableBackgroundTasks,
+      env: params.env,
+    })
+  ) {
+    return false;
+  }
+  try {
+    const tasks = getAppState().tasks;
+    const foregroundCmd = Object.values(tasks).find(
+      (t): t is LocalShellTaskState =>
+        isLocalShellTask(t) && t.status === 'running' && !t.isBackgrounded && t.toolUseId === toolUseId,
+    );
+    if (!foregroundCmd) return false;
+    if (now - foregroundCmd.startTime < SUBAGENT_MESSAGE_BACKGROUND_MIN_AGE_MS) {
+      return false;
+    }
+    const queuedCommands = params.queuedCommands ?? getActiveMessageQueue().getCommandsByMaxPriority('next');
+    if (!hasQueuedSubagentMessage(queuedCommands, tasks)) {
+      return false;
+    }
+    const registry = createTaskRegistry(getAppState, setAppState);
+    return backgroundTask(foregroundCmd.id, registry, {
       backgroundedToDeliverMessage: true,
     });
   } catch (err) {

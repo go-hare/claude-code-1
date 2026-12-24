@@ -1767,6 +1767,12 @@ export function backgroundForegroundBashToDeliverMessage(
   setAppState: import('../Task.js').SetAppState,
   onlyIds?: Iterable<string>,
 ): number {
+  const { isBackgroundTasksDisabled } =
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js')
+  if (isBackgroundTasksDisabled()) {
+    return 0
+  }
   const { backgroundTask } =
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     require('../tasks/LocalShellTask/LocalShellTask.js') as typeof import('../tasks/LocalShellTask/LocalShellTask.js')

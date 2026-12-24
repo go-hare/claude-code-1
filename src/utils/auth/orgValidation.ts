@@ -59,6 +59,82 @@ function hasNonOAuthAnthropicCredential(): boolean {
 }
 
 /**
+ * Official 2.1.354 (#132): Evaluate `forceLoginOrgUUID` together with
+ * `forceRemoteSettingsRefresh`. When both are set and the active login belongs
+ * to another organization (or cannot be verified for the pinned org), the
+ * session MUST NOT start and advises `claude auth logout`, then
+ * `claude auth login`.
+ */
+export function evaluateForceLoginOrgMismatch(opts: {
+  permittedOrgUuids: readonly string[]
+  tokenOrgUuid: string | null | undefined
+  forceRemoteSettingsRefresh?: boolean
+  isEnvVarToken?: boolean
+  envVarName?: string
+}): OrgValidationResult {
+  const {
+    permittedOrgUuids,
+    tokenOrgUuid,
+    forceRemoteSettingsRefresh = false,
+    isEnvVarToken = false,
+    envVarName = 'CLAUDE_CODE_OAUTH_TOKEN',
+  } = opts
+  const requirement =
+    permittedOrgUuids.length === 1
+      ? `organization ${permittedOrgUuids[0]}`
+      : `one of these organizations: ${permittedOrgUuids.join(', ')}`
+
+  if (!tokenOrgUuid) {
+    const logoutAdvice = forceRemoteSettingsRefresh
+      ? `Run 'claude auth logout', then 'claude auth login' with the required organization.`
+      : `Try again, or run 'claude auth logout' then 'claude auth login'.`
+    return {
+      valid: false,
+      reason: forceRemoteSettingsRefresh
+        ? 'org_unverified_force_remote_refresh'
+        : 'org_unverified',
+      message:
+        `Unable to verify organization for the current authentication token.\n` +
+        `This machine requires ${requirement} but the organization could not be verified.\n` +
+        logoutAdvice,
+    }
+  }
+
+  if (matchesOrgUuidPin(tokenOrgUuid, [...permittedOrgUuids])) {
+    return { valid: true }
+  }
+
+  if (isEnvVarToken) {
+    return {
+      valid: false,
+      reason: forceRemoteSettingsRefresh
+        ? 'org_mismatch_force_remote_refresh'
+        : 'org_mismatch',
+      message:
+        `The ${envVarName} environment variable provides a token for a\n` +
+        `different organization than required by this machine's managed settings.\n\n` +
+        `Required: ${requirement}\n` +
+        `Token organization: ${tokenOrgUuid}\n\n` +
+        `Remove the environment variable, then run 'claude auth logout' and 'claude auth login' for the required organization.`,
+    }
+  }
+
+  const refreshNote = forceRemoteSettingsRefresh
+    ? ` (required by forceRemoteSettingsRefresh)`
+    : ''
+  return {
+    valid: false,
+    reason: forceRemoteSettingsRefresh
+      ? 'org_mismatch_force_remote_refresh'
+      : 'org_mismatch',
+    message:
+      `Your authentication token belongs to organization ${tokenOrgUuid},\n` +
+      `but this machine requires ${requirement}${refreshNote}.\n\n` +
+      `Run \`claude auth logout\`, then \`claude auth login\` with the required organization.`,
+  }
+}
+
+/**
  * Validate that the active OAuth token belongs to the organization required
  * by `forceLoginOrgUUID` in managed settings. Returns a result object
  * rather than throwing so callers can choose how to surface the error.
@@ -196,10 +272,6 @@ export async function validateForceLoginOrg(): Promise<OrgValidationResult> {
         `misconfiguration. Contact your administrator.`,
     }
   }
-  const requirement =
-    permittedOrgUuids.length === 1
-      ? `organization ${permittedOrgUuids[0]}`
-      : `one of these organizations: ${permittedOrgUuids.join(', ')}`
 
   // Ensure the access token is fresh before hitting the profile endpoint.
   // No-op for env-var tokens (refreshToken is null).
@@ -232,45 +304,22 @@ export async function validateForceLoginOrg(): Promise<OrgValidationResult> {
         `${NETWORK_EDGE_BLOCKED_MESSAGE}`,
     }
   }
+  const forceRemoteRefresh =
+    policy?.forceRemoteSettingsRefresh === true ||
+    prevPolicy?.forceRemoteSettingsRefresh === true
+
   const tokenOrgUuid = orgLookup.orgUuid
-  if (!tokenOrgUuid) {
-    // Fail closed — we can't verify the org
-    return {
-      valid: false,
-      message:
-        `Unable to verify organization for the current authentication token.\n` +
-        `This machine requires ${requirement} but the organization could not be verified.\n` +
-        `Try again, or obtain a token via 'claude auth login'.`,
-    }
-  }
-
-  if (matchesOrgUuidPin(tokenOrgUuid, permittedOrgUuids)) {
-    return { valid: true }
-  }
-
-  if (isEnvVarToken) {
-    const envVarName =
-      source === 'CLAUDE_CODE_OAUTH_TOKEN'
-        ? 'CLAUDE_CODE_OAUTH_TOKEN'
-        : 'CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR'
-    return {
-      valid: false,
-      message:
-        `The ${envVarName} environment variable provides a token for a\n` +
-        `different organization than required by this machine's managed settings.\n\n` +
-        `Required: ${requirement}\n` +
-        `Token organization: ${tokenOrgUuid}\n\n` +
-        `Remove the environment variable or obtain a token for the correct organization.`,
-    }
-  }
-
-  return {
-    valid: false,
-    message:
-      `Your authentication token belongs to organization ${tokenOrgUuid},\n` +
-      `but this machine requires ${requirement}.\n\n` +
-      `Please log in with the correct organization: claude auth login`,
-  }
+  const envVarName =
+    source === 'CLAUDE_CODE_OAUTH_TOKEN'
+      ? 'CLAUDE_CODE_OAUTH_TOKEN'
+      : 'CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR'
+  return evaluateForceLoginOrgMismatch({
+    permittedOrgUuids,
+    tokenOrgUuid,
+    forceRemoteSettingsRefresh: forceRemoteRefresh,
+    isEnvVarToken,
+    envVarName,
+  })
 }
 
 /**

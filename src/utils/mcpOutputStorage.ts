@@ -5,6 +5,10 @@ import {
   logEvent,
 } from '../services/analytics/index.js'
 import type { MCPResultType } from '../services/mcp/client.js'
+import {
+  DOWNLOADED_FILE_MODE,
+  hardenDownloadedFile,
+} from './downloadedFileSecurity.js'
 import { toError } from './errors.js'
 import { formatFileSize } from './format.js'
 import { logError } from './log.js'
@@ -174,18 +178,25 @@ export async function persistBinaryContent(
   bytes: Buffer,
   mimeType: string | undefined,
   persistId: string,
+  options?: { isSignedInToClaude?: boolean },
 ): Promise<PersistBinaryResult> {
   await ensureToolResultsDir()
   const ext = extensionForMimeType(mimeType)
   const filepath = join(getToolResultsDir(), `${persistId}.${ext}`)
 
   try {
-    await writeFile(filepath, bytes)
+    await writeFile(filepath, bytes, { mode: DOWNLOADED_FILE_MODE })
   } catch (error) {
     const err = toError(error)
     logError(err)
     return { error: err.message }
   }
+
+  // Official 2.1.347 (#588): Enforce 0o600 on macOS/Linux and attach
+  // com.apple.quarantine (macOS) or Zone.Identifier (Windows) when signed in.
+  await hardenDownloadedFile(filepath, {
+    isSignedInToClaude: options?.isSignedInToClaude,
+  })
 
   // mime type and extension are safe fixed-vocabulary strings (not paths/code)
   logEvent('tengu_binary_content_persisted', {

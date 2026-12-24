@@ -38,9 +38,11 @@ import {
   mcpConfigDependsOnAccountIdentity,
 } from './mcpIdentity.js'
 import {
-  beginMcpToolRefreshSequence,
   commitMcpToolRefreshSequence,
+  consumeMcpToolListDirty,
+  createSerializedMcpToolRefresher,
   formatListChangedRefreshFailed,
+  getLatestCommittedMcpToolRefreshSequence,
   resolvePromptsListChangedRefresh,
   resolveResourcesListChangedRefresh,
 } from './mcpListChangedRefresh.js'
@@ -1166,7 +1168,17 @@ export function useManageMCPConnections(
         return
       }
       unmarkMcpServerRemovedFromSession(client.name, client.config)
-      updateServer({ ...client, tools, commands, resources })
+      // Official 2.1.353 (#191): if a newer tools/list_changed refresh already
+      // committed on this connection while initial connection was settling,
+      // do not clobber the newer tools with the older initial listing.
+      const hasNewerCommittedTools =
+        client.type === 'connected' &&
+        getLatestCommittedMcpToolRefreshSequence(client) > 0
+      updateServer(
+        hasNewerCommittedTools
+          ? { ...client, commands, resources }
+          : { ...client, tools, commands, resources },
+      )
 
       // Handle side effects based on client state
       switch (client.type) {
@@ -1456,72 +1468,74 @@ export function useManageMCPConnections(
           // Register notification handlers for list_changed notifications
           // These allow the server to notify us when tools, prompts, or resources change
           if (client.capabilities?.tools?.listChanged) {
-            const refreshToolsList = async () => {
-              logMCPDebug(
-                client.name,
-                `Received tools/list_changed notification, refreshing tools`,
-              )
-              const refreshSeq = beginMcpToolRefreshSequence(client)
-              try {
-                // Grab cached promise before invalidating to log previous count
-                const cacheKey = getServerCacheKey(client.name, client.config)
-                const previousToolsPromise =
-                  fetchToolsForClient.cache.get(cacheKey)
-                fetchToolsForClient.cache.delete(cacheKey)
-                const newTools = await fetchToolsForClient(client)
-                // Official 325 #1893: discard stale/failed refreshes so tools are never wiped.
-                if (client.toolsListError) {
-                  logMCPDebug(
-                    client.name,
-                    `Keeping previous tools after refresh error: ${client.toolsListError}`,
-                  )
-                  return
-                }
-                if (client.discoveryAuthFailure && newTools.length === 0) {
-                  logMCPDebug(
-                    client.name,
-                    `Keeping previous tools: server rejected tool discovery as unauthorized`,
-                  )
-                  return
-                }
-                if (!commitMcpToolRefreshSequence(client, refreshSeq)) {
-                  logMCPDebug(
-                    client.name,
-                    `Discarding superseded tools/list refresh (seq ${refreshSeq})`,
-                  )
-                  return
-                }
-                const newCount = newTools.length
-                if (previousToolsPromise) {
-                  previousToolsPromise.then(
-                    (previousTools: Tool[]) => {
-                      logEvent('tengu_mcp_list_changed', {
-                        type: 'tools' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-                        previousCount: previousTools.length,
-                        newCount,
-                      })
-                    },
-                    () => {
-                      logEvent('tengu_mcp_list_changed', {
-                        type: 'tools' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-                        newCount,
-                      })
-                    },
-                  )
-                } else {
-                  logEvent('tengu_mcp_list_changed', {
-                    type: 'tools' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-                    newCount,
-                  })
-                }
-                updateServer({ ...client, tools: newTools })
-              } catch (error) {
-                logMCPError(
+            const refreshToolsList = createSerializedMcpToolRefresher(
+              client,
+              async refreshSeq => {
+                logMCPDebug(
                   client.name,
-                  `Failed to refresh tools after list_changed notification: ${errorMessage(error)}`,
+                  `Received tools/list_changed notification, refreshing tools`,
                 )
-              }
-            }
+                try {
+                  // Grab cached promise before invalidating to log previous count
+                  const cacheKey = getServerCacheKey(client.name, client.config)
+                  const previousToolsPromise =
+                    fetchToolsForClient.cache.get(cacheKey)
+                  fetchToolsForClient.cache.delete(cacheKey)
+                  const newTools = await fetchToolsForClient(client)
+                  // Official 325 #1893: discard stale/failed refreshes so tools are never wiped.
+                  if (client.toolsListError) {
+                    logMCPDebug(
+                      client.name,
+                      `Keeping previous tools after refresh error: ${client.toolsListError}`,
+                    )
+                    return
+                  }
+                  if (client.discoveryAuthFailure && newTools.length === 0) {
+                    logMCPDebug(
+                      client.name,
+                      `Keeping previous tools: server rejected tool discovery as unauthorized`,
+                    )
+                    return
+                  }
+                  if (!commitMcpToolRefreshSequence(client, refreshSeq)) {
+                    logMCPDebug(
+                      client.name,
+                      `Discarding superseded tools/list refresh (seq ${refreshSeq})`,
+                    )
+                    return
+                  }
+                  const newCount = newTools.length
+                  if (previousToolsPromise) {
+                    previousToolsPromise.then(
+                      (previousTools: Tool[]) => {
+                        logEvent('tengu_mcp_list_changed', {
+                          type: 'tools' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+                          previousCount: previousTools.length,
+                          newCount,
+                        })
+                      },
+                      () => {
+                        logEvent('tengu_mcp_list_changed', {
+                          type: 'tools' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+                          newCount,
+                        })
+                      },
+                    )
+                  } else {
+                    logEvent('tengu_mcp_list_changed', {
+                      type: 'tools' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+                      newCount,
+                    })
+                  }
+                  updateServer({ ...client, tools: newTools })
+                } catch (error) {
+                  logMCPError(
+                    client.name,
+                    `Failed to refresh tools after list_changed notification: ${errorMessage(error)}`,
+                  )
+                }
+              },
+            )
             client.client.setNotificationHandler(
               'notifications/tools/list_changed',
               refreshToolsList,
@@ -1532,6 +1546,12 @@ export function useManageMCPConnections(
               'tools',
               refreshToolsList,
             )
+            // Official 2.1.353 (#191): if a tools/list_changed notification
+            // arrived while connecting or during an immediate tool call before
+            // this handler was bound, trigger the missed refresh now.
+            if (consumeMcpToolListDirty(client)) {
+              void refreshToolsList()
+            }
           }
 
           if (client.capabilities?.prompts?.listChanged) {

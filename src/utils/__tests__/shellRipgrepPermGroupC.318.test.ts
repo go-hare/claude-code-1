@@ -179,7 +179,11 @@ describe('Wave 316-318 Group C (src/utils & services)', () => {
       join(__dirname, '../../services/artifactAutoReact/listFrames.ts'),
       'utf8',
     )
-    expect(src).toContain('/api/frame/frames?rel=shared&limit=${limit}')
+    expect(src).toContain(
+      "params.set('rel', effectiveScope === 'mine' ? 'shared' : effectiveScope)",
+    )
+    expect(src).toContain("params.set('limit', String(limit))")
+    expect(src).toContain('/api/frame/frames?${params.toString()}')
   })
 
   test('#1663 toolExecution checkMcpToolNotLoaded returns inputSchema when deferred MCP tool not loaded', () => {

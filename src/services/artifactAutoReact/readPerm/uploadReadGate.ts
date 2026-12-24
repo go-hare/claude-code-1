@@ -516,7 +516,8 @@ const PIN_NO_IDENTITY =
 const PIN_SOURCE_UNVERIFIED =
   'file_path: could not verify the file is the one that was admitted; retry the upload'
 /** densable Gu @194024872 — admitted publish source and raw page cap. */
-const ADMITTED_SOURCE_MAX_BYTES = 16_777_216
+// Official 2.1.352 (#351): publish pages and files up to 32 MiB (up from 23 MiB).
+const ADMITTED_SOURCE_MAX_BYTES = 33_554_432
 
 export type UploadByteRead =
   | { kind: 'ok'; bytes: Buffer; real: string }

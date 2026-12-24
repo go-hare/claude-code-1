@@ -15,7 +15,9 @@
 import { z } from 'zod/v4'
 import { getIsNonInteractiveSession } from '../bootstrap/state.js'
 import { logEvent } from '../services/analytics/index.js'
-import { queryHaiku } from '../services/api/claude.js'
+import { queryHaiku, queryWithModel } from '../services/api/claude.js'
+import { resolveSmallTaskModelWithInferenceGeo } from '../services/api/claude/requestParams.js'
+import { getMainLoopModel, getSmallFastModel } from './model/model.js'
 import { SESSION_TITLE_GOAL_PROMPT } from '../services/api/claude/requestPrep.js'
 import type { Message } from '../types/message.js'
 import {
@@ -204,13 +206,18 @@ async function querySessionTitle({
   const languageLine = language
     ? `Write the title in ${language}. Keep technical terms and code identifiers in their original form.`
     : "Write the title in the predominant language of the session — a stray word or code token in another language doesn't change it, and neither does the English of these instructions."
-  const result = await queryHaiku({
+  const { model: summaryModel, inferenceGeo } =
+    resolveSmallTaskModelWithInferenceGeo({
+      smallModel: getSmallFastModel(),
+      sessionModel: getMainLoopModel(),
+    })
+  const commonParams = {
     // Official 2.1.345 (#344): Goal-oriented session title prompt without
     // contradictory legacy noun-phrase wording.
     systemPrompt: asSystemPrompt([SESSION_TITLE_PROMPT]),
     userPrompt: `<session>\n${content}\n</session>\n\n${languageLine}`,
     outputFormat: {
-      type: 'json_schema',
+      type: 'json_schema' as const,
       schema: {
         type: 'object',
         properties: {
@@ -221,17 +228,36 @@ async function querySessionTitle({
       },
     },
     signal,
-    options: {
-      querySource: 'generate_session_title',
-      agents: [],
-      isNonInteractiveSession: getIsNonInteractiveSession(),
-      hasAppendSystemPrompt: false,
-      mcpTools: [],
-      promptTooLongIsHandled: true,
-      agentContext: getAgentContext(),
-      credentials,
-    },
-  })
+  }
+  const result =
+    inferenceGeo && summaryModel !== getSmallFastModel()
+      ? await queryWithModel({
+          ...commonParams,
+          options: {
+            model: summaryModel,
+            querySource: 'generate_session_title',
+            agents: [],
+            isNonInteractiveSession: getIsNonInteractiveSession(),
+            hasAppendSystemPrompt: false,
+            mcpTools: [],
+            promptTooLongIsHandled: true,
+            agentContext: getAgentContext(),
+            credentials,
+          },
+        })
+      : await queryHaiku({
+          ...commonParams,
+          options: {
+            querySource: 'generate_session_title',
+            agents: [],
+            isNonInteractiveSession: getIsNonInteractiveSession(),
+            hasAppendSystemPrompt: false,
+            mcpTools: [],
+            promptTooLongIsHandled: true,
+            agentContext: getAgentContext(),
+            credentials,
+          },
+        })
 
   const text = extractTextContent(
     result.message.content as readonly { readonly type: string }[],

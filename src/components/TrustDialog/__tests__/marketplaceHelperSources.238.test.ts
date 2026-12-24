@@ -48,20 +48,19 @@ describe('TrustDialog marketplaceHelperSources densable 2.1.238', () => {
     expect(src).toContain('local-scope MCP servers for this project')
   })
 
-  test('TrustDialog wires repoHelperSources + SEA copy', () => {
+  test('TrustDialog wires repoHelperSources + simplified 2.1.353 (#245) launch body', () => {
     const src = readFileSync(
       join(dirname(fileURLToPath(import.meta.url)), '../TrustDialog.tsx'),
       'utf8',
     )
     expect(src).toContain('getMarketplaceHelperSources')
     expect(src).toContain('getRepoHeadersHelperSources')
-    expect(src).toContain('ACCESSING_HEADERS_HELPER_PREFIX')
-    expect(src).toContain('ACCESSING_HEADERS_HELPER_TRUST_NOTE')
     expect(src).toContain('hasMarketplaceHeadersHelper')
     expect(src).toContain('hasRepoHeadersHelpers')
-    expect(src).toContain('formatEnglishSourceList(repoHelperSources)')
     expect(src).toContain('offerBackstop')
     expect(src).toContain('No, continue without these permissions')
     expect(src).toContain('gated_grants_backstop_declined')
+    // Official 2.1.353 (#245): launch dialog shows only folder/repo, one warning, and docs link.
+    expect(src).toContain('buildLaunchTrustDialogSummary')
   })
 })

@@ -152,11 +152,12 @@ export function findMidInputSlashCommand(
   const beforeCursor = input.slice(0, cursorOffset)
 
   // Find the last "/" in the text before cursor
-  // Pattern: whitespace followed by "/" then optional alphanumeric/dash characters.
+  // Pattern: whitespace followed by "/" then optional Unicode letter/number/mark
+  // or command separator characters (Official 2.1.352 #316).
   // Lookbehind (?<=\s) is avoided — it defeats YARR JIT in JSC, and the
   // interpreter scans O(n) even with the $ anchor. Capture the whitespace
   // instead and offset match.index by 1.
-  const match = beforeCursor.match(/\s\/([a-zA-Z0-9_:-]*)$/)
+  const match = beforeCursor.match(/\s\/([\p{L}\p{N}\p{M}_:-]*)$/u)
   if (!match || match.index === undefined) {
     return null
   }
@@ -166,7 +167,7 @@ export function findMidInputSlashCommand(
   const textAfterSlash = input.slice(slashPos + 1)
 
   // Extract the command portion (until whitespace or end)
-  const commandMatch = textAfterSlash.match(/^[a-zA-Z0-9_:-]*/)
+  const commandMatch = textAfterSlash.match(/^[\p{L}\p{N}\p{M}_:-]*/u)
   const fullCommand = commandMatch ? commandMatch[0] : ''
 
   // If cursor is past the command (after a space), don't show ghost text
@@ -668,7 +669,7 @@ export function applyCommandSuggestion(
 
 // Helper function at bottom of file per CLAUDE.md
 function cleanWord(word: string) {
-  return word.toLowerCase().replace(/[^a-z0-9]/g, '')
+  return word.toLowerCase().replace(/[^\p{L}\p{N}\p{M}]/gu, '')
 }
 
 /**
@@ -682,7 +683,9 @@ export function findSlashCommandPositions(
 ): Array<{ start: number; end: number }> {
   const positions: Array<{ start: number; end: number }> = []
   // Match /command patterns preceded by whitespace or start-of-string
-  const regex = /(^|[\s])(\/[a-zA-Z][a-zA-Z0-9:\-_]*)/g
+  // Official 2.1.352 (#316): allow Unicode letters/numbers/marks (accented,
+  // Japanese, Chinese, Korean, Cyrillic, etc.) in slash command names.
+  const regex = /(^|[\s])(\/[\p{L}\p{N}\p{M}][\p{L}\p{N}\p{M}:\-_]*)/gu
   let match: RegExpExecArray | null = null
   while ((match = regex.exec(text)) !== null) {
     const precedingChar = match[1] ?? ''

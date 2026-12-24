@@ -7,7 +7,10 @@
  */
 
 import { z } from 'zod/v4'
-import { getLoopChainStartedAt } from 'src/bootstrap/state.js'
+import {
+  getLoopChainStartedAt,
+  getLoopTickInFlightPrompt,
+} from 'src/bootstrap/state.js'
 import type { CanUseToolFn } from 'src/hooks/useCanUseTool.js'
 import {
   buildTool,
@@ -25,10 +28,12 @@ import { lazySchema } from 'src/utils/lazySchema.js'
 import {
   isKairosLoopDynamicEnabled,
   isLoopNoopFoldEnabled,
+  isLoopStartedInSession,
   markLoopEnded,
   scheduleModelWakeup,
   stopDynamicLoop,
 } from 'src/utils/loopDynamic.js'
+import { isLoopDefaultSentinel } from 'src/utils/loopFire.js'
 import {
   firstPartyNameToCanonical,
   getMainLoopModel,
@@ -406,6 +411,18 @@ const builtScheduleWakeupTool = buildTool({
         if (prompt === undefined) {
           throw new ScheduleWakeupInputError(
             '`prompt` is required when `stop` is not true.',
+          )
+        }
+        // Official 2.1.352 (#309): when nobody started `/loop` in this session,
+        // reject autonomous `/loop` sentinel prompts so a wake-up Claude
+        // schedules for itself cannot accidentally run as a `/loop`.
+        if (
+          isLoopDefaultSentinel(prompt) &&
+          !isLoopStartedInSession() &&
+          getLoopTickInFlightPrompt() === null
+        ) {
+          throw new ScheduleWakeupInputError(
+            'No /loop is active in this session. Do not pass an autonomous /loop sentinel prompt for a self-scheduled wakeup; pass a specific prompt describing what to check on wake-up.',
           )
         }
         // densable !jKe → $$t("gate_off") + zeros

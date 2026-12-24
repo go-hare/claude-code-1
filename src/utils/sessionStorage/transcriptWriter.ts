@@ -230,40 +230,97 @@ export async function recordTranscript(
   const cleanedMessages = cleanMessagesForLogging(messages, allMessages)
   const sessionId = getSessionId() as UUID
   const messageSet = await getSessionMessages(sessionId)
-  const newMessages: typeof cleanedMessages = []
-  let startingParentUuid: UUID | undefined =
+  // Official 2.1.352 (#279): segment unrecorded messages by their immediately
+  // preceding already-recorded chain participant rather than stopping parent
+  // tracking at the first unrecorded message. In headless, SDK, and cloud
+  // sessions, an earlier unpersisted/empty message or background job report
+  // appearing before already-persisted messages previously froze
+  // `startingParentUuid` at `undefined` (writing `parentUuid: null`), which
+  // disconnected all later turns from the earlier conversation on resume.
+  const initialParentUuid: UUID | undefined =
     startingParentUuidHint && !isNotChainParent(startingParentUuidHint)
       ? startingParentUuidHint
       : undefined
-  let seenNewMessage = false
+  let currentParentUuid: UUID | undefined = initialParentUuid
+  const batches: Array<{
+    parentUuid: UUID | undefined
+    messages: typeof cleanedMessages
+  }> = []
+  let activeBatch: {
+    parentUuid: UUID | undefined
+    messages: typeof cleanedMessages
+  } | null = null
+  let sawCompactBoundaryInNew = false
+  let lastRecordedBeforeNew: UUID | undefined = initialParentUuid
   for (const m of cleanedMessages) {
+    const isBoundary =
+      m.type === 'system' && 'subtype' in m && m.subtype === 'compact_boundary'
     if (messageSet.has(m.uuid as UUID)) {
-      // Only track skipped messages that form a prefix. After compaction,
-      // messagesToKeep appear AFTER new CB/summary, so this skips them.
-      // Official 2.1.323 #1981 (`!F1(Xe.uuid)`): never chain onto an old
-      // unresumed interrupted message or a virtualized/reordered row.
+      // After a new compact_boundary in this call, preserved messagesToKeep
+      // appear AFTER the new boundary/summary — keep them skipped without
+      // resetting the post-boundary parent chain.
+      if (!sawCompactBoundaryInNew) {
+        activeBatch = null
+        if (
+          isChainParticipant(m) &&
+          !isNotChainParent(m.uuid) &&
+          !(m as { isVirtual?: boolean }).isVirtual
+        ) {
+          currentParentUuid = m.uuid as UUID
+          lastRecordedBeforeNew = m.uuid as UUID
+        }
+      }
+    } else {
+      if (isBoundary) {
+        sawCompactBoundaryInNew = true
+      }
+      if (!activeBatch) {
+        activeBatch = { parentUuid: currentParentUuid, messages: [] }
+        batches.push(activeBatch)
+      }
+      activeBatch.messages.push(m)
       if (
-        !seenNewMessage &&
         isChainParticipant(m) &&
         !isNotChainParent(m.uuid) &&
         !(m as { isVirtual?: boolean }).isVirtual
       ) {
-        startingParentUuid = m.uuid as UUID
+        currentParentUuid = m.uuid as UUID
       }
-    } else {
-      newMessages.push(m)
-      seenNewMessage = true
     }
   }
-  if (newMessages.length > 0) {
+  const newMessages: typeof cleanedMessages = []
+  if (batches.length > 0) {
+    // Official 2.1.352 (#279): if an earlier unrecorded straggler batch sits
+    // before already-recorded messages AND we have a known recorded leaf/parent
+    // (from disk or currentSessionLeafUuid), avoid starting a disconnected
+    // `parentUuid: null` root when the session already has recorded messages.
+    const existingLeafFallback = getProject().currentSessionLeafUuid as
+      | UUID
+      | undefined
     try {
-      await getProject().insertMessageChain(
-        newMessages,
-        false,
-        undefined,
-        startingParentUuid,
-        teamInfo,
-      )
+      for (const batch of batches) {
+        if (batch.messages.length === 0) continue
+        const firstIsBoundary =
+          batch.messages[0]?.type === 'system' &&
+          'subtype' in batch.messages[0] &&
+          batch.messages[0].subtype === 'compact_boundary'
+        const effectiveStartParent =
+          batch.parentUuid ??
+          (!firstIsBoundary &&
+          existingLeafFallback &&
+          messageSet.has(existingLeafFallback) &&
+          !isNotChainParent(existingLeafFallback)
+            ? existingLeafFallback
+            : undefined)
+        await getProject().insertMessageChain(
+          batch.messages,
+          false,
+          undefined,
+          effectiveStartParent,
+          teamInfo,
+        )
+        newMessages.push(...batch.messages)
+      }
     } catch (error) {
       recordTranscriptWriteFailure(
         'append',
@@ -285,7 +342,9 @@ export async function recordTranscript(
   const lastRecorded = newMessages.findLast(
     m => isChainParticipant(m) && !isNotChainParent(m.uuid),
   )
-  return (lastRecorded?.uuid as UUID | undefined) ?? startingParentUuid ?? null
+  return (
+    (lastRecorded?.uuid as UUID | undefined) ?? lastRecordedBeforeNew ?? null
+  )
 }
 
 export async function recordSidechainTranscript(
@@ -1730,6 +1789,8 @@ export function restoreSessionMetadata(meta: {
   devModsFolder?: string
   /** Official 2.1.339 (#2/#3) & 2.1.341 (#251): restored transcript owner identity. */
   sessionOwner?: import('../accountSwitch.js').SessionOwnerInfo
+  /** Official 2.1.352 (#279): restored leaf UUID so resumed headless/SDK/cloud turns never lose parent lineage. */
+  leafUuid?: string
 }): void {
   const project = getProject()
   // ??= so --name (cacheSessionTitle) wins over the resumed
@@ -1776,6 +1837,7 @@ export function restoreSessionMetadata(meta: {
     project.currentSessionPrNumber = meta.prNumber
   if (meta.prUrl) project.currentSessionPrUrl = meta.prUrl
   if (meta.prRepository) project.currentSessionPrRepository = meta.prRepository
+  if (meta.leafUuid) project.currentSessionLeafUuid = meta.leafUuid
   // densable: if(e.bridgeSessionId) hydrate — empty string / missing is a no-op
   // (user-off tombstone must not re-seed force-on).
   if (meta.bridgeSessionId) {
@@ -1836,16 +1898,10 @@ export function resolveCurrentSessionOwner():
       }
       return null
     }
-    const isSubscriber =
-      typeof auth.isClaudeAISubscriber === 'function'
-        ? auth.isClaudeAISubscriber()
-        : undefined
-    // Check active auth source BEFORE falling back to oauthAccount on disk so
-    // ANTHROPIC_API_KEY / --bare sessions are stamped as `apiKey`.
-    if (isSubscriber === true) {
-      const claudeAi = buildClaudeAiOwner()
-      if (claudeAi) return claudeAi
-    }
+    // Official 2.1.348 (#497): check active Console API key BEFORE falling back
+    // to claude.ai OAuth tokens on disk so `claude -p` running with
+    // `ANTHROPIC_API_KEY` (or a Console API key) is identified as `apiKey`
+    // and stops before continuing a Claude plan's chat on a Console API key.
     const apiKeyInfo = auth.getAnthropicApiKeyWithSource?.()
     if (apiKeyInfo?.key) {
       const acctInfo = auth.getAccountInformation?.()
@@ -1855,6 +1911,14 @@ export function resolveCurrentSessionOwner():
           ? { workspaceName: acctInfo.organization }
           : {}),
       }
+    }
+    const isSubscriber =
+      typeof auth.isClaudeAISubscriber === 'function'
+        ? auth.isClaudeAISubscriber()
+        : undefined
+    if (isSubscriber === true) {
+      const claudeAi = buildClaudeAiOwner()
+      if (claudeAi) return claudeAi
     }
     if (isSubscriber === undefined) {
       const claudeAi = buildClaudeAiOwner()

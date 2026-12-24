@@ -1762,13 +1762,19 @@ export async function marketplaceRemoveHandler(
     scope = settingsSourceFromMarketplaceScope(raw)
   }
   try {
-    await removeMarketplaceSource(name, scope, getPinnedStorageV5())
+    const removeResult = await removeMarketplaceSource(
+      name,
+      scope,
+      getPinnedStorageV5(),
+    )
     clearAllCaches()
 
     logEvent('tengu_marketplace_removed', {
       marketplace_name:
         name as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
     })
+
+    const cleanupWarnings = removeResult?.warnings ?? []
 
     if (options.json) {
       return cliOk(
@@ -1777,16 +1783,21 @@ export async function marketplaceRemoveHandler(
           outcome: 'ok',
           name,
           ...(options.scope ? { scope: options.scope } : {}),
+          ...(cleanupWarnings.length > 0 ? { warnings: cleanupWarnings } : {}),
         }),
       )
     }
 
+    const warningSuffix =
+      cleanupWarnings.length > 0
+        ? `\n${cleanupWarnings.map(w => `Warning: ${w}`).join('\n')}`
+        : ''
     cliOk(
-      re(
+      `${re(
         formatCliActionSuccess(
           `Successfully removed marketplace: ${name}${options.scope ? ` (from ${options.scope} settings)` : ''}`,
         ),
-      ),
+      )}${warningSuffix}`,
     )
   } catch (error) {
     handleMarketplaceError(error, 'remove marketplace')

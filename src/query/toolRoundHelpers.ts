@@ -525,6 +525,79 @@ export function refreshToolsAndMcpClientsMidTurn(
 }
 
 /**
+ * Official 2.1.352 (#280): detect a queued `/clear` (or its aliases `/reset`,
+ * `/new`) so mid-turn command absorption stops at that boundary and never
+ * swallows follow-up prompts typed after `/clear` into the pre-clear turn.
+ */
+export function isClearQueuedSlashCommand(cmd: QueuedCommand): boolean {
+  if (!isSlashCommand(cmd)) return false
+  const text =
+    typeof cmd.value === 'string'
+      ? cmd.value
+      : Array.isArray(cmd.value)
+        ? (() => {
+            const lastBlock = cmd.value.at(-1)
+            return lastBlock?.type === 'text' &&
+              typeof lastBlock.text === 'string'
+              ? lastBlock.text
+              : ''
+          })()
+        : ''
+  const trimmed = text.trim()
+  if (!trimmed.startsWith('/')) return false
+  const name = trimmed.slice(1).split(/\s+/)[0]?.toLowerCase()
+  return name === 'clear' || name === 'reset' || name === 'new'
+}
+
+/**
+ * Official 2.1.352 (#280): filter queued commands eligible for mid-turn
+ * absorption while Claude is working. Stops scanning main-thread commands as
+ * soon as a queued `/clear` (or `/reset`/`/new`) is encountered so messages
+ * sent after `/clear` wait in the queue for the fresh post-clear conversation
+ * instead of being absorbed into the dying turn and wiped by `/clear`.
+ */
+export function filterMidTurnAbsorbableCommands(
+  commands: readonly QueuedCommand[],
+  opts: {
+    isMainThread: boolean
+    currentAgentId: string | undefined
+    isMainThreadQueuedCommand: (cmd: QueuedCommand) => boolean
+  },
+): QueuedCommand[] {
+  const out: QueuedCommand[] = []
+  let blockedByClear = false
+  for (const cmd of commands) {
+    if (
+      (cmd as { waitsOutStop?: boolean }).waitsOutStop === true ||
+      cmd.passive === true
+    ) {
+      continue
+    }
+    if (opts.isMainThread) {
+      if (!opts.isMainThreadQueuedCommand(cmd)) continue
+      if (isClearQueuedSlashCommand(cmd)) {
+        blockedByClear = true
+        continue
+      }
+      if (blockedByClear) {
+        continue
+      }
+      if (isSlashCommand(cmd)) continue
+      out.push(cmd)
+    } else {
+      if (isSlashCommand(cmd)) continue
+      if (
+        (cmd.mode === 'task-notification' || cmd.mode === 'poll-event') &&
+        cmd.agentId === opts.currentAgentId
+      ) {
+        out.push(cmd)
+      }
+    }
+  }
+  return out
+}
+
+/**
  * Drains mid-turn queued commands, autonomy claims, attachments, and settled
  * memory/skill/tool prefetches, updating `toolResults` and returning the
  * potentially updated `ToolUseContext` (e.g. after mid-turn ultrathink boost).
@@ -577,25 +650,20 @@ export async function* drainMidTurnQueuedCommandsAndAttachments(deps: {
   const rawQueuedSnapshot =
     isMidTurnFoldSuspended() || maxTurnsReached
       ? []
-      : getCommandsByMaxPriority(sleepRan ? 'later' : 'next')
-          .filter(cmd => {
-            if (cmd.waitsOutStop === true || cmd.passive === true) {
-              return false
-            }
-            if (isSlashCommand(cmd)) return false
-            if (isMainThread) return isMainThreadQueuedCommand(cmd)
-            return (
-              (cmd.mode === 'task-notification' || cmd.mode === 'poll-event') &&
-              cmd.agentId === currentAgentId
-            )
-          })
-          .filter(
-            keepQueuedCommandsUntilFirstDroppedPrompt(
-              latchPromptScreen(() => updatedToolUseContext, {
-                latch: true,
-              }),
-            ),
-          )
+      : filterMidTurnAbsorbableCommands(
+          getCommandsByMaxPriority(sleepRan ? 'later' : 'next'),
+          {
+            isMainThread,
+            currentAgentId,
+            isMainThreadQueuedCommand,
+          },
+        ).filter(
+          keepQueuedCommandsUntilFirstDroppedPrompt(
+            latchPromptScreen(() => updatedToolUseContext, {
+              latch: true,
+            }),
+          ),
+        )
 
   const cappedPollSet = new Set(
     selectPollEventChunk(

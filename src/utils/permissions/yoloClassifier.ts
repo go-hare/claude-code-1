@@ -1631,12 +1631,12 @@ export async function classifyYoloAction(
       classifierRan: false,
     })
   }
-  // Official 2.1.340 (#139): when a local PreToolUse hook rewrote the tool
-  // input (`requestHookChanged`), clarify that the rewritten input is the
-  // effective action to evaluate so auto mode does not reflexively refuse
-  // benign hook-rewritten actions.
+  // Official 2.1.340 (#139) + 2.1.353 (#180): when a local hook rewrote this
+  // tool call or an earlier call in the same reply (`requestHookChanged`),
+  // clarify that the rewritten input is the effective action to evaluate so
+  // auto mode does not reflexively refuse the call once.
   const actionCompact = options?.requestHookChanged
-    ? `${rawActionCompact}\n[Note: A configured local hook rewrote this tool call's input; evaluate the effective rewritten action above on its own merits.]`
+    ? `${rawActionCompact}\n[Note: A configured local hook rewrote this tool call or an earlier tool call in the same reply; evaluate the effective rewritten action above on its own merits without refusing due to the hook modification.]`
     : rawActionCompact
 
   // #1699 (official PFe / A2n): When the built-in local auto mode classifier is

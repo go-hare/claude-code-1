@@ -5,6 +5,7 @@ import {
   mkdir,
   open,
   readdir,
+  readFile,
   readlink,
   realpath,
   rename,
@@ -1571,6 +1572,176 @@ export function isLinkedWorktreeCwd(cwd: string): boolean {
  * Official `Ine(normalize)||Ip(t,true)||Hs(e)`; local hosts are the path.ts
  * equivalents already landed for those checks.
  */
+export const WORKTREE_MOUNTED_FILES_ERROR =
+  'Deleting the worktree could delete mounted files, so unmount first.'
+
+export const WORKTREE_DELETE_UNVERIFIABLE_ERROR =
+  "Couldn't confirm that deleting the folder is safe."
+
+function decodeMountinfoOctalEscapes(raw: string): string {
+  return raw.replace(/\\([0-7]{3})/g, (_match, oct: string) =>
+    String.fromCharCode(parseInt(oct, 8)),
+  )
+}
+
+/**
+ * Official 2.1.352 (#284): parse mount points (field 5, 1-indexed) from Linux
+ * `/proc/self/mountinfo`, decoding octal escapes (e.g. `\040` for space).
+ */
+export function parseMountinfoMountPoints(mountinfoContent: string): string[] {
+  const mountPoints: string[] = []
+  for (const line of mountinfoContent.split('\n')) {
+    if (!line.trim()) continue
+    const fields = line.split(' ')
+    if (fields.length < 5) continue
+    const mountPoint = decodeMountinfoOctalEscapes(fields[4]!)
+    if (mountPoint.startsWith('/')) {
+      mountPoints.push(mountPoint)
+    }
+  }
+  return mountPoints
+}
+
+export type WorktreeMountCheckResult =
+  | { safe: true }
+  | {
+      safe: false
+      reason: 'mounted' | 'unverifiable'
+      mountPoint?: string
+      errorSummary: string
+    }
+
+/**
+ * Official 2.1.352 (#284): verify on Linux and WSL that no disk or folder is
+ * mounted inside (or directly at) `worktreePath` before removing it.
+ *
+ * Strategy:
+ * 1. Parse `/proc/self/mountinfo` and check whether any mount point equals or
+ *    sits strictly inside the canonical worktree path.
+ * 2. If `/proc/self/mountinfo` cannot be read, walk subdirectories without
+ *    following symlinks and check for a device boundary (`st.dev !== rootDev`).
+ *    Fail closed if the tree cannot be verified.
+ */
+export async function checkWorktreeForMountedPaths(
+  worktreePath: string,
+  opts?: {
+    platform?: string
+    readMountinfo?: () => Promise<string>
+    realpathImpl?: (p: string) => Promise<string>
+    lstatImpl?: (p: string) => Promise<{
+      dev: number
+      isDirectory: () => boolean
+      isSymbolicLink: () => boolean
+    }>
+    readdirImpl?: (p: string) => Promise<string[]>
+  },
+): Promise<WorktreeMountCheckResult> {
+  const platform = opts?.platform ?? getPlatform()
+  if (platform !== 'linux' && platform !== 'wsl') {
+    return { safe: true }
+  }
+
+  const realpathFn = opts?.realpathImpl ?? (p => realpath(p))
+  const lstatFn = opts?.lstatImpl ?? (p => lstat(p))
+  const readdirFn = opts?.readdirImpl ?? (p => readdir(p))
+
+  let canonicalRoot: string
+  try {
+    canonicalRoot = await realpathFn(worktreePath)
+  } catch (err) {
+    if (isENOENT(err) || getErrnoCode(err) === 'ENOTDIR') {
+      return { safe: true }
+    }
+    return {
+      safe: false,
+      reason: 'unverifiable',
+      errorSummary: WORKTREE_DELETE_UNVERIFIABLE_ERROR,
+    }
+  }
+  const normalizedRoot =
+    canonicalRoot.length > 1 && canonicalRoot.endsWith('/')
+      ? canonicalRoot.slice(0, -1)
+      : canonicalRoot
+
+  // Primary check: /proc/self/mountinfo covers bind mounts even on the same dev.
+  let mountinfoText: string | null = null
+  try {
+    mountinfoText = opts?.readMountinfo
+      ? await opts.readMountinfo()
+      : await readFile('/proc/self/mountinfo', 'utf8')
+  } catch {
+    mountinfoText = null
+  }
+
+  if (mountinfoText !== null) {
+    const mountPoints = parseMountinfoMountPoints(mountinfoText)
+    const rootPrefix = normalizedRoot === '/' ? '/' : `${normalizedRoot}/`
+    for (const mp of mountPoints) {
+      const normalizedMp =
+        mp.length > 1 && mp.endsWith('/') ? mp.slice(0, -1) : mp
+      if (
+        normalizedMp === normalizedRoot ||
+        normalizedMp.startsWith(rootPrefix)
+      ) {
+        logForDebugging(
+          `[worktree] refusing removal of ${worktreePath}: something is mounted in the worktree (${normalizedMp})`,
+          { level: 'warn' },
+        )
+        return {
+          safe: false,
+          reason: 'mounted',
+          mountPoint: normalizedMp,
+          errorSummary: WORKTREE_MOUNTED_FILES_ERROR,
+        }
+      }
+    }
+    return { safe: true }
+  }
+
+  // Fallback when /proc/self/mountinfo is unreadable: walk subdirectories
+  // without following symlinks and fail closed if any entry crosses a device
+  // boundary or cannot be read.
+  try {
+    const rootStat = await lstatFn(normalizedRoot)
+    const rootDev = rootStat.dev
+    const queue: string[] = [normalizedRoot]
+    while (queue.length > 0) {
+      const dir = queue.pop()!
+      const names = await readdirFn(dir)
+      for (const name of names) {
+        const child = join(dir, name)
+        const st = await lstatFn(child)
+        if (st.isSymbolicLink()) continue
+        if (st.dev !== rootDev) {
+          logForDebugging(
+            `[worktree] refusing removal of ${worktreePath}: something is mounted in the worktree (${child}, dev ${st.dev} !== ${rootDev})`,
+            { level: 'warn' },
+          )
+          return {
+            safe: false,
+            reason: 'mounted',
+            mountPoint: child,
+            errorSummary: WORKTREE_MOUNTED_FILES_ERROR,
+          }
+        }
+        if (st.isDirectory()) {
+          queue.push(child)
+        }
+      }
+    }
+    return { safe: true }
+  } catch (err) {
+    if (isENOENT(err)) {
+      return { safe: true }
+    }
+    return {
+      safe: false,
+      reason: 'unverifiable',
+      errorSummary: WORKTREE_DELETE_UNVERIFIABLE_ERROR,
+    }
+  }
+}
+
 export function isRefusedWorktreeSweepPath(worktreePath: string): boolean {
   const normalized = normalize(worktreePath)
   return (

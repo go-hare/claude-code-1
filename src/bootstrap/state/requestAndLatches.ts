@@ -3,6 +3,7 @@ import {
   getActiveSubconversation,
   getBootstrapSession,
   getBootstrapSessionHost,
+  RootSessionSlot,
 } from 'src/utils/sessionHost.js'
 import type {
   AutoModeUnavailableResponseRecord,
@@ -601,8 +602,26 @@ export function markMidConvCachePromotionRejected(): void {
 }
 
 /**
+ * Official 2.1.347 (#585): per-session latch disabling optional API features
+ * after repeated unexplained 400 errors behind gateways or on Bedrock/Vertex/Foundry,
+ * cleared on `/clear` (`resetRequestLatches`).
+ */
+const optionalApiFeaturesDisabledSlot = new RootSessionSlot<{
+  disabled: boolean
+}>(() => ({ disabled: false }))
+
+export function getOptionalApiFeaturesDisabledUntilClear(): boolean {
+  return optionalApiFeaturesDisabledSlot.of(getBootstrapSession()).disabled
+}
+
+export function markOptionalApiFeaturesDisabledUntilClear(): void {
+  optionalApiFeaturesDisabledSlot.of(getBootstrapSession()).disabled = true
+}
+
+/**
  * /clear /compact / tests  - official remints or resets qe; leftover calls reset().
  */
 export function resetRequestLatches(): void {
+  optionalApiFeaturesDisabledSlot.of(getBootstrapSession()).disabled = false
   getBootstrapSessionHost().requestLatches.reset()
 }

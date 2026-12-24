@@ -27,7 +27,7 @@ import {
   substituteUserConfigVariables,
 } from '../plugins/pluginOptionsStorage.js'
 import { SandboxManager } from '../sandbox/sandbox-adapter.js'
-import { getHookEnvFilePath } from '../sessionEnvironment.js'
+import { tryGetHookEnvFilePath } from '../sessionEnvironment.js'
 import { getBootstrapSessionHost } from '../sessionHost.js'
 import {
   getSettings_DEPRECATED,
@@ -743,7 +743,12 @@ export async function execCommandHook(
       hookEvent === 'FileChanged') &&
     hookIndex !== undefined
   ) {
-    envVars.CLAUDE_ENV_FILE = await getHookEnvFilePath(hookEvent, hookIndex)
+    // Official 2.1.354 (#70): do not skip SessionStart, Setup, CwdChanged, or
+    // FileChanged hooks when the config directory is read-only.
+    const hookEnvFile = await tryGetHookEnvFilePath(hookEvent, hookIndex)
+    if (hookEnvFile !== undefined) {
+      envVars.CLAUDE_ENV_FILE = hookEnvFile
+    }
   }
 
   // Official ies: deleted cwd → originalCwd → projectRoot → homedir → tmpdir.

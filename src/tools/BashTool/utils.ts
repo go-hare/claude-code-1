@@ -13,7 +13,7 @@ import type { ToolPermissionContext } from 'src/Tool.js'
 import { getCwd } from 'src/utils/cwd.js'
 import { getErrnoCode } from 'src/utils/errors.js'
 import { pathInAllowedWorkingPath } from 'src/utils/permissions/filesystem.js'
-import { setCwd } from 'src/utils/Shell.js'
+import { notifyCwdResetForHooks, setCwd } from 'src/utils/Shell.js'
 import { shouldMaintainProjectWorkingDir } from 'src/utils/envUtils.js'
 import { maybeResizeAndDownsampleImageBuffer } from 'src/utils/imageResizer.js'
 import { getMaxOutputLength } from 'src/utils/shell/outputLimits.js'
@@ -149,6 +149,11 @@ export function resetCwdIfOutsideProject(
   ) {
     // Reset to original directory if maintaining project dir OR outside allowed working directory
     setCwd(originalCwd)
+    // Official 2.1.353 (#183): restore FileChanged matcher watch paths to the
+    // project directory when resetting cwd back from an outside folder.
+    if (cwd !== originalCwd) {
+      notifyCwdResetForHooks(cwd, originalCwd)
+    }
     if (!shouldMaintain) {
       logEvent('tengu_bash_tool_reset_to_original_dir', {})
       return true

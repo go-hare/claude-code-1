@@ -110,6 +110,7 @@ import {
   collectSensitiveHomeDenyWritePaths,
   expandSymlinkedDenyWriteGlobs,
   filterLinuxNetSymlinkDenyRead,
+  getClaudeCodeInstallDenyWritePaths,
   getDisabledSandboxFsReadConfig,
   getDisabledSandboxFsWriteConfig,
   getInlinePluginRoots,
@@ -751,6 +752,15 @@ export function convertToSandboxRuntimeConfig(
         // Grandparent may not exist yet; literal denyWrite still applies
       }
     }
+  }
+
+  // Official 2.1.346 (#655): keep Claude Code's own program / installation
+  // directory read-only on macOS and Linux/WSL.
+  for (const installPath of getClaudeCodeInstallDenyWritePaths({
+    home,
+    cwd: originalCwd,
+  })) {
+    denyWrite.push(recordSymlinkedDenyPath(installPath))
   }
 
   // Shared temp buffer used by inline-comments — modifying this could inject

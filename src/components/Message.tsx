@@ -49,6 +49,7 @@ import { CompactBoundaryMessage } from './messages/CompactBoundaryMessage.js';
 import { GroupedToolUseContent } from './messages/GroupedToolUseContent.js';
 import { SystemTextMessage } from './messages/SystemTextMessage.js';
 import { UserCrossSessionMessage } from './messages/UserCrossSessionMessage.js';
+import { isWebFetchAgentInboundMessage } from '../utils/webFetchAgentHelpers.js';
 import { UserImageMessage } from './messages/UserImageMessage.js';
 import { UserTextMessage } from './messages/UserTextMessage.js';
 import { UserToolResultMessage } from './messages/UserToolResultMessage/UserToolResultMessage.js';
@@ -155,6 +156,9 @@ function MessageImpl({
       if (att.type === 'queued_command') {
         const promptText = typeof att.prompt === 'string' ? att.prompt : (getContentText(att.prompt) ?? '');
         if (shouldPaintAgentInboundRow(att.origin, promptText)) {
+          if (!isTranscriptMode && !verbose && isWebFetchAgentInboundMessage(att.origin, promptText)) {
+            return null;
+          }
           return (
             <Box flexDirection="column" width={containerWidth ?? '100%'}>
               <UserCrossSessionMessage

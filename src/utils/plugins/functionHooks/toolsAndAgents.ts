@@ -10,6 +10,7 @@ import { PERMISSION_MODES } from '../../../types/permissions.js'
 import { logForDebugging } from '../../debug.js'
 import type { EffortValue } from '../../effort.js'
 import { isBareMode } from '../../envUtils.js'
+import { getHooksConfigFromSnapshot } from '../../hooks/hooksConfigSnapshot.js'
 import { sleep } from '../../sleep.js'
 import { restorePinnedKeys } from '../functionHooksHop.js'
 import { recordPluginToolListAnswer } from '../pluginToolList.js'
@@ -88,6 +89,7 @@ import type {
   ApiContentBlock,
   ApiMessage,
   FunctionHookHopSite,
+  HostToolCallMcpMeta,
   HostToolCallXLResult,
   McpListedTool,
   ModelFromRef,
@@ -1508,6 +1510,108 @@ export function wrapCanUseToolForPluginModCall<
   return wrapped as unknown as TFn
 }
 
+function extractMcpMetaFromRecord(
+  record: Record<string, unknown>,
+): HostToolCallMcpMeta | undefined {
+  const nested = isEventRecord(record.mcpMeta) ? record.mcpMeta : undefined
+  const structuredContent = isEventRecord(nested?.structuredContent)
+    ? nested.structuredContent
+    : isEventRecord(record.structuredContent)
+      ? record.structuredContent
+      : undefined
+  const _meta = isEventRecord(nested?._meta)
+    ? nested._meta
+    : isEventRecord(record._meta)
+      ? record._meta
+      : undefined
+  if (structuredContent === undefined && _meta === undefined) {
+    return undefined
+  }
+  return {
+    ...(structuredContent !== undefined ? { structuredContent } : {}),
+    ...(_meta !== undefined ? { _meta } : {}),
+  }
+}
+
+/**
+ * Official 2.1.353 (#230): determine whether any PostToolUse or `tool.call`
+ * hook is registered that may redact an MCP tool call's result. When false,
+ * `$.mcp.call` preserves `structuredContent`, `_meta`, and full long results.
+ */
+export function mayHookRedactMcpCall(
+  toolName: string,
+  appState?: unknown,
+): boolean {
+  const snapPost = getHooksConfigFromSnapshot()?.PostToolUse
+  if (snapPost && snapPost.length > 0) {
+    return true
+  }
+  if (
+    isEventRecord(appState) &&
+    appState.sessionHooks instanceof Map &&
+    appState.sessionHooks.size > 0
+  ) {
+    for (const entry of appState.sessionHooks.values()) {
+      if (
+        isEventRecord(entry) &&
+        isEventRecord(entry.hooks) &&
+        Array.isArray(entry.hooks.PostToolUse) &&
+        entry.hooks.PostToolUse.length > 0
+      ) {
+        return true
+      }
+    }
+  }
+  if (hasMatchingFunctionHook('PostToolUse')) {
+    return true
+  }
+  if (hasMatchingFunctionHook('tool.call', { tool: toolName })) {
+    return true
+  }
+  return false
+}
+
+/**
+ * Official 2.1.353 (#230): build the return object for `$.mcp.call`.
+ * When `mayBeRedacted` is false (no hook may redact the output), preserve full
+ * untruncated content (including long strings/arrays), `structuredContent`, and
+ * `_meta`. When a hook may redact, fall back to the hook-processed content and
+ * omit unredacted `structuredContent`/`_meta`.
+ */
+export function buildMcpCallReturnValue(input: {
+  result: unknown
+  text?: string
+  isError?: boolean
+  mcpMeta?: HostToolCallMcpMeta
+  mayBeRedacted: boolean
+}): {
+  content: unknown[]
+  isError: boolean
+  structuredContent?: Record<string, unknown>
+  _meta?: Record<string, unknown>
+} {
+  const { result, text, isError, mcpMeta, mayBeRedacted } = input
+  if (mayBeRedacted) {
+    const content = Array.isArray(result)
+      ? result
+      : [{ type: 'text', text: text ?? '' }]
+    return { content, isError: isError === true }
+  }
+  const content = Array.isArray(result)
+    ? result
+    : typeof result === 'string'
+      ? [{ type: 'text', text: result }]
+      : [{ type: 'text', text: text ?? '' }]
+  return {
+    content,
+    isError: isError === true,
+    ...(mcpMeta?.structuredContent !== undefined
+      ? { structuredContent: mcpMeta.structuredContent }
+      : {}),
+    ...(mcpMeta?._meta !== undefined ? { _meta: mcpMeta._meta } : {}),
+  }
+}
+
 /**
  * densable `XL` — shared host tool.call path for `$.tool.call` and `$.mcp.call`.
  * Prefer `toolCallHandler` (tests / REPL), else stream `runToolUse` when a
@@ -1549,18 +1653,39 @@ async function runHostToolCallXL(
     }
     if (isEventRecord(called) && Array.isArray(called.content)) {
       const text = toolResultTextFromContent(called.content)
+      const mcpMeta = extractMcpMetaFromRecord(called)
       if (called.isError === true) {
-        return hostToolResultError(called.content, text)
+        return {
+          ...hostToolResultError(called.content, text),
+          ...(mcpMeta !== undefined ? { mcpMeta } : {}),
+        }
       }
-      return { result: called.content, text }
+      return {
+        result: called.content,
+        text,
+        ...(mcpMeta !== undefined ? { mcpMeta } : {}),
+      }
     }
     if (isEventRecord(called)) {
       const text = typeof called.text === 'string' ? called.text : ''
-      const result = 'result' in called ? called.result : undefined
+      const result =
+        'result' in called
+          ? called.result
+          : 'data' in called
+            ? called.data
+            : undefined
+      const mcpMeta = extractMcpMetaFromRecord(called)
       if (called.isError === true) {
-        return hostToolResultError(result, text)
+        return {
+          ...hostToolResultError(result, text),
+          ...(mcpMeta !== undefined ? { mcpMeta } : {}),
+        }
       }
-      return { result, text }
+      return {
+        result,
+        text,
+        ...(mcpMeta !== undefined ? { mcpMeta } : {}),
+      }
     }
     return { result: called, text: '' }
   }
@@ -1649,6 +1774,7 @@ async function runHostToolCallXL(
     }
     let text = ''
     let result: unknown
+    let mcpMeta: HostToolCallMcpMeta | undefined
     let isError = false
     let denied = false
     let sawResult = false
@@ -1681,6 +1807,9 @@ async function runHostToolCallXL(
         if (message.toolUseResult !== undefined && result === undefined) {
           result = message.toolUseResult
         }
+        if (mcpMeta === undefined && isEventRecord(message.mcpMeta)) {
+          mcpMeta = extractMcpMetaFromRecord(message)
+        }
       }
     } catch {
       // densable Hmt — swallow stream errors; missing result throws below.
@@ -1697,7 +1826,16 @@ async function runHostToolCallXL(
         deny: text.replace(/^<tool_use_error>|<\/tool_use_error>$/g, ''),
       }
     }
-    return isError ? hostToolResultError(result, text) : { result, text }
+    return isError
+      ? {
+          ...hostToolResultError(result, text),
+          ...(mcpMeta !== undefined ? { mcpMeta } : {}),
+        }
+      : {
+          result,
+          text,
+          ...(mcpMeta !== undefined ? { mcpMeta } : {}),
+        }
   }
 
   if (!found) {
@@ -1758,6 +1896,8 @@ export async function runMcpCall(
     ]
     const appTool = appCandidates.find(item => names.has(item.name))
     if (appTool) {
+      const appState = fhState().functionHooksAppStateReader?.()
+      const mayBeRedacted = mayHookRedactMcpCall(appTool.name, appState)
       if (fhState().toolCallHandler) {
         const result = await runHostToolCallXL(
           cnoToolCallInput(appTool.name, argsBag),
@@ -1768,29 +1908,34 @@ export async function runMcpCall(
             `${prefix}$.mcp.call(${server}, ${tool}) refused: ${result.deny}`,
           )
         }
-        const content = Array.isArray(result.result)
-          ? result.result
-          : [{ type: 'text', text: result.text ?? '' }]
-        return { content, isError: result.isError === true }
+        return buildMcpCallReturnValue({
+          result: result.result,
+          text: result.text,
+          isError: result.isError,
+          mcpMeta: result.mcpMeta,
+          mayBeRedacted,
+        })
       }
       if (typeof appTool.call === 'function') {
         const context =
           fhState().functionHooksToolUseContext?.getToolUseContext()
         const rawRes = await appTool.call(argsBag, context)
-        const content = Array.isArray(rawRes?.data)
-          ? rawRes.data
-          : [
-              {
-                type: 'text',
-                text:
-                  typeof rawRes?.data === 'string'
-                    ? rawRes.data
-                    : rawRes?.data !== undefined
-                      ? JSON.stringify(rawRes.data)
-                      : '',
-              },
-            ]
-        return { content, isError: rawRes?.isError === true }
+        const rawRec = isEventRecord(rawRes) ? rawRes : undefined
+        const mcpMeta = rawRec ? extractMcpMetaFromRecord(rawRec) : undefined
+        const rawData = rawRes?.data
+        const fallbackText =
+          typeof rawData === 'string'
+            ? rawData
+            : rawData !== undefined
+              ? JSON.stringify(rawData)
+              : ''
+        return buildMcpCallReturnValue({
+          result: Array.isArray(rawData) ? rawData : rawData,
+          text: fallbackText,
+          isError: rawRes?.isError === true,
+          mcpMeta,
+          mayBeRedacted,
+        })
       }
     }
   }
@@ -1828,10 +1973,15 @@ export async function runMcpCall(
       `${prefix}$.mcp.call(${server}, ${tool}) refused: ${result.deny}`,
     )
   }
-  const content = Array.isArray(result.result)
-    ? result.result
-    : [{ type: 'text', text: result.text ?? '' }]
-  return { content, isError: result.isError === true }
+  const appState = fhState().functionHooksAppStateReader?.()
+  const mayBeRedacted = mayHookRedactMcpCall(found.name, appState)
+  return buildMcpCallReturnValue({
+    result: result.result,
+    text: result.text,
+    isError: result.isError,
+    mcpMeta: result.mcpMeta,
+    mayBeRedacted,
+  })
 }
 
 export function forgetPluginOwnedMcpServers(pluginName: string): void {

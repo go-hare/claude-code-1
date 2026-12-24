@@ -16,7 +16,7 @@
  */
 
 import * as React from 'react';
-import { useCallback, useSyncExternalStore } from 'react';
+import { useCallback, useRef, useSyncExternalStore } from 'react';
 import { Box, Text } from '@anthropic/ink';
 import { useKeybinding } from '../../keybindings/useKeybinding.js';
 import { WEB_FETCH_TOOL_NAME } from '../../tools/WebFetchTool/prompt.js';
@@ -147,6 +147,23 @@ export function formatAutoModeBlockedCardLines(offer: BlockedAutoModeOffer): {
   };
 }
 
+/**
+ * Official 2.1.353 (#215): Sanitize dynamic text rendered inside the blocked
+ * action card (host, command, description, reason) so control characters,
+ * ANSI sequences, or embedded newlines cannot corrupt fullscreen Ink layout
+ * during clicks, window resizes, or background-session switches.
+ */
+// biome-ignore lint/suspicious/noControlCharactersInRegex: strip ANSI escape sequences
+const ANSI_CSI_RE = /\u001b\[[0-9;]*[a-zA-Z]/g;
+// biome-ignore lint/suspicious/noControlCharactersInRegex: strip C0/C1 control characters
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f-\u009f]+/g;
+
+export function sanitizeSandboxPromptText(text: string | undefined, maxLen = 240): string {
+  if (!text) return '';
+  const cleaned = text.replace(ANSI_CSI_RE, '').replace(CONTROL_CHARS_RE, ' ').trim();
+  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1)}…` : cleaned;
+}
+
 function SandboxSiteCardBody({
   offer,
   queueLength,
@@ -154,17 +171,22 @@ function SandboxSiteCardBody({
   offer: BlockedSandboxSiteOffer;
   queueLength: number;
 }): React.ReactNode {
+  const safeHost = sanitizeSandboxPromptText(offer.host, 120);
   const { lines } = formatSandboxBlockedInlinePrompt({
-    host: offer.host,
+    host: safeHost,
     managedDomainsOnly: offer.managedDomainsOnly,
   });
   return (
-    <Box flexDirection="column" paddingX={1}>
-      <Text color="warning">
+    <Box flexDirection="column" flexShrink={0} paddingX={1}>
+      <Text color="warning" wrap="truncate-end">
         {lines[0]}
         {queueLength > 1 ? ` (1 of ${queueLength})` : ''}
       </Text>
-      {lines[1] ? <Text dimColor>{lines[1]}</Text> : null}
+      {lines[1] ? (
+        <Text dimColor wrap="truncate-end">
+          {lines[1]}
+        </Text>
+      ) : null}
     </Box>
   );
 }
@@ -176,17 +198,30 @@ function AutoModeBlockedCardBody({
   offer: BlockedAutoModeOffer;
   queueLength: number;
 }): React.ReactNode {
-  const formatted = formatAutoModeBlockedCardLines(offer);
+  const formatted = formatAutoModeBlockedCardLines({
+    ...offer,
+    command: sanitizeSandboxPromptText(offer.command),
+    description: sanitizeSandboxPromptText(offer.description),
+    reason: sanitizeSandboxPromptText(offer.reason),
+  });
   return (
-    <Box flexDirection="column" paddingX={1}>
-      <Text color="warning" bold>
+    <Box flexDirection="column" flexShrink={0} paddingX={1}>
+      <Text color="warning" bold wrap="truncate-end">
         {formatted.title}
         {queueLength > 1 ? ` (1 of ${queueLength})` : ''}
       </Text>
-      {formatted.descriptionLine ? <Text>{formatted.descriptionLine}</Text> : null}
-      {formatted.commandLine ? <Text dimColor>{formatted.commandLine}</Text> : null}
-      <Text dimColor>{formatted.reasonLine}</Text>
-      <Text dimColor>{formatted.shortcutLine}</Text>
+      {formatted.descriptionLine ? <Text wrap="truncate-end">{formatted.descriptionLine}</Text> : null}
+      {formatted.commandLine ? (
+        <Text dimColor wrap="truncate-end">
+          {formatted.commandLine}
+        </Text>
+      ) : null}
+      <Text dimColor wrap="truncate-end">
+        {formatted.reasonLine}
+      </Text>
+      <Text dimColor wrap="truncate-end">
+        {formatted.shortcutLine}
+      </Text>
     </Box>
   );
 }
@@ -203,29 +238,42 @@ export function PostTurnBlockedActionCard({
   );
   const currentOffer = queue[0] ?? null;
   const active = isActive && currentOffer !== null;
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const settlingRef = useRef(false);
 
   const handleDecision = useCallback(
     (decision: BlockedActionDecision) => {
-      const resolution = resolveCurrentBlockedActionOffer(decision);
-      if (!resolution) return;
-      if (resolution.offer.kind === 'auto_mode_action') {
-        logEvent('tengu_auto_mode_block_answered', {});
-      }
-      if (resolution.decision === 'deny') {
-        // Official 2.1.353 (#149): deny moves straight to the next queued prompt without retrying.
-        return;
-      }
-      const effect = buildPostTurnBlockedApprovalEffect(resolution.offer, resolution.decision);
-      if (effect.permissionUpdate) {
-        onApplyPermissionUpdate(effect.permissionUpdate, effect.persistToSettings);
-      }
-      if (effect.sandboxSessionHost) {
-        SandboxManager.addSessionAllowedHost(effect.sandboxSessionHost);
-      } else if (effect.refreshSandboxConfig) {
-        SandboxManager.refreshConfig();
-      }
-      if (resolution.retryMessage) {
-        onRetryWithPrompt(resolution.retryMessage);
+      // Official 2.1.353 (#215): guard against stale key/click dispatch during
+      // fullscreen resize or while opening/switching to a background session.
+      if (!activeRef.current || settlingRef.current) return;
+      settlingRef.current = true;
+      try {
+        const resolution = resolveCurrentBlockedActionOffer(decision);
+        if (!resolution) return;
+        if (resolution.offer.kind === 'auto_mode_action') {
+          logEvent('tengu_auto_mode_block_answered', {});
+        }
+        if (resolution.decision === 'deny') {
+          // Official 2.1.353 (#149): deny moves straight to the next queued prompt without retrying.
+          return;
+        }
+        const effect = buildPostTurnBlockedApprovalEffect(resolution.offer, resolution.decision);
+        if (effect.permissionUpdate) {
+          onApplyPermissionUpdate(effect.permissionUpdate, effect.persistToSettings);
+        }
+        if (effect.sandboxSessionHost) {
+          SandboxManager.addSessionAllowedHost(effect.sandboxSessionHost);
+        } else if (effect.refreshSandboxConfig) {
+          SandboxManager.refreshConfig();
+        }
+        if (resolution.retryMessage) {
+          onRetryWithPrompt(resolution.retryMessage);
+        }
+      } catch {
+        // Never crash fullscreen UI if callbacks race with teardown/background switch.
+      } finally {
+        settlingRef.current = false;
       }
     },
     [onApplyPermissionUpdate, onRetryWithPrompt],
@@ -246,7 +294,7 @@ export function PostTurnBlockedActionCard({
   }
 
   return (
-    <Box flexDirection="column" borderStyle="round" borderDimColor marginBottom={1}>
+    <Box flexDirection="column" flexShrink={0} borderStyle="round" borderDimColor marginBottom={1}>
       {currentOffer.kind === 'sandbox_site' ? (
         <SandboxSiteCardBody offer={currentOffer} queueLength={queue.length} />
       ) : (

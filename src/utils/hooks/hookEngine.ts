@@ -1008,7 +1008,11 @@ export async function* executeHooks({
           message: result.message,
           hook: result.hook,
           ...(result.hook.type === 'prompt'
-            ? { stopReason: result.stopReason, impossible: result.impossible }
+            ? {
+                stopReason: result.stopReason,
+                impossible: result.impossible,
+                unfinished: result.unfinished,
+              }
             : {}),
         }
       }

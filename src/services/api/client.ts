@@ -158,6 +158,7 @@ export {
 
 export const MANAGED_SETTINGS_CHECKSUM_HEADER =
   'x-claude-code-managed-settings-checksum'
+export const REQUEST_CLASS_HEADER = 'x-claude-code-request-class'
 
 function canonicalizeForChecksum(value: unknown): unknown {
   if (Array.isArray(value)) {
@@ -248,6 +249,71 @@ export function getManagedSettingsChecksumHeader(opts?: {
   return {
     [MANAGED_SETTINGS_CHECKSUM_HEADER]:
       computeManagedSettingsChecksum(policySettings),
+  }
+}
+
+/**
+ * Official 2.1.347 (#591): resolve `x-claude-code-request-class` gateway hint
+ * header value. Teammates (in-process AND out-of-process panes in tmux or
+ * iTerm2) and subagents send `'subagent'`; standalone main sessions send `'main'`.
+ */
+export function resolveGatewayRequestClass(opts?: {
+  agentId?: string
+  agentType?: string
+  isTeammate?: boolean
+  env?: NodeJS.ProcessEnv
+}): 'subagent' | 'main' {
+  if (opts?.agentId) return 'subagent'
+  if (opts?.agentType === 'subagent' || opts?.agentType === 'teammate') {
+    return 'subagent'
+  }
+  if (opts?.isTeammate === true) return 'subagent'
+  if (opts?.isTeammate === undefined) {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { isTeammate } =
+      require('../../utils/teammate.js') as typeof import('../../utils/teammate.js')
+    if (isTeammate()) return 'subagent'
+  }
+  const env = opts?.env ?? process.env
+  const inPane = Boolean(env.TMUX || env.ITERM_SESSION_ID)
+  if (
+    inPane &&
+    (Boolean(env.CLAUDE_CODE_TEAM_NAME) ||
+      Boolean(env.CLAUDE_CODE_AGENT_ID) ||
+      Boolean(env.CLAUDE_CODE_TEAMMATE_NAME))
+  ) {
+    return 'subagent'
+  }
+  return 'main'
+}
+
+/**
+ * Official 2.1.347 (#591): return `{ 'x-claude-code-request-class': ... }`
+ * gateway hint header when gateway hint headers are active for a gateway or
+ * custom proxy endpoint.
+ */
+export function getGatewayRequestClassHeader(opts?: {
+  provider?: ReturnType<typeof getAPIProvider>
+  env?: NodeJS.ProcessEnv
+  agentId?: string
+  agentType?: string
+  isTeammate?: boolean
+}): Record<string, string> {
+  const env = opts?.env ?? process.env
+  const provider = opts?.provider ?? getAPIProvider()
+  if (provider !== 'gateway' && provider !== 'firstParty') return {}
+  if (env.ANTHROPIC_UNIX_SOCKET) return {}
+  if (provider === 'firstParty' && isFirstPartyAnthropicBaseUrl(env)) {
+    return {}
+  }
+  if (!shouldSendGatewayHintHeaders(provider, env)) return {}
+  return {
+    [REQUEST_CLASS_HEADER]: resolveGatewayRequestClass({
+      agentId: opts?.agentId,
+      agentType: opts?.agentType,
+      isTeammate: opts?.isTeammate,
+      env,
+    }),
   }
 }
 
@@ -802,6 +868,16 @@ export async function getAnthropicClient({
   Object.assign(
     defaultHeaders,
     getManagedSettingsChecksumHeader({ provider: requestProvider }),
+  )
+  // Official 2.1.347 (#591): send x-claude-code-request-class gateway hint
+  // header ('subagent' for subagents and tmux/iTerm2 teammates, else 'main').
+  Object.assign(
+    defaultHeaders,
+    getGatewayRequestClassHeader({
+      provider: requestProvider,
+      agentId: headerAgent?.agentId,
+      agentType: headerAgent?.agentType,
+    }),
   )
 
   // Skip apiKeyHelper headers when a gateway JWT session is active.

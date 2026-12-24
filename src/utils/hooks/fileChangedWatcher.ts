@@ -866,8 +866,9 @@ function createHostFileChangedWatcher(): HostFileChangedWatcher {
         notifyCallback?.(errMsg, true)
       }
 
-      // Re-resolve matcher paths against the new cwd
-      if (initialized) {
+      // Re-resolve matcher paths against the new cwd (only if still latest cwd change
+      // so a stale cd outside the project cannot override a subsequent reset back).
+      if (initialized && cwdGen === cwdChangeGeneration) {
         restartWatching()
       }
     },

@@ -677,11 +677,73 @@ function createPreSkillShellCommandGate(
  *   frontmatter (author's choice) or is undefined for built-in commands.
  *   See docs/design/ps-shell-selection.md §5.3.
  */
+const SINGLE_PLAIN_WORD_ARG_RE = /^[A-Za-z0-9_.-]+$/
+
+/**
+ * Official 2.1.348 (#500): True when a substituted/piped argument is empty or
+ * a single plain word (no whitespace, newlines, quotes, or shell syntax).
+ */
+export function isSinglePlainWordArgument(arg: string | undefined): boolean {
+  if (arg === undefined) return true
+  const trimmed = arg.trim()
+  if (trimmed === '') return true
+  return SINGLE_PLAIN_WORD_ARG_RE.test(trimmed)
+}
+
+/**
+ * Official 2.1.348 (#500): Detect whether an unexpanded `!` command template
+ * references skill/command argument placeholders (`$ARGUMENTS`, `$0`, `$1`,
+ * or declared named arguments).
+ */
+export function templatePromptShellUsesArguments(
+  templateCommand: string,
+  argumentNames: readonly string[] = [],
+): boolean {
+  if (/\$ARGUMENTS(?:\[\d+\])?|\$\d+(?!\w)/.test(templateCommand)) {
+    return true
+  }
+  for (const name of argumentNames) {
+    if (!name) continue
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    if (new RegExp(`\\$${escaped}(?![\\[\\w])`).test(templateCommand)) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Official 2.1.348 (#500): In `claude -p` and piped runs, `!` shell lines in
+ * skills and commands that use piped arguments beyond one plain word are left
+ * for Claude to run rather than executed eagerly during prompt expansion.
+ */
+export function shouldDeferPromptShellCommandForPipedArgs(opts: {
+  isPrintOrPipedRun: boolean
+  rawArguments?: string
+  commandUsesArguments: boolean
+}): boolean {
+  if (!opts.isPrintOrPipedRun || !opts.commandUsesArguments) {
+    return false
+  }
+  if (opts.rawArguments === undefined || opts.rawArguments.trim() === '') {
+    return false
+  }
+  return !isSinglePlainWordArgument(opts.rawArguments)
+}
+
+export type PromptShellPipedArgsContext = {
+  rawTemplate?: string
+  rawArguments?: string
+  argumentNames?: readonly string[]
+  isPrintOrPipedRun?: boolean
+}
+
 export async function executeShellCommandsInPrompt(
   text: string,
   context: ToolUseContext,
   slashCommandName: string,
   shell?: FrontmatterShell,
+  pipedArgsContext?: PromptShellPipedArgsContext,
 ): Promise<string> {
   // densable `nue`: coordinator Skill-tool load strips instead of executing.
   if (context.options.readOnlySkillLoad) {
@@ -730,6 +792,12 @@ export async function executeShellCommandsInPrompt(
     shellTool,
     slashCommandName,
   )
+  const templateCommands = pipedArgsContext?.rawTemplate
+    ? extractPromptShellCommands(pipedArgsContext.rawTemplate)
+    : undefined
+  const isPrintOrPipedRun =
+    pipedArgsContext?.isPrintOrPipedRun ??
+    context.options.isNonInteractiveSession === true
 
   // Official 2.1.326 #74 & #75 (SEA @298127626):
   // In Code Mode, `Bash`/`PowerShell` is hidden behind `REPL`, so check both
@@ -785,6 +853,34 @@ export async function executeShellCommandsInPrompt(
   await Promise.all(
     commands.map(async ({ raw, command, at }, index) => {
       try {
+        // Official 2.1.348 (#500): In `claude -p` and piped runs, leave `!`
+        // shell lines that use piped arguments beyond one plain word for Claude
+        // to run rather than executing them during prompt expansion.
+        const templateCmd = templateCommands?.[index]?.command
+        const usesArgs =
+          templateCmd !== undefined
+            ? templatePromptShellUsesArguments(
+                templateCmd,
+                pipedArgsContext?.argumentNames,
+              )
+            : Boolean(
+                pipedArgsContext?.rawArguments &&
+                  pipedArgsContext.rawArguments.trim() !== '' &&
+                  command.includes(pipedArgsContext.rawArguments.trim()),
+              )
+        if (
+          shouldDeferPromptShellCommandForPipedArgs({
+            isPrintOrPipedRun,
+            rawArguments: pipedArgsContext?.rawArguments,
+            commandUsesArguments: usesArgs,
+          })
+        ) {
+          hookGate?.passed(index)
+          const entry = { command: command.trim(), tool: shellTool.name }
+          result = result.replace(raw, () => formatSingleHandoff(entry))
+          context.promptShellHandOff?.push(entry)
+          return
+        }
         // 2.1.323 #2163 (SEA @292290881): In bare-repository worktrees and
         // similar folders, withhold skill-supplied `command` allow rules and
         // `allowed_tools` layers for git / non-simple inline commands so they

@@ -36,6 +36,52 @@ export function isWebFetchAgentTypeName(value: unknown): value is string {
   )
 }
 
+/**
+ * Official 2.1.353 (#249): true when a task is a built-in `web-fetch`
+ * `local_agent` task that should stay hidden from subagent rows and pills
+ * under the prompt (web fetches show as a single tool call).
+ */
+export function isWebFetchLocalAgentTask(task: unknown): boolean {
+  if (typeof task !== 'object' || task === null) return false
+  const t = task as {
+    type?: unknown
+    agentType?: unknown
+    isBuiltIn?: unknown
+  }
+  return (
+    t.type === 'local_agent' &&
+    t.isBuiltIn !== false &&
+    isWebFetchAgentTypeName(t.agentType)
+  )
+}
+
+/**
+ * Official 2.1.353 (#249): true when an inbound agent message originates from
+ * the `web-fetch` helper agent and should not paint a separate
+ * `"Message from @web-fetch"` line outside verbose/transcript mode.
+ */
+export function isWebFetchAgentInboundMessage(
+  origin: unknown,
+  text: string | undefined,
+): boolean {
+  if (typeof origin === 'object' && origin !== null) {
+    const rec = origin as { fromName?: unknown; name?: unknown }
+    if (
+      isWebFetchAgentTypeName(rec.fromName) ||
+      isWebFetchAgentTypeName(rec.name)
+    ) {
+      return true
+    }
+  }
+  if (typeof text === 'string') {
+    const match = /<agent-message\b[^>]*\bfrom="([^"]+)"/.exec(text)
+    if (match && isWebFetchAgentTypeName(match[1])) {
+      return true
+    }
+  }
+  return false
+}
+
 export const WEB_FETCH_HARNESS_NOTE_PREFIX =
   "[Harness note, not part of the agent's report: "
 export const WEB_FETCH_SAVED_FILES_NOTE_PREFIX = `${WEB_FETCH_HARNESS_NOTE_PREFIX}${WEB_FETCH_TOOL_NAME} saved `

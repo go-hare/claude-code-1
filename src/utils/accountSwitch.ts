@@ -25,6 +25,22 @@ export type SessionOwnerInfo = {
 export const ACCOUNT_MISMATCH_BLOCKED_NOTICE =
   'This session belongs to another account, so nothing was sent. Send a message to choose which account to use.'
 
+/**
+ * Official 2.1.348 (#497): explicit notice when `claude -p` stops before
+ * continuing a Claude plan's chat on a Console API key.
+ */
+export const CLAUDE_PLAN_TO_CONSOLE_API_KEY_NOTICE =
+  'This session belongs to a Claude plan, so `claude -p` stopped before continuing it on a Console API key. Nothing was sent.'
+
+export function isClaudePlanToConsoleApiKeySwitch(
+  sessionOwner: SessionOwnerInfo | null | undefined,
+  currentOwner: SessionOwnerInfo | null | undefined,
+): boolean {
+  return (
+    sessionOwner?.authKind === 'claudeai' && currentOwner?.authKind === 'apiKey'
+  )
+}
+
 export const CHANGE_LOGIN_LABEL = 'Change login'
 
 export const DONT_ASK_SAVE_ERROR =
@@ -192,6 +208,8 @@ export function evaluateSessionOwnerMismatch(opts: {
   sessionOwner: SessionOwnerInfo | null | undefined
   currentOwner: SessionOwnerInfo | null | undefined
   allowAccountSwitch?: boolean
+  /** Official 2.1.348 (#497): true when called from `claude -p` non-interactive print mode. */
+  isPrintMode?: boolean
   /** Official #294: true when the stored claude.ai OAuth login has expired. */
   claudeAiLoginExpired?: boolean
   /** Official #294: true when a Console API key or `ant auth login` profile is configured alongside claude.ai. */
@@ -212,13 +230,19 @@ export function evaluateSessionOwnerMismatch(opts: {
   const toOwner = opts.currentOwner!
   const forkGuidance = formatForkCopyGuidance(opts.sessionId)
   const printGuidance = formatPrintModeAccountSwitchGuidance()
+  const isPlanToApiKeyInPrint =
+    opts.isPrintMode === true &&
+    isClaudePlanToConsoleApiKeySwitch(fromOwner, toOwner)
+  const interactiveNotice = isPlanToApiKeyInPrint
+    ? CLAUDE_PLAN_TO_CONSOLE_API_KEY_NOTICE
+    : ACCOUNT_MISMATCH_BLOCKED_NOTICE
 
   if (isAccountDialogDisabledByEnv(opts.env)) {
     return {
       mismatch: true,
       bypassed: true,
       bypassReason: 'env',
-      interactiveNotice: ACCOUNT_MISMATCH_BLOCKED_NOTICE,
+      interactiveNotice,
       printGuidance,
       forkGuidance,
     }
@@ -228,17 +252,20 @@ export function evaluateSessionOwnerMismatch(opts: {
       mismatch: true,
       bypassed: true,
       bypassReason: 'flag',
-      interactiveNotice: ACCOUNT_MISMATCH_BLOCKED_NOTICE,
+      interactiveNotice,
       printGuidance,
       forkGuidance,
     }
   }
-  if (isAccountMoveApproved(fromOwner, toOwner, opts.config)) {
+  if (
+    !isPlanToApiKeyInPrint &&
+    isAccountMoveApproved(fromOwner, toOwner, opts.config)
+  ) {
     return {
       mismatch: true,
       bypassed: true,
       bypassReason: 'remembered',
-      interactiveNotice: ACCOUNT_MISMATCH_BLOCKED_NOTICE,
+      interactiveNotice,
       printGuidance,
       forkGuidance,
     }
@@ -246,7 +273,7 @@ export function evaluateSessionOwnerMismatch(opts: {
   return {
     mismatch: true,
     bypassed: false,
-    interactiveNotice: ACCOUNT_MISMATCH_BLOCKED_NOTICE,
+    interactiveNotice,
     printGuidance,
     forkGuidance,
   }

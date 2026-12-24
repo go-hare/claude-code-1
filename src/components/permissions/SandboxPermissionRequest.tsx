@@ -22,6 +22,22 @@ export function SandboxPermissionRequest({
   // densable m_ td("Claude needs your permission","permission_prompt")
   useNotifyAfterTimeout('Claude needs your permission', 'permission_prompt');
 
+  // Official 2.1.353 (#215): prevent double-resolution crashes when clicking,
+  // resizing, or switching to a background session while this prompt is open.
+  const respondedRef = React.useRef(false);
+  const respondOnce = React.useCallback(
+    (response: SandboxNetworkAccessResult) => {
+      if (respondedRef.current) return;
+      respondedRef.current = true;
+      try {
+        onUserResponse(response);
+      } catch {
+        // Ignore teardown race during fullscreen resize/background switch
+      }
+    },
+    [onUserResponse],
+  );
+
   function onSelect(value: string) {
     // We may want to better unify this dialog with other permission dialogs
     // and use their logging, but this is slightly different and we don't have
@@ -35,13 +51,13 @@ export function SandboxPermissionRequest({
 
     switch (value) {
       case 'yes':
-        onUserResponse({ allow: true, persistToSettings: false });
+        respondOnce({ allow: true, persistToSettings: false });
         break;
       case 'yes-dont-ask-again':
-        onUserResponse({ allow: true, persistToSettings: true });
+        respondOnce({ allow: true, persistToSettings: true });
         break;
       case 'no':
-        onUserResponse({ allow: false, persistToSettings: false });
+        respondOnce({ allow: false, persistToSettings: false });
         break;
     }
   }
@@ -74,10 +90,10 @@ export function SandboxPermissionRequest({
 
   return (
     <PermissionDialog title="Network request outside of sandbox">
-      <Box flexDirection="column" paddingX={2} paddingY={1}>
+      <Box flexDirection="column" flexShrink={0} paddingX={2} paddingY={1}>
         <Box>
           <Text dimColor>Host:</Text>
-          <Text> {host}</Text>
+          <Text wrap="truncate-end"> {host}</Text>
         </Box>
         <Box marginTop={1}>
           <Text>Do you want to allow this connection?</Text>
@@ -94,7 +110,7 @@ export function SandboxPermissionRequest({
                 });
               }
               // densable FRr Esc → "cancelled" so K8c can take the bridge-race branch
-              onUserResponse('cancelled');
+              respondOnce('cancelled');
             }}
           />
         </Box>

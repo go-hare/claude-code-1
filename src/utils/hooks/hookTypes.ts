@@ -41,6 +41,7 @@ export interface HookResult {
   classifierContext?: string
   legacyMcpRewriteSuppressed?: boolean
   impossible?: boolean
+  unfinished?: boolean
   permissionRequestResult?: PermissionRequestResult
   elicitationResponse?: ElicitationResponse
   watchPaths?: string[]
@@ -68,6 +69,7 @@ export type AggregatedHookResult = {
   classifierContexts?: Array<{ value: string; hostPrincipal: boolean }>
   pairedRewrite?: 'direct' | 'legacy_mcp' | 'suppressed' | 'none'
   impossible?: boolean
+  unfinished?: boolean
   additionalContexts?: string[] // 注入模型上下文的补充片段（如 UserPromptSubmit），可与多条钩子结果合并
   initialUserMessage?: string // 会话启动等场景预置的首条用户侧文案，供首轮上下文使用
   sessionTitle?: string // SessionStart / UserPromptSubmit 设置的会话标题

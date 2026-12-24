@@ -731,6 +731,11 @@ export function createSkillCommand({
           },
           `/${skillName}`,
           finalShell,
+          {
+            rawTemplate: markdownContent,
+            rawArguments: args,
+            argumentNames,
+          },
         )
       } else {
         // densable: strip shell patterns rather than leaving raw !` in the prompt

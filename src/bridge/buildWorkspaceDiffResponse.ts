@@ -390,6 +390,41 @@ function containsNul(text: string): boolean {
   return text.slice(0, 8000).includes('\0')
 }
 
+/**
+ * Official 2.1.348 (#501): True when a file has an active repository git
+ * filter (e.g. `nbstripout`, `lfs`) or custom `working-tree-encoding`.
+ * Diff views in sandboxed, cloud, and Remote Control sessions show no content
+ * for such files so repo-defined filters are never run or mismatched.
+ */
+export function hasActiveRepoGitFilter(
+  attrs:
+    | {
+        filter?: string
+        workingTreeEncoding?: string
+      }
+    | undefined,
+): boolean {
+  if (!attrs) return false
+  const filterVal = attrs.filter
+  if (
+    filterVal !== undefined &&
+    filterVal !== 'unspecified' &&
+    filterVal !== 'unset' &&
+    filterVal !== 'false'
+  ) {
+    return true
+  }
+  const encodingVal = attrs.workingTreeEncoding
+  if (
+    encodingVal !== undefined &&
+    encodingVal !== 'unspecified' &&
+    encodingVal !== 'unset'
+  ) {
+    return true
+  }
+  return false
+}
+
 function applyEol(
   content: string,
   attrs:
@@ -404,10 +439,7 @@ function applyEol(
   blob: string,
 ): string | 'unsupported' {
   if (!attrs) return content
-  if (
-    attrs.filter !== 'unspecified' ||
-    attrs.workingTreeEncoding !== 'unspecified'
-  ) {
+  if (hasActiveRepoGitFilter(attrs)) {
     return 'unsupported'
   }
   if (attrs.text === 'unset') return content
@@ -826,7 +858,10 @@ export async function buildWorkspaceDiffResponse(
     )
   }
 
-  const attrs = cached ? null : await loadCheckAttr(rootAfter, files)
+  // Official 2.1.348 (#501): Always inspect git `filter` attributes (including
+  // staged/`cached` diffs) so files transformed by repo git filters (such as
+  // notebooks under `nbstripout`) show no content in diff views.
+  const attrs = await loadCheckAttr(rootAfter, files)
   const autocrlf = cached ? false : await loadAutocrlf(rootAfter)
   const skippedLarge: string[] = []
   const restricted: string[] = []
@@ -847,6 +882,9 @@ export async function buildWorkspaceDiffResponse(
     const abs = join(rootAfter, path)
     if (!pathIsReadable(abs, permissionContext)) {
       restricted.push(path)
+      continue
+    }
+    if (hasActiveRepoGitFilter(attrs?.get(path))) {
       continue
     }
     const entry = tree.get(path)

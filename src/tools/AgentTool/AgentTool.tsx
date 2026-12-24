@@ -1256,8 +1256,11 @@ async function executeAgentCall(
         appState.toolPermissionContext.additionalWorkingDirectories.keys(),
       );
 
-      // All agents have getSystemPrompt - pass toolUseContext to all
-      const agentPrompt = selectedAgent.getSystemPrompt({ toolUseContext });
+      // All agents have getSystemPrompt - pass toolUseContext and isolation (#213)
+      const agentPrompt = selectedAgent.getSystemPrompt({
+        toolUseContext,
+        isolation: effectiveIsolation,
+      });
 
       // Log agent memory loaded event for subagents
       if (selectedAgent.memory) {

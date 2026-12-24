@@ -323,6 +323,30 @@ export function getBlockedActionOfferQueue(): readonly BlockedActionOffer[] {
   return getState().queue
 }
 
+/**
+ * Official 2.1.353 (#214): Return all currently queued sandbox network site
+ * offers. These persist across queued commands/messages and teammate reports
+ * until explicitly answered by the user.
+ */
+export function getPendingSandboxSiteOffers(): readonly BlockedSandboxSiteOffer[] {
+  return getState().queue.filter(
+    (o): o is BlockedSandboxSiteOffer => o.kind === 'sandbox_site',
+  )
+}
+
+/**
+ * Official 2.1.353 (#214): Clear transient non-sandbox offers (e.g. when a
+ * queued command/message or teammate report runs) while preserving ALL
+ * unanswered sandbox network prompts (including when several sites were blocked).
+ */
+export function clearTransientOffersPreservingSandboxSites(): void {
+  const state = getState()
+  const preserved = state.queue.filter(o => o.kind === 'sandbox_site')
+  if (preserved.length === state.queue.length) return
+  state.queue = preserved
+  notify(state)
+}
+
 export function getCurrentBlockedActionOffer(): BlockedActionOffer | null {
   return getState().queue[0] ?? null
 }
@@ -366,9 +390,10 @@ export function enqueueBlockedSandboxSiteOffer(params: {
   managedDomainsOnly?: boolean
 }): BlockedSandboxSiteOffer {
   const state = getState()
+  const normalizedHost = params.host.trim().toLowerCase()
   if (params.toolUseId) {
     const existing = state.blockedHostsByToolUse.get(params.toolUseId) ?? []
-    if (!existing.includes(params.host)) {
+    if (!existing.some(h => h.trim().toLowerCase() === normalizedHost)) {
       state.blockedHostsByToolUse.set(params.toolUseId, [
         ...existing,
         params.host,
@@ -376,7 +401,9 @@ export function enqueueBlockedSandboxSiteOffer(params: {
     }
   }
   const existingOffer = state.queue.find(
-    o => o.kind === 'sandbox_site' && o.host === params.host,
+    o =>
+      o.kind === 'sandbox_site' &&
+      o.host.trim().toLowerCase() === normalizedHost,
   )
   if (existingOffer && existingOffer.kind === 'sandbox_site') {
     notify(state)

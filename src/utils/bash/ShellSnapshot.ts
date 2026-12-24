@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'child_process'
 import { execa } from 'execa'
 import { realpathSync } from 'fs'
-import { mkdir, mkdtemp, rm, stat } from 'fs/promises'
+import { mkdir, mkdtemp, realpath, rm, stat } from 'fs/promises'
 import * as os from 'os'
 import { basename, dirname, join, relative, sep } from 'path'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from 'src/services/analytics/growthbook.js'
@@ -227,14 +227,77 @@ function createArgv0ShellFunction(
 }
 
 /**
+ * Official 2.1.346 (#649): Build macOS container-exclusion shell lines for
+ * built-in `rg` so searches from `$HOME` or above skip `~/Library/Containers`
+ * and `~/Library/Group Containers` unless the arguments explicitly name one.
+ */
+export function buildMacOsRgContainerExclusionLines(
+  excludedPaths: readonly string[],
+): string[] {
+  if (excludedPaths.length === 0) return []
+  const argvRef = '${1+"$@"}'
+  const names = [...new Set(excludedPaths.map(p => basename(p)))]
+  const ancestorDirs = new Set<string>()
+  for (const p of excludedPaths) {
+    for (let d = dirname(p); d !== dirname(d); d = dirname(d)) {
+      ancestorDirs.add(d)
+    }
+  }
+  const namedPattern = names
+    .filter(n => !names.some(other => other !== n && n.includes(other)))
+    .flatMap(n => [...new Set([n, n.toLowerCase()])])
+    .map(n => `*${quote([n])}*`)
+    .join('|')
+  const roots = [...ancestorDirs, sep]
+  const rootPattern = roots
+    .flatMap(r => (r === sep ? [sep] : [quote([r]), `${quote([r])}/`]))
+    .join('|')
+  const hereTest = roots.map(r => `. -ef ${quote([r])}`).join(' || ')
+
+  return [
+    '  local _cc_word _cc_named _cc_root _cc_here _cc_bare || return 2',
+    '  \\builtin unset _cc_word _cc_named _cc_root _cc_here _cc_bare || return 2',
+    '  local +i _cc_word _cc_named _cc_root _cc_here _cc_bare',
+    '  _cc_named= _cc_root= _cc_here= _cc_bare=',
+    `  for _cc_word in ${argvRef}; do case "$_cc_word" in ${namedPattern}) _cc_named=1 ;; ${rootPattern}) _cc_root=1 ;; .|./) _cc_here=1 ;; -*) ;; *) _cc_bare=x\${_cc_bare:+x} ;; esac; done`,
+    '  _cc_word=',
+    '  if [[ $_cc_bare == x || -z $_cc_bare ]]; then _cc_here=1; fi',
+    '  if [[ -z $_cc_named ]]; then',
+    ...roots.map(r => {
+      const prefix = r === sep ? sep : r + sep
+      const globArgs = excludedPaths
+        .filter(p => p.startsWith(prefix))
+        .flatMap(p => [
+          '--glob',
+          `!/${relative(r, p).replace(/[\\*?[\]{}]/g, '\\$&')}/**`,
+          '--glob',
+          `!/${relative(r, p).replace(/[\\*?[\]{}]/g, '\\$&')}`,
+        ])
+      return `    if [[ ${r === sep ? '-n $_cc_root || ' : ''}. -ef ${quote([r])} ]]; then set -- ${quote(globArgs)} ${argvRef}; fi`
+    }),
+    `    if [[ -n $_cc_root || ( -n $_cc_here && ( ${hereTest} ) ) ]]; then :; fi`,
+    '  fi',
+  ]
+}
+
+/**
  * Creates ripgrep shell integration (alias or function)
  * @returns Object with type and the shell snippet to use
  */
-export function createRipgrepShellIntegration(): {
+export function createRipgrepShellIntegration(opts?: {
+  platform?: string
+  homeDir?: string
+}): {
   type: 'alias' | 'function'
   snippet: string
 } {
   const rgCommand = ripgrepCommand()
+  const containerExclusions = getMacOsContainerExclusionPaths(
+    opts?.platform,
+    opts?.homeDir,
+  )
+  const rgExclusionLines =
+    buildMacOsRgContainerExclusionLines(containerExclusions)
 
   // For embedded ripgrep (bun-internal), we need a shell function that sets argv0
   if (rgCommand.argv0) {
@@ -244,17 +307,34 @@ export function createRipgrepShellIntegration(): {
         'rg',
         rgCommand.argv0,
         rgCommand.rgPath,
+        [],
+        [],
+        rgExclusionLines,
       ),
     }
   }
 
-  // For regular ripgrep, use a simple alias target
+  // For regular built-in ripgrep on macOS, wrap in a shell function when
+  // container exclusions apply (#649) so home-folder searches skip
+  // ~/Library/Containers and ~/Library/Group Containers.
   const quotedPath = quote([rgCommand.rgPath])
   const quotedArgs = rgCommand.rgArgs.map(arg => quote([arg]))
   const aliasTarget =
     rgCommand.rgArgs.length > 0
       ? `${quotedPath} ${quotedArgs.join(' ')}`
       : quotedPath
+
+  if (rgExclusionLines.length > 0) {
+    return {
+      type: 'function',
+      snippet: [
+        'function rg {',
+        ...rgExclusionLines,
+        `  ${aliasTarget} \${1+"$@"}`,
+        '}',
+      ].join('\n'),
+    }
+  }
 
   return { type: 'alias', snippet: aliasTarget }
 }
@@ -1067,6 +1147,28 @@ export function shouldRunShellSnapshotInEmptyDir(
   return sandboxEnabled && (platform === 'macos' || platform === 'linux')
 }
 
+/**
+ * Official 2.1.349 (#363): Create a realpathed temporary empty directory for
+ * sandboxed shell snapshot creation on macOS and Linux so `$PWD` in
+ * double-quoted shell aliases expands to an empty folder (never `/`).
+ */
+export async function resolveSandboxSnapshotCwd(
+  sandboxEnabled: boolean,
+  platform: ReturnType<typeof getPlatform> = getPlatform(),
+): Promise<{ dir: string; cleanup: () => void } | undefined> {
+  if (!shouldRunShellSnapshotInEmptyDir(sandboxEnabled, platform)) {
+    return undefined
+  }
+  const rawDir = await mkdtemp(join(os.tmpdir(), 'claude-shell-snapshot-cwd-'))
+  const dir = await realpath(rawDir).catch(() => rawDir)
+  return {
+    dir,
+    cleanup: () => {
+      void rm(rawDir, { recursive: true, force: true }).catch(() => {})
+    },
+  }
+}
+
 export const createAndSaveSnapshot = async (
   binShell: string,
   pluginBinPaths: readonly string[] = [],
@@ -1117,15 +1219,12 @@ export const createAndSaveSnapshot = async (
     const runInEmptyDir = shouldRunShellSnapshotInEmptyDir(
       options?.sandboxEnabled === true,
     )
-    const emptySnapshotDir = runInEmptyDir
-      ? await mkdtemp(join(os.tmpdir(), 'claude-shell-snapshot-cwd-'))
-      : undefined
+    const emptySnapshotCwd = await resolveSandboxSnapshotCwd(
+      options?.sandboxEnabled === true,
+    )
+    const emptySnapshotDir = emptySnapshotCwd?.dir
     const cleanupEmptySnapshotDir = (): void => {
-      if (emptySnapshotDir !== undefined) {
-        void rm(emptySnapshotDir, { recursive: true, force: true }).catch(
-          () => {},
-        )
-      }
+      emptySnapshotCwd?.cleanup()
     }
 
     // Official 2.1.349 (#416): in sandboxed macOS/Linux sessions, do not

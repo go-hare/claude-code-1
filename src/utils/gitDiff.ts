@@ -629,6 +629,21 @@ export async function fetchGitDiffHunks(
         parsed.hunks.delete(path)
       }
     }
+    // Official 2.1.348 (#501): In sandboxed, cloud, and Remote Control sessions,
+    // show no diff content for files transformed by repository git filters
+    // (such as notebooks under `nbstripout`).
+    if (parsed.hunks.size > 0 && shouldSuppressFilteredFileDiffContent()) {
+      const filtered = await listGitFilteredPaths(
+        activeGitRoot(),
+        Array.from(parsed.hunks.keys()),
+      )
+      if (filtered.size > 0) {
+        return {
+          hunks: stripGitFilteredFileHunks(parsed.hunks, filtered),
+          skippedLarge: parsed.skippedLarge,
+        }
+      }
+    }
     return parsed
   })
 }
@@ -1187,4 +1202,109 @@ async function generateSyntheticDiff(
   } catch {
     return null
   }
+}
+
+/**
+ * Official 2.1.348 (#501): True when diff views run in a sandboxed, cloud, or
+ * Remote Control session where repository-defined git filters (such as
+ * `nbstripout`) must not produce diff content.
+ */
+export function shouldSuppressFilteredFileDiffContent(opts?: {
+  isSandboxed?: boolean
+  isCloud?: boolean
+  isRemoteControl?: boolean
+  env?: NodeJS.ProcessEnv
+}): boolean {
+  const env = opts?.env ?? process.env
+  if (opts?.isSandboxed === true || opts?.isRemoteControl === true) {
+    return true
+  }
+  const isCloud =
+    opts?.isCloud ??
+    (env.CLAUDE_CODE_REMOTE === '1' || env.CLAUDE_CODE_REMOTE === 'true')
+  if (isCloud) return true
+  if (opts?.isSandboxed === false) return false
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { SandboxManager } =
+      require('./sandbox/sandbox-adapter.js') as typeof import('./sandbox/sandbox-adapter.js')
+    return SandboxManager.isSandboxingEnabled()
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Official 2.1.348 (#501): Query `git check-attr -z filter` for `paths` and
+ * return the subset of paths that have an active repository git filter
+ * (neither `unspecified`, `unset`, nor `false`).
+ */
+export async function listGitFilteredPaths(
+  rootDir: string,
+  paths: readonly string[],
+): Promise<Set<string>> {
+  const filtered = new Set<string>()
+  if (paths.length === 0) return filtered
+  const { stdout, code } = await execFileNoThrowWithCwd(
+    gitExe(),
+    [
+      '--literal-pathspecs',
+      '--no-optional-locks',
+      '-c',
+      'core.hooksPath=/dev/null',
+      '-c',
+      'core.fsmonitor=',
+      'check-attr',
+      '-z',
+      'filter',
+      '--',
+      ...paths,
+    ],
+    {
+      cwd: rootDir,
+      timeout: GIT_TIMEOUT_MS,
+      preserveOutputOnError: false,
+      env: {
+        ...process.env,
+        GIT_OPTIONAL_LOCKS: '0',
+        GIT_TERMINAL_PROMPT: '0',
+      },
+    },
+  )
+  if (code !== 0 || !stdout) return filtered
+  const parts = stdout.split('\0')
+  for (let i = 0; i + 2 < parts.length; i += 3) {
+    const filePath = parts[i]
+    const attr = parts[i + 1]
+    const value = parts[i + 2]
+    if (
+      filePath !== undefined &&
+      attr === 'filter' &&
+      value !== undefined &&
+      value !== 'unspecified' &&
+      value !== 'unset' &&
+      value !== 'false'
+    ) {
+      filtered.add(filePath)
+    }
+  }
+  return filtered
+}
+
+/**
+ * Official 2.1.348 (#501): Strip diff hunk content for paths transformed by
+ * repository git filters in sandboxed, cloud, or Remote Control sessions.
+ */
+export function stripGitFilteredFileHunks(
+  hunks: Map<string, StructuredPatchHunk[]>,
+  filteredPaths: ReadonlySet<string>,
+): Map<string, StructuredPatchHunk[]> {
+  if (filteredPaths.size === 0) return hunks
+  const out = new Map<string, StructuredPatchHunk[]>()
+  for (const [path, fileHunks] of hunks) {
+    if (!filteredPaths.has(path)) {
+      out.set(path, fileHunks)
+    }
+  }
+  return out
 }

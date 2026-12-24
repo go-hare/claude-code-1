@@ -134,7 +134,8 @@ describe('SandboxNetworkAccessAsker (K8c / FRr)', () => {
       ),
       'utf8',
     )
-    expect(src).toContain("onUserResponse('cancelled')")
+    expect(src).toContain("respondOnce('cancelled')")
+    expect(src).toContain('onUserResponse(response)')
   })
 
   test('m2A yes-dont-ask-again mints WebFetch domain persistRow', () => {

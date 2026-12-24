@@ -1125,10 +1125,17 @@ export function deserializeMessagesWithInterruptDetection(
           )
         : new Set<string>()
 
+    // Official 2.1.349 (#365): Always tell Claude that cut-off tool calls
+    // (commands, edits, etc.) whose result was never recorded after a crash or
+    // kill may have already run, unless explicitly opted out via
+    // CLAUDE_CODE_RESUME_SHOWS_CUT_OFF_CALLS=0/false or the killswitch.
+    const cutOffEnv = process.env.CLAUDE_CODE_RESUME_SHOWS_CUT_OFF_CALLS
+    const cutOffOptOut =
+      cutOffEnv !== undefined &&
+      (cutOffEnv === '0' || cutOffEnv.toLowerCase() === 'false')
     const showsCutOffCalls =
       foamySpring &&
-      !replyOnResume &&
-      isEnvTruthy(process.env.CLAUDE_CODE_RESUME_SHOWS_CUT_OFF_CALLS) &&
+      !cutOffOptOut &&
       !getFeatureValue_CACHED_MAY_BE_STALE(
         'tengu_mutable_phoenix_killswitch',
         false,

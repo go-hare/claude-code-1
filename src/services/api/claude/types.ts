@@ -479,6 +479,11 @@ export type ApiRequestAdaptationState = {
   }
   /** Official 2.1.334 (#433): notify ReplayedThinkingProbe when response streaming begins. */
   onReplayedThinkingReplyBegun?: () => void
+  /** Official 2.1.347 (#585): unexplained 400 retry state (retry once, then disable optional API features until /clear). */
+  unexplained400RetryPhase?:
+    | 'none'
+    | 'retried_once'
+    | 'disabled_optional_features'
 }
 
 export type StreamEnvelopeState = {

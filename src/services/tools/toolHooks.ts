@@ -579,6 +579,30 @@ export type PostToolUseHooksResult<Output> =
       pairing: 'none' | 'pending' | 'never-applied'
     }
 
+/**
+ * Official 2.1.349/2.1.352 (#345, #413): a command or long `sleep` moved to
+ * the background (at timeout, on user message, or on subagent message)
+ * produces an empty/minimal success payload for `PostToolUse` hooks.
+ * `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` avoids this by keeping commands
+ * in the foreground.
+ */
+export function isBackgroundedCommandEmptySuccess(
+  toolName: string,
+  toolResponse: unknown,
+): boolean {
+  if (toolName !== 'Bash' && toolName !== 'PowerShell') return false
+  if (typeof toolResponse !== 'object' || toolResponse === null) return false
+  const rec = toolResponse as Record<string, unknown>
+  return (
+    typeof rec.backgroundTaskId === 'string' &&
+    rec.backgroundTaskId.length > 0 &&
+    rec.interrupted !== true &&
+    (rec.backgroundedToDeliverMessage === true ||
+      rec.backgroundedByTurnAbort === true ||
+      typeof rec.timedOutAfterMs === 'number')
+  )
+}
+
 export async function* runPostToolUseHooks<Input extends AnyObject, Output>(
   toolUseContext: ToolUseContext,
   tool: Tool<Input, Output>,

@@ -29,6 +29,7 @@ import {
 import { BackgroundTaskStatus } from '../tasks/BackgroundTaskStatus.js';
 import { isBackgroundTask } from '../../tasks/types.js';
 import { isPanelAgentTask } from '../../tasks/LocalAgentTask/LocalAgentTask.js';
+import { isWebFetchLocalAgentTask } from '../../utils/webFetchAgentHelpers.js';
 import { getPanelVisibleAgentTasks, getVisibleAgentTasks } from '../CoordinatorAgentStatus.js';
 import { hasParkedSubagentsForFooter } from '../../utils/panelIdleSummary.js';
 import { isScreenReaderModeEnabled } from '../../utils/screenReaderGate.js';
@@ -752,6 +753,7 @@ function ModeIndicator({
         Object.values(tasks),
         t =>
           isBackgroundTask(t) &&
+          !isWebFetchLocalAgentTask(t) &&
           !(t.type === 'monitor_ws' && t.ambient === true && t.frameLive?.explicit !== true) &&
           !(process.env.USER_TYPE === 'ant' && isPanelAgentTask(t)),
       ),

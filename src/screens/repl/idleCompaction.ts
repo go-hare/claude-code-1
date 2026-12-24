@@ -15,6 +15,12 @@ import { getSettings_DEPRECATED } from '../../utils/settings/settings.js'
 /** Official 2.1.325 constants for idle compaction (`n1r`, `o1r`, `s1r`, `l1r`). */
 export const IDLE_COMPACT_DEFAULT_MIN_TOKENS = 200_000
 export const IDLE_COMPACT_FLOOR_MIN_TOKENS = 100_000
+/**
+ * Official 2.1.353 (#185): minimum net compactable tokens / savings required
+ * above the fixed session baseline (tools + instruction files) or prior
+ * post-compaction token floor before re-triggering idle compaction.
+ */
+export const IDLE_COMPACT_MIN_SAVINGS_TOKENS = 50_000
 export const IDLE_COMPACT_CACHE_FRACTION = 0.9
 export const IDLE_COMPACT_MAX_LATE_MS = 60_000
 /** Official 2.1.325 `fy` / `gy` (#1357 / #1446). */
@@ -126,6 +132,83 @@ export type IdleCompactionEligibilityContext = {
    */
   autoCompactWindow?: { loadTokens?: number }
   autoCompactWindowLoadTokens?: number
+  /**
+   * Official 2.1.353 (#185): fixed baseline tokens from tools, system prompt,
+   * and instruction files (CLAUDE.md), plus the post-compaction token floor
+   * from the most recent idle compaction so sessions with large fixed overhead
+   * do not re-compact after every pause while freeing almost nothing.
+   */
+  fixedBaselineTokens?: number
+  lastCompactedTokensAfter?: number
+  lastCompactionSavedTokens?: number
+  minSavingsTokens?: number
+}
+
+/**
+ * Official 2.1.353 (#185): compute the effective fixed baseline token floor
+ * from loadTokens, tool/instruction baseline estimates, and the last
+ * post-compaction size.
+ */
+export function resolveIdleCompactBaselineTokens(input: {
+  autoCompactWindowLoadTokens?: number
+  autoCompactWindow?: { loadTokens?: number }
+  fixedBaselineTokens?: number
+  lastCompactedTokensAfter?: number
+}): number {
+  const candidates = [
+    input.autoCompactWindowLoadTokens,
+    input.autoCompactWindow?.loadTokens,
+    input.fixedBaselineTokens,
+    input.lastCompactedTokensAfter,
+  ]
+  let baseline = 0
+  for (const value of candidates) {
+    if (
+      typeof value === 'number' &&
+      Number.isFinite(value) &&
+      value > baseline
+    ) {
+      baseline = value
+    }
+  }
+  return baseline
+}
+
+/**
+ * Official 2.1.353 (#185): estimate fixed baseline tokens from loaded tools
+ * and instruction files (e.g. CLAUDE.md / system context) using ~4 chars/token.
+ */
+export function estimateFixedBaselineTokensFromSession(input: {
+  tools?: ReadonlyArray<{
+    name?: string
+    description?: unknown
+    inputJSONSchema?: unknown
+  }>
+  instructionTexts?: ReadonlyArray<string | undefined>
+}): number {
+  let chars = 0
+  if (input.tools) {
+    for (const tool of input.tools) {
+      if (typeof tool.name === 'string') chars += tool.name.length + 32
+      if (typeof tool.description === 'string') chars += tool.description.length
+      if (tool.inputJSONSchema && typeof tool.inputJSONSchema === 'object') {
+        try {
+          chars += JSON.stringify(tool.inputJSONSchema).length
+        } catch {
+          chars += 256
+        }
+      } else {
+        // Conservative per-tool schema baseline when JSON schema isn't materialized
+        chars += 400
+      }
+    }
+  }
+  if (input.instructionTexts) {
+    for (const text of input.instructionTexts) {
+      if (typeof text === 'string') chars += text.length
+    }
+  }
+  return Math.floor(chars / 4)
 }
 
 /**
@@ -165,11 +248,27 @@ export function checkIdleCompactionEligibility(
 
   const loadTokens =
     ctx.autoCompactWindowLoadTokens ?? ctx.autoCompactWindow?.loadTokens
+  const fixedBaseline = resolveIdleCompactBaselineTokens(ctx)
+  const minSavings = ctx.minSavingsTokens ?? IDLE_COMPACT_MIN_SAVINGS_TOKENS
   if (
     contextTokens < getIdleCompactMinTokens() ||
     (typeof loadTokens === 'number' &&
       Number.isFinite(loadTokens) &&
-      contextTokens - loadTokens < IDLE_COMPACT_FLOOR_MIN_TOKENS)
+      contextTokens - loadTokens < IDLE_COMPACT_FLOOR_MIN_TOKENS) ||
+    (fixedBaseline > 0 &&
+      contextTokens - fixedBaseline < IDLE_COMPACT_FLOOR_MIN_TOKENS) ||
+    (typeof ctx.lastCompactedTokensAfter === 'number' &&
+      Number.isFinite(ctx.lastCompactedTokensAfter) &&
+      ctx.lastCompactedTokensAfter > 0 &&
+      contextTokens - ctx.lastCompactedTokensAfter <
+        Math.max(minSavings, IDLE_COMPACT_FLOOR_MIN_TOKENS)) ||
+    (typeof ctx.lastCompactionSavedTokens === 'number' &&
+      Number.isFinite(ctx.lastCompactionSavedTokens) &&
+      ctx.lastCompactionSavedTokens < minSavings &&
+      typeof ctx.lastCompactedTokensAfter === 'number' &&
+      Number.isFinite(ctx.lastCompactedTokensAfter) &&
+      contextTokens - ctx.lastCompactedTokensAfter <
+        IDLE_COMPACT_FLOOR_MIN_TOKENS)
   ) {
     return 'small'
   }
@@ -269,6 +368,14 @@ export class IdleCompactionRunner {
   private heldSummaryMessages: unknown[] | null = null
   private timer: ReturnType<typeof setTimeout> | null = null
   private inFlightAbort: AbortController | null = null
+  /**
+   * Official 2.1.353 (#185): track post-compaction token floor and savings
+   * from the last idle compaction so sessions with large fixed overhead
+   * (many tools or large instruction files) do not repeatedly re-compact
+   * after every idle pause while freeing almost nothing.
+   */
+  lastCompactedTokensAfter: number | undefined = undefined
+  lastCompactionSavedTokens: number | undefined = undefined
 
   recordTurnEnd(reason?: string): void {
     this.lastTurnEndInfo = {
@@ -278,13 +385,59 @@ export class IdleCompactionRunner {
     }
   }
 
+  recordCompactionSizes(sizes: IdleCompactionSizes | null): void {
+    if (!sizes) return
+    if (
+      typeof sizes.tokensAfter === 'number' &&
+      Number.isFinite(sizes.tokensAfter) &&
+      sizes.tokensAfter > 0
+    ) {
+      this.lastCompactedTokensAfter = sizes.tokensAfter
+      if (
+        typeof sizes.tokensBefore === 'number' &&
+        Number.isFinite(sizes.tokensBefore)
+      ) {
+        this.lastCompactionSavedTokens = Math.max(
+          0,
+          sizes.tokensBefore - sizes.tokensAfter,
+        )
+      }
+    }
+  }
+
+  resetCompactionBaseline(): void {
+    this.lastCompactedTokensAfter = undefined
+    this.lastCompactionSavedTokens = undefined
+  }
+
   setHeldSummary(messages: unknown[] | null): void {
+    // Official 2.1.349 (#367): never hold a precomputed summary when idle
+    // compaction or auto-compaction has been turned off.
+    if (
+      messages !== null &&
+      (!isIdleCompactionSettingEnabled() || !isAutoCompactEnabled())
+    ) {
+      this.heldSummaryMessages = null
+      return
+    }
     this.heldSummaryMessages = messages
   }
 
-  consumeHeldSummary(): unknown[] | null {
+  consumeHeldSummary(opts?: {
+    idleCompactionEnabled?: boolean
+    autoCompactEnabled?: boolean
+  }): unknown[] | null {
     const summary = this.heldSummaryMessages
     this.heldSummaryMessages = null
+    // Official 2.1.349 (#367): if the user turned idle compaction (or
+    // auto-compaction) off before returning, discard any previously held
+    // summary instead of replacing the conversation on their next turn.
+    const idleEnabled =
+      opts?.idleCompactionEnabled ?? isIdleCompactionSettingEnabled()
+    const autoEnabled = opts?.autoCompactEnabled ?? isAutoCompactEnabled()
+    if (!idleEnabled || !autoEnabled) {
+      return null
+    }
     return summary
   }
 
@@ -359,6 +512,7 @@ export class IdleCompactionRunner {
       isInteractive?: boolean
       getContextTokens?: () => number
       getAutoCompactWindowLoadTokens?: () => number | undefined
+      getFixedBaselineTokens?: () => number | undefined
     },
   ): void {
     this.lastTurnEnd = turnEndMs
@@ -376,6 +530,7 @@ export class IdleCompactionRunner {
       isInteractive?: boolean
       getContextTokens?: () => number
       getAutoCompactWindowLoadTokens?: () => number | undefined
+      getFixedBaselineTokens?: () => number | undefined
     },
   ): 'unattended' | 'no_cache_record' | 'not_one_hour' | 'pending' {
     this.clear()
@@ -401,6 +556,7 @@ export class IdleCompactionRunner {
             getPrefixToken,
             options?.getContextTokens,
             options?.getAutoCompactWindowLoadTokens,
+            options?.getFixedBaselineTokens,
           ),
         )
       }
@@ -420,6 +576,7 @@ export class IdleCompactionRunner {
     getPrefixToken: () => unknown | null,
     getContextTokens?: () => number,
     getAutoCompactWindowLoadTokens?: () => number | undefined,
+    getFixedBaselineTokens?: () => number | undefined,
   ): Promise<void> {
     this.timer = null
     const now = Date.now()
@@ -441,15 +598,25 @@ export class IdleCompactionRunner {
         ? (prefixToken as { autoCompactWindow?: { loadTokens?: number } })
             .autoCompactWindow?.loadTokens
         : undefined)
+    const fixedBaselineTokens = getFixedBaselineTokens?.()
     const skip = checkIdleCompactionEligibility(
       isPrecompute,
       lateMs,
       contextTokens,
       turnEndMs,
       prefixToken !== null,
-      tokenLoad !== undefined
-        ? { autoCompactWindowLoadTokens: tokenLoad }
-        : undefined,
+      {
+        ...(tokenLoad !== undefined
+          ? { autoCompactWindowLoadTokens: tokenLoad }
+          : {}),
+        ...(fixedBaselineTokens !== undefined ? { fixedBaselineTokens } : {}),
+        ...(this.lastCompactedTokensAfter !== undefined
+          ? { lastCompactedTokensAfter: this.lastCompactedTokensAfter }
+          : {}),
+        ...(this.lastCompactionSavedTokens !== undefined
+          ? { lastCompactionSavedTokens: this.lastCompactionSavedTokens }
+          : {}),
+      },
     )
     const outcome =
       skip ??
@@ -472,11 +639,20 @@ export class IdleCompactionRunner {
         ? () => hostRef.compact(ac.signal)
         : () => this.summarize!(prefixToken)
       try {
-        this.record.result = await settleIdleCompaction(
+        const settled = await settleCompactionPromise(
           Promise.resolve().then(action),
-          now,
           isPrecompute ? 'summarized' : 'compacted',
         )
+        if (settled.result === 'compacted' || settled.result === 'summarized') {
+          this.recordCompactionSizes(settled.sizes)
+        }
+        logEvent('tengu_idle_compact_settled', {
+          result: settled.result,
+          durationMs: Date.now() - now,
+          tokensBefore: settled.sizes?.tokensBefore,
+          tokensAfter: settled.sizes?.tokensAfter,
+        })
+        this.record.result = settled.result
       } finally {
         if (this.inFlightAbort === ac) {
           this.inFlightAbort = null

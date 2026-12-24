@@ -141,6 +141,12 @@ export type LeftArrowOpenOptions = {
   /** Streaming partial assistant text for mid-turn prefill. */
   partialText?: string | null
   boundaryUuid?: string
+  /**
+   * Official 2.1.352 (#286): when true, verify the session transcript actually
+   * exists on disk (after flushing) before moving a non-empty conversation to
+   * the background.
+   */
+  requireSavedTranscript?: boolean
   /** Live agents count — official skips prefill when agents present. */
   agentsCount?: number
   /** Optional cron/shell checkpoint payload (heavy task carry). */
@@ -501,14 +507,14 @@ export async function openAgentsViaLeftArrow(
   // densable aAf: return error string only — do NOT checkpoint/disown (would
   // abort live agents with no fork to resume). Drop stashed CAo like the
   // !resumeSessionId / job-state write-fail paths.
-  if (
-    isSessionPersistenceDisabled() &&
+  const hasConversationSeed =
     deriveBackgroundSeed(messages, '', {
       sessionTitle,
       sessionAiTitle: options?.haikuTitle,
       agentColor: options?.agentColor,
     }) !== null
-  ) {
+
+  if (isSessionPersistenceDisabled() && hasConversationSeed) {
     try {
       takeLeftArrowCheckpointLive()
     } catch {
@@ -518,6 +524,54 @@ export async function openAgentsViaLeftArrow(
       ok: false,
       error:
         'Cannot open agents — session persistence is disabled, so this conversation cannot be backgrounded.',
+    }
+  }
+
+  // Official 2.1.352 (#286): refuse moving to the background if a non-empty
+  // conversation was never saved to disk (or transcript writes degraded),
+  // keeping the foreground session open and explaining why.
+  if (hasConversationSeed && options?.requireSavedTranscript) {
+    try {
+      const {
+        flushSessionStorage,
+        getTranscriptPathForSession,
+        getTranscriptWriterDegraded,
+      } = await import('../../utils/sessionStorage.js')
+      await withTimeout(
+        flushSessionStorage(),
+        SESSION_FLUSH_CAP_MS,
+        'flush timeout',
+      )
+      const { existsSync, statSync } = await import('fs')
+      const transcriptPath = getTranscriptPathForSession(resumeSessionId)
+      const savedOnDisk =
+        !getTranscriptWriterDegraded() &&
+        Boolean(transcriptPath) &&
+        existsSync(transcriptPath) &&
+        statSync(transcriptPath).size > 0
+      if (!savedOnDisk) {
+        try {
+          takeLeftArrowCheckpointLive()
+        } catch {
+          /* best-effort — drop stashed CAo without abort */
+        }
+        return {
+          ok: false,
+          error:
+            "Can't move to the background. This session isn't fully saved to disk. Run /export to keep a copy.",
+        }
+      }
+    } catch {
+      try {
+        takeLeftArrowCheckpointLive()
+      } catch {
+        /* best-effort — drop stashed CAo without abort */
+      }
+      return {
+        ok: false,
+        error:
+          "Can't move to the background. This session isn't fully saved to disk. Run /export to keep a copy.",
+      }
     }
   }
 

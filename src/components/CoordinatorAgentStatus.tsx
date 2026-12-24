@@ -37,6 +37,7 @@ import {
 } from '../utils/panelIdleSummary.js';
 import { evictTerminalTask, IDLE_WINDOW_KEEPALIVE_REASON, isParkedKeepaliveAgent } from '../utils/task/framework.js';
 import { plural } from '../utils/stringUtils.js';
+import { isWebFetchLocalAgentTask } from '../utils/webFetchAgentHelpers.js';
 import { isTerminalStatus } from './tasks/taskStatusUtils.js';
 
 const PANEL_WINDOW_SIZE = 5;
@@ -65,6 +66,7 @@ export function getVisibleAgentTasks(tasks: AppState['tasks'], viewingAgentTaskI
   const filtered = Object.values(tasks).filter(
     (t): t is PanelAgentTask =>
       isPanelManagedTask(t) &&
+      !isWebFetchLocalAgentTask(t) &&
       (t.evictAfter !== 0 || ancestors.has(t.id)) &&
       (!isParkedIdleWindowSubagent(t) || ancestors.has(t.id)) &&
       (nearestNonParkedPanelAncestorId(tasks, t) === viewedAgentId ||

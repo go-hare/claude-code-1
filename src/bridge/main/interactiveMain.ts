@@ -188,18 +188,47 @@ export async function bridgeMainImpl(args: string[]): Promise<void> {
   setOriginalCwd(dir)
   setCwdState(dir)
 
-  // The bridge bypasses main.tsx (which renders the interactive TrustDialog via showSetupScreens),
-  // so we must verify trust was previously established by a normal `claude` session.
-  // densable 2.1.214 #43: Rdr.homedir()===At() → special home-directory copy
+  // The bridge bypasses main.tsx (which renders the interactive TrustDialog via showSetupScreens).
+  // Official 2.1.352 (#349): in interactive TTY terminals (outside the home dir),
+  // prompt with a folder trust menu that starts on No; otherwise fail fast.
   if (!checkHasTrustDialogAccepted()) {
     const isHomeDir = homedir() === getCwdState()
-    console.error(
-      isHomeDir
-        ? `Error: Workspace not trusted. ${dir} is your home directory, and for security home-directory trust is never saved, so running \`claude\` here first won't help. Run \`claude rc\` from a project directory instead (run \`claude\` there once to accept the trust dialog).`
-        : `Error: Workspace not trusted. Please run \`claude\` in ${dir} first to review and accept the workspace trust dialog.`,
-    )
-    // eslint-disable-next-line custom-rules/no-process-exit
-    process.exit(1)
+    if (!isHomeDir && process.stdin.isTTY && process.stdout.isTTY) {
+      const { promptCliFolderTrustMenu } = await import(
+        '../../components/TrustDialog/cliTrustMenu.js'
+      )
+      const accepted = await promptCliFolderTrustMenu({
+        folderPath: dir,
+        commandName: 'remote-control',
+      })
+      if (accepted) {
+        const { saveCurrentProjectConfig } = await import(
+          '../../utils/config.js'
+        )
+        const { setSessionTrustAccepted } = await import(
+          '../../bootstrap/state.js'
+        )
+        saveCurrentProjectConfig(current => ({
+          ...current,
+          hasTrustDialogAccepted: true,
+        }))
+        setSessionTrustAccepted(true)
+      } else {
+        console.error(
+          "Remote Control didn't start because this folder isn't trusted.",
+        )
+        // eslint-disable-next-line custom-rules/no-process-exit
+        process.exit(1)
+      }
+    } else {
+      console.error(
+        isHomeDir
+          ? `Error: Workspace not trusted. ${dir} is your home directory, and for security home-directory trust is never saved, so running \`claude\` here first won't help. Run \`claude rc\` from a project directory instead (run \`claude\` there once to accept the trust dialog).`
+          : `Error: Workspace not trusted. Please run \`claude\` in ${dir} first to review and accept the workspace trust dialog.`,
+      )
+      // eslint-disable-next-line custom-rules/no-process-exit
+      process.exit(1)
+    }
   }
 
   // Resolve auth

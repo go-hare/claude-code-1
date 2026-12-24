@@ -344,15 +344,54 @@ export function getGlobTimeoutMs(): number {
 }
 
 /**
- * Check if an error is EAGAIN (resource temporarily unavailable).
- * This happens in resource-constrained environments (Docker, CI) when
- * ripgrep tries to spawn too many threads.
+ * Official 2.1.352 (#319): distinguish true thread-spawn EAGAIN (Docker/CI
+ * process/thread limit, where rg cannot start searching) from per-file macOS
+ * iCloud dataless / online-only file errors (`rg: <path>: Resource temporarily
+ * unavailable (os error 35)`), which happen while rg finishes searching all
+ * other files. Retrying a finished macOS search with `-j 1` wastes time and
+ * can time out / lose the matches already found in stdout.
  */
-function isEagainError(stderr: string): boolean {
-  return (
+export function isThreadSpawnEagainError(
+  stderr: string,
+  stdout: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  // If ripgrep already produced output, the search ran and found matches —
+  // never discard them to retry single-threaded.
+  if (stdout.trim().length > 0) {
+    return false
+  }
+  const hasEagainText =
     stderr.includes('os error 11') ||
     stderr.includes('Resource temporarily unavailable')
-  )
+  if (!hasEagainText) {
+    return false
+  }
+  if (platform === 'darwin') {
+    // On macOS, EAGAIN is os error 35 and is commonly emitted per-file for
+    // online-only iCloud dataless files (`rg: <path>: Resource temporarily
+    // unavailable (os error 35)`). Only retry if stderr actually indicates a
+    // thread/process spawn failure rather than a per-file read error.
+    if (stderr.includes('os error 35') && !/thread|rayon|spawn/i.test(stderr)) {
+      return false
+    }
+    const lines = stderr
+      .split('\n')
+      .map(l => l.trim())
+      .filter(Boolean)
+    if (
+      lines.length > 0 &&
+      lines.every(
+        l =>
+          /^rg: .+: Resource temporarily unavailable \(os error 35\)$/.test(
+            l,
+          ) || /^rg: .+: Operation timed out \(os error 60\)$/.test(l),
+      )
+    ) {
+      return false
+    }
+  }
+  return true
 }
 
 /**
@@ -874,11 +913,13 @@ export async function ripGrep(
         return
       }
 
-      // If we hit EAGAIN and haven't retried yet, retry with single-threaded mode
+      // If we hit thread-spawn EAGAIN and haven't retried yet, retry with single-threaded mode
       // Note: We only use -j 1 for this specific retry, not for future calls.
       // Persisting single-threaded mode globally caused timeouts on large repos
       // where EAGAIN was just a transient startup error.
-      if (!isRetry && isEagainError(stderr)) {
+      // Official 2.1.352 (#319): never discard matches or repeat a finished
+      // macOS search that hit an online-only (iCloud dataless) file (os error 35).
+      if (!isRetry && isThreadSpawnEagainError(stderr, stdout)) {
         logForDebugging(
           `rg EAGAIN error detected, retrying with single-threaded mode (-j 1)`,
         )

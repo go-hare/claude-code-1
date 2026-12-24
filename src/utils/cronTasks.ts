@@ -83,6 +83,11 @@ export type CronTask = {
    */
   kind?: 'loop'
   /**
+   * Official 2.1.352 (#309): true when ScheduleWakeup was called by Claude
+   * on its own without a user-started `/loop`.
+   */
+  selfScheduled?: boolean
+  /**
    * densable DaemonHub mGa toggle (IBt enabled flip).
    * `false` → scheduler skips fire; omitted/true → enabled.
    * Written to disk when explicitly set.

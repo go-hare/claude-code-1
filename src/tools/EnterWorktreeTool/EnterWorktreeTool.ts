@@ -27,6 +27,7 @@ import {
   createWorktreeForSession,
   enterExistingWorktreeSession,
   getCurrentWorktreeSession,
+  validateEnterExistingWorktreeCwd,
   validateWorktreeSlug,
 } from 'src/utils/worktree.js'
 import { ENTER_WORKTREE_TOOL_NAME } from './constants.js'
@@ -106,6 +107,21 @@ export const EnterWorktreeTool = buildTool({
             message:
               'Already in a worktree session. Pass `path` to switch into another existing worktree, or use ExitWorktree to leave this one before creating a new worktree.',
             errorCode: 2,
+          }
+        }
+        // Official 2.1.354 (#80): fail before checkPermissions prompts the
+        // user when the session started outside a git repository and the target
+        // path is not a worktree of a nested repo inside cwd.
+        if (input.path) {
+          const cwd = deps.cwd?.() ?? getCwd()
+          const target = resolve(cwd, input.path)
+          const cwdCheck = await validateEnterExistingWorktreeCwd(target, cwd)
+          if (!cwdCheck.ok) {
+            return {
+              result: false,
+              message: cwdCheck.message,
+              errorCode: 3,
+            }
           }
         }
         return { result: true }

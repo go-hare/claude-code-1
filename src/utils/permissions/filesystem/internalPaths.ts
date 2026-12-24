@@ -2,7 +2,11 @@ import { createHash, randomBytes } from 'crypto'
 import { realpathSync } from 'fs'
 import { tmpdir } from 'os'
 import { basename, dirname, join, normalize, sep } from 'path'
-import { hasAutoMemPathOverride, isAutoMemPath } from 'src/memdir/paths.js'
+import {
+  hasAutoMemPathOverride,
+  isAutoMemoryEnabled,
+  isAutoMemPath,
+} from 'src/memdir/paths.js'
 import { isAgentMemoryPath } from 'src/tools/AgentTool/agentMemory.js'
 import {
   getOriginalCwd,
@@ -560,6 +564,7 @@ export function checkEditableInternalPath(
   if (
     !restricted &&
     !hasAutoMemPathOverride() &&
+    isAutoMemoryEnabled() &&
     isAutoMemPath(normalizedPath)
   ) {
     return {

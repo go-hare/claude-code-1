@@ -15,6 +15,10 @@ export {
 import type { BetaMessageStreamParams } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs'
 import { markEffortUnsupported } from 'src/bootstrap/state.js'
 import {
+  getOptionalApiFeaturesDisabledUntilClear,
+  markOptionalApiFeaturesDisabledUntilClear,
+} from 'src/bootstrap/state/requestAndLatches.js'
+import {
   AFK_MODE_BETA_HEADER,
   CACHE_DIAGNOSIS_BETA_HEADER,
   CONTEXT_1M_BETA_HEADER,
@@ -1339,8 +1343,124 @@ export function createApiErrorAdapter(deps: {
       }
     }
 
+    // Official 2.1.347 (#585): unexplained 400 errors behind gateways and on
+    // Bedrock, Vertex, and Foundry retry once with the same request, then turn
+    // off optional API features (betas, effort, context management edits)
+    // until `/clear` (`resetRequestLatches`). Only applies when the request
+    // actually carried optional API features that can be turned off.
+    const hasOptionalApiFeatures =
+      state.betas.length > 0 ||
+      state.lastRequestBedrockBetas.length > 0 ||
+      state.effort !== undefined ||
+      state.lastSentClearToolUses
+    const unexplainedDecision = decideUnexplained400Recovery({
+      error,
+      provider: getAPIProvider(),
+      phase: state.unexplained400RetryPhase ?? 'none',
+      optionalFeaturesAlreadyDisabled:
+        getOptionalApiFeaturesDisabledUntilClear(),
+      hasOptionalApiFeatures,
+    })
+    if (unexplainedDecision === 'retry_once') {
+      state.unexplained400RetryPhase = 'retried_once'
+      logForDebugging(
+        '[api-400] unexplained HTTP 400 behind gateway or on Bedrock/Vertex/Foundry; retrying once.',
+        { level: 'warn' },
+      )
+      return 'retry:unexplained-400-repeat'
+    }
+    if (unexplainedDecision === 'disable_optional_features') {
+      state.unexplained400RetryPhase = 'disabled_optional_features'
+      markOptionalApiFeaturesDisabledUntilClear()
+      state.betas = []
+      state.effort = undefined
+      state.clearToolUsesDisabledForRequest = true
+      clearBetasCaches()
+      logForDebugging(
+        '[api-400] unexplained HTTP 400 persisted after retry; turning off optional API features until /clear.',
+        { level: 'warn' },
+      )
+      return 'retry:unexplained-400-disable-optional-features'
+    }
+
     return undefined
   }
+}
+
+/**
+ * Official 2.1.347 (#585): providers eligible for unexplained 400 recovery
+ * (gateways / custom proxy base URLs, Bedrock, Vertex, and Foundry).
+ */
+export function isUnexplained400EligibleProvider(
+  provider: ReturnType<typeof getAPIProvider> = getAPIProvider(),
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (
+    provider === 'gateway' ||
+    provider === 'bedrock' ||
+    provider === 'vertex' ||
+    provider === 'foundry'
+  ) {
+    return true
+  }
+  if (provider === 'firstParty') {
+    return !isFirstPartyAnthropicBaseUrl(env)
+  }
+  return false
+}
+
+export type Unexplained400RetryPhase =
+  | 'none'
+  | 'retried_once'
+  | 'disabled_optional_features'
+
+export type Unexplained400RecoveryDecision =
+  | 'none'
+  | 'retry_once'
+  | 'disable_optional_features'
+
+/**
+ * Official 2.1.347 (#585): decide recovery for an unexplained HTTP 400 error
+ * behind gateways or on Bedrock, Vertex, and Foundry:
+ *   1. First occurrence -> retry once (`'retry_once'`)
+ *   2. Second occurrence -> turn off optional API features until `/clear`
+ *      (`'disable_optional_features'`)
+ *   3. Already disabled or ineligible -> `'none'`
+ */
+export function decideUnexplained400Recovery(opts: {
+  error: unknown
+  provider?: ReturnType<typeof getAPIProvider>
+  phase?: Unexplained400RetryPhase
+  optionalFeaturesAlreadyDisabled?: boolean
+  hasOptionalApiFeatures?: boolean
+  env?: NodeJS.ProcessEnv
+}): Unexplained400RecoveryDecision {
+  const {
+    error,
+    phase = 'none',
+    optionalFeaturesAlreadyDisabled = false,
+    hasOptionalApiFeatures = true,
+  } = opts
+  if (!(error instanceof APIError) || error.status !== 400) {
+    return 'none'
+  }
+  if (!hasOptionalApiFeatures) {
+    return 'none'
+  }
+  const provider = opts.provider ?? getAPIProvider()
+  if (!isUnexplained400EligibleProvider(provider, opts.env)) {
+    return 'none'
+  }
+  if (
+    optionalFeaturesAlreadyDisabled ||
+    phase === 'disabled_optional_features'
+  ) {
+    return 'none'
+  }
+  if (phase === 'none') {
+    return 'retry_once'
+  }
+  return 'disable_optional_features'
 }
 
 /**

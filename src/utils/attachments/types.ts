@@ -715,6 +715,7 @@ export type Attachment =
       met: boolean
       sentinel?: boolean
       failed?: boolean
+      unfinished?: boolean
       condition: string
       reason?: string
       iterations?: number

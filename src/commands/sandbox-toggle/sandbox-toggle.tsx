@@ -83,32 +83,11 @@ export async function call(
     return null;
   }
 
-  // Check if sandbox settings are locked by higher-priority settings
-  if (SandboxManager.areSandboxSettingsLockedByPolicy()) {
-    const message = color(
-      'error',
-      themeName,
-    )('Error: Sandbox settings are overridden by a higher-priority configuration and cannot be changed locally.');
-    onDone(message);
-    return null;
-  }
-
-  // If no args, show the interactive menu
-  if (!trimmedArgs) {
-    const handleComplete = (result?: string, options?: { display?: CommandResultDisplay }) => {
-      // Official 2.1.326 #299: release root-move sandbox hold once the user
-      // explicitly updates sandbox settings via `/sandbox`.
-      if (result && (result.startsWith('✓ ') || result.startsWith('○ '))) {
-        clearSandboxRootMoveHold();
-      }
-      onDone(result, options);
-    };
-    return <SandboxSettings onComplete={handleComplete} depCheck={depCheck} />;
-  }
-
-  // Handle subcommands
+  // Official 2.1.352 (#324): handle `/sandbox exclude` before the general
+  // higher-priority settings lock check so `--settings` turning the sandbox on
+  // does not refuse `/sandbox exclude`. Managed `allowManagedExcludedCommandsOnly`
+  // is still enforced inside `addToExcludedCommandsWithResult`.
   if (subcommand === 'exclude') {
-    // Handle exclude subcommand
     const commandPattern = trimmedArgs.slice('exclude'.length).trim();
 
     if (!commandPattern) {
@@ -142,6 +121,29 @@ export async function call(
 
     onDone(message);
     return null;
+  }
+
+  // Check if sandbox settings are locked by higher-priority settings
+  if (SandboxManager.areSandboxSettingsLockedByPolicy()) {
+    const message = color(
+      'error',
+      themeName,
+    )('Error: Sandbox settings are overridden by a higher-priority configuration and cannot be changed locally.');
+    onDone(message);
+    return null;
+  }
+
+  // If no args, show the interactive menu
+  if (!trimmedArgs) {
+    const handleComplete = (result?: string, options?: { display?: CommandResultDisplay }) => {
+      // Official 2.1.326 #299: release root-move sandbox hold once the user
+      // explicitly updates sandbox settings via `/sandbox`.
+      if (result && (result.startsWith('✓ ') || result.startsWith('○ '))) {
+        clearSandboxRootMoveHold();
+      }
+      onDone(result, options);
+    };
+    return <SandboxSettings onComplete={handleComplete} depCheck={depCheck} />;
   }
 
   // Unknown subcommand

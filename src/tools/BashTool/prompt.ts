@@ -507,7 +507,7 @@ async function getLeanBashPrompt(): Promise<string> {
     }
     if (feature('MONITOR_TOOL')) {
       bgLine +=
-        ' Foreground `sleep` is blocked; use Monitor with an until-loop to wait on a condition.'
+        ' Prefer Monitor with an until-loop to wait on a condition; long foreground `sleep` commands move to the background at their timeout or when the user sends a message.'
     }
     bgLines.push(bgLine)
   }

@@ -24,14 +24,18 @@ function getHostSessionEnvState(): HostSessionEnvironmentState {
   return hostSessionEnvSlot.of(getBootstrapSessionHost())
 }
 
-export async function getSessionEnvDirPath(
-  sessionIdOverride?: string,
-): Promise<string> {
-  const sessionEnvDir = join(
+function getSessionEnvDirPathNoMkdir(sessionIdOverride?: string): string {
+  return join(
     getClaudeConfigHomeDir(),
     'session-env',
     sessionIdOverride ?? getSessionId(),
   )
+}
+
+export async function getSessionEnvDirPath(
+  sessionIdOverride?: string,
+): Promise<string> {
+  const sessionEnvDir = getSessionEnvDirPathNoMkdir(sessionIdOverride)
   await mkdir(sessionEnvDir, { recursive: true })
   return sessionEnvDir
 }
@@ -48,9 +52,30 @@ export async function getHookEnvFilePath(
   )
 }
 
+/**
+ * Official 2.1.354 (#70): best-effort variant of `getHookEnvFilePath` for
+ * `SessionStart`, `Setup`, `CwdChanged`, and `FileChanged` hooks. When the
+ * config directory is read-only (`EROFS` / `EACCES` / `EPERM`), log and return
+ * `undefined` instead of throwing and skipping the hook.
+ */
+export async function tryGetHookEnvFilePath(
+  hookEvent: 'Setup' | 'SessionStart' | 'CwdChanged' | 'FileChanged',
+  hookIndex: number,
+  envFileSessionId?: string,
+): Promise<string | undefined> {
+  try {
+    return await getHookEnvFilePath(hookEvent, hookIndex, envFileSessionId)
+  } catch (e: unknown) {
+    logForDebugging(
+      `Failed to prepare CLAUDE_ENV_FILE for ${hookEvent} hook (config folder may be read-only): ${errorMessage(e)}`,
+    )
+    return undefined
+  }
+}
+
 export async function clearCwdEnvFiles(): Promise<void> {
   try {
-    const dir = await getSessionEnvDirPath()
+    const dir = getSessionEnvDirPathNoMkdir()
     const files = await readdir(dir)
     await Promise.all(
       files
@@ -106,8 +131,9 @@ export async function getSessionEnvironmentScript(): Promise<string | null> {
     }
   }
 
-  // Load hook environment files from session directory
-  const sessionEnvDir = await getSessionEnvDirPath(owner)
+  // Load hook environment files from session directory without mkdir so a
+  // read-only config folder never throws when reading session environment.
+  const sessionEnvDir = getSessionEnvDirPathNoMkdir(owner)
   try {
     const files = await readdir(sessionEnvDir)
     // We are sorting the hook env files by the order in which they are listed

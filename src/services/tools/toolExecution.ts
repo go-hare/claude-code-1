@@ -71,6 +71,7 @@ import {
   withMemoryCorrectionHint,
 } from '../../utils/messages.js'
 import { decisionReasonToOTelSource } from '../../utils/permissions/permissionDecisionReasons.js'
+import { recordHookRewrittenToolCall } from '../../utils/permissions/hookRewriteState.js'
 import type {
   PermissionDecision,
   PermissionResult,
@@ -556,6 +557,13 @@ async function checkPermissionsAndCallTool(
           didHookRewriteToolInput(processedInput, incoming.updatedInput)
         ) {
           requestHookChanged = true
+          if (incoming.updatedInput) {
+            recordHookRewrittenToolCall(
+              assistantMessage.message.id,
+              toolUseID,
+              incoming.updatedInput,
+            )
+          }
         }
         // densable Uat/o5r: deny > ask > allow. Managed replay and user
         // settings may arrive as separate yields in the local hook adapter.
@@ -579,6 +587,11 @@ async function checkPermissionsAndCallTool(
         // Update processedInput so it's used in the normal permission flow
         if (didHookRewriteToolInput(processedInput, result.updatedInput)) {
           requestHookChanged = true
+          recordHookRewrittenToolCall(
+            assistantMessage.message.id,
+            toolUseID,
+            result.updatedInput,
+          )
         }
         processedInput = result.updatedInput
         break

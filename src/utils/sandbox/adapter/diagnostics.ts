@@ -449,7 +449,14 @@ export function getSandboxEnabledSetting(): boolean {
       setSandboxHeldOnByFailedRead(hostState.sandboxWasEnabled)
       return hostState.sandboxWasEnabled
     }
-    const enabled = settings?.sandbox?.enabled ?? false
+    const rawSandbox = settings?.sandbox as unknown
+    // Official 2.1.353 (#157): an invalid non-object sandbox value (e.g.
+    // `sandbox: false` in managed settings) must never enable the sandbox.
+    const enabled =
+      rawSandbox !== null &&
+      typeof rawSandbox === 'object' &&
+      !Array.isArray(rawSandbox) &&
+      (rawSandbox as { enabled?: unknown }).enabled === true
     if (enabled) {
       hostState.sandboxWasEnabled = true
     }
@@ -1090,6 +1097,15 @@ export function isAllowManagedExcludedCommandsOnlyEnabled(): boolean {
     getSettingsForSource('policySettings')?.sandbox
       ?.allowManagedExcludedCommandsOnly === true
   )
+}
+
+/**
+ * Official 2.1.352 (#324): `/sandbox exclude` is only refused when managed
+ * settings lock excluded commands via `allowManagedExcludedCommandsOnly`, NOT
+ * when `--settings` merely turns `sandbox.enabled` on.
+ */
+export function isSandboxExcludeLockedByPolicy(): boolean {
+  return isAllowManagedExcludedCommandsOnlyEnabled()
 }
 
 /**

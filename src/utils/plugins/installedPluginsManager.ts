@@ -40,6 +40,10 @@ import { isShuttingDown } from '../gracefulShutdown.js'
 import { getPluginsDirectory } from './pluginDirectories.js'
 import { isSourceAllowedByPolicy } from './marketplaceHelpers.js'
 import {
+  evaluateUserEnabledPluginStartupDownload,
+  shouldSkipUninstalledProjectEnabledPlugin,
+} from './projectPluginTrustGuard.js'
+import {
   type InstalledPlugin,
   InstalledPluginsFileSchemaV1,
   InstalledPluginsFileSchemaV2,
@@ -1639,6 +1643,36 @@ export async function migrateFromEnabledPlugins(opts?: {
         )
       }
     } else {
+      // Official 2.1.349 (#414): Interactive sessions stop loading uninstalled
+      // plugins from a project's `enabledPlugins` when its
+      // `extraKnownMarketplaces` are set up.
+      const isInteractiveSession = Boolean(process.stdin.isTTY)
+      if (
+        shouldSkipUninstalledProjectEnabledPlugin({
+          pluginId,
+          isInteractive: isInteractiveSession,
+          isInstalled: false,
+        })
+      ) {
+        logForDebugging(
+          `Skipping uninstalled project-enabled plugin ${pluginId} in interactive session because project configures extraKnownMarketplaces`,
+        )
+        continue
+      }
+
+      // Official 2.1.349 (#415): Startup stops downloading a plugin from the
+      // user's own `enabledPlugins` when only the project declares its
+      // marketplace or the project sets custom environment variables.
+      if (scopeInfo.scope === 'user') {
+        const downloadCheck = evaluateUserEnabledPluginStartupDownload(pluginId)
+        if (!downloadCheck.allowed) {
+          logForDebugging(
+            `Skipping startup download of user-enabled plugin ${pluginId} (${downloadCheck.reason})`,
+          )
+          continue
+        }
+      }
+
       // Plugin not in V2 - try to add it by looking up in marketplace
       const { name: pluginName, marketplace } = parsePluginIdentifier(pluginId)
 

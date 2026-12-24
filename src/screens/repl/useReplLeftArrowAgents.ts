@@ -584,6 +584,7 @@ export function useReplLeftArrowAgents(params: {
               memoryToggledOff,
               replyOnResume,
               abortAfterFlush,
+              requireSavedTranscript: true,
             })
           } catch {
             return "Couldn't background this session (an internal error was logged)"

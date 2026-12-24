@@ -6,6 +6,7 @@ import figures from 'figures';
 import type { TaskStatus } from 'src/Task.js';
 import type { InProcessTeammateTaskState } from 'src/tasks/InProcessTeammateTask/types.js';
 import { isPanelAgentTask } from 'src/tasks/LocalAgentTask/LocalAgentTask.js';
+import { isWebFetchLocalAgentTask } from 'src/utils/webFetchAgentHelpers.js';
 import { isBackgroundTask, type TaskState } from 'src/tasks/types.js';
 import type { DeepImmutable } from 'src/types/utils.js';
 import { summarizeRecentActivities } from 'src/utils/collapseReadSearch.js';
@@ -93,7 +94,11 @@ export function shouldHideTasksFooter(tasks: { [taskId: string]: TaskState }, sh
   if (!showSpinnerTree) return false;
   let hasVisibleTask = false;
   for (const t of Object.values(tasks) as TaskState[]) {
-    if (!isBackgroundTask(t) || (process.env.USER_TYPE === 'ant' && isPanelAgentTask(t))) {
+    if (
+      !isBackgroundTask(t) ||
+      isWebFetchLocalAgentTask(t) ||
+      (process.env.USER_TYPE === 'ant' && isPanelAgentTask(t))
+    ) {
       continue;
     }
     hasVisibleTask = true;

@@ -25,6 +25,7 @@ const INTERNAL_HEADER_NAMES = new Set([
   'X-Claude-Code-Session-Id',
   'x-claude-code-agent-id',
   'x-claude-code-parent-agent-id',
+  'x-claude-code-request-class',
   'x-anthropic-additional-protection',
 ])
 

@@ -19,6 +19,7 @@ import type { Notification } from '../../context/notifications.js';
 import { useNotifications } from '../../context/notifications.js';
 import type { HostEngine } from '../../engine/hostEngine.js';
 import type { CanUseToolFn } from '../../hooks/useCanUseTool.js';
+import { isAutoCompactEnabled } from '../../services/compact/autoCompact.js';
 import { resetMicrocompactState } from '../../services/compact/microCompact.js';
 import { runPostCompactCleanup } from '../../services/compact/postCompactCleanup.js';
 import { clearServerCache } from '../../services/mcp/client.js';
@@ -60,7 +61,12 @@ import type { QueryGuard } from '../../utils/QueryGuard.js';
 import type { ScrollPin } from '../../utils/scrollPin.js';
 import { pushLeaderToolUseConfirm, removeLeaderToolUseConfirm } from '../../utils/swarm/leaderPermissionBridge.js';
 import { mergeAndFilterTools } from '../../utils/toolPool.js';
-import { getIdleCompactionRunner, IDLE_COMPACT_COMPLETED_MESSAGE } from './idleCompaction.js';
+import {
+  getIdleCompactionRunner,
+  IDLE_COMPACT_COMPLETED_MESSAGE,
+  isIdleCompactionSettingEnabled,
+} from './idleCompaction.js';
+import { shouldPreserveMessagesOnCompaction, shouldResetConversationIdOnCompaction } from './runReplTurn.js';
 import type { TurnController } from './TurnController.js';
 
 /* eslint-disable @typescript-eslint/no-require-imports */
@@ -501,9 +507,15 @@ export function useReplPluginAndCompactHost(params: {
           return { compacted: false };
         }
         const nextMessages = buildPostCompactMessages(result) as typeof msgs;
-        setMessages(nextMessages);
+        if (shouldPreserveMessagesOnCompaction()) {
+          setMessages(old => [...old, ...nextMessages]);
+        } else {
+          setMessages(nextMessages);
+        }
         scrollPin.resetForCompaction(nextMessages);
-        setConversationId(randomUUID());
+        if (shouldResetConversationIdOnCompaction()) {
+          setConversationId(randomUUID());
+        }
         setAppState(prev => pruneDisplayedMessageContent(prev, nextMessages));
         resetMicrocompactState();
         runPostCompactCleanup(ctx.options.querySource);
@@ -522,7 +534,13 @@ export function useReplPluginAndCompactHost(params: {
       refusal: () => (queryGuard.isActive || isIdleBusyRef.current ? 'busy' : undefined),
       abort: abortInFlightCompaction,
       compact: async (signal?: AbortSignal) => {
-        if (signal?.aborted || queryGuard.isActive || isIdleBusyRef.current) {
+        if (
+          signal?.aborted ||
+          queryGuard.isActive ||
+          isIdleBusyRef.current ||
+          !isIdleCompactionSettingEnabled() ||
+          !isAutoCompactEnabled()
+        ) {
           return null;
         }
         const { compactConversation, buildPostCompactMessages } = await import('../../services/compact/compact.js');
@@ -564,15 +582,29 @@ export function useReplPluginAndCompactHost(params: {
           }
           const transcriptChanged =
             messagesRef.current !== preCompactSnapshot || messagesRef.current.at(-1)?.uuid !== preCompactLastUuid;
-          if (queryGuard.isActive || transcriptChanged) {
+          // Official 2.1.349 (#367): re-check idleCompaction & autoCompact right
+          // before committing so turning idle compaction off mid-flight never
+          // replaces the conversation with a summary.
+          if (
+            queryGuard.isActive ||
+            transcriptChanged ||
+            !isIdleCompactionSettingEnabled() ||
+            !isAutoCompactEnabled()
+          ) {
             return null;
           }
           const postMessages = buildPostCompactMessages(result) as typeof msgs;
           const tokensAfter = tokenCountWithEstimation(postMessages);
           const nextMessages = [...postMessages, createSysMsg(IDLE_COMPACT_COMPLETED_MESSAGE, 'info')] as typeof msgs;
-          setMessages(nextMessages);
+          if (shouldPreserveMessagesOnCompaction()) {
+            setMessages(old => [...old, ...nextMessages]);
+          } else {
+            setMessages(nextMessages);
+          }
           scrollPin.resetForCompaction(nextMessages);
-          setConversationId(randomUUID());
+          if (shouldResetConversationIdOnCompaction()) {
+            setConversationId(randomUUID());
+          }
           setAppState(prev => pruneDisplayedMessageContent(prev, nextMessages));
           resetMicrocompactState();
           runPostCompactCleanup(ctx.options.querySource);

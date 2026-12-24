@@ -21,14 +21,18 @@ export {
   restoreWorktreeSession,
 } from './worktree/constantsAndState.js'
 export {
+  WORKTREE_DELETE_UNVERIFIABLE_ERROR,
+  WORKTREE_MOUNTED_FILES_ERROR,
   assertHookWorktreePathSafe,
   assertWorktreeCreateContainment,
   assertWorktreeCreatePathsNotSymlinked,
+  checkWorktreeForMountedPaths,
   findWorktreePathSymlinkComponent,
   isUnsafeSymlinkDirectoryEntry,
   isUnsafeWorktreeWriteDestination,
   isWorktreePathNetworkRelativeToCwd,
   isWorktreePathRemovable,
+  parseMountinfoMountPoints,
   resolveJobWorktreeGitRoot,
   resolveWorktreeExitTargetDir,
   shouldExpandCollapsedWorktreeIncludeDir,
@@ -70,6 +74,7 @@ export {
   resolveCommonGitDirForRefCheck,
   resolveGitRootIfPresent,
   resolveOriginHeadRef,
+  withWorktreeRepoMutationLock,
   writeWorktreeBaseline,
 } from './worktree/gitRefsAndInspection.js'
 export {
@@ -89,6 +94,7 @@ export {
   removeAgentWorktree,
 } from './worktree/cleanupAndReaping.js'
 export {
+  CANNOT_ENTER_EXISTING_WORKTREE_NOT_GIT_REPO,
   adoptWorktreeForBgBoot,
   cleanupWorktree,
   createAgentWorktree,
@@ -97,4 +103,5 @@ export {
   enterExistingWorktreeSession,
   keepWorktree,
   shouldKeepWorktreeBeforeRemoval,
+  validateEnterExistingWorktreeCwd,
 } from './worktree/sessionLifecycle.js'

@@ -49,6 +49,10 @@ import {
   enqueueBlockedAutoModeOffer,
 } from './blockedActionOffer.js'
 import {
+  applyHookRewritesToMessages,
+  didAnyHookRewriteInAssistantTurn,
+} from './hookRewriteState.js'
+import {
   DONT_ASK_REJECT_MESSAGE,
   AUTO_REJECT_MESSAGE,
   buildClassifierUnavailableMessage,
@@ -1325,12 +1329,18 @@ export const evaluateToolPermission: CanUseToolFn = async (
       // Official hOg / sameTurnSiblingContext: prepend same-turn prior tool_use
       // messages so the classifier sees concurrent siblings in this assistant turn.
       const sameTurnSiblings = resolveSameTurnSiblingContext().value
-        ? (context.sameTurnToolUses ?? [])
+        ? applyHookRewritesToMessages(context.sameTurnToolUses ?? [])
         : []
+      const baseClassifierMessages = applyHookRewritesToMessages(
+        context.messages,
+      )
       const classifierMessages =
         sameTurnSiblings.length > 0
-          ? [...context.messages, ...sameTurnSiblings]
-          : context.messages
+          ? [...baseClassifierMessages, ...sameTurnSiblings]
+          : baseClassifierMessages
+      const effectiveRequestHookChanged =
+        context.requestHookChanged === true ||
+        didAnyHookRewriteInAssistantTurn(assistantMessage.message.id)
       const effectiveClassifierInput =
         (result.updatedInput as Record<string, unknown> | undefined) ?? input
       const action = formatActionForClassifier(
@@ -1377,7 +1387,7 @@ export const evaluateToolPermission: CanUseToolFn = async (
           {
             handoffReview: tool.classifierOnly?.()?.onBlock === 'flag',
             outsideAutoMode: layeredPermissionContext.mode !== 'auto',
-            requestHookChanged: context.requestHookChanged === true,
+            requestHookChanged: effectiveRequestHookChanged,
           },
         )
       } finally {

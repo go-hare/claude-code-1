@@ -1103,7 +1103,10 @@ export function validateSandboxSettingValues(
         message: 'Invalid sandbox setting: expected an object.',
         invalidValue: root.sandbox,
         expected: 'object',
-        severity: 'fatal',
+        // Official 2.1.353 (#157): a non-object managed `sandbox` value (such
+        // as `sandbox: false`) must NOT fail-closed into enabling the sandbox
+        // and blocking all sites; surface it as a warning and ignore it.
+        severity: 'warning',
       },
     ]
   }

@@ -620,25 +620,78 @@ export function formatDoctorDiagnosticSections(input: {
   return lines;
 }
 
+/**
+ * Official 2.1.352 (#324): Run a doctor diagnostic step defensively so a
+ * macOS sandbox blocking the Keychain (or any single probe failure) never
+ * aborts `claude doctor` with empty output.
+ */
+export async function runSafeDoctorSection<T>(
+  fn: () => T | Promise<T>,
+  fallback: T,
+  onError?: (err: unknown) => void,
+): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    onError?.(err);
+    return fallback;
+  }
+}
+
 export async function doctorHandler(root?: Root): Promise<void> {
   logEvent('tengu_doctor_command', {});
   root?.unmount();
 
-  const diagnostic = await getDoctorDiagnostic();
-  const channel = getInitialSettings()?.autoUpdatesChannel ?? 'latest';
+  const fallbackDiagnostic: DiagnosticInfo = {
+    installationType: 'unknown',
+    version: MACRO.VERSION,
+    installationPath: 'unknown',
+    invokedBinary: 'unknown',
+    configInstallMethod: 'not set',
+    autoUpdates: 'unknown',
+    hasUpdatePermissions: null,
+    lastUpdateResult: null,
+    multipleInstallations: [],
+    warnings: [],
+    ripgrepStatus: {
+      working: false,
+      mode: 'builtin',
+      systemPath: null,
+      note: null,
+    },
+  };
+  const diagnostic = await runSafeDoctorSection(
+    () => getDoctorDiagnostic(),
+    fallbackDiagnostic,
+    err => {
+      fallbackDiagnostic.warnings.push({
+        issue: `Some diagnostics could not complete (for example, macOS Keychain access may be blocked by a sandbox): ${err instanceof Error ? err.message : String(err)}`,
+        fix: 'Run `claude doctor` outside the restricting sandbox or grant Keychain access to inspect credentials.',
+      });
+    },
+  );
+  const channel = await runSafeDoctorSection(() => getInitialSettings()?.autoUpdatesChannel ?? 'latest', 'latest');
 
   // Wait briefly for policy limits fetch if in flight (official HTl bounded wait).
-  if (leftoverPolicyLimitsHost().lastFetchOutcome === null) {
-    await Promise.race([
-      waitForPolicyLimitsToLoad().catch(() => {}),
-      new Promise<void>(resolve => setTimeout(resolve, DOCTOR_POLICY_WAIT_MS)),
-    ]);
-  }
+  await runSafeDoctorSection(async () => {
+    if (leftoverPolicyLimitsHost().lastFetchOutcome === null) {
+      await Promise.race([
+        waitForPolicyLimitsToLoad().catch(() => {}),
+        new Promise<void>(resolve => setTimeout(resolve, DOCTOR_POLICY_WAIT_MS)),
+      ]);
+    }
+  }, undefined);
 
-  const remoteSettingsLine = formatRemoteSettingsDoctorStatus(getRemoteSettingsLoadStatus());
-  const { errors: settingsErrors } = getSettingsWithAllErrors();
-  const permissionRuleAdvisories = collectPermissionRuleDoctorAdvisories();
-  const linkWarnings = collectManagedLinkDoctorWarnings();
+  const remoteSettingsLine = await runSafeDoctorSection(
+    () => formatRemoteSettingsDoctorStatus(getRemoteSettingsLoadStatus()),
+    null,
+  );
+  const { errors: settingsErrors } = await runSafeDoctorSection(() => getSettingsWithAllErrors(), {
+    settings: {},
+    errors: [],
+  });
+  const permissionRuleAdvisories = await runSafeDoctorSection(() => collectPermissionRuleDoctorAdvisories(), []);
+  const linkWarnings = await runSafeDoctorSection(() => collectManagedLinkDoctorWarnings(), []);
 
   const maxOutputTokensSpec = getModelMaxOutputTokens('claude-opus-4-6');
   const envIssues = [
@@ -659,15 +712,12 @@ export async function doctorHandler(root?: Root): Promise<void> {
     }))
     .filter(item => item.status !== 'valid');
 
-  let remoteControl: RemoteControlDoctorInfo | null = null;
-  try {
-    remoteControl = await collectRemoteControlDoctorInfo();
-  } catch {
-    // Non-fatal: bridge info unavailable
-  }
-
-  const orgPolicyLine = formatOrgPolicyDoctorStatus();
-  const claudeInChrome = collectClaudeInChromeDoctorInfo();
+  const remoteControl = await runSafeDoctorSection<RemoteControlDoctorInfo | null>(
+    () => collectRemoteControlDoctorInfo(),
+    null,
+  );
+  const orgPolicyLine = await runSafeDoctorSection<string | undefined>(() => formatOrgPolicyDoctorStatus(), undefined);
+  const claudeInChrome = await runSafeDoctorSection(() => collectClaudeInChromeDoctorInfo(), null);
 
   const lines = formatDoctorDiagnosticSections({
     diagnostic,

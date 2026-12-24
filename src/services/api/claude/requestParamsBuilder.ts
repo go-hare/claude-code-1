@@ -13,6 +13,7 @@ import {
   getThinkingTypeOverride,
   isEffortUnsupported,
 } from 'src/bootstrap/state.js'
+import { getOptionalApiFeaturesDisabledUntilClear } from 'src/bootstrap/state/requestAndLatches.js'
 import {
   AFK_MODE_BETA_HEADER,
   CACHE_DIAGNOSIS_BETA_HEADER,
@@ -756,13 +757,23 @@ export function createParamsFromContext(deps: {
       if (state.rejectedBetas && state.rejectedBetas.size > 0) {
         requestBetas = requestBetas.filter(b => !state.rejectedBetas!.has(b))
       }
+      // Official 2.1.347 (#585): after repeated unexplained 400s behind a
+      // gateway or on Bedrock/Vertex/Foundry, keep optional API betas off until /clear.
+      if (getOptionalApiFeaturesDisabledUntilClear()) {
+        requestBetas = []
+        state.effort = undefined
+      }
       // refresh lastRequestBetas / sendBetas with ekd+rkd headers
       state.lastRequestBetas = requestBetas
     } catch {
       if (state.rejectedBetas && state.rejectedBetas.size > 0) {
         requestBetas = requestBetas.filter(b => !state.rejectedBetas!.has(b))
-        state.lastRequestBetas = requestBetas
       }
+      if (getOptionalApiFeaturesDisabledUntilClear()) {
+        requestBetas = []
+        state.effort = undefined
+      }
+      state.lastRequestBetas = requestBetas
       // densable optional when helpers unavailable
     }
     const sendBetasWithFallback =

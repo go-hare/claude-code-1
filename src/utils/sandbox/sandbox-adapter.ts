@@ -474,10 +474,25 @@ export {
   addToExcludedCommandsWithResult,
   captureSandboxRootMoveHold,
   detectLinuxAppArmorUsernsRestriction,
+  isSandboxExcludeLockedByPolicy,
   isSandboxHeldOnByFailedSettingsRead,
   isSandboxHeldOnByRootMove,
   isStrictSandboxModeConfigured,
 } from './adapter/diagnostics.js'
+export {
+  bridgeTunnelSocketsWithHalfClose,
+  enableHalfOpenOnProxyServer,
+  type TunnelSocket,
+} from './adapter/proxyTunnelHalfClose.js'
+export {
+  buildUniqueLinuxSandboxSocketPaths,
+  getActiveSandboxedChildPgidsForTesting,
+  killActiveSandboxedChildren,
+  registerSandboxedChildPgid,
+  type UniqueLinuxSandboxPaths,
+  unregisterSandboxedChildPgid,
+  wrapMacOsSandboxedCommandWithDeathGuard,
+} from './adapter/sessionIsolation.js'
 export {
   cleanupLinuxSandboxPlaceholderFiles,
   detectWorktreeMainRepoPath,
@@ -517,6 +532,7 @@ export {
   directoryHasUnreadableOrNetworkSymlink,
   expandSymlinkedDenyWriteGlobs,
   filterLinuxNetSymlinkDenyRead,
+  getClaudeCodeInstallDenyWritePaths,
   getDisabledSandboxFsReadConfig,
   getDisabledSandboxFsWriteConfig,
   getInlinePluginRoots,

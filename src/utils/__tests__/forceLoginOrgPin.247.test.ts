@@ -58,21 +58,23 @@ describe('forceLoginOrgUUID pin (densable J$)', () => {
   })
 
   test('membership is a list check, not string equality', async () => {
-    const body = await validateBody()
-    expect(body).toContain('matchesOrgUuidPin(tokenOrgUuid, permittedOrgUuids)')
+    const src = await authSrc()
+    expect(src).toContain(
+      'matchesOrgUuidPin(tokenOrgUuid, [...permittedOrgUuids])',
+    )
     // The old `tokenOrgUuid === requiredOrgUuid` compared a UUID against the
     // whole pin and would never match an array.
-    expect(body).not.toContain('tokenOrgUuid === requiredOrgUuid')
+    expect(src).not.toContain('tokenOrgUuid === requiredOrgUuid')
   })
 
   test('the requirement phrase is singular or plural to match the pin', async () => {
-    const body = await validateBody()
-    expect(body).toContain('permittedOrgUuids.length === 1')
-    expect(body).toContain('`organization ${permittedOrgUuids[0]}`')
-    expect(body).toContain('one of these organizations:')
+    const src = await authSrc()
+    expect(src).toContain('permittedOrgUuids.length === 1')
+    expect(src).toContain('`organization ${permittedOrgUuids[0]}`')
+    expect(src).toContain('one of these organizations:')
     // Every user-facing message must render through the phrase, otherwise an
     // array pin prints as a bare comma-joined blob.
-    expect(body).not.toContain('organization ${requiredOrgUuid}')
+    expect(src).not.toContain('organization ${requiredOrgUuid}')
   })
 
   test('branch order matches J$: host-managed, then ssh, then 3P, then policy', async () => {

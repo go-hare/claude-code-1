@@ -397,6 +397,27 @@ export function ExitPlanModePermissionRequest({
     }
   };
 
+  async function buildApprovalImageBlocks(): Promise<ContentBlockParam[] | undefined> {
+    if (!hasImages) return undefined;
+    // Official 2.1.352 (#311): resize and preserve images pasted into the plan
+    // approval prompt on BOTH approval and rejection paths.
+    const blocks = await Promise.all(
+      imageAttachments.map(async img => {
+        const block: ImageBlockParam = {
+          type: 'image',
+          source: {
+            type: 'base64',
+            media_type: (img.mediaType || 'image/png') as Base64ImageSource['media_type'],
+            data: img.content,
+          },
+        };
+        const resized = await maybeResizeAndDownsampleImageBlock(block);
+        return resized.block;
+      }),
+    );
+    return blocks.length > 0 ? blocks : undefined;
+  }
+
   async function handleResponse(value: ResponseValue): Promise<void> {
     const trimmedFeedback = planFeedback.trim();
     const acceptFeedback = trimmedFeedback || undefined;
@@ -496,13 +517,19 @@ export function ExitPlanModePermissionRequest({
         : '';
 
       const feedbackSuffix = acceptFeedback ? `\n\nUser feedback on this plan: ${acceptFeedback}` : '';
+      const approvalImageBlocks = await buildApprovalImageBlocks();
+      const planPromptText = `Implement the following plan:\n\n${currentPlan}${transcriptHint}${teamHint}${feedbackSuffix}`;
+      const initialContent: string | ContentBlockParam[] =
+        approvalImageBlocks && approvalImageBlocks.length > 0
+          ? [{ type: 'text', text: planPromptText }, ...approvalImageBlocks]
+          : planPromptText;
 
       setAppState(prev => ({
         ...prev,
         initialMessage: {
           message: {
             ...createUserMessage({
-              content: `Implement the following plan:\n\n${currentPlan}${transcriptHint}${teamHint}${feedbackSuffix}`,
+              content: initialContent,
             }),
             planContent: currentPlan,
           },
@@ -559,8 +586,9 @@ export function ExitPlanModePermissionRequest({
           prePlanMode: undefined,
         }),
       }));
+      const approvalImageBlocks = await buildApprovalImageBlocks();
       onDone();
-      toolUseConfirm.onAllow(updatedInput, mintedResume.permissionUpdates ?? [], acceptFeedback);
+      toolUseConfirm.onAllow(updatedInput, mintedResume.permissionUpdates ?? [], acceptFeedback, approvalImageBlocks);
       return;
     }
 
@@ -591,8 +619,9 @@ export function ExitPlanModePermissionRequest({
       logPermissionModeChanged('plan', defaultMode, EXIT_PLAN_MODE_TRIGGER);
       setHasExitedPlanMode(true);
       setNeedsPlanModeExitAttachment(true);
+      const approvalImageBlocks = await buildApprovalImageBlocks();
       onDone();
-      toolUseConfirm.onAllow(updatedInput, mintedDefault.permissionUpdates, acceptFeedback);
+      toolUseConfirm.onAllow(updatedInput, mintedDefault.permissionUpdates, acceptFeedback, approvalImageBlocks);
       return;
     }
 
@@ -622,8 +651,9 @@ export function ExitPlanModePermissionRequest({
       logPermissionModeChanged('plan', keepContextMode, EXIT_PLAN_MODE_TRIGGER);
       setHasExitedPlanMode(true);
       setNeedsPlanModeExitAttachment(true);
+      const approvalImageBlocks = await buildApprovalImageBlocks();
       onDone();
-      toolUseConfirm.onAllow(updatedInput, minted.permissionUpdates ?? [], acceptFeedback);
+      toolUseConfirm.onAllow(updatedInput, minted.permissionUpdates ?? [], acceptFeedback, approvalImageBlocks);
       return;
     }
 
@@ -643,8 +673,14 @@ export function ExitPlanModePermissionRequest({
       });
       setHasExitedPlanMode(true);
       setNeedsPlanModeExitAttachment(true);
+      const approvalImageBlocks = await buildApprovalImageBlocks();
       onDone();
-      toolUseConfirm.onAllow(updatedInput, buildPermissionUpdates(standardMode, allowedPrompts), acceptFeedback);
+      toolUseConfirm.onAllow(
+        updatedInput,
+        buildPermissionUpdates(standardMode, allowedPrompts),
+        acceptFeedback,
+        approvalImageBlocks,
+      );
       return;
     }
 
@@ -663,30 +699,11 @@ export function ExitPlanModePermissionRequest({
       });
 
       // densable I3: resize may degrade to text placeholders (ContentBlockParam)
-      let imageBlocks: ContentBlockParam[] | undefined;
-      if (hasImages) {
-        imageBlocks = await Promise.all(
-          imageAttachments.map(async img => {
-            const block: ImageBlockParam = {
-              type: 'image',
-              source: {
-                type: 'base64',
-                media_type: (img.mediaType || 'image/png') as Base64ImageSource['media_type'],
-                data: img.content,
-              },
-            };
-            const resized = await maybeResizeAndDownsampleImageBlock(block);
-            return resized.block;
-          }),
-        );
-      }
+      const imageBlocks = await buildApprovalImageBlocks();
 
       onDone();
       onReject();
-      toolUseConfirm.onReject(
-        trimmedFeedback || (hasImages ? '(See attached image)' : undefined),
-        imageBlocks && imageBlocks.length > 0 ? imageBlocks : undefined,
-      );
+      toolUseConfirm.onReject(trimmedFeedback || (hasImages ? '(See attached image)' : undefined), imageBlocks);
     }
   }
 

@@ -8,6 +8,7 @@ import { useKeybindings } from '../../../keybindings/useKeybinding.js';
 import { enterTeammateView, exitTeammateView, stopOrDismissAgent } from '../../../state/teammateViewHelpers.js';
 import type { InProcessTeammateTaskState } from '../../../tasks/InProcessTeammateTask/types.js';
 import { isPanelAgentTask } from '../../../tasks/LocalAgentTask/LocalAgentTask.js';
+import { isWebFetchLocalAgentTask } from '../../../utils/webFetchAgentHelpers.js';
 import { isBackgroundTask } from '../../../tasks/types.js';
 import { isAgentSwarmsEnabled } from '../../../utils/agentSwarmsEnabled.js';
 import { count } from '../../../utils/array.js';
@@ -149,7 +150,12 @@ export function usePromptFooterNav({
   // In that case, skip -1 and treat 0 as the minimum selectable index.
   const hasBgTaskPill = useMemo(
     () =>
-      Object.values(tasks).some(t => isBackgroundTask(t) && !(process.env.USER_TYPE === 'ant' && isPanelAgentTask(t))),
+      Object.values(tasks).some(
+        t =>
+          isBackgroundTask(t) &&
+          !isWebFetchLocalAgentTask(t) &&
+          !(process.env.USER_TYPE === 'ant' && isPanelAgentTask(t)),
+      ),
     [tasks],
   );
   const minCoordinatorIndex = hasBgTaskPill ? -1 : 0;

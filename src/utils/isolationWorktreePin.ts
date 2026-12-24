@@ -30,7 +30,7 @@ import { getErrnoCode } from './errors.js'
 import { execFileNoThrowWithCwd } from './execFileNoThrow.js'
 import { findCanonicalGitRoot, findGitRoot, gitExe } from './git.js'
 
-const PIN_GIT_TIMEOUT_MS = 2000
+const PIN_GIT_TIMEOUT_MS = 10_000
 const GITDIR_BACKPOINTER_CAP = 65536
 const REF_SCAN_MAX_DEPTH = 12
 const REF_SCAN_MAX_ENTRIES = 4096
@@ -103,7 +103,7 @@ export type IsolationGitIds = {
 
 export type IsolationPinProbe = {
   entry: 'present' | 'absent' | 'unverifiable'
-  ids: IsolationGitIds | 'error' | 'no-repo'
+  ids: IsolationGitIds | 'error' | 'timeout' | 'no-repo'
 }
 
 export type IsolationPinProbeAtRoot = IsolationPinProbe & { root: string }
@@ -384,8 +384,27 @@ export function evaluateIsolationWorktreePin(
     return x3e(pin, 'its .git entry exists but could not be examined')
   }
   const c = probe.ids
+  if (c === 'timeout') {
+    // Official 2.1.354 (#81): when git was briefly slow and timed out, never
+    // advise removing the worktree's .git entry — it is likely healthy.
+    return {
+      ok: false,
+      reason: 'unverifiable',
+      message: sanitizePinMessage(
+        `Refusing to use ${pin} as an isolation worktree: worktree probe timed out — git did not answer in time to verify its identity. Retry once the machine is less busy; do not remove its .git entry.`,
+      ),
+    }
+  }
   if (c === 'error') {
-    return x3e(pin, 'git could not be run to resolve it')
+    // Official 2.1.354 (#81): git failing to run transiently must not advise
+    // removing the worktree's .git entry.
+    return {
+      ok: false,
+      reason: 'unverifiable',
+      message: sanitizePinMessage(
+        `Refusing to use ${pin} as an isolation worktree: git could not be run to resolve it this time, so its git identity could not be verified. Retry when git is available; if this keeps happening, check the worktree's git metadata.`,
+      ),
+    }
   }
   if (typeof c === 'object' && c.isBare === true) {
     return x3e(pin, 'it is a bare repository, not a working tree')
@@ -914,16 +933,51 @@ function pinPathMissingSync(pin: string): boolean {
   }
 }
 
+function isAsyncGitProbeTimeout(result: {
+  code: number
+  errorCode?: string
+  stderr?: string
+}): boolean {
+  return (
+    result.errorCode === 'ETIMEDOUT' ||
+    (result.code !== 0 &&
+      typeof result.stderr === 'string' &&
+      /timed out/i.test(result.stderr))
+  )
+}
+
+function isSyncGitProbeTimeout(result: ReturnType<typeof spawnSync>): boolean {
+  const errCode = (result.error as NodeJS.ErrnoException | undefined)?.code
+  return (
+    errCode === 'ETIMEDOUT' ||
+    result.signal === 'SIGTERM' ||
+    result.signal === 'SIGKILL'
+  )
+}
+
 async function resolveGitIds(
   pin: string,
-): Promise<IsolationGitIds | 'error' | 'no-repo'> {
+): Promise<IsolationGitIds | 'error' | 'timeout' | 'no-repo'> {
   const env = pinProbeEnv({ LC_ALL: 'C' })
-  const t = await execFileNoThrowWithCwd(gitExe(), [...REV_PARSE_IDENTITY], {
+  let t = await execFileNoThrowWithCwd(gitExe(), [...REV_PARSE_IDENTITY], {
     cwd: pin,
     env,
     timeout: PIN_GIT_TIMEOUT_MS,
     preserveOutputOnError: true,
   })
+  // Official 2.1.354 (#81): retry once when git briefly times out (e.g. busy
+  // Windows machine) instead of immediately refusing a healthy worktree.
+  if (t.code !== 0 && isAsyncGitProbeTimeout(t)) {
+    t = await execFileNoThrowWithCwd(gitExe(), [...REV_PARSE_IDENTITY], {
+      cwd: pin,
+      env,
+      timeout: PIN_GIT_TIMEOUT_MS,
+      preserveOutputOnError: true,
+    })
+    if (t.code !== 0 && isAsyncGitProbeTimeout(t)) {
+      return 'timeout'
+    }
+  }
   if (t.code !== 0) {
     if (await pinPathMissing(pin)) return 'no-repo'
     if (mustRunInWorkTree(t.stderr)) {
@@ -948,7 +1002,7 @@ async function resolveGitIds(
           }
         }
       }
-      return 'error'
+      return isAsyncGitProbeTimeout(i) ? 'timeout' : 'error'
     }
     return isNotAGitRepository(t.stderr) ? 'no-repo' : 'error'
   }
@@ -966,17 +1020,27 @@ async function resolveGitIds(
   }
 }
 
-function resolveGitIdsSync(pin: string): IsolationGitIds | 'error' | 'no-repo' {
+function resolveGitIdsSync(
+  pin: string,
+): IsolationGitIds | 'error' | 'timeout' | 'no-repo' {
   const env = pinProbeEnv({ LC_ALL: 'C' })
-  let t: ReturnType<typeof spawnSync>
-  try {
-    t = spawnSync(gitExe(), [...REV_PARSE_IDENTITY], {
+  const runOnce = (args: readonly string[]): ReturnType<typeof spawnSync> =>
+    spawnSync(gitExe(), [...args], {
       cwd: pin,
       env: envForSpawn(env),
       timeout: PIN_GIT_TIMEOUT_MS,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
     })
+  let t: ReturnType<typeof spawnSync>
+  try {
+    t = runOnce(REV_PARSE_IDENTITY)
+    if (t.status !== 0 && isSyncGitProbeTimeout(t)) {
+      t = runOnce(REV_PARSE_IDENTITY)
+      if (t.status !== 0 && isSyncGitProbeTimeout(t)) {
+        return 'timeout'
+      }
+    }
   } catch {
     return 'error'
   }
@@ -987,13 +1051,7 @@ function resolveGitIdsSync(pin: string): IsolationGitIds | 'error' | 'no-repo' {
     if (mustRunInWorkTree(stderr)) {
       let o: ReturnType<typeof spawnSync>
       try {
-        o = spawnSync(gitExe(), [...REV_PARSE_BARE], {
-          cwd: pin,
-          env: envForSpawn(env),
-          timeout: PIN_GIT_TIMEOUT_MS,
-          encoding: 'utf8',
-          stdio: ['ignore', 'pipe', 'pipe'],
-        })
+        o = runOnce(REV_PARSE_BARE)
       } catch {
         return 'error'
       }
@@ -1009,7 +1067,7 @@ function resolveGitIdsSync(pin: string): IsolationGitIds | 'error' | 'no-repo' {
           }
         }
       }
-      return 'error'
+      return isSyncGitProbeTimeout(o) ? 'timeout' : 'error'
     }
     return isNotAGitRepository(stderr) ? 'no-repo' : 'error'
   }

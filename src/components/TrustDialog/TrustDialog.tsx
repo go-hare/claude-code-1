@@ -7,35 +7,29 @@ import {
 import { setSessionTrustAccepted } from '../../bootstrap/state.js';
 import type { Command } from '../../commands.js';
 import { useExitOnCtrlCDWithKeybindings } from '../../hooks/useExitOnCtrlCDWithKeybindings.js';
-import { CLEAR_PROGRAM_STATUS, Box, Link, programStatus, StatusIcon, tD, Text } from '@anthropic/ink';
+import { CLEAR_PROGRAM_STATUS, Box, Link, programStatus, tD, Text } from '@anthropic/ink';
 import { useKeybinding } from '../../keybindings/useKeybinding.js';
 import { getMcpConfigsByScope } from '../../services/mcp/config.js';
 import { BASH_TOOL_NAME } from 'src/tools/BashTool/toolName.js';
 import { checkHasTrustDialogAccepted, saveCurrentProjectConfig } from '../../utils/config.js';
 import { getCwd } from '../../utils/cwd.js';
+import { findCanonicalGitRootUncached, findGitRootUncached } from '../../utils/git.js';
 import { probeProjectGrantsGated } from '../../utils/permissions/projectGrantsGate.js';
 import { settingsChangeDetector } from '../../utils/settings/changeDetector.js';
 import { MANAGED_SETTINGS_CONSENT_DEFAULTS } from '../../utils/settings/remoteSettingsState.js';
 import { getSettingsForSource } from '../../utils/settings/settings.js';
 import { gracefulShutdown, gracefulShutdownSync } from '../../utils/gracefulShutdown.js';
-import { plural } from '../../utils/stringUtils.js';
 import { CONFIRM_SELECT_ARM_MS, ConfirmSelect, ConfirmSelectHint, confirmSelectRefused } from '../ConfirmSelect.js';
 import { PermissionDialog } from '../permissions/PermissionDialog.js';
 import {
   ACCESSING_CANCEL_LABEL,
-  ACCESSING_CAPABILITY,
   ACCESSING_CONFIRM_LABEL,
-  ACCESSING_HEADERS_HELPER_PREFIX,
-  ACCESSING_HEADERS_HELPER_TRUST_NOTE,
-  ACCESSING_QUICK_SAFETY_CHECK,
   ACCESSING_WORKSPACE_TITLE,
+  buildLaunchTrustDialogSummary,
 } from './trustDialogCopy.js';
 import {
-  formatEnglishSourceList,
-  formatTrustSettingsFilesDisclosure,
   getProjectAddDirsDisclosure,
   getProjectAllowDisclosure,
-  getProjectSettingsFiles,
   getApiKeyHelperSources,
   getAwsCommandsSources,
   getBashPermissionSources,
@@ -149,25 +143,6 @@ export function TrustDialog({ onDone, commands }: Props): React.ReactNode {
   const [openedAt] = React.useState(() => Date.now());
   const isInputRefused = () => confirmSelectRefused(openedAt, CONFIRM_SELECT_ARM_MS, Date.now());
   const exitingRef = React.useRef(false);
-
-  // Official 2.1.326 #251: disclose all project settings files that will load when trusting.
-  const projectSettingsFiles = getProjectSettingsFiles();
-  const commandRunningFiles = new Set([
-    ...hooksSettingSources,
-    ...apiKeyHelperSources,
-    ...awsCommandsSources,
-    ...gcpCommandsSources,
-    ...otelHeadersHelperSources,
-    ...proxyAuthHelperSources,
-    ...marketplaceHelperSources,
-  ]);
-  const trustSettingsDisclosure = formatTrustSettingsFilesDisclosure({
-    settingsFiles: projectSettingsFiles,
-    commandRunningFiles,
-    envVarFiles: dangerousEnvVarsSources,
-    hasMcpServers,
-    isBackstop: hasTrustDialogAccepted,
-  });
 
   // Official 2.1.326 #189: emit OSC 7501 blocked status while waiting on folder trust prompt.
   React.useEffect(() => {
@@ -369,66 +344,24 @@ export function TrustDialog({ onDone, commands }: Props): React.ReactNode {
   }
 
   const cwdPath = getCwd();
+  // Official 2.1.353 (#245): show only the folder or repository being trusted,
+  // one warning, and the Security guide docs link instead of listing rules,
+  // hooks, and settings files.
+  const launchSummary = buildLaunchTrustDialogSummary({
+    cwdPath,
+    findCanonicalGitRoot: findCanonicalGitRootUncached,
+    findGitRoot: findGitRootUncached,
+  });
 
   return (
     <PermissionDialog color="warning" titleColor="warning" title={ACCESSING_WORKSPACE_TITLE}>
       <Box flexDirection="column" gap={1} paddingTop={1}>
-        <Text bold>{cwdPath}</Text>
+        <Text bold>{launchSummary.targetPath}</Text>
 
-        <Text>{ACCESSING_QUICK_SAFETY_CHECK}</Text>
-        <Text>{ACCESSING_CAPABILITY}</Text>
-
-        {trustSettingsDisclosure.length > 0 ? (
-          <Text>Trusting this folder loads {formatEnglishSourceList(trustSettingsDisclosure)}.</Text>
-        ) : null}
-
-        {allowDisclosure.rawCount > 0 || addDirsDisclosure.rawCount > 0 || hasRepoHeadersHelpers ? (
-          <Box flexDirection="column">
-            {allowDisclosure.rawCount > 0 ? (
-              <>
-                <Text bold color="warning">
-                  <StatusIcon status="warning" withSpace />
-                  This folder pre-approves {allowDisclosure.rawCount}{' '}
-                  {plural(allowDisclosure.rawCount, 'tool permission')} in{' '}
-                  {formatEnglishSourceList(allowDisclosure.sources)}:
-                </Text>
-                <Text>
-                  {'  '}
-                  {allowDisclosure.rules.length > 0
-                    ? formatEnglishSourceList(allowDisclosure.rules, 8)
-                    : '(rule names contain unprintable characters)'}
-                </Text>
-              </>
-            ) : null}
-            {addDirsDisclosure.rawCount > 0 ? (
-              <>
-                <Text bold color="warning">
-                  <StatusIcon status="warning" withSpace />
-                  This folder adds {addDirsDisclosure.rawCount}{' '}
-                  {plural(addDirsDisclosure.rawCount, 'directory', 'directories')} to the workspace in{' '}
-                  {formatEnglishSourceList(addDirsDisclosure.sources)}:
-                </Text>
-                <Text>
-                  {'  '}
-                  {addDirsDisclosure.dirs.length > 0
-                    ? formatEnglishSourceList(addDirsDisclosure.dirs, 6)
-                    : '(directory names contain unprintable characters)'}
-                </Text>
-              </>
-            ) : null}
-            {hasRepoHeadersHelpers ? (
-              <Text bold color="warning">
-                <StatusIcon status="warning" withSpace />
-                {ACCESSING_HEADERS_HELPER_PREFIX}
-                {formatEnglishSourceList(repoHelperSources)}
-              </Text>
-            ) : null}
-            <Text dimColor>{ACCESSING_HEADERS_HELPER_TRUST_NOTE}</Text>
-          </Box>
-        ) : null}
+        <Text>{launchSummary.warning}</Text>
 
         <Text dimColor>
-          <Link url="https://code.claude.com/docs/en/security">Security guide</Link>
+          <Link url={launchSummary.docsUrl}>Security guide</Link>
         </Text>
 
         <ConfirmSelect

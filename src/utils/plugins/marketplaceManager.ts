@@ -33,7 +33,10 @@ import {
   reconcileManagedMarketplaceTakeover,
 } from './marketplaceHelpers.js'
 import { deletePluginDataDir, pluginDataDirPath } from './pluginDirectories.js'
-import { deletePluginOptions } from './pluginOptionsStorage.js'
+import {
+  deletePluginOptions,
+  formatPluginUninstallCleanupWarning,
+} from './pluginOptionsStorage.js'
 import { wipePendingPluginUsage } from './pluginUsagePending.js'
 import {
   isLocalMarketplaceSource,
@@ -408,7 +411,7 @@ export async function removeMarketplaceSource(
   scope?: 'userSettings' | 'projectSettings' | 'localSettings',
   storageV5?: unknown,
   _credentials?: unknown,
-): Promise<void> {
+): Promise<{ warnings: string[] }> {
   const config = await loadKnownMarketplacesConfig(storageV5)
   const entry = getOwnMarketplaceEntry(config, name)
   if (!entry) {
@@ -538,7 +541,7 @@ export async function removeMarketplaceSource(
     logForDebugging(
       `Removed marketplace '${name}' declaration from ${scope}; still declared in another scope, keeping state layer and installed plugins`,
     )
-    return
+    return { warnings: [] }
   }
 
   const { orphanedPaths, removedPluginIds } =
@@ -549,12 +552,19 @@ export async function removeMarketplaceSource(
       await markPluginVersionOrphaned(installPath, storageV5)
     }
   }
+  const warnings: string[] = []
   for (const pluginId of removedPluginIds) {
-    await deletePluginOptions(pluginId, storageV5, _credentials)
+    const res = await deletePluginOptions(pluginId, storageV5, _credentials)
+    const warning = formatPluginUninstallCleanupWarning(pluginId, res)
+    if (warning) {
+      warnings.push(warning)
+      logForDebugging(warning, { level: 'warn' })
+    }
     await deletePluginDataDir(pluginId)
   }
   wipePluginUsage(removedPluginIds, storageV5)
   logForDebugging(`Removed marketplace source: ${name}`)
+  return { warnings }
 }
 
 function wipePluginUsage(pluginIds: string[], storageV5?: unknown): void {

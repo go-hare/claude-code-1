@@ -99,8 +99,34 @@ export function checkUltrareviewWorkspaceTrust(opts: {
       logEvent('cli_ultrareview', { reason: 'workspace_not_trusted' })
       return { trusted: false, reason: 'workspace_not_trusted', message }
     }
+    return {
+      trusted: false,
+      reason: 'prompt_required',
+      message: 'Workspace trust confirmation required.',
+    }
   }
   return { trusted: true }
+}
+
+/**
+ * Official 2.1.352 (#349): interactive folder trust prompt for `claude ultrareview`
+ * using the menu that starts on No.
+ */
+export async function promptUltrareviewWorkspaceTrust(opts: {
+  folderPath: string
+  promptMenu?: (input: {
+    folderPath: string
+    commandName: 'ultrareview'
+  }) => Promise<boolean>
+}): Promise<boolean> {
+  const promptMenu =
+    opts.promptMenu ??
+    (await import('../../components/TrustDialog/cliTrustMenu.js'))
+      .promptCliFolderTrustMenu
+  return promptMenu({
+    folderPath: opts.folderPath,
+    commandName: 'ultrareview',
+  })
 }
 
 function contentBlocksToString(

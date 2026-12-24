@@ -921,7 +921,8 @@ async function executeForkedSlashCommand(
 export function looksLikeCommand(commandName: string): boolean {
   // densable 2.1.246 #29 cn — must start with [A-Za-z0-9_], then [A-Za-z0-9:_-]*.
   // `/--…` is a prompt, not an unknown slash command.
-  return /^[a-zA-Z0-9_][a-zA-Z0-9:_-]*$/.test(commandName);
+  // Official 2.1.352 (#316): allow Unicode letters, numbers, and combining marks.
+  return /^[\p{L}\p{N}\p{M}_][\p{L}\p{N}\p{M}:_-]*$/u.test(commandName);
 }
 
 /** densable `cie` — skillOverrides "off" hides from Did-you-mean. */

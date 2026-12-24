@@ -1665,17 +1665,39 @@ async function handleControlRequest(
         const state = readBgJobState(d.short)
         const {
           evaluateRespawnTranscriptGate,
+          probeResumeTranscript,
           queueRespawnInitialPrompt,
           resolveRespawnLaunchPrompt,
           sanitizeQueuedPrompt,
           clearQueuedPrompt,
         } = await import('./transcriptProbe.js')
-        const resumeSessionId =
+        const jobSessionId = state?.sessionId ?? d.sessionId
+        const storedResumeSessionId =
           state?.resumeSessionId ??
           (d.launch?.mode === 'resume'
             ? (d.launch.sessionId ?? d.sessionId)
             : d.sessionId)
-        const jobSessionId = state?.sessionId ?? d.sessionId
+        // Official 2.1.352 (#287): for a background copy created with
+        // `claude --bg --resume <origId>` (`storedResumeSessionId !== jobSessionId`),
+        // probe the copy's OWN transcript first:
+        // - If it HAS messages, resume the copy's own sessionId (no fork).
+        // - If it has NOT materialized yet (restarted before its first turn),
+        //   resume `storedResumeSessionId` WITH `fork: true` so the copy keeps
+        //   the full source conversation under its own session ID.
+        const isBgResumeCopy =
+          storedResumeSessionId !== undefined &&
+          storedResumeSessionId !== jobSessionId
+        const ownCopyProbe = isBgResumeCopy
+          ? await probeResumeTranscript(
+              jobSessionId,
+              state?.cwd ?? d.cwd,
+              state?.linkScanPath,
+            )
+          : undefined
+        const ownCopyMaterialized = ownCopyProbe?.hasMessages === true
+        const resumeSessionId = ownCopyMaterialized
+          ? jobSessionId
+          : storedResumeSessionId
         const gate = await evaluateRespawnTranscriptGate({
           short: d.short,
           sessionId: jobSessionId,
@@ -1821,15 +1843,15 @@ async function handleControlRequest(
               Boolean(d.replyOnResume) &&
               !resolvedPrompt &&
               !baseFlags.includes('--reply-on-resume')
-            d.launch = {
-              ...d.launch,
-              mode: 'resume',
-              sessionId: d.launch?.sessionId ?? resumeSessionId ?? d.sessionId,
-              flagArgs: shouldReplyOnResume
-                ? [...baseFlags, '--reply-on-resume']
-                : baseFlags,
-              args: promptArgs,
-            }
+            d.launch = resolveBgCopyRespawnLaunch({
+              jobSessionId,
+              storedResumeSessionId,
+              ownCopyMaterialized,
+              existingLaunch: d.launch,
+              baseFlags,
+              shouldReplyOnResume,
+              promptArgs,
+            })
           } else {
             d.launch = {
               mode: 'prompt',
@@ -2890,4 +2912,65 @@ export function resolveBgRetireGraceMs(opts: {
 
 export function getBgRetireHoldHours(isAgentsViewOpen: boolean): 1 | 4 {
   return isAgentsViewOpen ? 4 : 1
+}
+
+/**
+ * Official 2.1.352 (#287): build the respawn `launch` spec for a background
+ * session — including a background copy made with `claude --bg --resume <id>`
+ * that is restarted before its first turn.
+ *
+ * When `storedResumeSessionId !== jobSessionId` and the copy's own transcript
+ * has not materialized yet (`!ownCopyMaterialized`), launch with
+ * `mode: 'resume', sessionId: storedResumeSessionId, fork: true` so the worker
+ * passes `--session-id <jobSessionId> --fork-session --resume <storedResumeSessionId>`
+ * instead of losing the source conversation or hijacking the original session.
+ * Once the copy's own transcript has messages (`ownCopyMaterialized`), resume
+ * `jobSessionId` directly without forking again.
+ */
+export function resolveBgCopyRespawnLaunch(params: {
+  jobSessionId: string
+  storedResumeSessionId: string | undefined
+  ownCopyMaterialized: boolean
+  existingLaunch?: DispatchRequest['launch']
+  baseFlags: string[]
+  shouldReplyOnResume: boolean
+  promptArgs: string[]
+}): NonNullable<DispatchRequest['launch']> {
+  const isBgResumeCopy =
+    params.storedResumeSessionId !== undefined &&
+    params.storedResumeSessionId !== params.jobSessionId
+  const flagArgs = params.shouldReplyOnResume
+    ? [...params.baseFlags, '--reply-on-resume']
+    : params.baseFlags
+
+  if (isBgResumeCopy && !params.ownCopyMaterialized) {
+    return {
+      ...params.existingLaunch,
+      mode: 'resume',
+      sessionId: params.storedResumeSessionId,
+      fork: true,
+      flagArgs,
+      args: params.promptArgs,
+    }
+  }
+  if (isBgResumeCopy && params.ownCopyMaterialized) {
+    return {
+      ...params.existingLaunch,
+      mode: 'resume',
+      sessionId: params.jobSessionId,
+      fork: false,
+      flagArgs,
+      args: params.promptArgs,
+    }
+  }
+  return {
+    ...params.existingLaunch,
+    mode: 'resume',
+    sessionId:
+      params.existingLaunch?.sessionId ??
+      params.storedResumeSessionId ??
+      params.jobSessionId,
+    flagArgs,
+    args: params.promptArgs,
+  }
 }

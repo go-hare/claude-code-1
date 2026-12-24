@@ -32,6 +32,7 @@ import {
   isRemoteEnvEnabled,
   resolveAutoMemoryEnvOverride,
 } from '../utils/residualFinalEnvGates.js'
+import { isSafeModeEnabled } from '../utils/safeMode.js'
 /**
  * Whether auto-memory features are enabled (memdir, agent memory, past session search).
  * Enabled by default. Priority chain (first defined wins):
@@ -75,6 +76,11 @@ export function isAutoMemoryOffThisSession(): boolean {
 export function isAutoMemoryEnabled(): boolean {
   // Official 2.1.345 (#325): respect mid-session auto-memory disable immediately.
   if (isAutoMemoryOffThisSession()) {
+    return false
+  }
+  // Official 2.1.352 (#326): --safe-mode always disables auto-memory (including
+  // on resumed conversations that previously had auto-memory enabled).
+  if (isSafeModeEnabled()) {
     return false
   }
   // Official DISABLE_AUTO_MEMORY densable pure env half.
@@ -558,6 +564,24 @@ export function getAutoMemEntrypoint(): string {
  * excluded — see getAutoMemPathSetting), and hasAutoMemPathOverride() remains
  * false for it.
  */
+/**
+ * Official 2.1.345 (#325) + 2.1.352 (#326): returns true when writes/edits to
+ * an auto-memory path must be blocked because auto-memory was turned off in
+ * this session, disabled via `CLAUDE_CODE_DISABLE_AUTO_MEMORY`, or disabled
+ * via `--safe-mode` (e.g. when resuming a conversation whose earlier turns
+ * still mention auto-memory paths).
+ */
+export function isAutoMemoryWriteBlocked(absolutePath: string): boolean {
+  if (!isAutoMemPath(absolutePath)) {
+    return false
+  }
+  return (
+    isAutoMemoryOffThisSession() ||
+    isSafeModeEnabled() ||
+    resolveAutoMemoryEnvOverride() === false
+  )
+}
+
 export function isAutoMemPath(absolutePath: string): boolean {
   // SECURITY: Normalize to prevent path traversal bypasses via .. segments
   const normalizedPath = normalize(absolutePath)

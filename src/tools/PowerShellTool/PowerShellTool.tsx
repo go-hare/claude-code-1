@@ -200,20 +200,15 @@ const ASSISTANT_BLOCKING_BUDGET_MS = 15_000;
 /** densable `kpe` — persist cap (64 MiB). */
 const MAX_PERSISTED_SIZE = 64 * 1024 * 1024;
 
-// Commands that should not be auto-backgrounded (canonical lowercase).
-// 'sleep' is a PS built-in alias for Start-Sleep but not in COMMON_ALIASES,
-// so list both forms.
-const DISALLOWED_AUTO_BACKGROUND_COMMANDS = [
-  'start-sleep', // Start-Sleep should run in foreground unless explicitly backgrounded
-  'sleep',
-];
+// Official 2.1.349 (#412): long `sleep` / `Start-Sleep` commands run and may
+// auto-background at their timeout or when the user sends a message.
+const DISALLOWED_AUTO_BACKGROUND_COMMANDS: string[] = [];
 
 /**
  * Checks if a command is allowed to be automatically backgrounded
  * @param command The command to check
- * @returns false for commands that should not be auto-backgrounded (like Start-Sleep)
  */
-function isAutobackgroundingAllowed(command: string): boolean {
+export function isAutobackgroundingAllowed(command: string): boolean {
   const firstWord = command.trim().split(/\s+/)[0];
   if (!firstWord) return true;
   const canonical = resolveToCanonical(firstWord);
@@ -633,16 +628,8 @@ export const PowerShellTool = buildTool({
             };
           }
         }
-        if (feature('MONITOR_TOOL') && !isBackgroundTasksDisabled && !input.run_in_background) {
-          const sleepPattern = detectBlockedSleepPattern(input.command);
-          if (sleepPattern !== null) {
-            return {
-              result: false,
-              message: `Blocked: ${sleepPattern}. Run blocking commands in the background with run_in_background: true — you'll get a completion notification when done. For streaming events (watching logs, polling APIs), use the Monitor tool. If you genuinely need a delay (rate limiting, deliberate pacing), keep it under 2 seconds.`,
-              errorCode: 10,
-            };
-          }
-        }
+        // Official 2.1.349 (#412): commands with a long sleep now run instead
+        // of being blocked; they move to the background at timeout or on user message.
         return { result: true };
       },
 

@@ -69,6 +69,7 @@ import {
 import { notifyComputerUseNewUserPrompt } from '../../utils/computerUse/hostAdapter.js'
 import { levelSessionEffort, type EffortValue } from '../../utils/effort.js'
 import { isFullscreenEnvEnabled } from '../../utils/fullscreen.js'
+import { isScreenReaderModeEnabled } from '../../utils/screenReaderGate.js'
 import { closeOpenDiffs, getConnectedIdeClient } from '../../utils/ide.js'
 import {
   countAbandonableLeftArrow,
@@ -102,6 +103,7 @@ import { getCanonicalName } from '../../utils/model/model.js'
 import { resolveModelFacts } from '../../utils/model/modelFacts.js'
 import { tokenCountWithEstimation } from '../../utils/tokens.js'
 import {
+  estimateFixedBaselineTokensFromSession,
   getIdleCompactionRunner,
   IDLE_COMPACT_SUMMARIZED_MESSAGE,
 } from './idleCompaction.js'
@@ -138,6 +140,37 @@ import { parseTokenBudget } from '../../utils/tokenBudget.js'
 import type { ToolPermissionContext } from '../../Tool.js'
 
 export const MAX_FULLSCREEN_SCROLLBACK_MESSAGES = 500
+
+/**
+ * Official 2.1.337 (#344) + 2.1.352 (#314):
+ * Preserve pre-compaction messages in scrollback for both fullscreen and the
+ * classic renderer — only clear them in screen reader mode.
+ */
+export function shouldPreserveMessagesOnCompaction(opts?: {
+  isFullscreen?: boolean
+  isScreenReader?: boolean
+}): boolean {
+  const isFullscreen = opts?.isFullscreen ?? isFullscreenEnvEnabled()
+  if (isFullscreen) return true
+  const isScreenReader = opts?.isScreenReader ?? isScreenReaderModeEnabled()
+  return !isScreenReader
+}
+
+/**
+ * Official 2.1.352 (#314):
+ * In the classic renderer outside screen reader mode, rotating conversationId
+ * remounts all message rows with new keys and erases the messages on screen.
+ * Only rotate conversationId on compaction in fullscreen or screen reader mode.
+ */
+export function shouldResetConversationIdOnCompaction(opts?: {
+  isFullscreen?: boolean
+  isScreenReader?: boolean
+}): boolean {
+  const isFullscreen = opts?.isFullscreen ?? isFullscreenEnvEnabled()
+  if (isFullscreen) return true
+  const isScreenReader = opts?.isScreenReader ?? isScreenReaderModeEnabled()
+  return isScreenReader
+}
 
 /**
  * Official 2.1.337 (#344): retain pre-compaction messages in fullscreen
@@ -477,17 +510,21 @@ export function dispatchReplStreamEvent(
         }
       }
       if (isCompactBoundaryMessage(newMessage)) {
-        if (isFullscreenEnvEnabled()) {
-          // Official 2.1.337 (#344): preserve pre-compaction messages in
-          // fullscreen virtual scrollback across compactions, agents view
-          // returns, /tui switches, and session resumes (capped at 500 rows).
+        if (shouldPreserveMessagesOnCompaction()) {
+          // Official 2.1.337 (#344) + 2.1.352 (#314): preserve pre-compaction
+          // messages in scrollback in both fullscreen and classic renderer
+          // (only clear in screen reader mode).
           setMessages(old =>
-            preserveFullscreenPreCompactMessages(old, newMessage),
+            isFullscreenEnvEnabled()
+              ? preserveFullscreenPreCompactMessages(old, newMessage)
+              : [...old, newMessage],
           )
         } else {
           setMessages(() => [newMessage])
         }
-        setConversationId(randomUUID())
+        if (shouldResetConversationIdOnCompaction()) {
+          setConversationId(randomUUID())
+        }
         onCompacted?.(messagesRef.current)
         setAppState(prev =>
           pruneDisplayedMessageContent(prev, messagesRef.current),
@@ -1543,7 +1580,9 @@ async function executeReplTurnImpl(
 
   if (!shouldQuery) {
     if (newMessages.some(isCompactBoundaryMessage)) {
-      setConversationId(randomUUID())
+      if (shouldResetConversationIdOnCompaction()) {
+        setConversationId(randomUUID())
+      }
       onCompacted?.(messagesRef.current)
       setAppState(prev =>
         pruneDisplayedMessageContent(prev, messagesRef.current),
@@ -2211,7 +2250,14 @@ export async function runReplTurn(
     const preTurnUuids = new Set(messagesRef.current.map(m => m.uuid))
     pipeReturnHadErrorRef.current = false
     resetTimingRefs()
-    setMessages(oldMessages => [...oldMessages, ...newMessages])
+    const isManualCompactScreenReaderClear =
+      newMessages.some(isCompactBoundaryMessage) &&
+      !shouldPreserveMessagesOnCompaction()
+    setMessages(oldMessages =>
+      isManualCompactScreenReaderClear
+        ? [...newMessages]
+        : [...oldMessages, ...newMessages],
+    )
     responseLengthRef.current = 0
     if (feature('TOKEN_BUDGET')) {
       const parsedBudget = input ? parseTokenBudget(input) : null
@@ -2314,6 +2360,14 @@ export async function runReplTurn(
             isInteractive: true,
             getContextTokens: () =>
               tokenCountWithEstimation(messagesRef.current),
+            getFixedBaselineTokens: () =>
+              estimateFixedBaselineTokensFromSession({
+                tools: deps.store.getState().mcp?.tools,
+                instructionTexts: [
+                  deps.customSystemPrompt,
+                  deps.appendSystemPrompt,
+                ],
+              }),
           },
         )
         turnMessages = messagesRef.current

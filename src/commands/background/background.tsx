@@ -248,6 +248,7 @@ function BackgroundWithPrompt({
           isMidTurn,
           tasks: (getTasks() ?? null) as Record<string, unknown> | null,
           cwd: getOriginalCwd(),
+          requireSavedTranscript: hasMessages,
         });
 
         if (!result.ok) {
@@ -352,6 +353,7 @@ export async function call(
           leafUuid={leafUuid}
           isMidTurn={getMainLoopBusy()}
           onDone={msg => onDone(msg, { display: 'system' })}
+          onRefused={msg => onDone(msg, { display: 'system' })}
           getTasks={getTasks}
         />
       </BackgroundGate>

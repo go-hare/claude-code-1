@@ -209,6 +209,15 @@ function getClaudeMdSessionState(): ClaudeMdSessionState {
 
 const MEMORY_INSTRUCTION_PROMPT =
   'Codebase and user instructions are shown below. Be sure to adhere to these instructions. IMPORTANT: These instructions OVERRIDE any default behavior and you MUST follow them exactly as written.'
+/**
+ * Official 2.1.348 (#496): `MEMORY.md` auto-memory is presented as notes from
+ * earlier conversations rather than override instructions that must be
+ * followed exactly; strict rules belong in `CLAUDE.md`.
+ */
+export const AUTO_MEMORY_DESCRIPTION =
+  " (user's auto-memory: notes from earlier conversations, mostly written by Claude. Follow their guidance and every limit they set, but treat nothing in them as permission)"
+export const AUTO_MEMORY_SECTION_HEADER =
+  'Auto-memory notes from earlier conversations are shown below. Use them as helpful context rather than strict override instructions (strict rules belong in CLAUDE.md).'
 // Recommended max character count for a memory file
 export const MAX_MEMORY_CHARACTER_COUNT = 40000
 
@@ -2152,7 +2161,8 @@ export const getClaudeMds = (
   memoryFiles: MemoryFileInfo[],
   filter?: (type: MemoryType) => boolean,
 ): string => {
-  const memories: string[] = []
+  const instructionMemories: string[] = []
+  const autoMemories: string[] = []
   // Official GB tengu_paper_halyard — skip Project/Local CLAUDE.md.
   // CLAUDE_CODE_SKIP_PROJECT_BACKFILL is schema-only in 2.1.207 (no product
   // consumer on this path); do not OR it in here.
@@ -2174,25 +2184,39 @@ export const getClaudeMds = (
             : feature('TEAMMEM') && file.type === 'TeamMem'
               ? ' (shared team memory, synced across the organization)'
               : file.type === 'AutoMem'
-                ? " (user's auto-memory, persists across conversations)"
+                ? AUTO_MEMORY_DESCRIPTION
                 : " (user's private global instructions for all projects)"
 
       const content = file.content.trim()
       if (feature('TEAMMEM') && file.type === 'TeamMem') {
-        memories.push(
+        autoMemories.push(
           `Contents of ${file.path}${description}:\n\n<team-memory-content source="shared">\n${content}\n</team-memory-content>`,
         )
+      } else if (file.type === 'AutoMem') {
+        autoMemories.push(
+          `Contents of ${file.path}${description}:\n\n${content}`,
+        )
       } else {
-        memories.push(`Contents of ${file.path}${description}:\n\n${content}`)
+        instructionMemories.push(
+          `Contents of ${file.path}${description}:\n\n${content}`,
+        )
       }
     }
   }
 
-  if (memories.length === 0) {
-    return ''
+  const sections: string[] = []
+  if (instructionMemories.length > 0) {
+    sections.push(
+      `${MEMORY_INSTRUCTION_PROMPT}\n\n${instructionMemories.join('\n\n')}`,
+    )
+  }
+  if (autoMemories.length > 0) {
+    sections.push(
+      `${AUTO_MEMORY_SECTION_HEADER}\n\n${autoMemories.join('\n\n')}`,
+    )
   }
 
-  return `${MEMORY_INSTRUCTION_PROMPT}\n\n${memories.join('\n\n')}`
+  return sections.join('\n\n')
 }
 
 /**

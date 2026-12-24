@@ -86,6 +86,7 @@ import { consumePendingReplacedImagesErrorMessage } from './apiErrorAdaptation.j
 import {
   adjustParamsForNonStreaming,
   getAPIMetadata,
+  getBedrockLongRequestMaxRetries,
   getExtraBodyParams,
   getNonstreamingFallbackTimeoutMs,
   MAX_NON_STREAMING_TOKENS,
@@ -256,7 +257,12 @@ export async function* executeNonStreamingRequest(
    */
   originating?: OriginatingStreamFailure | null,
 ): AsyncGenerator<SystemAPIErrorMessage, BetaMessage> {
-  const fallbackTimeoutMs = getNonstreamingFallbackTimeoutMs()
+  const fallbackTimeoutMs = getNonstreamingFallbackTimeoutMs({
+    afterFailedStream: true,
+  })
+  const bedrockReducedMaxRetries = getBedrockLongRequestMaxRetries({
+    afterFailedStream: true,
+  })
   const generator = withRetry(
     () =>
       getAnthropicClient({
@@ -381,6 +387,9 @@ export async function* executeNonStreamingRequest(
       querySource: retryOptions.querySource,
       onError: retryOptions.onError,
       onRetryStatus: retryOptions.onRetryStatus,
+      ...(bedrockReducedMaxRetries !== undefined
+        ? { maxRetries: bedrockReducedMaxRetries }
+        : {}),
       isNonStreamingRequest: true,
     },
   )

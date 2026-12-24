@@ -29,6 +29,7 @@ import {
   gitWorktreeEnv,
 } from './constantsAndState.js'
 import {
+  checkWorktreeForMountedPaths,
   findWorktreePathSymlinkComponent,
   isWorktreeNetworkPath,
   isWorktreePathRemovable,
@@ -51,6 +52,7 @@ import {
   resolveWorktreeAncestry,
   retryOnWorktreeRegistrationRace,
   stillResolvesToRepository,
+  withWorktreeRepoMutationLock,
 } from './gitRefsAndInspection.js'
 
 export type NonBlockingWorktreeRemoveOpts = {
@@ -88,6 +90,12 @@ export async function removeWorktreeDirectoryNonBlocking(
   gitRoot: string,
   opts: NonBlockingWorktreeRemoveOpts = {},
 ): Promise<NonBlockingWorktreeRemoveResult> {
+  // Official 2.1.352 (#284): refuse deleting a worktree on Linux/WSL if a disk
+  // or folder is mounted inside it so mounted files are never deleted.
+  const mountCheck = await checkWorktreeForMountedPaths(worktreePath)
+  if (!mountCheck.safe) {
+    return { code: 1, stderr: mountCheck.errorSummary }
+  }
   const preferRenameAside =
     opts.preferRenameAside ??
     (process.platform === 'win32' || process.platform === 'darwin')
@@ -344,6 +352,17 @@ async function removeAgentWorktreeWithoutGitRoot(
   }
   if ((await realpath(canonical).catch(() => null)) !== canonical) {
     return refuseNoRootRemoval(worktreePath, WORKTREE_RESOLUTION_CHANGED)
+  }
+  const mountCheck = await checkWorktreeForMountedPaths(canonical)
+  if (!mountCheck.safe) {
+    logForDebugging(
+      `removeAgentWorktree: aborted ${reason} removal — ${mountCheck.errorSummary} (${worktreePath})`,
+      { level: 'warn' },
+    )
+    return {
+      outcome: 'failed',
+      errorSummary: mountCheck.errorSummary,
+    }
   }
   if (!(await isWorktreePathRemovable(canonical))) {
     logForDebugging(
@@ -619,6 +638,20 @@ export async function removeAgentWorktree(
     }
   }
 
+  if (!alreadyGone) {
+    const mountCheck = await checkWorktreeForMountedPaths(worktreePath)
+    if (!mountCheck.safe) {
+      logForDebugging(
+        `removeAgentWorktree: aborted ${reason} removal — ${mountCheck.errorSummary} (${worktreePath})`,
+        { level: 'warn' },
+      )
+      return {
+        outcome: 'failed',
+        errorSummary: mountCheck.errorSummary,
+      }
+    }
+  }
+
   if (!alreadyGone && !(await isWorktreePathRemovable(worktreePath))) {
     logForDebugging(
       `removeAgentWorktree: aborted ${reason} removal — unremovable reparse point in ${worktreePath}`,
@@ -644,122 +677,132 @@ export async function removeAgentWorktree(
     checkedOutBranch = symbolic.code === 0 ? symbolic.stdout.trim() : null
   }
 
-  const isSweepReason =
-    reason === 'stale_cleanup' ||
-    reason === 'job_retention_sweep' ||
-    reason === 'job_delete' ||
-    reason === 'job_delete_force'
-  const lockRelease = await releaseWorktreeLockIfReapable(
-    worktreePath,
-    gitRoot,
-    {
-      ...(expectedOwnerToken !== undefined ? { expectedOwnerToken } : {}),
-      // Sweeps NEVER reap a live same-host background agent's worktree;
-      // owning teardown paths pass expectedOwnerToken (or explicit non-sweep reason).
-      allowSameHostAgent: expectedOwnerToken === undefined && !isSweepReason,
-    },
-  )
-  if (!lockRelease.unlocked) {
-    if (lockRelease.unreadable && !alreadyGone) {
-      logForDebugging(
-        `removeAgentWorktree: kept ${worktreePath} — cannot read the worktree registry to verify lock ownership`,
-        { level: 'warn' },
-      )
-      return {
-        outcome: 'failed',
-        errorSummary:
-          'cannot read the worktree registry to verify lock ownership',
+  // Official 2.1.354 (#30): serialize unlock + worktree remove + prune + branch
+  // delete per gitRoot so sibling agents finishing simultaneously do not race
+  // on git locks and leave worktrees or branches behind.
+  return withWorktreeRepoMutationLock(gitRoot, async () => {
+    const isSweepReason =
+      reason === 'stale_cleanup' ||
+      reason === 'job_retention_sweep' ||
+      reason === 'job_delete' ||
+      reason === 'job_delete_force'
+    const lockRelease = await releaseWorktreeLockIfReapable(
+      worktreePath,
+      gitRoot,
+      {
+        ...(expectedOwnerToken !== undefined ? { expectedOwnerToken } : {}),
+        // Sweeps NEVER reap a live same-host background agent's worktree;
+        // owning teardown paths pass expectedOwnerToken (or explicit non-sweep reason).
+        allowSameHostAgent: expectedOwnerToken === undefined && !isSweepReason,
+      },
+    )
+    if (!lockRelease.unlocked) {
+      if (lockRelease.unreadable && !alreadyGone) {
+        logForDebugging(
+          `removeAgentWorktree: kept ${worktreePath} — cannot read the worktree registry to verify lock ownership`,
+          { level: 'warn' },
+        )
+        return {
+          outcome: 'failed',
+          errorSummary:
+            'cannot read the worktree registry to verify lock ownership',
+        }
+      }
+      if (!lockRelease.unreadable) {
+        logForDebugging(
+          `removeAgentWorktree: kept ${worktreePath} — locked by another live process, host, or unknown reason (${lockRelease.lockReason || 'no reason'})`,
+          { level: 'warn' },
+        )
+        return {
+          outcome: 'failed',
+          errorSummary: `worktree is locked by another live owner or unknown reason (${lockRelease.lockReason || 'no reason'})`,
+        }
       }
     }
-    if (!lockRelease.unreadable) {
+
+    const adminDir = await resolveWorktreeAdminDir(worktreePath)
+    const { code: removeCode, stderr: removeError } =
+      await retryOnWorktreeRegistrationRace(
+        () =>
+          execFileNoThrowWithCwd(
+            gitExe(),
+            ['worktree', 'remove', '--force', '--', worktreePath],
+            { cwd: gitRoot, env: gitWorktreeEnv({ LC_ALL: 'C' }) },
+          ),
+        isWorktreeRegistrationRaceError,
+      )
+
+    const stillExists = await lstat(worktreePath).then(
+      () => true,
+      () => false,
+    )
+    if (!stillExists && adminDir) {
+      const commonGitDir = await resolveGitDir(gitRoot).catch(() => null)
+      await cleanupWorktreeReftableAdminDir(adminDir, commonGitDir)
+    }
+    if (removeCode !== 0 && stillExists) {
+      if (WORKTREE_NOT_REGISTERED.test(removeError)) {
+        const prune = await retryOnWorktreeRegistrationRace(
+          () =>
+            execFileNoThrowWithCwd(gitExe(), ['worktree', 'prune'], {
+              cwd: gitRoot,
+              env: gitWorktreeEnv({ LC_ALL: 'C' }),
+            }),
+          isWorktreeRegistrationRaceError,
+        )
+        const pruned = prune.code === 0
+        await restoreWorktreeConfigExtension(gitRoot)
+        logForDebugging(
+          pruned
+            ? `removeAgentWorktree: git no longer recognizes ${worktreePath} (${removeError.trim()}) — pruned the stale registration, left the directory in place`
+            : `removeAgentWorktree: git no longer recognizes ${worktreePath} (${removeError.trim()}) — registration already unreachable; prune from ${gitRoot} failed (${prune.stderr.trim()}), left the directory in place`,
+          { level: 'warn' },
+        )
+        logEvent('tengu_worktree_removed', {
+          source:
+            reason as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+          changed_files: changedFiles,
+          commits: 0,
+          left_in_place: 1,
+          ...(pruned ? { deregistered_stale: 1 } : {}),
+        })
+        return { outcome: 'left_in_place' }
+      }
       logForDebugging(
-        `removeAgentWorktree: kept ${worktreePath} — locked by another live process, host, or unknown reason (${lockRelease.lockReason || 'no reason'})`,
+        `removeAgentWorktree: git worktree remove failed, kept ${worktreePath}: ${removeError.trim()}`,
         { level: 'warn' },
       )
+      const summary = removeError
+        .trim()
+        .replace(/^(fatal|error|warning):\s*/, '')
       return {
         outcome: 'failed',
-        errorSummary: `worktree is locked by another live owner or unknown reason (${lockRelease.lockReason || 'no reason'})`,
+        ...(summary ? { errorSummary: summary } : {}),
       }
     }
-  }
 
-  const adminDir = await resolveWorktreeAdminDir(worktreePath)
-  const { code: removeCode, stderr: removeError } =
-    await retryOnWorktreeRegistrationRace(
-      () =>
-        execFileNoThrowWithCwd(
-          gitExe(),
-          ['worktree', 'remove', '--force', '--', worktreePath],
-          { cwd: gitRoot, env: gitWorktreeEnv({ LC_ALL: 'C' }) },
-        ),
-      isWorktreeRegistrationRaceError,
-    )
-
-  const stillExists = await lstat(worktreePath).then(
-    () => true,
-    () => false,
-  )
-  if (!stillExists && adminDir) {
-    const commonGitDir = await resolveGitDir(gitRoot).catch(() => null)
-    await cleanupWorktreeReftableAdminDir(adminDir, commonGitDir)
-  }
-  if (removeCode !== 0 && stillExists) {
-    if (WORKTREE_NOT_REGISTERED.test(removeError)) {
-      const prune = await execFileNoThrowWithCwd(
-        gitExe(),
-        ['worktree', 'prune'],
-        { cwd: gitRoot, env: gitWorktreeEnv() },
-      )
-      const pruned = prune.code === 0
-      await restoreWorktreeConfigExtension(gitRoot)
+    logForDebugging(`Removed agent worktree at: ${worktreePath}`)
+    await restoreWorktreeConfigExtension(gitRoot)
+    logEvent('tengu_worktree_removed', {
+      source:
+        reason as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+      changed_files: changedFiles,
+      commits: 0,
+    })
+    if (!worktreeBranch) {
+      return { outcome: 'removed' }
+    }
+    if (checkedOutBranch !== worktreeBranch) {
       logForDebugging(
-        pruned
-          ? `removeAgentWorktree: git no longer recognizes ${worktreePath} (${removeError.trim()}) — pruned the stale registration, left the directory in place`
-          : `removeAgentWorktree: git no longer recognizes ${worktreePath} (${removeError.trim()}) — registration already unreachable; prune from ${gitRoot} failed (${prune.stderr.trim()}), left the directory in place`,
-        { level: 'warn' },
+        `removeAgentWorktree: kept branch ${worktreeBranch} — not the checked-out branch (${checkedOutBranch ?? 'detached or dir gone'}), so no safety check ever verified it`,
       )
-      logEvent('tengu_worktree_removed', {
-        source:
-          reason as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-        changed_files: changedFiles,
-        commits: 0,
-        left_in_place: 1,
-        ...(pruned ? { deregistered_stale: 1 } : {}),
-      })
-      return { outcome: 'left_in_place' }
+      return { outcome: 'removed' }
     }
-    logForDebugging(
-      `removeAgentWorktree: git worktree remove failed, kept ${worktreePath}: ${removeError.trim()}`,
-      { level: 'warn' },
-    )
-    const summary = removeError.trim().replace(/^(fatal|error|warning):\s*/, '')
-    return {
-      outcome: 'failed',
-      ...(summary ? { errorSummary: summary } : {}),
-    }
-  }
-
-  logForDebugging(`Removed agent worktree at: ${worktreePath}`)
-  await restoreWorktreeConfigExtension(gitRoot)
-  logEvent('tengu_worktree_removed', {
-    source:
-      reason as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-    changed_files: changedFiles,
-    commits: 0,
-  })
-  if (!worktreeBranch) {
+    await deleteWorktreeBranch(gitRoot, worktreeBranch, {
+      errorLabel: 'Could not delete agent worktree branch',
+    })
     return { outcome: 'removed' }
-  }
-  if (checkedOutBranch !== worktreeBranch) {
-    logForDebugging(
-      `removeAgentWorktree: kept branch ${worktreeBranch} — not the checked-out branch (${checkedOutBranch ?? 'detached or dir gone'}), so no safety check ever verified it`,
-    )
-    return { outcome: 'removed' }
-  }
-  await deleteWorktreeBranch(gitRoot, worktreeBranch, {
-    errorLabel: 'Could not delete agent worktree branch',
   })
-  return { outcome: 'removed' }
 }
 
 type ReapJobWorktreeInput = {

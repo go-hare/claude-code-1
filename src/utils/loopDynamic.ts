@@ -104,10 +104,40 @@ export function isLoopKeepaliveGateEnabled(): boolean {
 }
 
 /**
+ * Official 2.1.352 (#309): session-scoped latch recording whether the user
+ * actually started a `/loop` in this session. Wakeups scheduled by Claude for
+ * itself when nobody started `/loop` must NOT run as a `/loop` tick or expand
+ * autonomous `/loop` sentinels.
+ */
+const loopStartedInSessionSlot = new RootSessionSlot<{ started: boolean }>(
+  () => ({ started: false }),
+)
+const fallbackLoopStartedSession = { root: {} as object }
+
+function getLoopStartedInSessionState(): { started: boolean } {
+  try {
+    const session = getBootstrapSession()
+    if (session?.root) return loopStartedInSessionSlot.of(session)
+  } catch {
+    // Fall back when sessionHost is mocked
+  }
+  return loopStartedInSessionSlot.of(fallbackLoopStartedSession)
+}
+
+export function isLoopStartedInSession(): boolean {
+  return getLoopStartedInSessionState().started
+}
+
+export function markLoopStartedInSession(started = true): void {
+  getLoopStartedInSessionState().started = started
+}
+
+/**
  * densable `GAs` — clear loopEnded when the user (re)starts a dynamic /loop.
  */
 export function clearLoopEndedOnLoopStart(): void {
   setLoopEnded(false)
+  markLoopStartedInSession(true)
 }
 
 export type ClampedWakeup = {
@@ -219,6 +249,7 @@ export function markLoopEnded(
   extra?: Record<string, string | number | boolean>,
 ): void {
   setLoopEnded(true)
+  markLoopStartedInSession(false)
   logEvent('tengu_loop_ended', {
     reason: reason as never,
     ...(extra ?? {}),
@@ -291,9 +322,15 @@ export function scheduleDynamicWakeup(
     reason?: string
     nowMs?: number
     toolUseId?: string
+    selfScheduled?: boolean
   } = {},
 ): ScheduleWakeupResult | null {
   const viaKeepalive = opts.viaKeepalive === true
+  const selfScheduled =
+    opts.selfScheduled ??
+    (!viaKeepalive &&
+      !isLoopStartedInSession() &&
+      getLoopTickInFlightPrompt() === null)
   const nowMs = opts.nowMs ?? Date.now()
   if (!viaKeepalive) setLoopConsecutiveKeepalives(0)
 
@@ -345,6 +382,7 @@ export function scheduleDynamicWakeup(
     prompt,
     createdAt,
     kind: 'loop',
+    ...(selfScheduled ? { selfScheduled: true } : {}),
     scheduledFor: targetMs,
     reason: opts.reason,
     ...(viaKeepalive && { keepalive: true }),

@@ -23,7 +23,7 @@ function sanitizeAgentTypeForPath(agentType: string): string {
  * When CLAUDE_CODE_REMOTE_MEMORY_DIR is set, persists to the mount with project namespacing.
  * Otherwise, uses <cwd>/.claude/agent-memory-local/<agentType>/.
  */
-function getLocalAgentMemoryDir(dirName: string): string {
+function getLocalAgentMemoryDir(dirName: string, baseCwd?: string): string {
   if (process.env.CLAUDE_CODE_REMOTE_MEMORY_DIR) {
     return (
       join(
@@ -37,7 +37,9 @@ function getLocalAgentMemoryDir(dirName: string): string {
       ) + sep
     )
   }
-  return join(getCwd(), '.claude', 'agent-memory-local', dirName) + sep
+  return (
+    join(baseCwd ?? getCwd(), '.claude', 'agent-memory-local', dirName) + sep
+  )
 }
 
 /**
@@ -49,13 +51,14 @@ function getLocalAgentMemoryDir(dirName: string): string {
 export function getAgentMemoryDir(
   agentType: string,
   scope: AgentMemoryScope,
+  baseCwd?: string,
 ): string {
   const dirName = sanitizeAgentTypeForPath(agentType)
   switch (scope) {
     case 'project':
-      return join(getCwd(), '.claude', 'agent-memory', dirName) + sep
+      return join(baseCwd ?? getCwd(), '.claude', 'agent-memory', dirName) + sep
     case 'local':
-      return getLocalAgentMemoryDir(dirName)
+      return getLocalAgentMemoryDir(dirName, baseCwd)
     case 'user':
       return join(getMemoryBaseDir(), 'agent-memory', dirName) + sep
   }
@@ -125,6 +128,16 @@ export function getMemoryScopeDisplay(
 export function loadAgentMemoryPrompt(
   agentType: string,
   scope: AgentMemoryScope,
+  options?: {
+    /**
+     * Official 2.1.353 (#213): when true (e.g. subagent has `isolation: worktree`),
+     * do not eagerly create the memory directory in the parent session's cwd.
+     * FileWriteTool creates parent directories on demand if the agent writes.
+     */
+    skipEnsureDir?: boolean
+    /** Optional working directory override (e.g. isolated worktree path). */
+    cwd?: string
+  },
 ): string {
   let scopeNote: string
   switch (scope) {
@@ -142,14 +155,18 @@ export function loadAgentMemoryPrompt(
       break
   }
 
-  const memoryDir = getAgentMemoryDir(agentType, scope)
+  const memoryDir = getAgentMemoryDir(agentType, scope, options?.cwd)
 
   // Fire-and-forget: this runs at agent-spawn time inside a sync
   // getSystemPrompt() callback (called from React render in AgentDetail.tsx,
   // so it cannot be async). The spawned agent won't try to Write until after
   // a full API round-trip, by which time mkdir will have completed. Even if
   // it hasn't, FileWriteTool does its own mkdir of the parent directory.
-  void ensureMemoryDirExists(memoryDir)
+  // Official 2.1.353 (#213): skip eager mkdir for worktree-isolated subagents
+  // so an empty memory folder is never left behind in the parent session's dir.
+  if (!options?.skipEnsureDir) {
+    void ensureMemoryDirExists(memoryDir)
+  }
 
   const coworkExtraGuidelines =
     process.env.CLAUDE_COWORK_MEMORY_EXTRA_GUIDELINES

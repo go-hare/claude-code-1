@@ -70,7 +70,7 @@ export function startsWithRegisteredSlashCommand(
 ): boolean {
   const trimmed = text.trimStart()
   if (!trimmed.startsWith('/')) return false
-  const prefix = trimmed.slice(1).match(/^[a-zA-Z0-9:_-]+/)?.[0]
+  const prefix = trimmed.slice(1).match(/^[\p{L}\p{N}\p{M}:_-]+/u)?.[0]
   const firstToken = trimmed.slice(1).split(/\s/, 1)[0]
   if (prefix !== undefined && hasCommand(prefix)) return true
   return (

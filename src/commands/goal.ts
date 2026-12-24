@@ -51,7 +51,7 @@ function getSessionStateModule():
   }
 }
 
-export const MAX_GOAL_CONDITION_LENGTH = 4000
+export const MAX_GOAL_CONDITION_LENGTH = 8000
 
 const CLEAR_KEYWORDS = new Set([
   'clear',
@@ -62,14 +62,14 @@ const CLEAR_KEYWORDS = new Set([
   'cancel',
 ])
 
-/** densable Xbn */
+/** densable Xbn + Official 2.1.354 (#113): stop promptly once condition is met. */
 export const GOAL_SYSTEM_MESSAGE = (condition: string) =>
   `A session-scoped Stop hook is now active with condition: "${condition}". ` +
   `Briefly acknowledge the goal, then immediately start (or continue) working toward it — ` +
   `treat the condition itself as your directive and do not pause to ask the user what to do. ` +
-  `The hook will block stopping until the condition holds. It auto-clears once the condition ` +
-  `is met — do not tell the user to run \`/goal clear\` after success; that's only for ` +
-  `clearing a goal early.`
+  `The hook will block stopping until the condition holds, and auto-clears as soon as the condition ` +
+  `is met. Once you have satisfied the condition and verified it, stop right away instead of doing extra turns — ` +
+  `and do not tell the user to run \`/goal clear\` after success; that's only for clearing a goal early.`
 
 /** densable wJe */
 export function isGoalClearKeyword(input: string): boolean {

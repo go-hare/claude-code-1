@@ -915,6 +915,17 @@ export function checkBashArgvUnderOutsideReadsBlock(
   if (context.blockReadsOutsideWorkingDirectories !== true) {
     return undefined
   }
+  // Official 2.1.349 (#364): In auto mode and plan mode (acting as auto),
+  // let auto mode's classifier decide ordinary shell commands instead of
+  // hard-asking here (`Read` still refuses outside files).
+  if (
+    isAutoModeOrPlanActingAsAuto(context.mode, context.servedCall === true) ||
+    (context.mode === 'plan' &&
+      context.prePlanMode === 'auto' &&
+      context.servedCall !== true)
+  ) {
+    return undefined
+  }
   if (argv.length === 0) return undefined
 
   const sandboxFenced = opts?.sandboxFenced === true

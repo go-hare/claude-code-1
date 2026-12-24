@@ -7,10 +7,8 @@
  */
 import { createInterface } from 'node:readline'
 import { setUseCoworkPlugins } from '../../bootstrap/state.js'
-import {
-  uninstallPlugin,
-  VALID_INSTALLABLE_SCOPES,
-} from '../../services/plugins/pluginCliCommands.js'
+import { VALID_INSTALLABLE_SCOPES } from '../../services/plugins/pluginCliCommands.js'
+import { uninstallPluginOp } from '../../services/plugins/pluginOperations.js'
 import { loadInstalledPluginsV2 } from '../../utils/plugins/installedPluginsManager.js'
 import { parsePluginIdentifier } from '../../utils/plugins/pluginIdentifier.js'
 import { cliError, cliOk } from '../exit.js'
@@ -77,9 +75,14 @@ async function confirmRemoval(promptText: string): Promise<boolean> {
 
 export async function runPluginPrune(
   scope: PruneScope = 'user',
-  options: { dryRun?: boolean; yes?: boolean } = {},
+  options: {
+    dryRun?: boolean
+    yes?: boolean
+    uninstallOp?: typeof uninstallPluginOp
+    loadInstalled?: typeof loadInstalledPluginsV2
+  } = {},
 ): Promise<string> {
-  const installed = loadInstalledPluginsV2()
+  const installed = (options.loadInstalled ?? loadInstalledPluginsV2)()
   const rawPlugins = installed.plugins as Record<
     string,
     Array<{
@@ -118,13 +121,26 @@ export async function runPluginPrune(
     if (!ok) return 'Aborted.'
   }
 
+  const uninstall = options.uninstallOp ?? uninstallPluginOp
   const removed: string[] = []
+  const warnings: string[] = []
   for (const id of scan.orphans) {
-    await uninstallPlugin(id, scope, false)
+    const result = await uninstall(id, scope, true)
+    if (!result.success) {
+      warnings.push(`Failed to remove ${id}: ${result.message}`)
+      continue
+    }
     removed.push(parsePluginIdentifier(id).name)
+    if (result.warnings && result.warnings.length > 0) {
+      warnings.push(...result.warnings)
+    }
   }
 
-  return `Removed ${removed.length} auto-installed ${removed.length === 1 ? 'plugin' : 'plugins'}: ${removed.join(', ')}`
+  const summary = `Removed ${removed.length} auto-installed ${removed.length === 1 ? 'plugin' : 'plugins'}: ${removed.join(', ')}`
+  if (warnings.length > 0) {
+    return `${summary}\n${warnings.map(w => `Warning: ${w}`).join('\n')}`
+  }
+  return summary
 }
 
 export async function pluginPruneHandler(options: {

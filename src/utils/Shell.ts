@@ -70,6 +70,10 @@ import {
   runSandboxedPostCommandCleanup,
 } from './sandbox/adapter/gitDirGuard.js'
 import {
+  registerSandboxedChildPgid,
+  unregisterSandboxedChildPgid,
+} from './sandbox/adapter/sessionIsolation.js'
+import {
   getSessionEnvironmentVariables,
   invalidateSessionEnvCache,
 } from './sessionEnvironment.js'
@@ -1418,6 +1422,21 @@ export async function exec(
       }
     }
 
+    if (
+      shouldUseSandbox &&
+      spawnPlatform === 'macos' &&
+      childProcess?.pid !== undefined
+    ) {
+      const macSandboxPid = childProcess.pid
+      registerSandboxedChildPgid(macSandboxPid)
+      childProcess.once('exit', () => {
+        unregisterSandboxedChildPgid(macSandboxPid)
+      })
+      childProcess.once('error', () => {
+        unregisterSandboxedChildPgid(macSandboxPid)
+      })
+    }
+
     if (canUseWaitingPowerShell) {
       childProcess.once('exit', () => {
         markPowerShellCommandEnded()
@@ -1755,4 +1774,17 @@ export function setCwd(path: string, relativeTo?: string): void {
       // Ignore logging errors to prevent test failures
     }
   }
+}
+
+/**
+ * Official 2.1.353 (#183): notify FileChanged / CwdChanged hooks when
+ * `resetCwdIfOutsideProject` restores cwd back to the project root after a
+ * Bash command ended in a directory outside the project. Without this, the
+ * FileChanged watcher stays pointed at the outside folder and stops firing
+ * for the project's matcher files.
+ */
+export function notifyCwdResetForHooks(oldCwd: string, newCwd: string): void {
+  if (oldCwd === newCwd) return
+  invalidateSessionEnvCache()
+  void onCwdChangedForHooks(oldCwd, newCwd)
 }

@@ -1649,6 +1649,10 @@ async function executeUserInput(params: ExecuteUserInputParams): Promise<void> {
               effort = result.effort
               nextInput = result.nextInput
               submitNextInput = result.submitNextInput
+            } else if (result.shouldQuery) {
+              // Official 2.1.352 (#280): never suppress a follow-up prompt's
+              // query if an earlier item in the batch returned shouldQuery=false.
+              shouldQuery = true
             }
           }
 

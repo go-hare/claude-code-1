@@ -365,6 +365,8 @@ export function enforcePrintSessionOwnerMatch(params: {
     sessionOwner,
     currentOwner,
     allowAccountSwitch: Boolean(params.allowAccountSwitch),
+    isPrintMode: true,
+    env: params.env,
   })
   if (evalRes.mismatch && !evalRes.bypassed) {
     emitLoadError(

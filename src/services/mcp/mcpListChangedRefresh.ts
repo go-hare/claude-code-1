@@ -80,24 +80,43 @@ export function formatListChangedRefreshFailed(
 }
 
 /**
- * Official 325 `toolRefreshSequences` (#1893) — per-connection monotonic
- * refresh counter so an older in-flight `tools/list` response that resolves
- * after a newer refresh (or reconnect/cwd change) is discarded instead of
- * overwriting/emptying the server's tools.
+ * Official 325 `toolRefreshSequences` (#1893) + 2.1.353 (#191) — per-connection
+ * monotonic refresh counter, early-notification dirty latch, and serialized
+ * pending re-fetch loop so:
+ * 1) `notifications/tools/list_changed` arriving during initial connect, a
+ *    just-started tool call, or an in-flight refresh is never missed.
+ * 2) An older in-flight `tools/list` response arriving late is discarded
+ *    instead of overwriting/removing newer tools.
  */
 export type ToolRefreshSequenceState = {
   started: number
   applied: number
+  dirty: boolean
+  pendingRefetch: boolean
+  inFlight: Promise<void> | null
 }
 
 const toolRefreshSequences = new WeakMap<object, ToolRefreshSequenceState>()
 
-export function beginMcpToolRefreshSequence(connection: object): number {
+function getOrCreateToolRefreshState(
+  connection: object,
+): ToolRefreshSequenceState {
   let state = toolRefreshSequences.get(connection)
   if (!state) {
-    state = { started: 0, applied: 0 }
+    state = {
+      started: 0,
+      applied: 0,
+      dirty: false,
+      pendingRefetch: false,
+      inFlight: null,
+    }
     toolRefreshSequences.set(connection, state)
   }
+  return state
+}
+
+export function beginMcpToolRefreshSequence(connection: object): number {
+  const state = getOrCreateToolRefreshState(connection)
   state.started += 1
   return state.started
 }
@@ -110,18 +129,79 @@ export function isMcpToolRefreshSuperseded(
   return state !== undefined && state.applied > seq
 }
 
+export function getLatestCommittedMcpToolRefreshSequence(
+  connection: object,
+): number {
+  return toolRefreshSequences.get(connection)?.applied ?? 0
+}
+
 export function commitMcpToolRefreshSequence(
   connection: object,
   seq: number,
 ): boolean {
-  let state = toolRefreshSequences.get(connection)
-  if (!state) {
-    state = { started: seq, applied: 0 }
-    toolRefreshSequences.set(connection, state)
+  const state = getOrCreateToolRefreshState(connection)
+  if (state.started < seq) {
+    state.started = seq
   }
   if (state.applied > seq) {
     return false
   }
   state.applied = seq
   return true
+}
+
+/**
+ * Official 2.1.353 (#191): latch an early `notifications/tools/list_changed`
+ * received right after connect (before the live refresh handler is wired) so
+ * wiring immediately triggers a follow-up refresh.
+ */
+export function markMcpToolListDirty(connection: object): void {
+  const state = getOrCreateToolRefreshState(connection)
+  state.dirty = true
+}
+
+export function consumeMcpToolListDirty(connection: object): boolean {
+  const state = toolRefreshSequences.get(connection)
+  if (!state || !state.dirty) {
+    return false
+  }
+  state.dirty = false
+  return true
+}
+
+/**
+ * Official 2.1.353 (#191): serialize `tools/list_changed` refreshes per
+ * connection with a coalesced `pendingRefetch` loop so notifications arriving
+ * while a refresh (or an early tool call) is already running are re-fetched
+ * immediately after the current pass instead of being dropped or racing
+ * out-of-order.
+ */
+export function createSerializedMcpToolRefresher(
+  connection: object,
+  runPass: (seq: number) => Promise<void>,
+): () => Promise<void> {
+  return () => {
+    const state = getOrCreateToolRefreshState(connection)
+    state.dirty = false
+    if (state.inFlight !== null) {
+      state.pendingRefetch = true
+      return state.inFlight
+    }
+    let loop: Promise<void> | null = null
+    loop = (async () => {
+      try {
+        do {
+          state.pendingRefetch = false
+          const seq = beginMcpToolRefreshSequence(connection)
+          await runPass(seq)
+        } while (state.pendingRefetch)
+      } finally {
+        if (state.inFlight === loop) {
+          state.inFlight = null
+        }
+      }
+    })()
+    state.inFlight = loop
+    return loop
+  }
 }

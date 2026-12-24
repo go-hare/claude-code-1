@@ -23,6 +23,7 @@ import {
 } from '../../utils/forkedAgent.js'
 import { logError } from '../../utils/log.js'
 import { getSmallFastModel } from '../../utils/model/model.js'
+import { resolveSmallTaskModelWithInferenceGeo } from '../api/claude/requestParams.js'
 import {
   type APIProvider,
   getAPIProvider,
@@ -129,7 +130,11 @@ export function resolveSummaryWriterModel(opts: {
     return opts.releaseShortFailed ? undefined : opts.agentModel
   }
   try {
-    return (opts.getSmallFastModelImpl ?? getSmallFastModel)()
+    const smallModel = (opts.getSmallFastModelImpl ?? getSmallFastModel)()
+    return resolveSmallTaskModelWithInferenceGeo({
+      smallModel,
+      sessionModel: opts.agentModel,
+    }).model
   } catch (err) {
     if (err instanceof Error) logError(err)
     return undefined

@@ -111,18 +111,46 @@ export async function runUltrareviewCliAction(
     }
   }
 
+  const ultrareviewMod =
+    deps?.checkTrust === undefined
+      ? await import('../../commands/review/ultrareviewHeadless.js')
+      : null
   const checkTrust =
-    deps?.checkTrust ??
-    (await import('../../commands/review/ultrareviewHeadless.js'))
-      .checkUltrareviewWorkspaceTrust
+    deps?.checkTrust ?? ultrareviewMod!.checkUltrareviewWorkspaceTrust
+  const canPromptTrust =
+    !opts.json && Boolean(process.stdin.isTTY && process.stdout.isTTY)
   const trust = checkTrust({
     trustWorkspace: opts.trustWorkspace,
     argv,
     jsonMode: opts.json,
+    canPrompt: canPromptTrust,
   })
   if (!trust.trusted) {
-    writeStderr(`${trust.message}\n`)
-    return 1
+    if (trust.reason === 'prompt_required' && canPromptTrust) {
+      const promptTrust =
+        ultrareviewMod?.promptUltrareviewWorkspaceTrust ??
+        (await import('../../commands/review/ultrareviewHeadless.js'))
+          .promptUltrareviewWorkspaceTrust
+      const accepted = await promptTrust({ folderPath: process.cwd() })
+      if (!accepted) {
+        writeStderr(
+          "Ultrareview didn't start because this folder isn't trusted.\n",
+        )
+        return 1
+      }
+      const { saveCurrentProjectConfig } = await import('../../utils/config.js')
+      const { setSessionTrustAccepted } = await import(
+        '../../bootstrap/state.js'
+      )
+      saveCurrentProjectConfig(current => ({
+        ...current,
+        hasTrustDialogAccepted: true,
+      }))
+      setSessionTrustAccepted(true)
+    } else {
+      writeStderr(`${trust.message}\n`)
+      return 1
+    }
   }
 
   const shouldPost =

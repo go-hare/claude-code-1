@@ -19,6 +19,7 @@ import { getAnthropicApiKey, isClaudeAISubscriber } from './auth.js'
 import { logEvent } from '../services/analytics/index.js'
 import type { AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS } from '../services/analytics/metadata.js'
 import { getAPIMetadata } from '../services/api/claude.js'
+import { getExtraBodyInferenceGeo } from '../services/api/claude/requestParams.js'
 import { getAnthropicClient } from '../services/api/client.js'
 import {
   clearRemoteAuthFailExitTimer,
@@ -389,6 +390,7 @@ export async function sideQuery(opts: SideQueryOptions): Promise<BetaMessage> {
           querySource: opts.querySource,
         })
 
+  const inferenceGeo = getExtraBodyInferenceGeo()
   const createParams = {
     model: normalizedModel,
     max_tokens,
@@ -402,6 +404,7 @@ export async function sideQuery(opts: SideQueryOptions): Promise<BetaMessage> {
     ...(stop_sequences && { stop_sequences }),
     ...(thinkingConfig && { thinking: thinkingConfig }),
     ...(betas.length > 0 && { betas }),
+    ...(inferenceGeo ? { inference_geo: inferenceGeo } : {}),
     metadata: getAPIMetadata(),
   }
 

@@ -298,22 +298,132 @@ export function getAPIMetadata() {
  * Otherwise defaults to 300s — long enough for slow backends without
  * approaching the API's 10-minute non-streaming boundary.
  */
-export function getNonstreamingFallbackTimeoutMs(): number {
-  const override = parsePositiveEnvInt(process.env.API_TIMEOUT_MS)
+export const BEDROCK_LONG_WAIT_TIMEOUT_MS = 900_000
+export const BEDROCK_REDUCED_MAX_RETRIES = 2
+
+/**
+ * Official 2.1.354 (#135): extract `inference_geo` from `CLAUDE_CODE_EXTRA_BODY`
+ * when present as a non-empty string.
+ */
+export function getExtraBodyInferenceGeo(
+  env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  const extraBodyStr = env.CLAUDE_CODE_EXTRA_BODY
+  if (!extraBodyStr) return undefined
+  try {
+    const parsed = safeParseJSON(extraBodyStr)
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      !Array.isArray(parsed) &&
+      typeof (parsed as Record<string, unknown>).inference_geo === 'string'
+    ) {
+      const geo = (
+        (parsed as Record<string, unknown>).inference_geo as string
+      ).trim()
+      return geo.length > 0 ? geo : undefined
+    }
+  } catch {
+    // Ignore invalid JSON; logged by getExtraBodyParams
+  }
+  return undefined
+}
+
+/**
+ * Official 2.1.354 (#135): true when the model identifier refers to Haiku 4.5,
+ * which cannot honor `inference_geo` for status summaries or `--bg` names.
+ */
+export function isHaiku45Model(model: string | undefined): boolean {
+  if (!model) return false
+  return /haiku[-_. ]?4[-_.]5/i.test(model)
+}
+
+/**
+ * Official 2.1.354 (#135): when `inference_geo` is set in
+ * `CLAUDE_CODE_EXTRA_BODY` and the small model (`ANTHROPIC_DEFAULT_HAIKU_MODEL`)
+ * is Haiku 4.5, fall back to the session's model so `inference_geo` is sent.
+ */
+export function resolveSmallTaskModelWithInferenceGeo(opts: {
+  smallModel: string
+  sessionModel?: string
+  env?: NodeJS.ProcessEnv
+}): { model: string; inferenceGeo: string | undefined } {
+  const inferenceGeo = getExtraBodyInferenceGeo(opts.env)
+  if (inferenceGeo && isHaiku45Model(opts.smallModel) && opts.sessionModel) {
+    return { model: opts.sessionModel, inferenceGeo }
+  }
+  return { model: opts.smallModel, inferenceGeo }
+}
+
+function isRetryWatchdogEnvActive(env: NodeJS.ProcessEnv): boolean {
+  const raw = env.CLAUDE_CODE_RETRY_WATCHDOG
+  if (!raw) return false
+  if (isEnvTruthy(raw)) return true
+  const parsed = Number.parseInt(raw, 10)
+  return !Number.isNaN(parsed) && parsed > 0
+}
+
+/**
+ * Official 2.1.354 (#130): Bedrock requests with betas off or after a failed
+ * stream wait up to 15 minutes (`900_000` ms) and retry less (`2`), unless
+ * `CLAUDE_CODE_RETRY_WATCHDOG` is set; `CLAUDE_STREAM_IDLE_TIMEOUT_MS=300000`
+ * undoes both the longer wait and reduced retry cap.
+ */
+export function getBedrockLongRequestMaxRetries(opts?: {
+  provider?: ReturnType<typeof getAPIProvider>
+  env?: NodeJS.ProcessEnv
+  betasOff?: boolean
+  afterFailedStream?: boolean
+}): number | undefined {
+  const env = opts?.env ?? process.env
+  const provider = opts?.provider ?? getAPIProvider()
+  if (provider !== 'bedrock') return undefined
+  const applies =
+    opts?.afterFailedStream !== false ||
+    opts?.betasOff === true ||
+    isEnvTruthy(env.CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS)
+  if (!applies) return undefined
+  if (isRetryWatchdogEnvActive(env)) return undefined
+  const streamIdleOverride = parsePositiveEnvInt(
+    env.CLAUDE_STREAM_IDLE_TIMEOUT_MS,
+  )
+  if (streamIdleOverride !== undefined && streamIdleOverride <= 300_000) {
+    return undefined
+  }
+  return BEDROCK_REDUCED_MAX_RETRIES
+}
+
+export function getNonstreamingFallbackTimeoutMs(opts?: {
+  provider?: ReturnType<typeof getAPIProvider>
+  env?: NodeJS.ProcessEnv
+  betasOff?: boolean
+  afterFailedStream?: boolean
+}): number {
+  const env = opts?.env ?? process.env
+  const override = parsePositiveEnvInt(env.API_TIMEOUT_MS)
   if (override !== undefined) return override
-  // Official 2.1.354 (#62): Bedrock requests with betas off or after a failed
-  // stream wait up to 15 minutes unless CLAUDE_STREAM_IDLE_TIMEOUT_MS overrides.
-  if (getAPIProvider() === 'bedrock') {
+  const provider = opts?.provider ?? getAPIProvider()
+  // Official 2.1.354 (#62/#130): Bedrock requests with betas off or after a
+  // failed stream wait up to 15 minutes unless CLAUDE_STREAM_IDLE_TIMEOUT_MS
+  // overrides (e.g. CLAUDE_STREAM_IDLE_TIMEOUT_MS=300000 undoes it).
+  if (
+    provider === 'bedrock' &&
+    (opts?.afterFailedStream !== false ||
+      opts?.betasOff === true ||
+      isEnvTruthy(env.CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS))
+  ) {
     const streamIdleOverride = parsePositiveEnvInt(
-      process.env.CLAUDE_STREAM_IDLE_TIMEOUT_MS,
+      env.CLAUDE_STREAM_IDLE_TIMEOUT_MS,
     )
     if (streamIdleOverride !== undefined) {
       return streamIdleOverride
     }
-    return 900_000
+    return BEDROCK_LONG_WAIT_TIMEOUT_MS
   }
   // Official REMOTE densable — shorter non-streaming timeout under CCR.
-  let isRemote = isRemoteEnvEnabled()
+  const isRemote = opts?.env
+    ? isEnvTruthy(env.CLAUDE_CODE_REMOTE)
+    : isRemoteEnvEnabled()
   return isRemote ? 120_000 : 300_000
 }
 

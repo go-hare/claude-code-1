@@ -264,7 +264,7 @@ describe('Wave 326 Group 3 — MCP & Chrome Policy (#3, #17, #77–#83, #87, #15
       'unmarkMcpServerRemovedFromSession(client.name, client.config)',
     )
     const updateServerIdx = src.indexOf(
-      'updateServer({ ...client, tools, commands, resources })',
+      ': { ...client, tools, commands, resources },',
     )
     expect(epochGuardIdx).toBeGreaterThan(-1)
     expect(managedPolicyGuardIdx).toBeGreaterThan(epochGuardIdx)

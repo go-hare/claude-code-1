@@ -65,8 +65,7 @@ import { lazySchema } from 'src/utils/lazySchema.js'
 import { logError } from 'src/utils/log.js'
 import { stampNewMemoryContent } from 'src/memdir/stampNewMemoryContent.js'
 import {
-  isAutoMemoryOffThisSession,
-  isAutoMemPath,
+  isAutoMemoryWriteBlocked,
   MEMORY_PAUSED_THIS_SESSION_MESSAGE,
 } from 'src/memdir/paths.js'
 import { expandPath } from 'src/utils/path.js'
@@ -723,9 +722,10 @@ export const FileEditTool = buildTool({
             `Cannot edit device or process file ${absoluteFilePath}.`,
           )
         }
-        // Official 2.1.345 (#325): block memory edits immediately when the user
-        // turned auto-memory off in this open conversation.
-        if (isAutoMemoryOffThisSession() && isAutoMemPath(absoluteFilePath)) {
+        // Official 2.1.345 (#325) + 2.1.352 (#326): block memory edits when
+        // auto-memory is turned off in this session, via CLAUDE_CODE_DISABLE_AUTO_MEMORY,
+        // or via --safe-mode (including resumed conversations).
+        if (isAutoMemoryWriteBlocked(absoluteFilePath)) {
           throw new Error(MEMORY_PAUSED_THIS_SESSION_MESSAGE)
         }
 

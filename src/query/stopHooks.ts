@@ -648,9 +648,11 @@ export async function* handleStopHooks(
                           'impossible' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
                       })
                     } else {
+                      const unfinished = result.unfinished === true
                       yield createAttachmentMessage({
                         type: 'goal_status',
                         met: true,
+                        ...(unfinished ? { unfinished: true } : {}),
                         condition: goalHook.prompt,
                         reason: result.stopReason,
                         iterations,
@@ -662,6 +664,7 @@ export async function* handleStopHooks(
                         iterations,
                         durationMs,
                         tokens,
+                        unfinished,
                         origin: (liveGoal.origin ??
                           'user') as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
                       })

@@ -321,7 +321,7 @@ export const ExitPlanModeV2Tool = buildTool({
   renderToolUseRejectedMessage,
   create(deps: ToolDeps) {
     return {
-      async validateInput() {
+      async validateInput(input) {
         // Teammate AppState may show leader's mode (runAgent.ts skips override in
         // acceptEdits/bypassPermissions/auto); isPlanModeRequired() is the real source
         if (isTeammate()) {
@@ -357,6 +357,25 @@ export const ExitPlanModeV2Tool = buildTool({
             message:
               'You are not in plan mode. This tool is only for exiting plan mode after writing a plan. If your plan was already approved, continue with implementation.',
             errorCode: 1,
+          }
+        }
+        // Official 2.1.352 (#311): reject ExitPlanMode before showing the approval
+        // dialog when Claude has not yet saved a non-empty plan to its plan file
+        // (prevents asking the user to approve a blank plan).
+        const inputPlan =
+          input &&
+          typeof input === 'object' &&
+          'plan' in input &&
+          typeof (input as { plan?: unknown }).plan === 'string'
+            ? (input as { plan: string }).plan
+            : undefined
+        const plan = inputPlan ?? getPlan(deps.agentId)
+        if (!plan || plan.trim() === '') {
+          const filePath = getPlanFilePath(deps.agentId)
+          return {
+            result: false,
+            message: `No plan file found at ${filePath}. Please write your plan to this file before calling ExitPlanMode.`,
+            errorCode: 2,
           }
         }
         return { result: true }

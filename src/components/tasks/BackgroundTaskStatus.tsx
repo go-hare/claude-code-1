@@ -6,6 +6,7 @@ import { stringWidth } from '@anthropic/ink';
 import { useAppState, useSetAppState } from 'src/state/AppState.js';
 import { enterTeammateView, exitTeammateView } from 'src/state/teammateViewHelpers.js';
 import { isPanelAgentTask } from 'src/tasks/LocalAgentTask/LocalAgentTask.js';
+import { isWebFetchLocalAgentTask } from 'src/utils/webFetchAgentHelpers.js';
 import { hasMcpTaskNeedingInput } from 'src/tasks/McpTask/McpTask.js';
 import { getPillLabel, pillNeedsCta } from 'src/tasks/pillLabel.js';
 import { type BackgroundTaskState, isBackgroundTask, type TaskState } from 'src/tasks/types.js';
@@ -45,6 +46,7 @@ export function BackgroundTaskStatus({
       (Object.values(tasks ?? {}) as TaskState[]).filter(
         t =>
           isBackgroundTask(t) &&
+          !isWebFetchLocalAgentTask(t) &&
           !(t.type === 'monitor_ws' && t.ambient === true && t.frameLive?.explicit !== true) &&
           !(process.env.USER_TYPE === 'ant' && isPanelAgentTask(t)),
       ),

@@ -958,6 +958,27 @@ export function parseSettingsFileContent(
   const policyValueWarnings = validateEffortAndLoginPolicyWarnings(data, path)
   const sandboxValueErrors = validateSandboxSettingValues(data, path)
 
+  // Official 2.1.353 (#157): if `sandbox` is not a plain object (e.g. a
+  // boolean like `"sandbox": false` in managed settings), strip it before
+  // Zod parsing so the rest of the settings file still loads and an invalid
+  // managed `sandbox` value never turns the sandbox on or blocks all sites.
+  if (
+    data &&
+    typeof data === 'object' &&
+    !Array.isArray(data) &&
+    'sandbox' in data
+  ) {
+    const rawSandbox = (data as Record<string, unknown>).sandbox
+    if (
+      rawSandbox !== undefined &&
+      (rawSandbox === null ||
+        typeof rawSandbox !== 'object' ||
+        Array.isArray(rawSandbox))
+    ) {
+      delete (data as Record<string, unknown>).sandbox
+    }
+  }
+
   const result = SettingsSchema().safeParse(data)
 
   if (!result.success) {

@@ -257,7 +257,10 @@ describe('Official 2.1.331 Bucket 3 Tool.create(deps) DI Migration (16 tools)', 
     expect(outside?.result).toBe(false)
 
     permCtx = makePermContext({ mode: 'plan', prePlanMode: 'acceptEdits' })
-    const inside = await inst.validateInput?.({}, callCtx)
+    const inside = await inst.validateInput?.(
+      { plan: 'Implement feature X' },
+      callCtx,
+    )
     expect(inside?.result).toBe(true)
 
     const perm = await inst.checkPermissions?.({}, callCtx)

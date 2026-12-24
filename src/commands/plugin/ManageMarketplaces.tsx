@@ -111,7 +111,7 @@ type InternalViewState = 'list' | 'details' | 'confirm-remove';
 export async function removeMarketplaceAtomically(options: {
   marketplaceName: string;
   listedPluginIds: readonly string[];
-  removeSource: (name: string) => Promise<void>;
+  removeSource: (name: string) => Promise<unknown>;
   disablePlugins: (pluginIds: readonly string[]) => void | Promise<void>;
 }): Promise<{ removed: boolean; uninstalledPluginIds: string[] }> {
   // Snapshot exact plugin IDs that were listed for removal before starting

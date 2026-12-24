@@ -307,14 +307,20 @@ export function useScheduledTasks({
             return
           }
 
+          // Official 2.1.352 (#309): a wakeup Claude scheduled for itself when
+          // nobody started `/loop` must fire as a normal scheduled wakeup, not
+          // as a `/loop` tick (and must not arm loop keepalive).
+          const isActiveLoopTask =
+            task.kind === 'loop' && task.selfScheduled !== true
+
           // densable: kind==="loop" → aPt only after a real enqueue claim.
-          if (task.kind === 'loop') {
+          if (isActiveLoopTask) {
             setLoopTickInFlightPrompt(task.prompt)
           }
 
           // densable UXm / Cfr: kind:loop + noop-fold → fold prior noop span when idle.
           // Always stamp cronKind:'loop' so later Cfr sessions keep fold anchors.
-          if (task.kind === 'loop') {
+          if (isActiveLoopTask) {
             const loop = {
               prompt: task.prompt,
               cron: task.cron,
@@ -335,7 +341,9 @@ export function useScheduledTasks({
             }
           } else {
             const msg = createScheduledTaskFireMessage(
-              `Running scheduled task (${formatCronFireTime(new Date())})`,
+              task.selfScheduled === true
+                ? `Running scheduled wakeup (${formatCronFireTime(new Date())})`
+                : `Running scheduled task (${formatCronFireTime(new Date())})`,
             )
             setMessages(prev => [...prev, msg])
           }
@@ -348,7 +356,9 @@ export function useScheduledTasks({
             skipSlashCommands: true,
             skipAttachments: true,
             modelScheduledOrigin: true,
-            wakeupSource: wakeupSourceForCronTask(task.kind),
+            wakeupSource: wakeupSourceForCronTask(
+              isActiveLoopTask ? task.kind : undefined,
+            ),
           })
         })().catch(error =>
           logForDebugging(

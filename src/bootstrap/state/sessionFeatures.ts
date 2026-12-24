@@ -61,6 +61,12 @@ export type SessionCronTask = {
    * Session-only; never written to disk.
    */
   kind?: 'loop'
+  /**
+   * Official 2.1.352 (#309): true when Claude called ScheduleWakeup on its own
+   * while no `/loop` had been started by the user — fires as a regular
+   * scheduled wakeup rather than a `/loop` tick (and does not arm keepalive).
+   */
+  selfScheduled?: boolean
   scheduledFor?: number
   reason?: string
   keepalive?: boolean

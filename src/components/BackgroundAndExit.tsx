@@ -132,6 +132,50 @@ export function buildBackgroundExitArgs(
   return args;
 }
 
+/**
+ * Official 2.1.352 (#286): user-facing error when attempting to move a session
+ * to the background whose conversation was never saved to disk.
+ */
+export const UNSAVED_SESSION_BACKGROUND_ERROR =
+  "Can't move to the background. This session isn't fully saved to disk. Run /export to keep a copy.";
+
+export const PERSISTENCE_DISABLED_BACKGROUND_ERROR =
+  "Can't move to the background. This session isn't being saved, so there's nothing to resume.";
+
+/**
+ * Official 2.1.352 (#286): verify that the session transcript has actually been
+ * materialized and written to disk (non-empty file, persistence not disabled,
+ * and transcript writer not degraded) before moving to the background.
+ */
+export async function checkSessionTranscriptSavedForBackground(
+  sessionId: string | undefined,
+): Promise<{ ok: true; transcriptPath: string } | { ok: false; error: string }> {
+  if (isSessionPersistenceDisabled()) {
+    return { ok: false, error: PERSISTENCE_DISABLED_BACKGROUND_ERROR };
+  }
+  if (!sessionId) {
+    return { ok: false, error: UNSAVED_SESSION_BACKGROUND_ERROR };
+  }
+  try {
+    const { existsSync, statSync } = await import('fs');
+    const { getTranscriptPathForSession, getTranscriptWriterDegraded } = await import('../utils/sessionStorage.js');
+    if (getTranscriptWriterDegraded()) {
+      return { ok: false, error: UNSAVED_SESSION_BACKGROUND_ERROR };
+    }
+    const transcriptPath = getTranscriptPathForSession(sessionId);
+    if (!transcriptPath || !existsSync(transcriptPath)) {
+      return { ok: false, error: UNSAVED_SESSION_BACKGROUND_ERROR };
+    }
+    const st = statSync(transcriptPath);
+    if (st.size <= 0) {
+      return { ok: false, error: UNSAVED_SESSION_BACKGROUND_ERROR };
+    }
+    return { ok: true, transcriptPath };
+  } catch {
+    return { ok: false, error: UNSAVED_SESSION_BACKGROUND_ERROR };
+  }
+}
+
 export type ExitBackgroundHandoffResult =
   | {
       ok: true;
@@ -148,6 +192,7 @@ export type ExitBackgroundHandoffResult =
       error: string;
       /** densable rM — exitsAfterward always true on this host. */
       frameLiveLost: number;
+      refusedUnsaved?: boolean;
     };
 
 /**
@@ -165,7 +210,41 @@ export async function runExitBackgroundHandoff(input: {
   isMidTurn?: boolean;
   tasks?: Record<string, unknown> | null;
   cwd?: string;
+  /**
+   * Official 2.1.352 (#286): when true (the session has conversation messages
+   * in memory), refuse moving to the background if the transcript was never
+   * saved to disk instead of silently dropping `resumeSessionId` and losing the
+   * conversation.
+   */
+  requireSavedTranscript?: boolean;
 }): Promise<ExitBackgroundHandoffResult> {
+  // Official 2.1.352 (#286): flush and verify the conversation is actually
+  // saved on disk BEFORE checkpointing/disowning/spawning so an unsaved
+  // session stays open untouched and explains why.
+  if (input.requireSavedTranscript) {
+    try {
+      const { flushSessionStorage } = await import('../utils/sessionStorage.js');
+      await Promise.race([
+        flushSessionStorage(),
+        new Promise<void>(resolve => {
+          const t = setTimeout(resolve, 2000);
+          t.unref?.();
+        }),
+      ]);
+    } catch {
+      /* best-effort flush before checking disk */
+    }
+    const savedCheck = await checkSessionTranscriptSavedForBackground(input.resumeSessionId);
+    if (!savedCheck.ok) {
+      return {
+        ok: false,
+        refusedUnsaved: true,
+        error: savedCheck.error,
+        frameLiveLost: 0,
+      };
+    }
+  }
+
   const seed = await settleBackgroundSeedName({
     intent: input.seed.intent,
     name: input.seed.name,
@@ -480,6 +559,7 @@ export function BackgroundAndExit({
           isMidTurn,
           tasks: tasks as Record<string, unknown> | null,
           cwd: getOriginalCwd(),
+          requireSavedTranscript: true,
         });
 
         if (!result.ok) {
@@ -498,6 +578,12 @@ export function BackgroundAndExit({
             });
           if (onRefused) {
             onRefused(failCopy);
+            return;
+          }
+          // Official 2.1.352 (#286): if refused because the session was never
+          // saved to disk, keep the session open and report why — never exit.
+          if (result.refusedUnsaved) {
+            onDone(failCopy);
             return;
           }
           onDone(failCopy);

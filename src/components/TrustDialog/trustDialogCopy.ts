@@ -33,6 +33,43 @@ export const ACCESSING_CONFIRM_LABEL = 'Yes, I trust this folder'
 export const ACCESSING_CANCEL_LABEL = 'No, exit'
 
 /**
+ * Official 2.1.353 (#245): single concise warning and docs link shown by the
+ * launch folder trust dialog in place of listing rules, hooks, and settings files.
+ */
+export const TRUST_DIALOG_SECURITY_GUIDE_URL =
+  'https://code.claude.com/docs/en/security'
+export const ACCESSING_LAUNCH_WARNING =
+  'Only trust folders you created or trust. Claude Code may read, edit, and execute files and run configured hooks or tools here.'
+
+export type LaunchTrustDialogSummary = {
+  targetPath: string
+  isRepository: boolean
+  warning: string
+  docsUrl: string
+}
+
+/**
+ * Official 2.1.353 (#245): compute the minimal launch trust dialog content —
+ * only the folder or repository being trusted, one warning, and the docs link.
+ */
+export function buildLaunchTrustDialogSummary(opts: {
+  cwdPath: string
+  findCanonicalGitRoot?: (path: string) => string | null
+  findGitRoot?: (path: string) => string | null
+}): LaunchTrustDialogSummary {
+  const gitRoot =
+    opts.findCanonicalGitRoot?.(opts.cwdPath) ??
+    opts.findGitRoot?.(opts.cwdPath) ??
+    null
+  return {
+    targetPath: gitRoot ?? opts.cwdPath,
+    isRepository: gitRoot !== null,
+    warning: ACCESSING_LAUNCH_WARNING,
+    docsUrl: TRUST_DIALOG_SECURITY_GUIDE_URL,
+  }
+}
+
+/**
  * densable 2.1.238 SEA TrustDialog headersHelper disclosure (repoHelperSources).
  */
 export const ACCESSING_HEADERS_HELPER_PREFIX =

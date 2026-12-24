@@ -2,6 +2,7 @@ import type { ToolPermissionContext } from 'src/Tool.js'
 import { splitCommand_DEPRECATED } from 'src/utils/bash/commands.js'
 import { tryParseShellCommand } from 'src/utils/bash/shellQuote.js'
 import { buildOutsideReadSedAsk } from 'src/utils/permissions/outsideReads.js'
+import { shouldBypassOutsideReadShellAskForAutoMode } from './bashPermissions/outsideReadsHelpers.js'
 import type { PermissionResult } from 'src/utils/permissions/PermissionResult.js'
 
 /**
@@ -762,7 +763,10 @@ export function checkSedConstraints(
   // densable reason string is explicit; keep bashMissKind sed-dangerous.
   // densable K0e=1e4 — keep literal 10000 to match Eys gate without cyclic imports
   if (input.command.length > 10000) {
-    if (toolPermissionContext.blockReadsOutsideWorkingDirectories === true) {
+    if (
+      toolPermissionContext.blockReadsOutsideWorkingDirectories === true &&
+      !shouldBypassOutsideReadShellAskForAutoMode(toolPermissionContext)
+    ) {
       return buildOutsideReadSedAsk() as unknown as PermissionResult
     }
     return {
@@ -795,7 +799,10 @@ export function checkSedConstraints(
     })
 
     if (!isAllowed) {
-      if (toolPermissionContext.blockReadsOutsideWorkingDirectories === true) {
+      if (
+        toolPermissionContext.blockReadsOutsideWorkingDirectories === true &&
+        !shouldBypassOutsideReadShellAskForAutoMode(toolPermissionContext)
+      ) {
         return buildOutsideReadSedAsk() as unknown as PermissionResult
       }
       return {

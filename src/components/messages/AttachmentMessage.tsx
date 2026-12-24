@@ -513,6 +513,7 @@ export function AttachmentMessage({ attachment, addMargin, verbose, isTranscript
       // StatusIcon + label + (duration · turns · tokens); Goal:/Reason: only when verbose.
       if (attachment.sentinel) return null;
       const failed = attachment.failed === true;
+      const unfinished = !failed && attachment.unfinished === true;
       const stats: string[] = [];
       if (attachment.met || failed) {
         if (attachment.durationMs !== undefined) {
@@ -528,10 +529,12 @@ export function AttachmentMessage({ attachment, addMargin, verbose, isTranscript
       const suffix = stats.length > 0 ? ` (${stats.join(' · ')})` : '';
       const label = failed
         ? 'Goal could not be achieved'
-        : attachment.met
-          ? 'Goal achieved'
-          : 'Goal not yet met… continuing';
-      const iconStatus = failed ? 'error' : attachment.met ? 'success' : 'pending';
+        : unfinished
+          ? 'Goal ended by its own stop rule'
+          : attachment.met
+            ? 'Goal achieved'
+            : 'Goal not yet met… continuing';
+      const iconStatus = failed ? 'error' : unfinished ? 'warning' : attachment.met ? 'success' : 'pending';
       // densable Ul: Goal/Reason expand only when verbose. Transcript keeps the hint.
       const expanded = verbose;
       return (
@@ -549,7 +552,7 @@ export function AttachmentMessage({ attachment, addMargin, verbose, isTranscript
               </>
             ) : null}
           </Text>
-          {failed && attachment.reason ? (
+          {(failed || unfinished) && attachment.reason ? (
             <Box paddingLeft={2}>
               <Text dimColor wrap="wrap">
                 {attachment.reason}
@@ -563,7 +566,7 @@ export function AttachmentMessage({ attachment, addMargin, verbose, isTranscript
               </Text>
             </Box>
           ) : null}
-          {expanded && !failed && attachment.reason ? (
+          {expanded && !failed && !unfinished && attachment.reason ? (
             <Box paddingLeft={2}>
               <Text dimColor wrap="wrap">
                 Reason: {attachment.reason}

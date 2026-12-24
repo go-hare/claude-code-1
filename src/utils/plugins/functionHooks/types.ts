@@ -434,9 +434,19 @@ export type McpListedTool = {
   mcpInfo?: { serverName: string; toolName: string }
 }
 
+export type HostToolCallMcpMeta = {
+  structuredContent?: Record<string, unknown>
+  _meta?: Record<string, unknown>
+}
+
 export type HostToolCallXLResult =
   | { deny: string }
-  | { result?: unknown; text: string; isError?: true }
+  | {
+      result?: unknown
+      text: string
+      isError?: true
+      mcpMeta?: HostToolCallMcpMeta
+    }
 
 export type FunctionHooksToolUseContext = {
   getToolUseContext: () =>

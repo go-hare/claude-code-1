@@ -66,6 +66,20 @@ const GC_ROW_DISPOSITION: Record<string, GcRowDisposition> = {
 const GC_DROP_SUPERSEDED_LAST_WINS = new Set([
   'attribution-snapshot',
   'artifact-autoreact-ledger',
+  'tools-used',
+])
+
+/**
+ * Official 2.1.352 (#289): per-tool-call metadata entries whose pre-compaction
+ * rows become obsolete once a non-preserved `compact_boundary` discards the
+ * messages that referenced those tool calls. Dropping them prevents O(K*N)
+ * gigabyte transcript bloat across repeated compactions while preserving them
+ * across partial compactions (`preservedMessages` / `preservedSegment`).
+ */
+const GC_DROP_BEFORE_NON_PRESERVED_BOUNDARY = new Set([
+  'content-replacement',
+  'data-flow-records',
+  'data-flow-incomplete',
 ])
 
 function getGcRowDisposition(type: string): GcRowDisposition {
@@ -112,6 +126,7 @@ function createTranscriptGcKeepAnalyzer(): {
   const snapshotByMsgId = new Map<string, number>()
   const deltasByMsgId = new Map<string, number[]>()
   const keepIdx = new Set<number>()
+  const boundaryDropIfNonPreserved: number[] = []
   const lastMeta = new Map<string, { idx: number; type: string }>()
   const supersededLastWins = new Set<number>()
   const tombstoneIdx = new Set<number>()
@@ -183,7 +198,11 @@ function createTranscriptGcKeepAnalyzer(): {
         }
       }
     } else if (disposition === 'accumulate') {
-      keepIdx.add(i)
+      if (GC_DROP_BEFORE_NON_PRESERVED_BOUNDARY.has(type)) {
+        boundaryDropIfNonPreserved.push(i)
+      } else {
+        keepIdx.add(i)
+      }
     } else if (disposition === 'last-wins') {
       const scopeId =
         type === 'summary'
@@ -265,6 +284,19 @@ function createTranscriptGcKeepAnalyzer(): {
       const parentRec = transcriptByUuid.get(parent)
       if (parentRec && parentRec.idx < lastBoundaryIdx) {
         keepIdx.add(parentRec.idx)
+      }
+    }
+
+    // Official 2.1.352 (#289): keep per-tool-call accumulate rows only when
+    // they postdate the latest non-preserved compact_boundary (or when no
+    // non-preserved compact_boundary exists, e.g. partial compact with
+    // preservedMessages / preservedSegment).
+    for (const idx of boundaryDropIfNonPreserved) {
+      if (
+        lastNonPreservedBoundaryIdx < 0 ||
+        idx > lastNonPreservedBoundaryIdx
+      ) {
+        keepIdx.add(idx)
       }
     }
 

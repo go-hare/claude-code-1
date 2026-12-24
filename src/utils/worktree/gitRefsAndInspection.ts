@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'async_hooks'
 import { constants as fsConstants } from 'fs'
 import {
   access,
@@ -42,18 +43,69 @@ import {
   worktreesDir,
 } from './pathAndSymlinkSafety.js'
 
-/** Official 2.1.335 (#20) `oo`/`io`/`so`: transient parallel worktree registration race retry. */
-export const WORKTREE_REGISTRATION_RACE_MAX_ATTEMPTS = 4
+/** Official 2.1.335 (#20) & 2.1.354 (#30) `oo`/`io`/`so`: transient parallel worktree registration and git lock race retry. */
+export const WORKTREE_REGISTRATION_RACE_MAX_ATTEMPTS = 6
 export const WORKTREE_REGISTRATION_RACE_BASE_MS = 25
 export const WORKTREE_REGISTRATION_RACE_RE =
   /^fatal: (?:failed to read '?[^\n]*[\\/]worktrees[\\/][^\\/\n]+[\\/](?:commondir|locked)'?|Invalid path '[^\n]*[\\/]worktrees(?:[\\/][^\\/\n]+)?'): /m
 
-/** Official 2.1.335 `Je(result)` (#20) */
+/**
+ * Official 2.1.354 (#30): transient git lock / concurrent worktree removal
+ * contention patterns when multiple agents finish and remove their worktrees
+ * and branches at the same time.
+ */
+export const WORKTREE_CONCURRENT_LOCK_RE =
+  /(?:Unable to create '[^\n]*\.lock': File exists|cannot lock ref '[^\n]+'|could not lock config file [^\n]+: File exists|failed to lock [^\n]+|reftable:.*lock|cannot delete branch '[^\n]+' used by worktree at|Another git process seems to be running)/i
+
+/** Official 2.1.335 `Je(result)` (#20) & 2.1.354 (#30) */
 export function isWorktreeRegistrationRaceError(result: {
   code: number | null
   stderr: string
 }): boolean {
-  return result.code !== 0 && WORKTREE_REGISTRATION_RACE_RE.test(result.stderr)
+  return (
+    result.code !== 0 &&
+    (WORKTREE_REGISTRATION_RACE_RE.test(result.stderr) ||
+      WORKTREE_CONCURRENT_LOCK_RE.test(result.stderr))
+  )
+}
+
+const worktreeRepoMutationQueues = new Map<string, Promise<void>>()
+const heldWorktreeRepoLocks = new AsyncLocalStorage<Set<string>>()
+
+/**
+ * Official 2.1.354 (#30): serialize in-process worktree removal / prune /
+ * branch deletion mutations per repository so sibling agents finishing at the
+ * exact same time do not race on git's `.git/worktrees` or ref locks and leave
+ * worktrees or branches behind. Re-entrant calls on the same async chain pass
+ * through without deadlocking.
+ */
+export async function withWorktreeRepoMutationLock<T>(
+  gitRoot: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const key = resolve(gitRoot)
+  const held = heldWorktreeRepoLocks.getStore()
+  if (held?.has(key)) {
+    return fn()
+  }
+  const prev = worktreeRepoMutationQueues.get(key) ?? Promise.resolve()
+  let release!: () => void
+  const gate = new Promise<void>(r => {
+    release = r
+  })
+  const tail = prev.catch(() => {}).then(() => gate)
+  worktreeRepoMutationQueues.set(key, tail)
+  await prev.catch(() => {})
+  const nextHeld = new Set(held ?? [])
+  nextHeld.add(key)
+  try {
+    return await heldWorktreeRepoLocks.run(nextHeld, fn)
+  } finally {
+    release()
+    if (worktreeRepoMutationQueues.get(key) === tail) {
+      worktreeRepoMutationQueues.delete(key)
+    }
+  }
 }
 
 function jitteredBackoffMs(attempt: number, baseMs: number): number {
@@ -865,26 +917,28 @@ export async function deleteWorktreeBranch(
   branch: string,
   opts?: { logSuccess?: boolean; errorLabel?: string },
 ): Promise<boolean> {
-  const { code, stderr } = await retryOnWorktreeRegistrationRace(
-    () =>
-      execFileNoThrowWithCwd(
-        gitExe(),
-        ['branch', '-D', '--end-of-options', branch],
-        { cwd, env: gitWorktreeEnv() },
-      ),
-    isWorktreeRegistrationRaceError,
-  )
-  if (code !== 0) {
-    logForDebugging(
-      `${opts?.errorLabel ?? 'Could not delete worktree branch'}: ${stderr}`,
-      { level: 'error' },
+  return withWorktreeRepoMutationLock(cwd, async () => {
+    const { code, stderr } = await retryOnWorktreeRegistrationRace(
+      () =>
+        execFileNoThrowWithCwd(
+          gitExe(),
+          ['branch', '-D', '--end-of-options', branch],
+          { cwd, env: gitWorktreeEnv({ LC_ALL: 'C' }) },
+        ),
+      isWorktreeRegistrationRaceError,
     )
-    return false
-  }
-  if (opts?.logSuccess) {
-    logForDebugging(`Deleted worktree branch: ${branch}`)
-  }
-  return true
+    if (code !== 0) {
+      logForDebugging(
+        `${opts?.errorLabel ?? 'Could not delete worktree branch'}: ${stderr}`,
+        { level: 'error' },
+      )
+      return false
+    }
+    if (opts?.logSuccess) {
+      logForDebugging(`Deleted worktree branch: ${branch}`)
+    }
+    return true
+  })
 }
 
 /**

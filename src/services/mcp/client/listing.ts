@@ -70,6 +70,10 @@ import {
   isMcpRequiresUserInteraction,
   mcpToolCheckPermissionsResult,
 } from '../mcpToolInteraction.js'
+import {
+  beginMcpToolRefreshSequence,
+  commitMcpToolRefreshSequence,
+} from '../mcpListChangedRefresh.js'
 import { buildMcpToolName } from '../mcpStringUtils.js'
 import {
   coerceMcpToolInputForSchema,
@@ -498,8 +502,18 @@ export function composeMcpToolsFromRawListing(
                 connectedClient.type === 'connected'
               ) {
                 const capturedCallSession = getBootstrapSession()
+                const reconnectRefreshSeq =
+                  beginMcpToolRefreshSequence(connectedClient)
                 void fetchToolsForClient(connectedClient)
                   .then(freshTools => {
+                    if (
+                      !commitMcpToolRefreshSequence(
+                        connectedClient,
+                        reconnectRefreshSeq,
+                      )
+                    ) {
+                      return
+                    }
                     runWithSession(capturedCallSession, () => {
                       swapMcpServerTools(
                         client.name,
@@ -1118,6 +1132,7 @@ export async function fetchToolsForClientImpl(
     }
 
     const listedAtStart = Date.now()
+    const fetchSeq = beginMcpToolRefreshSequence(client)
     // densable 2.1.289: modern `ai` listTools aggregate; else `$n` 20-page walk.
     const listedTools = (
       readClientProtocolEra(client.client) === 'modern'
@@ -1174,7 +1189,11 @@ export async function fetchToolsForClientImpl(
         transport_type: (client.config.type ??
           'stdio') as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
       })
-      if (result.length > 0 && (durationMs > 2_000 || hadPriorError)) {
+      if (
+        result.length > 0 &&
+        (durationMs > 2_000 || hadPriorError) &&
+        commitMcpToolRefreshSequence(client, fetchSeq)
+      ) {
         swapMcpServerTools(client.name, result, client.config, client)
       }
     }

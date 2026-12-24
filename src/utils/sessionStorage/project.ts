@@ -553,6 +553,13 @@ class Project implements SessionProjectHandle {
   // Entries buffered while sessionFile is null. Flushed by materializeSessionFile
   // on the first user/assistant message — prevents metadata-only session files.
   private pendingEntries: Entry[] = []
+  /**
+   * Official 2.1.352 (#289): track toolUseIds already written in
+   * `content-replacement` rows (keyed by agentId or '' for main thread) so
+   * repeated turns / compactions never re-persist the full cumulative tool-call
+   * list into the transcript.
+   */
+  private recordedContentReplacementIds = new Map<string, Set<string>>()
   private replayHashes = new Map<string, Set<string>>()
   private oversizeReplayShapes = new Set<string>()
   /**
@@ -618,6 +625,7 @@ class Project implements SessionProjectHandle {
     // densable _resetFlushState also clears mirrors[]
     this.mirrors = []
     this.tornTailToSeal = null
+    this.recordedContentReplacementIds.clear()
     this.bytesSinceCompact = 0
     this.backstopThresholdBytes = TRANSCRIPT_COMPACT_BACKSTOP_BYTES
     this.minCompactFileBytes = TRANSCRIPT_COMPACT_MIN_BYTES
@@ -1141,6 +1149,7 @@ class Project implements SessionProjectHandle {
       closeSync(fd)
     }
     this.tornTailToSeal = null
+    this.recordedContentReplacementIds.clear()
   }
 
   tornTailSealPending(path: string): boolean {
@@ -1695,6 +1704,19 @@ class Project implements SessionProjectHandle {
 
       for (const message of messages) {
         const isCompactBoundary = isCompactBoundaryMessage(message)
+        if (isCompactBoundary) {
+          const meta = (
+            message as {
+              compactMetadata?: {
+                preservedSegment?: unknown
+                preservedMessages?: unknown
+              }
+            }
+          ).compactMetadata
+          if (!meta?.preservedSegment && !meta?.preservedMessages) {
+            this.recordedContentReplacementIds.delete(agentId ?? '')
+          }
+        }
 
         // For tool_result messages, use the assistant message UUID from the message
         // if available (set at creation time) AND present in seenUuids, otherwise
@@ -1846,12 +1868,29 @@ class Project implements SessionProjectHandle {
     replacements: ContentReplacementRecord[],
     agentId?: AgentId,
   ) {
+    if (replacements.length === 0) return
     return this.trackWrite(async () => {
+      const scopeKey = agentId ?? ''
+      let seen = this.recordedContentReplacementIds.get(scopeKey)
+      if (!seen) {
+        seen = new Set<string>()
+        this.recordedContentReplacementIds.set(scopeKey, seen)
+      }
+      // Official 2.1.352 (#289): write only genuinely new toolUseId replacement
+      // records rather than re-appending the entire cumulative tool-call list.
+      const deduped: ContentReplacementRecord[] = []
+      for (const rec of replacements) {
+        if (!rec || typeof rec.toolUseId !== 'string') continue
+        if (seen.has(rec.toolUseId)) continue
+        seen.add(rec.toolUseId)
+        deduped.push(rec)
+      }
+      if (deduped.length === 0) return
       const entry: ContentReplacementEntry = {
         type: 'content-replacement',
         sessionId: getSessionId() as UUID,
         agentId,
-        replacements,
+        replacements: deduped,
       }
       await this.appendEntry(entry)
     })

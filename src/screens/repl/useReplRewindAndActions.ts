@@ -49,6 +49,7 @@ import {
 } from '../../utils/fileHistory.js'
 import type { FileStateCache } from '../../utils/fileStateCache.js'
 import { isFullscreenEnvEnabled } from '../../utils/fullscreen.js'
+import { isScreenReaderModeEnabled } from '../../utils/screenReaderGate.js'
 import { logError } from '../../utils/log.js'
 import { pruneDisplayedMessageContent } from '../../utils/messageDisplayTransform.js'
 import type { SetAppState } from '../../utils/messageQueueManager.js'
@@ -739,7 +740,9 @@ export function useReplRewindAndActions(params: {
         }
 
         const postCompact = buildPartialPostCompactMessages(result, direction)
-        if (isFullscreenEnvEnabled()) {
+        const isFullscreen = isFullscreenEnvEnabled()
+        const isScreenReader = isScreenReaderModeEnabled()
+        if (isFullscreen || !isScreenReader) {
           setMessages(old => {
             if (direction === 'from') {
               const rawIdx = old.findIndex(m => m.uuid === message.uuid)
@@ -748,9 +751,11 @@ export function useReplRewindAndActions(params: {
                 ...postCompact,
               ]
             }
-            // Official 2.1.337 (#344): preserve pre-compaction messages in
-            // fullscreen virtual scrollback across compactions and resumes.
-            const kept = old.length > 500 ? old.slice(-500) : old
+            // Official 2.1.337 (#344) + 2.1.352 (#314): preserve pre-compaction
+            // messages in scrollback in both fullscreen and classic renderer
+            // (except in screen reader mode).
+            const kept =
+              isFullscreen && old.length > 500 ? old.slice(-500) : old
             return [...kept, ...postCompact]
           })
         } else {
@@ -760,7 +765,9 @@ export function useReplRewindAndActions(params: {
         if (feature('PROACTIVE') || feature('KAIROS')) {
           proactiveModule?.setContextBlocked(false)
         }
-        setConversationId(randomUUID())
+        if (isFullscreen || isScreenReader) {
+          setConversationId(randomUUID())
+        }
         setAppState(prev =>
           pruneDisplayedMessageContent(prev, messagesRef.current),
         )

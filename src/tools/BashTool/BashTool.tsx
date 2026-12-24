@@ -28,6 +28,7 @@ import {
   isSleepWaitCommand,
   markTaskNotified,
   maybeMoveBashWaitForCompletedJobs,
+  maybeMoveForegroundCommandForSubagentMessage,
   recordBashWaitAfterJobsSettle,
   registerForeground,
   spawnShellTask,
@@ -477,10 +478,9 @@ function isSilentBashCommand(command: string): boolean {
   return hasNonFallbackCommand;
 }
 
-// Commands that should not be auto-backgrounded
-const DISALLOWED_AUTO_BACKGROUND_COMMANDS = [
-  'sleep', // Sleep should run in foreground unless explicitly backgrounded by user
-];
+// Official 2.1.349 (#412): commands with a long `sleep` now run instead of
+// being blocked and may move to the background at their timeout or on user message.
+const DISALLOWED_AUTO_BACKGROUND_COMMANDS: string[] = [];
 
 // Check if background tasks are disabled at module load time
 // Official DISABLE_BACKGROUND_TASKS densable — captured once at module load
@@ -648,9 +648,8 @@ import type { BashProgress } from 'src/types/tools.js';
 /**
  * Checks if a command is allowed to be automatically backgrounded
  * @param command The command to check
- * @returns false for commands that should not be auto-backgrounded (like sleep)
  */
-function isAutobackgroundingAllowed(command: string): boolean {
+export function isAutobackgroundingAllowed(command: string): boolean {
   const parts = splitCommand_DEPRECATED(command);
   if (parts.length === 0) return true;
 
@@ -1469,16 +1468,9 @@ export const BashTool = Object.assign(
           if (policyRefusal !== null) {
             return { result: false, message: policyRefusal, errorCode: 14 };
           }
-          if (feature('MONITOR_TOOL') && !isBackgroundTasksDisabled && !input.run_in_background) {
-            const sleepPattern = detectBlockedSleepPattern(input.command);
-            if (sleepPattern !== null) {
-              return {
-                result: false,
-                message: `Blocked: ${sleepPattern}. Run blocking commands in the background with run_in_background: true — you'll get a completion notification when done. For streaming events (watching logs, polling APIs), use the Monitor tool. If you genuinely need a delay (rate limiting, deliberate pacing), keep it under 2 seconds.`,
-                errorCode: 10,
-              };
-            }
-          }
+          // Official 2.1.349 (#412): commands with a long `sleep` now run on
+          // every provider instead of being blocked; they move to the
+          // background at their timeout or when the user sends a message.
           const tools = deps.tools;
           if (tools.length > 0) {
             const matchingBg = findMatchingBackgroundShellTask(
@@ -1666,13 +1658,21 @@ export const BashTool = Object.assign(
                 do {
                   generatorResult = await commandGenerator.next();
                   if (!generatorResult.done) {
-                    maybeMoveBashWaitForCompletedJobs({
+                    const movedForWait = maybeMoveBashWaitForCompletedJobs({
                       state: waitAfterJobsState,
                       toolUseId: callCtx.toolUseId,
                       agentId: deps.agentId,
                       getAppState,
                       setAppState: deps.setAppStateForTasks ?? setAppState,
                     });
+                    if (!movedForWait) {
+                      maybeMoveForegroundCommandForSubagentMessage({
+                        toolUseId: callCtx.toolUseId,
+                        agentId: deps.agentId,
+                        getAppState,
+                        setAppState: deps.setAppStateForTasks ?? setAppState,
+                      });
+                    }
                   }
                   if (!generatorResult.done && onProgress) {
                     const progress = generatorResult.value;
@@ -2023,9 +2023,9 @@ async function* runShellCommand({
   // Official IDr + pSo (#1672): main agent clamps via env; async subagents cap at 180s across all providers.
   // Official zln / URo (#1864): in non-interactive `-p` mode, explicit `run_in_background` defaults to
   // 10 min (600,000 ms) bounded by DEFAULT_BG_TIMEOUT_MAX_MS (30 min).
-  const shouldAutoBackground = !isBackgroundTasksDisabled && isAutobackgroundingAllowed(command);
-  const isExplicitNonInteractiveBg =
-    run_in_background === true && !isBackgroundTasksDisabled && getIsNonInteractiveSession();
+  const bgTasksDisabled = isBackgroundTasksDisabled || isBackgroundTasksDisabledEnv();
+  const shouldAutoBackground = !bgTasksDisabled && isAutobackgroundingAllowed(command);
+  const isExplicitNonInteractiveBg = run_in_background === true && !bgTasksDisabled && getIsNonInteractiveSession();
   // Official 2.1.336 (#138): honor BASH_DEFAULT_BACKGROUND_TIMEOUT_MS for
   // background commands in Agent SDK and cloud/non-interactive sessions
   // without altering foreground BASH_DEFAULT_TIMEOUT_MS.
@@ -2200,13 +2200,7 @@ async function* runShellCommand({
   // In assistant mode, the main agent should stay responsive. Auto-background
   // blocking commands after ASSISTANT_BLOCKING_BUDGET_MS so the agent can keep
   // coordinating instead of waiting. The command keeps running — no state loss.
-  if (
-    feature('KAIROS') &&
-    getKairosActive() &&
-    isMainThread &&
-    !isBackgroundTasksDisabled &&
-    run_in_background !== true
-  ) {
+  if (feature('KAIROS') && getKairosActive() && isMainThread && !bgTasksDisabled && run_in_background !== true) {
     setTimeout(() => {
       if (shellCommand.status === 'running' && backgroundShellId === undefined) {
         assistantAutoBackgrounded = true;
@@ -2220,7 +2214,7 @@ async function* runShellCommand({
   // When explicitly requested via run_in_background, always honor the request
   // regardless of the command type (isAutobackgroundingAllowed only applies to automatic backgrounding)
   // Skip if background tasks are disabled - run in foreground instead
-  if (run_in_background === true && !isBackgroundTasksDisabled) {
+  if (run_in_background === true && !bgTasksDisabled) {
     const shellId = await spawnBackgroundTask();
 
     logEvent('tengu_bash_command_explicitly_backgrounded', {
@@ -2386,7 +2380,7 @@ async function* runShellCommand({
         // User submitted a new message - background instead of killing (densable QEr @191286300)
         if (!interruptBackgroundingStarted && isTurnInterrupt()) {
           interruptBackgroundingStarted = true;
-          if (!isBackgroundTasksDisabled) {
+          if (!bgTasksDisabled) {
             startBackgrounding('tengu_bash_command_interrupt_backgrounded');
             if (backgroundShellId) {
               return {
@@ -2434,7 +2428,7 @@ async function* runShellCommand({
 
         // Register foreground task & show minimal backgrounding UI if available (skip if disabled)
         if (
-          !isBackgroundTasksDisabled &&
+          !bgTasksDisabled &&
           !interruptBackgroundingStarted &&
           backgroundShellId === undefined &&
           elapsedSeconds >= PROGRESS_THRESHOLD_MS / 1000

@@ -2135,14 +2135,24 @@ export async function loadTranscriptFile(
             contextCollapseCommits.length = 0
             contextCollapseSnapshot = undefined
             checkpoint.onCompactBoundary()
+            const meta = mergedEntry.compactMetadata as
+              | { preservedSegment?: unknown; preservedMessages?: unknown }
+              | undefined
+            if (!meta?.preservedSegment && !meta?.preservedMessages) {
+              // Official 2.1.352 (#289): obsolete pre-compaction tool-call
+              // replacement records are unreachable past a non-preserved
+              // compact_boundary; discard them so resume stays fast and lean.
+              if (mergedEntry.agentId) {
+                agentContentReplacements.delete(asAgentId(mergedEntry.agentId))
+              } else if (mergedEntry.sessionId) {
+                contentReplacements.delete(mergedEntry.sessionId as UUID)
+              }
+            }
             // In streaming low-memory mode, evict pre-boundary messages on
             // non-preserved boundaries so `messages` stays bounded to the
             // active post-compaction working set instead of accumulating the
             // entire multi-GB history in RAM.
             if (useStreamingLowMemory && !opts?.keepAllLeaves) {
-              const meta = mergedEntry.compactMetadata as
-                | { preservedSegment?: unknown; preservedMessages?: unknown }
-                | undefined
               if (!meta?.preservedSegment && !meta?.preservedMessages) {
                 messages.clear()
                 messages.set(mergedEntry.uuid, mergedEntry)
@@ -2250,14 +2260,37 @@ export async function loadTranscriptFile(
         } else if (entry.type === 'content-replacement') {
           // Subagent decisions key by agentId (sidechain resume); main-thread
           // decisions key by sessionId (/resume).
+          // Official 2.1.352 (#289): deduplicate by toolUseId (last-wins) so
+          // legacy transcripts with repeated compaction tool-call dumps load
+          // without unbounded duplicate growth.
+          const mergeDeduped = (
+            target: ContentReplacementRecord[],
+            incoming: readonly ContentReplacementRecord[],
+          ): void => {
+            const byId = new Map<string, number>()
+            for (let i = 0; i < target.length; i++) {
+              const id = target[i]?.toolUseId
+              if (id) byId.set(id, i)
+            }
+            for (const rec of incoming) {
+              if (!rec || typeof rec.toolUseId !== 'string') continue
+              const existingIdx = byId.get(rec.toolUseId)
+              if (existingIdx !== undefined) {
+                target[existingIdx] = rec
+              } else {
+                byId.set(rec.toolUseId, target.length)
+                target.push(rec)
+              }
+            }
+          }
           if (entry.agentId) {
             const existing = agentContentReplacements.get(entry.agentId) ?? []
             agentContentReplacements.set(entry.agentId, existing)
-            existing.push(...entry.replacements)
+            mergeDeduped(existing, entry.replacements)
           } else {
             const existing = contentReplacements.get(entry.sessionId) ?? []
             contentReplacements.set(entry.sessionId, existing)
-            existing.push(...entry.replacements)
+            mergeDeduped(existing, entry.replacements)
           }
         } else if (entry.type === 'marble-origami-commit') {
           contextCollapseCommits.push(entry)

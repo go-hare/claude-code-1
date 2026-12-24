@@ -506,10 +506,17 @@ export function parseAgentFromJson(
       whenToUse: parsed.description,
       ...(tools !== undefined ? { tools } : {}),
       ...(disallowedTools !== undefined ? { disallowedTools } : {}),
-      getSystemPrompt: () => {
+      getSystemPrompt: params => {
         if (isAutoMemoryEnabled() && parsed.memory) {
+          const skipEnsureDir =
+            parsed.isolation === 'worktree' || params?.isolation === 'worktree'
           return (
-            systemPrompt + '\n\n' + loadAgentMemoryPrompt(name, parsed.memory)
+            systemPrompt +
+            '\n\n' +
+            loadAgentMemoryPrompt(name, parsed.memory, {
+              skipEnsureDir,
+              cwd: params?.toolUseContext?.agentWorktree,
+            })
           )
         }
         return systemPrompt
@@ -816,9 +823,18 @@ export function parseAgentFromMarkdown(
         ? { mcpServers }
         : {}),
       ...(hooks !== undefined ? { hooks } : {}),
-      getSystemPrompt: () => {
+      getSystemPrompt: params => {
         if (isAutoMemoryEnabled() && memory) {
-          const memoryPrompt = loadAgentMemoryPrompt(resolvedAgentType, memory)
+          const skipEnsureDir =
+            isolation === 'worktree' || params?.isolation === 'worktree'
+          const memoryPrompt = loadAgentMemoryPrompt(
+            resolvedAgentType,
+            memory,
+            {
+              skipEnsureDir,
+              cwd: params?.toolUseContext?.agentWorktree,
+            },
+          )
           return systemPrompt + '\n\n' + memoryPrompt
         }
         return systemPrompt

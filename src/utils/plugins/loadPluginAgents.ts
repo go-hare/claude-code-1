@@ -290,9 +290,14 @@ function parsePluginAgentMarkdown(params: {
     tools,
     ...(disallowedTools !== undefined ? { disallowedTools } : {}),
     ...(skills !== undefined ? { skills } : {}),
-    getSystemPrompt: () => {
+    getSystemPrompt: params => {
       if (isAutoMemoryEnabled() && memory) {
-        const memoryPrompt = loadAgentMemoryPrompt(agentType, memory)
+        const skipEnsureDir =
+          isolation === 'worktree' || params?.isolation === 'worktree'
+        const memoryPrompt = loadAgentMemoryPrompt(agentType, memory, {
+          skipEnsureDir,
+          cwd: params?.toolUseContext?.agentWorktree,
+        })
         return systemPrompt + '\n\n' + memoryPrompt
       }
       return systemPrompt

@@ -43,6 +43,11 @@ import {
   getDenyRules,
   permissionRuleSourceDisplayString,
 } from '../../../utils/permissions/permissions.js';
+import {
+  getPermissionRulesForSource,
+  shouldAllowManagedPermissionRulesOnly,
+} from '../../../utils/permissions/permissionsLoader.js';
+import { isSettingSourceEnabled } from '../../../utils/settings/constants.js';
 import type { UnreachableRule } from '../../../utils/permissions/shadowedRuleDetection.js';
 import { isScreenReaderModeEnabled } from '../../../utils/screenReaderGate.js';
 import { jsonStringify } from '../../../utils/slowOperations.js';
@@ -319,6 +324,42 @@ type Props = {
   onRetryDenials?: (commands: string[]) => void;
 };
 
+/**
+ * Official 2.1.354 (#79): Ensure `/permissions` always includes saved project
+ * and local rules from disk in an open session (even if `toolPermissionContext`
+ * was hydrated before trust or before external settings updates, or auto-mode
+ * broad-rule filtering hid them from `getAllowRules`). Respects disabled
+ * setting sources and `allowManagedPermissionRulesOnly`.
+ */
+export function mergeDiskProjectRulesForDisplay(
+  toolPermissionContext: Parameters<typeof getAllowRules>[0],
+  behavior: PermissionBehavior,
+): PermissionRule[] {
+  const baseRules =
+    behavior === 'allow'
+      ? getAllowRules(toolPermissionContext)
+      : behavior === 'deny'
+        ? getDenyRules(toolPermissionContext)
+        : getAskRules(toolPermissionContext);
+  const byKey = new Map<string, PermissionRule>();
+  for (const rule of baseRules) {
+    byKey.set(jsonStringify(rule), rule);
+  }
+  if (!shouldAllowManagedPermissionRulesOnly()) {
+    for (const source of ['projectSettings', 'localSettings'] as const) {
+      if (!isSettingSourceEnabled(source)) continue;
+      for (const diskRule of getPermissionRulesForSource(source)) {
+        if (diskRule.ruleBehavior !== behavior) continue;
+        const key = jsonStringify(diskRule);
+        if (!byKey.has(key)) {
+          byKey.set(key, diskRule);
+        }
+      }
+    }
+  }
+  return Array.from(byKey.values());
+}
+
 export function PermissionRuleList({ onExit, initialTab, onRetryDenials }: Props): React.ReactNode {
   const hasDenials = getAutoModeDenials().length > 0;
   const defaultTab: TabType = initialTab ?? (hasDenials ? 'recent' : 'allow');
@@ -365,7 +406,7 @@ export function PermissionRuleList({ onExit, initialTab, onRetryDenials }: Props
 
   const allowRulesByKey = useMemo(() => {
     const map = new Map<string, PermissionRule>();
-    getAllowRules(toolPermissionContext).forEach(rule => {
+    mergeDiskProjectRulesForDisplay(toolPermissionContext, 'allow').forEach(rule => {
       map.set(jsonStringify(rule), rule);
     });
     return map;
@@ -373,7 +414,7 @@ export function PermissionRuleList({ onExit, initialTab, onRetryDenials }: Props
 
   const denyRulesByKey = useMemo(() => {
     const map = new Map<string, PermissionRule>();
-    getDenyRules(toolPermissionContext).forEach(rule => {
+    mergeDiskProjectRulesForDisplay(toolPermissionContext, 'deny').forEach(rule => {
       map.set(jsonStringify(rule), rule);
     });
     return map;
@@ -381,7 +422,7 @@ export function PermissionRuleList({ onExit, initialTab, onRetryDenials }: Props
 
   const askRulesByKey = useMemo(() => {
     const map = new Map<string, PermissionRule>();
-    getAskRules(toolPermissionContext).forEach(rule => {
+    mergeDiskProjectRulesForDisplay(toolPermissionContext, 'ask').forEach(rule => {
       map.set(jsonStringify(rule), rule);
     });
     return map;

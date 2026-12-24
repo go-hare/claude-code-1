@@ -1562,6 +1562,25 @@ export async function connectToServerImpl(
       // densable M.protocolEra — i3r/Yrf era gate. Unset is not modern.
       protocolEra: readClientProtocolEra(client),
     }
+    // Official 2.1.353 (#191): latch early `notifications/tools/list_changed`
+    // notifications that arrive right after connect (e.g. while a tool call
+    // starts before useManageMCPConnections binds its live refresh handler)
+    // so the live handler immediately re-fetches instead of missing the change.
+    if (capabilities?.tools?.listChanged) {
+      try {
+        const { markMcpToolListDirty } =
+          // eslint-disable-next-line @typescript-eslint/no-require-imports
+          require('../mcpListChangedRefresh.js') as typeof import('../mcpListChangedRefresh.js')
+        client.setNotificationHandler(
+          'notifications/tools/list_changed',
+          () => {
+            markMcpToolListDirty(connectedClientResult)
+          },
+        )
+      } catch {
+        // Best-effort early latch
+      }
+    }
     // Official 2.1.325 #2305 (`Hmi()?.(Os)`): immediately run session-level
     // connected-client wiring (e.g. headless elicitation handler) before
     // returning so a reconnect mid-tool-call never falls back to the cancel

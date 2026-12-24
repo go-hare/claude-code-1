@@ -468,12 +468,18 @@ function shouldIgnoreWholeToolAllowRuleForArtifact(input: unknown): boolean {
   return false
 }
 
+/**
+ * Official 2.1.352 (#351): Artifact tool publishes pages and auxiliary files
+ * up to 32 MiB (up from 23 MiB).
+ */
+export const ARTIFACT_PUBLISH_MAX_BYTES = 32 * 1024 * 1024
+
 export const ArtifactTool = buildTool({
   name: ARTIFACT_TOOL_NAME,
   // tip lowercase kept for existing transcripts / cloud upload callers
   aliases: ['artifact'],
   searchHint:
-    'artifact list read comments reply resolve live-edit watch unwatch status assets files verify delete room_send quickstart upload html markdown share publish',
+    'artifact list search read comments reply resolve live-edit watch unwatch status assets files verify delete room_send quickstart upload html markdown share publish',
   briefStandalone: true,
   maxResultSizeChars: 2_000,
   shouldDefer: false,
@@ -755,10 +761,14 @@ export const ArtifactTool = buildTool({
           : content.scope === 'all'
             ? 'artifact(s)'
             : 'published artifact(s)'
+      const searchSuffix =
+        content.search?.text !== undefined && content.search.text.length > 0
+          ? ` matching "${modelClip(content.search.text, 120)}"`
+          : ''
       const header =
         total !== undefined
-          ? `Listed ${count} of ${totalAtLeast ? 'at least ' : ''}${total} ${label}`
-          : `Listed ${count} ${label}`
+          ? `Listed ${count} of ${totalAtLeast ? 'at least ' : ''}${total} ${label}${searchSuffix}`
+          : `Listed ${count} ${label}${searchSuffix}`
       // Official 2.1.337 (#136, chunk-kttjp23y.js@119580): format each listed
       // artifact row with title, url, optional updatedAt, and optional
       // `you opened <lastViewedAt>` so Claude sees when the user last viewed it.
@@ -2589,12 +2599,26 @@ async function callList(
   input: ArtifactInput,
   signal?: AbortSignal,
 ): Promise<{ data: ArtifactOutput }> {
+  const trimmedSearch = input.search?.trim() || undefined
+  if (trimmedSearch && input.page_token) {
+    return {
+      data: {
+        id: '',
+        url: '',
+        expiresAt: '',
+        error: '`search` cannot be combined with `page_token` on action "list"',
+      },
+    }
+  }
+  const effectiveScope = input.scope ?? (trimmedSearch ? 'all' : undefined)
   const { listArtifactFrames } = await import(
     'src/services/artifactAutoReact/listFrames.js'
   )
   const r = await listArtifactFrames({
     limit: input.limit,
-    scope: input.scope,
+    scope: effectiveScope,
+    search: trimmedSearch,
+    pageToken: input.page_token,
     signal,
   })
   if (r.err !== null) {
@@ -2607,7 +2631,10 @@ async function callList(
       expiresAt: '',
       artifacts: r.rows,
       ...(r.truncated ? { truncated: true } : {}),
-      ...(input.scope && input.scope !== 'mine' ? { scope: input.scope } : {}),
+      ...(effectiveScope && effectiveScope !== 'mine'
+        ? { scope: effectiveScope }
+        : {}),
+      ...(r.search ? { search: r.search } : {}),
     },
   }
 }
@@ -3665,13 +3692,13 @@ async function callUpload(
         )
       }
 
-      if (size > 10 * 1024 * 1024) {
+      if (size > ARTIFACT_PUBLISH_MAX_BYTES) {
         return {
           data: {
             id: '',
             url: '',
             expiresAt: '',
-            error: `File is ${size} bytes; backend limit is 10MB.`,
+            error: `File is ${size} bytes; limit is 32 MiB.`,
           },
         }
       }
@@ -3833,9 +3860,9 @@ async function callUpload(
           )
         }
         const auxSize = Number(st.size)
-        if (auxSize > 10 * 1024 * 1024) {
+        if (auxSize > ARTIFACT_PUBLISH_MAX_BYTES) {
           return emptyErr(
-            `Auxiliary file "${aux.path}" is ${auxSize} bytes; backend limit is 10MB.`,
+            `Auxiliary file "${aux.path}" is ${auxSize} bytes; limit is 32 MiB.`,
           )
         }
         const auxBuf = Buffer.allocUnsafe(auxSize)

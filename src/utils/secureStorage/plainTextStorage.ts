@@ -12,6 +12,68 @@ import {
   type SecureStorageReadFailed,
 } from './types.js'
 
+/**
+ * Write `payload` directly in place to `targetPath` (used when `renameSync` or
+ * `unlinkSync` fails with `EBUSY`/`EXDEV` on a bind-mounted `.credentials.json`
+ * inside a container).
+ */
+function writeCredentialsInPlace(targetPath: string, payload: string): void {
+  const fd = openSync(targetPath, 'w', 0o600)
+  try {
+    writeSync(fd, payload, 0, 'utf8')
+    try {
+      fsyncSync(fd)
+    } catch (syncErr: unknown) {
+      if (getErrnoCode(syncErr) !== 'EBADF') {
+        throw syncErr
+      }
+    }
+  } finally {
+    closeSync(fd)
+  }
+  try {
+    chmodSync(targetPath, 0o600)
+  } catch {
+    // Ignore chmod failures on bind-mounted filesystems where host owns inode
+  }
+}
+
+/**
+ * Official 2.1.348 (#499): delete `.credentials.json`, falling back to
+ * truncating/clearing it in place (`{}`) when `unlinkSync` fails with `EBUSY`
+ * or `EXDEV` (e.g. a container that bind-mounts the host's `.credentials.json`),
+ * so signing out in the container also signs out the host and erases its saved
+ * plugin secrets.
+ */
+export function wipePlainTextCredentialsFile(
+  storagePath: string,
+  deps?: {
+    unlinkSync?: (path: string) => void
+    writeInPlace?: (path: string, payload: string) => void
+  },
+): boolean {
+  const unlink = deps?.unlinkSync ?? (p => getFsImplementation().unlinkSync(p))
+  const writeInPlace = deps?.writeInPlace ?? writeCredentialsInPlace
+  try {
+    unlink(storagePath)
+    return true
+  } catch (e: unknown) {
+    const code = getErrnoCode(e)
+    if (code === 'ENOENT') {
+      return true
+    }
+    if (code === 'EBUSY' || code === 'EXDEV' || code === 'EPERM') {
+      try {
+        writeInPlace(storagePath, '{}')
+        return true
+      } catch {
+        return false
+      }
+    }
+    return false
+  }
+}
+
 function getStoragePath(): { storageDir: string; storagePath: string } {
   const storageDir = getClaudeConfigHomeDir()
   const storageFileName = '.credentials.json'
@@ -94,8 +156,22 @@ export const plainTextStorage = {
         closeSync(fd)
       }
       chmodSync(tempPath, 0o600)
-      fs.renameSync(tempPath, storagePath)
-      chmodSync(storagePath, 0o600)
+      try {
+        fs.renameSync(tempPath, storagePath)
+        chmodSync(storagePath, 0o600)
+      } catch (renameErr: unknown) {
+        const renameCode = getErrnoCode(renameErr)
+        if (renameCode === 'EBUSY' || renameCode === 'EXDEV') {
+          writeCredentialsInPlace(storagePath, payload)
+          try {
+            fs.unlinkSync(tempPath)
+          } catch {
+            // Ignore temp cleanup failure
+          }
+        } else {
+          throw renameErr
+        }
+      }
       return {
         success: true,
         warning: 'Warning: Storing credentials in plaintext.',
@@ -112,15 +188,6 @@ export const plainTextStorage = {
   delete(): boolean {
     // sync IO: called from sync context (SecureStorage interface)
     const { storagePath } = getStoragePath()
-    try {
-      getFsImplementation().unlinkSync(storagePath)
-      return true
-    } catch (e: unknown) {
-      const code = getErrnoCode(e)
-      if (code === 'ENOENT') {
-        return true
-      }
-      return false
-    }
+    return wipePlainTextCredentialsFile(storagePath)
   },
 } satisfies SecureStorage

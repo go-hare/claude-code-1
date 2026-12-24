@@ -55,6 +55,39 @@ export type CodeReviewMaxFindings = number | 'all' | 'default'
 const MAX_FINDINGS_FLAG_RE =
   /(^|\s)--max-findings(?:(?:\s*=\s*|\s+)(?!--)(\S+)|\s*=\S*)?(?=\s|$)/g
 
+const BASE_FLAG_RE =
+  /(^|\s)--base(?:(?:\s*=\s*|\s+)(?!--)(\S+)|\s*=\S*)?(?=\s|$)/g
+
+/**
+ * Official 2.1.354 (#26): strip `--base <branch>` / `--base=<branch>` so the
+ * branch name is never misread as the review target itself; diff direction is
+ * always `<base>...HEAD` (your own changes against `<base>`).
+ */
+export function parseCodeReviewBaseFlag(args: string): {
+  rest: string
+  base?: string
+  baseIgnored: boolean
+} {
+  let captured: string | undefined
+  let sawFlag = false
+  const rest = args
+    .replace(BASE_FLAG_RE, (_m, _lead: string, value?: string) => {
+      sawFlag = true
+      if (value !== undefined) captured = value
+      return ' '
+    })
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!sawFlag) {
+    return { rest: args.trim(), baseIgnored: false }
+  }
+  const trimmed = captured?.trim()
+  if (!trimmed) {
+    return { rest, baseIgnored: true }
+  }
+  return { rest, base: trimmed, baseIgnored: false }
+}
+
 /**
  * densable 2.1.289 — strip `--max-findings` and parse its value.
  * Valid: whole number > 0, `all`, `default`. Anything else → ignored.
@@ -116,11 +149,12 @@ confirmed finding to the working tree. For each fix:
 3. If a fix introduces new issues, revert it and note why
 Summarize what was fixed and what was skipped.`
 
-/** Official 2.1.349 (#395) + 2.1.352: valid flags accepted by `/code-review`. */
+/** Official 2.1.349 (#395) + 2.1.352 + 2.1.354 (#26): valid flags accepted by `/code-review`. */
 export const CODE_REVIEW_VALID_FLAGS = [
   '--fix',
   '--comment',
   '--stack',
+  '--base',
   '--max-findings',
   '--include-nits',
   '--include-pre-existing',
@@ -249,14 +283,19 @@ export function parseCodeReviewArgs(
   includeNits: boolean
   /** Official 2.1.348 / 2.1.352: `--include-pre-existing` includes pre-existing bugs. */
   includePreExisting: boolean
+  /** Official 2.1.354 (#26): `--base <branch>` reviews `<base>...HEAD` (your changes vs base). */
+  base?: string
+  /** Official 2.1.354 (#26): `--base` passed without a branch name. */
+  baseIgnored: boolean
   /** Official 2.1.349 (#395): unrecognized `--*` flags (e.g. `--fixx`). */
   unknownFlags: string[]
   /** Official 2.1.349 (#395): formatted error naming mistyped flags and valid flags. */
   unknownFlagsError?: string
 } {
   const maxFlag = parseCodeReviewMaxFindingsFlag(args)
+  const baseFlag = parseCodeReviewBaseFlag(maxFlag.rest)
   const { rawFirstToken, flags, unknownFlags, rest } = parseCodeReviewFlagArgs(
-    maxFlag.rest,
+    baseFlag.rest,
   )
   const comment = flags.has('comment')
   const fix = flags.has('fix')
@@ -274,6 +313,8 @@ export function parseCodeReviewArgs(
   const maxFields = {
     maxFindings: maxFlag.maxFindings,
     maxFindingsIgnored: maxFlag.maxFindingsIgnored,
+    ...(baseFlag.base !== undefined ? { base: baseFlag.base } : {}),
+    baseIgnored: baseFlag.baseIgnored,
     post,
     noPost,
     stack,
@@ -637,6 +678,7 @@ export function buildPrompt(
   reviewMdText = '',
   extraFlags?: {
     stack?: boolean
+    base?: string
     includeNits?: boolean
     includePreExisting?: boolean
   },
@@ -646,6 +688,11 @@ export function buildPrompt(
 
   const stackInstr = extraFlags?.stack
     ? '\n\n## Branch Stack Review (--stack)\nThe `--stack` flag was passed. Review the entire branch stack from the base branch (e.g. `origin/main...HEAD`) plus any uncommitted changes, rather than only the current branch in a Graphite or git-town stack.'
+    : ''
+
+  const baseBranch = extraFlags?.base
+  const baseInstr = baseBranch
+    ? `\n\n## Base Branch Comparison (--base ${baseBranch})\nThe \`--base ${baseBranch}\` flag specifies the base branch to compare YOUR OWN changes against. Review the diff of your current branch and uncommitted changes relative to \`${baseBranch}\` by running \`git diff ${baseBranch}...HEAD\` (merge-base of \`${baseBranch}\` and \`HEAD\` to \`HEAD\`, i.e. \`git merge-base ${baseBranch} HEAD\`) plus any uncommitted working tree changes (\`git diff HEAD\`). Do NOT review commits on \`${baseBranch}\` itself and do NOT invert the diff direction to \`HEAD...${baseBranch}\`.`
     : ''
 
   const severityFilterNotes: string[] = []
@@ -663,8 +710,10 @@ export function buildPrompt(
     severityFilterNotes.length > 0 ? severityFilterNotes.join('\n') : ''
 
   const targetInstr = target
-    ? `Review target: \`${target}\`\n\nIf this is a PR number, run \`gh pr diff ${target}\` to get the diff. If it's a file path, read the file. If empty, review the current git diff (\`git diff HEAD\`).${stackInstr}`
-    : `Review the current changes: run \`git diff HEAD\` (or \`git diff --cached\` if staged).${stackInstr}`
+    ? `Review target: \`${target}\`\n\nIf this is a PR number, run \`gh pr diff ${target}\` to get the diff. If it's a file path, read the file. If empty, review the current git diff (\`git diff HEAD\`).${baseInstr}${stackInstr}`
+    : baseBranch
+      ? `Review your changes against base branch \`${baseBranch}\`: run \`git diff ${baseBranch}...HEAD\` (plus any uncommitted changes via \`git diff HEAD\`).${baseInstr}${stackInstr}`
+      : `Review the current changes: run \`git diff HEAD\` (or \`git diff --cached\` if staged).${stackInstr}`
 
   const cap =
     maxFindingsCap === 'all'
@@ -958,6 +1007,7 @@ const codeReview = {
       reusedLastEffort,
       maxFindings,
       maxFindingsIgnored,
+      base,
       post,
       stack,
       includeNits,
@@ -1023,12 +1073,13 @@ const codeReview = {
       const { findReviewMd, isValidGitDiffRange, reviewMdSection } =
         await import('./review/reviewMd.js')
       const firstToken = target.split(' ', 1)[0] ?? ''
+      const effectiveRangeTarget = !target && base ? `${base}...HEAD` : target
       const diffRange =
-        !target ||
-        (target === `${firstToken} plus uncommitted changes` &&
+        !effectiveRangeTarget ||
+        (effectiveRangeTarget === `${firstToken} plus uncommitted changes` &&
           isValidGitDiffRange(firstToken) !== undefined)
           ? ''
-          : isValidGitDiffRange(target)
+          : isValidGitDiffRange(effectiveRangeTarget)
       const permissionContext = context.getAppState?.()
         ?.toolPermissionContext ?? {
         mode: 'default' as const,
@@ -1080,7 +1131,7 @@ const codeReview = {
       cell,
       usesReportFindings,
       reviewMdText,
-      { stack, includeNits, includePreExisting },
+      { stack, base, includeNits, includePreExisting },
     )
     return [{ type: 'text', text: prompt }]
   },
