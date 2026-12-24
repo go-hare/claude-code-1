@@ -264,6 +264,62 @@ export function detectCloudEgressProxyDenial(
   return 'Outbound network request blocked by the cloud environment egress proxy (HTTP 403/proxy_denied). Add the destination domain to network_allowed_domains if access is intended.'
 }
 
+const ALREADY_USES_NODE_ENV_PROXY_RE =
+  /(?:^|[\s;&|(])(?:NODE_USE_ENV_PROXY=1\b|[^|\n]*--use-env-proxy\b)/
+const NODE_COMMAND_OR_STACK_RE =
+  /(?:^|[\s;&|(])(?:node|npm|npx|tsx|ts-node|vitest|jest|pnpm|yarn|next|vite)\b|node:internal\/|node:(?:http|https)|undici|TypeError:\s*fetch failed|UND_ERR_/i
+const NODE_SANDBOX_NETWORK_ERR_RE =
+  /(?:TypeError:\s*fetch failed|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET|ERR_SOCKET_CONNECTION_TIMEOUT|ECONNREFUSED|ENETUNREACH|EHOSTUNREACH|EAI_AGAIN|ENOTFOUND|EPERM\b[^\n]*(?:connect|socket|fetch|https?)|EACCES\b[^\n]*(?:connect|socket|fetch|https?)|getaddrinfo\s+(?:ENOTFOUND|EAI_AGAIN)|connect\s+(?:ECONNREFUSED|ENETUNREACH|EHOSTUNREACH|EPERM|EACCES))/i
+
+/**
+ * Official 2.1.352 (#338): Guidance appended when a Node.js program using
+ * built-in `fetch`/`http`/`https` fails to reach an allowed host inside the
+ * macOS/Linux sandbox because Node skips the sandbox proxy without
+ * `NODE_USE_ENV_PROXY=1`.
+ */
+export const NODE_USE_ENV_PROXY_SANDBOX_HINT =
+  "If a Node.js program in this sandbox hit that network error: Node's built-in fetch, http and https skip the sandbox's proxy by default, so they cannot reach even allowed hosts. If the output shows that earlier steps took effect (a commit, a version bump, a database write), rerunning the command would do them twice: read the script first and repeat only the failed step. Otherwise, if the request is needed, rerun it in the sandbox with NODE_USE_ENV_PROXY=1 in front of the program (needs Node 22.21+ or 24.5+). Do not retry a host that the sandbox or the user refused. Leave the variable off other commands: it does not help database clients, and it can misroute requests to local servers."
+
+/**
+ * Official 2.1.352 (#338): Detect Node.js `fetch`/`http`/`https` network
+ * failures in the macOS/Linux sandbox where `NODE_USE_ENV_PROXY=1` was not set
+ * and the failure was not caused by a proxy-refused host.
+ */
+export function getNodeEnvProxySandboxHint(
+  command: string,
+  output: string,
+  opts: {
+    platform?: string
+    sandboxEnabled?: boolean
+    hasBlockedHost?: boolean
+  } = {},
+): string | undefined {
+  const {
+    platform = process.platform,
+    sandboxEnabled = true,
+    hasBlockedHost = false,
+  } = opts
+  if (!sandboxEnabled || hasBlockedHost) return undefined
+  if (
+    platform !== 'darwin' &&
+    platform !== 'macos' &&
+    platform !== 'linux' &&
+    platform !== 'wsl'
+  ) {
+    return undefined
+  }
+  if (ALREADY_USES_NODE_ENV_PROXY_RE.test(command)) return undefined
+  if (!output) return undefined
+  if (!NODE_SANDBOX_NETWORK_ERR_RE.test(output)) return undefined
+  if (
+    !NODE_COMMAND_OR_STACK_RE.test(command) &&
+    !NODE_COMMAND_OR_STACK_RE.test(output)
+  ) {
+    return undefined
+  }
+  return NODE_USE_ENV_PROXY_SANDBOX_HINT
+}
+
 const PIPED_XCODE_TEST_RE =
   /\bxcodebuild\b[^|\n]*(?:\btest\b|\btest-without-building\b)[^|\n]*\|/i
 const PIPED_SWIFT_TEST_RE = /\bswift\s+test\b[^|\n]*\|/i

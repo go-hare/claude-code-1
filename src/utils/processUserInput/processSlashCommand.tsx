@@ -2385,11 +2385,15 @@ async function getMessagesForSlashCommand(
     }
   } catch (e) {
     if (e instanceof MalformedCommandError) {
+      // Official 2.1.346 (#652): tag MalformedCommandError with
+      // `<local-command-stderr>` so `claude -p` text/JSON exits with status 1
+      // when a skill or custom command fails to build its prompt (e.g. its
+      // embedded shell command fails).
       return {
         messages: [
           createUserMessage({
             content: prepareUserContent({
-              inputString: e.message,
+              inputString: `<local-command-stderr>${e.message}</local-command-stderr>`,
               precedingInputBlocks,
             }),
           }),

@@ -2201,11 +2201,6 @@ export function resolveMaxRetriesOverride(
   return n
 }
 
-/** Official ENABLE_XAA densable. */
-export function isXaaEnvEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
-  return isEnvTruthy(env.CLAUDE_CODE_ENABLE_XAA)
-}
-
 /** Official DISABLE_LOCAL_GATES densable. */
 export function isLocalGatesDisabled(
   env: NodeJS.ProcessEnv = process.env,

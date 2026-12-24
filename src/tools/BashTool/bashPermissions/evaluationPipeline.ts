@@ -111,6 +111,7 @@ import {
   checkSandboxFilesystemAskPaths,
   checkSemanticsDeny,
   enforceDangerouslyDisableSandboxAsk,
+  enforceUnsandboxedVarAssignWithStartupFileAsk,
   filterCdCwdSubcommands,
   hasLegacyStdinCodeInterpreter,
   hasNonSandboxOverridableAsk,
@@ -262,9 +263,13 @@ export async function bashToolHasPermission(
     input,
     context,
   )
-  return enforceDangerouslyDisableSandboxAsk(
+  return enforceUnsandboxedVarAssignWithStartupFileAsk(
     input,
-    await applyBackgroundOperatorCircuitBreaker(input, result),
+    enforceDangerouslyDisableSandboxAsk(
+      input,
+      await applyBackgroundOperatorCircuitBreaker(input, result),
+    ),
+    astCapture.astResult,
   )
 }
 

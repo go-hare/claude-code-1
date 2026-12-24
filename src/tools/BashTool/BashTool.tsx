@@ -138,7 +138,7 @@ import { userFacingName as fileEditUserFacingName } from '../FileEditTool/UI.js'
 import { trackGitOperations } from '../shared/gitOperationTracking.js';
 import { bashToolHasPermission, commandHasAnyCd } from './bashPermissions.js';
 import { getGuardedRmLine, tryGuardDangerousRmAsk } from './dangerousRmGuard.js';
-import { interpretCommandResult } from './commandSemantics.js';
+import { getNodeEnvProxySandboxHint, interpretCommandResult } from './commandSemantics.js';
 import { getDefaultTimeoutMs, getMaxTimeoutMs, getSimplePrompt } from './prompt.js';
 import { isBashCommandReadOnly } from './readOnlyValidation.js';
 import { validateCoordinatorBashWriteAccess } from './coordinatorWriteValidation.js';
@@ -1749,7 +1749,19 @@ export const BashTool = Object.assign(
                   shouldUseSandbox(input) && SandboxManager.isSandboxingEnabled()
                     ? getSandboxedGitProtectedFileNote(originalStdout, result.code)
                     : undefined;
-                const extraSandboxNotes = [sandboxGitNote, keptInSandboxNote].filter(Boolean).join('\n');
+                // Official 2.1.352 (#338): when Node's built-in fetch/http/https
+                // fails with a network error inside the macOS/Linux sandbox, tell
+                // Claude to retry with NODE_USE_ENV_PROXY=1.
+                const nodeEnvProxyHint =
+                  shouldUseSandbox(input) && SandboxManager.isSandboxingEnabled() && interpretationResult.isError
+                    ? getNodeEnvProxySandboxHint(input.command, originalStdout, {
+                        sandboxEnabled: true,
+                        hasBlockedHost: baseOutputWithSbFailures.includes('<sandbox_violations>'),
+                      })
+                    : undefined;
+                const extraSandboxNotes = [sandboxGitNote, nodeEnvProxyHint, keptInSandboxNote]
+                  .filter(Boolean)
+                  .join('\n');
                 const outputWithSbFailures = extraSandboxNotes
                   ? `${baseOutputWithSbFailures}${baseOutputWithSbFailures && !baseOutputWithSbFailures.endsWith('\n') ? '\n' : ''}${extraSandboxNotes}`
                   : baseOutputWithSbFailures;

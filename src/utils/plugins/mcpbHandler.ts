@@ -1129,6 +1129,23 @@ export async function checkMcpbChanged(
  * @param providedUserConfig - User configuration values (for initial setup or reconfiguration)
  * @returns Success with MCP config, or needs-config status with schema
  */
+/**
+ * Official 2.1.352 (#350): Build placeholder user_config values (`${user_config.<key>}`)
+ * for every key declared in an MCPB/DXT manifest so `claude plugin list --json`
+ * displays the same `${user_config.*}` placeholders as non-bundle plugin servers
+ * without leaking stored secrets or dropping unconfigured servers.
+ */
+export function buildUserConfigPlaceholders(
+  schema: UserConfigSchema | undefined,
+): UserConfigValues {
+  const placeholders: UserConfigValues = {}
+  if (!schema) return placeholders
+  for (const key of Object.keys(schema)) {
+    placeholders[key] = `\${user_config.${key}}`
+  }
+  return placeholders
+}
+
 export async function loadMcpbFile(
   source: string,
   pluginPath: string,
@@ -1136,6 +1153,7 @@ export async function loadMcpbFile(
   onProgress?: ProgressCallback,
   providedUserConfig?: UserConfigValues,
   forceConfigDialog?: boolean,
+  options?: { preserveUserConfigPlaceholders?: boolean },
 ): Promise<McpbLoadResult | McpbNeedsConfigResult> {
   const fs = getFsImplementation()
   const cacheDir = getMcpbCacheDir(pluginPath)
@@ -1169,6 +1187,20 @@ export async function loadMcpbFile(
 
     // Check for user_config requirement
     if (manifest.user_config && Object.keys(manifest.user_config).length > 0) {
+      if (options?.preserveUserConfigPlaceholders) {
+        const mcpConfig = await generateMcpConfig(
+          manifest,
+          metadata.extractedPath,
+          buildUserConfigPlaceholders(manifest.user_config),
+        )
+        return {
+          manifest,
+          mcpConfig,
+          extractedPath: metadata.extractedPath,
+          contentHash: metadata.contentHash,
+        }
+      }
+
       // Server name from DXT manifest
       const serverName = manifest.name
 
@@ -1304,6 +1336,29 @@ export async function loadMcpbFile(
 
   // Check for user_config requirement
   if (manifest.user_config && Object.keys(manifest.user_config).length > 0) {
+    if (options?.preserveUserConfigPlaceholders) {
+      const mcpConfig = await generateMcpConfig(
+        manifest,
+        extractPath,
+        buildUserConfigPlaceholders(manifest.user_config),
+      )
+      const newMetadata: McpbCacheMetadata = {
+        source,
+        contentHash,
+        extractedPath: extractPath,
+        cachedAt: new Date().toISOString(),
+        lastChecked: new Date().toISOString(),
+        pluginIds: [pluginId],
+      }
+      await saveCacheMetadata(cacheDir, source, newMetadata)
+      return {
+        manifest,
+        mcpConfig,
+        extractedPath: extractPath,
+        contentHash,
+      }
+    }
+
     // Server name from DXT manifest
     const serverName = manifest.name
 

@@ -83,6 +83,40 @@ const proactiveModule =
 /* eslint-enable @typescript-eslint/no-require-imports */
 
 /**
+ * Official 2.1.354 (#133): Decide which permission mode `/rewind` should switch
+ * to when rewinding to `message`.
+ * - Prompts from before a resume or `/branch` keep the current permission mode,
+ *   EXCEPT a `plan` mode prompt still turns plan mode on.
+ * - Remote-sourced prompts never overwrite the local permission mode.
+ * - Prompts from the current session restore their recorded mode if different.
+ */
+export function resolveRewindPermissionMode(params: {
+  messagePermissionMode: InternalPermissionMode | undefined
+  currentMode: InternalPermissionMode
+  isRemoteSourced?: boolean
+  isBeforeResumeOrBranch?: boolean
+}): InternalPermissionMode | undefined {
+  const {
+    messagePermissionMode,
+    currentMode,
+    isRemoteSourced,
+    isBeforeResumeOrBranch,
+  } = params
+  if (!messagePermissionMode || isRemoteSourced) {
+    return undefined
+  }
+  if (isBeforeResumeOrBranch) {
+    if (messagePermissionMode === 'plan' && currentMode !== 'plan') {
+      return 'plan'
+    }
+    return undefined
+  }
+  return messagePermissionMode !== currentMode
+    ? messagePermissionMode
+    : undefined
+}
+
+/**
  * Manages conversation rewind, message restore, message actions (`copy`/`edit`),
  * code rewind (`onRestoreCode`), and message-selector partial summarization
  * (`onSummarize`).
@@ -126,6 +160,8 @@ export function useReplRewindAndActions(params: {
   mainLoopModel: string
   mainThreadAgentDefinition: AgentDefinition | undefined
   scrollPin: ScrollPin
+  /** Official 2.1.354 (#133): UUIDs of user prompts loaded from before a resume or `/branch`. */
+  preResumeMessageUuidsRef?: React.RefObject<Set<string>>
 }): {
   rewindConversationTo: (message: UserMessage) => void
   restoreMessageSync: (
@@ -175,6 +211,7 @@ export function useReplRewindAndActions(params: {
     mainLoopModel,
     mainThreadAgentDefinition,
     scrollPin,
+    preResumeMessageUuidsRef,
   } = params
 
   const rewindConversationTo = useCallback(
@@ -448,6 +485,9 @@ export function useReplRewindAndActions(params: {
         | undefined
       const isRemoteSourced =
         (message as { remoteSourced?: boolean }).remoteSourced === true
+      const isBeforeResumeOrBranch =
+        preResumeMessageUuidsRef?.current.has(message.uuid) === true ||
+        (message as { preResume?: boolean }).preResume === true
       setAppState(prev => ({
         ...prev,
         ...(restoredModelFromFallback !== undefined && {
@@ -462,24 +502,28 @@ export function useReplRewindAndActions(params: {
           generationRequestId: null,
         },
       }))
-      if (permMode && !isRemoteSourced) {
-        const currentCtx = store.getState().toolPermissionContext
-        if (currentCtx.mode !== permMode) {
-          const result = setPermissionModeWithGuards(
-            permMode,
-            currentCtx,
-            updater => {
-              setAppState(prev => ({
-                ...prev,
-                toolPermissionContext: updater(prev.toolPermissionContext),
-              }))
-            },
+      const currentCtx = store.getState().toolPermissionContext
+      const nextRewindMode = resolveRewindPermissionMode({
+        messagePermissionMode: permMode,
+        currentMode: currentCtx.mode as InternalPermissionMode,
+        isRemoteSourced,
+        isBeforeResumeOrBranch,
+      })
+      if (nextRewindMode) {
+        const result = setPermissionModeWithGuards(
+          nextRewindMode,
+          currentCtx,
+          updater => {
+            setAppState(prev => ({
+              ...prev,
+              toolPermissionContext: updater(prev.toolPermissionContext),
+            }))
+          },
+        )
+        if (!result.ok) {
+          logForDebugging(
+            `[rewind] did not restore permission mode ${nextRewindMode}: ${result.error}`,
           )
-          if (!result.ok) {
-            logForDebugging(
-              `[rewind] did not restore permission mode ${permMode}: ${result.error}`,
-            )
-          }
         }
       }
     },
@@ -491,6 +535,7 @@ export function useReplRewindAndActions(params: {
       readFileState,
       loadedNestedMemoryPathsRef,
       setConversationId,
+      preResumeMessageUuidsRef,
     ],
   )
 

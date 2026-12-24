@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'child_process'
 import { execa } from 'execa'
 import { realpathSync } from 'fs'
-import { mkdir, stat } from 'fs/promises'
+import { mkdir, mkdtemp, rm, stat } from 'fs/promises'
 import * as os from 'os'
 import { basename, dirname, join, relative, sep } from 'path'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from 'src/services/analytics/growthbook.js'
@@ -527,7 +527,10 @@ function getConfigFile(shellPath: string): string {
       ? '.bashrc'
       : '.profile'
 
-  const configPath = join(os.homedir(), fileName)
+  const homeDir =
+    (process.platform !== 'win32' ? process.env.HOME?.trim() : undefined) ||
+    os.homedir()
+  const configPath = join(homeDir, fileName)
 
   return configPath
 }
@@ -1052,9 +1055,22 @@ export async function getSnapshotScript(
  *
  * @returns Promise that resolves to the snapshot file path or undefined if creation failed
  */
+/**
+ * Official 2.1.349 (#416): In sandboxed sessions on macOS and Linux, shell
+ * startup files run in a fresh empty folder so project-only aliases, functions,
+ * and Claude Desktop shell startup variables do not load.
+ */
+export function shouldRunShellSnapshotInEmptyDir(
+  sandboxEnabled: boolean,
+  platform: ReturnType<typeof getPlatform> = getPlatform(),
+): boolean {
+  return sandboxEnabled && (platform === 'macos' || platform === 'linux')
+}
+
 export const createAndSaveSnapshot = async (
   binShell: string,
   pluginBinPaths: readonly string[] = [],
+  options?: { sandboxEnabled?: boolean },
 ): Promise<string | undefined> => {
   const shellType = binShell.includes('zsh')
     ? 'zsh'
@@ -1098,7 +1114,23 @@ export const createAndSaveSnapshot = async (
     // Ensure snapshots directory exists
     await mkdir(snapshotsDir, { recursive: true })
 
-    const captureShellExports = isDesktopNonWindowsClient()
+    const runInEmptyDir = shouldRunShellSnapshotInEmptyDir(
+      options?.sandboxEnabled === true,
+    )
+    const emptySnapshotDir = runInEmptyDir
+      ? await mkdtemp(join(os.tmpdir(), 'claude-shell-snapshot-cwd-'))
+      : undefined
+    const cleanupEmptySnapshotDir = (): void => {
+      if (emptySnapshotDir !== undefined) {
+        void rm(emptySnapshotDir, { recursive: true, force: true }).catch(
+          () => {},
+        )
+      }
+    }
+
+    // Official 2.1.349 (#416): in sandboxed macOS/Linux sessions, do not
+    // capture shell startup variables for Claude Desktop (set `env` in settings).
+    const captureShellExports = isDesktopNonWindowsClient() && !runInEmptyDir
     const shellExportsSlot = captureShellExports
       ? getCapturedShellExportsSlot()
       : undefined
@@ -1117,6 +1149,7 @@ export const createAndSaveSnapshot = async (
         binShell,
         ['-c', '-l', snapshotScript],
         {
+          ...(emptySnapshotDir !== undefined ? { cwd: emptySnapshotDir } : {}),
           env: {
             ...(() => {
               try {
@@ -1131,6 +1164,9 @@ export const createAndSaveSnapshot = async (
                 ) as typeof process.env
               }
             })(),
+            ...(emptySnapshotDir !== undefined
+              ? { PWD: emptySnapshotDir }
+              : {}),
             SHELL: binShell,
             GIT_EDITOR: 'true',
             // LOCAL (not official densable): same as Shell.ts spawn env.
@@ -1145,112 +1181,121 @@ export const createAndSaveSnapshot = async (
         },
         (error, stdout, stderr) => {
           void (async () => {
-            if (error) {
-              const execError = error as Error & {
-                killed?: boolean
-                signal?: string
-                code?: number
-              }
-              logForDebugging(
-                `Shell snapshot creation failed: ${error.message}`,
-              )
-              logForDebugging(`Error details:`)
-              logForDebugging(`  - Error code: ${execError?.code}`)
-              logForDebugging(`  - Error signal: ${execError?.signal}`)
-              logForDebugging(`  - Error killed: ${execError?.killed}`)
-              logForDebugging(`  - Shell path: ${binShell}`)
-              logForDebugging(`  - Config file: ${getConfigFile(binShell)}`)
-              logForDebugging(`  - Config file exists: ${configFileExists}`)
-              logForDebugging(`  - Working directory: ${getCwd()}`)
-              logForDebugging(`  - Claude home: ${getClaudeConfigHomeDir()}`)
-              logForDebugging(`Full snapshot script:\n${snapshotScript}`)
-              if (stdout) {
+            try {
+              if (error) {
+                const execError = error as Error & {
+                  killed?: boolean
+                  signal?: string
+                  code?: number
+                }
                 logForDebugging(
-                  `stdout output (${stdout.length} chars):\n${stdout.split(SHELL_EXPORTS_DELIMITER)[0]}`,
+                  `Shell snapshot creation failed: ${error.message}`,
                 )
+                logForDebugging(`Error details:`)
+                logForDebugging(`  - Error code: ${execError?.code}`)
+                logForDebugging(`  - Error signal: ${execError?.signal}`)
+                logForDebugging(`  - Error killed: ${execError?.killed}`)
+                logForDebugging(`  - Shell path: ${binShell}`)
+                logForDebugging(`  - Config file: ${getConfigFile(binShell)}`)
+                logForDebugging(`  - Config file exists: ${configFileExists}`)
+                logForDebugging(
+                  `  - Working directory: ${emptySnapshotDir ?? getCwd()}`,
+                )
+                logForDebugging(`  - Claude home: ${getClaudeConfigHomeDir()}`)
+                logForDebugging(`Full snapshot script:\n${snapshotScript}`)
+                if (stdout) {
+                  logForDebugging(
+                    `stdout output (${stdout.length} chars):\n${stdout.split(SHELL_EXPORTS_DELIMITER)[0]}`,
+                  )
+                } else {
+                  logForDebugging(`No stdout output captured`)
+                }
+                if (stderr) {
+                  logForDebugging(
+                    `stderr output (${stderr.length} chars): ${stderr}`,
+                  )
+                } else {
+                  logForDebugging(`No stderr output captured`)
+                }
+                logError(
+                  new Error(
+                    `Failed to create shell snapshot: ${error.message}`,
+                  ),
+                )
+                // Convert signal name to number if present
+                const signalNumber = execError?.signal
+                  ? os.constants.signals[
+                      execError.signal as keyof typeof os.constants.signals
+                    ]
+                  : undefined
+                logEvent('tengu_shell_snapshot_failed', {
+                  stderr_length: stderr?.length || 0,
+                  has_error_code: !!execError?.code,
+                  error_signal_number: signalNumber,
+                  error_killed: execError?.killed,
+                })
+                resolve(undefined)
               } else {
-                logForDebugging(`No stdout output captured`)
-              }
-              if (stderr) {
-                logForDebugging(
-                  `stderr output (${stderr.length} chars): ${stderr}`,
-                )
-              } else {
-                logForDebugging(`No stderr output captured`)
-              }
-              logError(
-                new Error(`Failed to create shell snapshot: ${error.message}`),
-              )
-              // Convert signal name to number if present
-              const signalNumber = execError?.signal
-                ? os.constants.signals[
-                    execError.signal as keyof typeof os.constants.signals
-                  ]
-                : undefined
-              logEvent('tengu_shell_snapshot_failed', {
-                stderr_length: stderr?.length || 0,
-                has_error_code: !!execError?.code,
-                error_signal_number: signalNumber,
-                error_killed: execError?.killed,
-              })
-              resolve(undefined)
-            } else {
-              let snapshotSize: number | undefined
-              try {
-                snapshotSize = (await stat(shellSnapshotPath)).size
-              } catch {
-                // Snapshot file not found
-              }
+                let snapshotSize: number | undefined
+                try {
+                  snapshotSize = (await stat(shellSnapshotPath)).size
+                } catch {
+                  // Snapshot file not found
+                }
 
-              if (snapshotSize !== undefined) {
-                logForDebugging(
-                  `Shell snapshot created successfully (${snapshotSize} bytes)`,
-                )
+                if (snapshotSize !== undefined) {
+                  logForDebugging(
+                    `Shell snapshot created successfully (${snapshotSize} bytes)`,
+                  )
 
-                // Register cleanup to remove snapshot on graceful shutdown
-                registerCleanup(async () => {
-                  try {
-                    await getFsImplementation().unlink(shellSnapshotPath)
-                    logForDebugging(
-                      `Cleaned up session snapshot: ${shellSnapshotPath}`,
-                    )
-                  } catch (cleanupError) {
-                    logForDebugging(
-                      `Error cleaning up session snapshot: ${cleanupError}`,
+                  // Register cleanup to remove snapshot on graceful shutdown
+                  registerCleanup(async () => {
+                    try {
+                      await getFsImplementation().unlink(shellSnapshotPath)
+                      logForDebugging(
+                        `Cleaned up session snapshot: ${shellSnapshotPath}`,
+                      )
+                    } catch (cleanupError) {
+                      logForDebugging(
+                        `Error cleaning up session snapshot: ${cleanupError}`,
+                      )
+                    }
+                  })
+
+                  if (captureShellExports && shellExportsSlot) {
+                    shellExportsSlot.exports ??= Object.fromEntries(
+                      parseShellExports(stdout),
                     )
                   }
-                })
 
-                if (captureShellExports && shellExportsSlot) {
-                  shellExportsSlot.exports ??= Object.fromEntries(
-                    parseShellExports(stdout),
-                  )
-                }
-
-                resolve(shellSnapshotPath)
-              } else {
-                logForDebugging(
-                  `Shell snapshot file not found after creation: ${shellSnapshotPath}`,
-                )
-                logForDebugging(
-                  `Checking if parent directory still exists: ${snapshotsDir}`,
-                )
-                try {
-                  const dirContents =
-                    await getFsImplementation().readdir(snapshotsDir)
+                  resolve(shellSnapshotPath)
+                } else {
                   logForDebugging(
-                    `Directory contains ${dirContents.length} files`,
+                    `Shell snapshot file not found after creation: ${shellSnapshotPath}`,
                   )
-                } catch {
                   logForDebugging(
-                    `Parent directory does not exist or is not accessible: ${snapshotsDir}`,
+                    `Checking if parent directory still exists: ${snapshotsDir}`,
                   )
+                  try {
+                    const dirContents =
+                      await getFsImplementation().readdir(snapshotsDir)
+                    logForDebugging(
+                      `Directory contains ${dirContents.length} files`,
+                    )
+                  } catch {
+                    logForDebugging(
+                      `Parent directory does not exist or is not accessible: ${snapshotsDir}`,
+                    )
+                  }
+                  logEvent('tengu_shell_unknown_error', {})
+                  resolve(undefined)
                 }
-                logEvent('tengu_shell_unknown_error', {})
-                resolve(undefined)
               }
+            } finally {
+              cleanupEmptySnapshotDir()
             }
           })().catch(cbError => {
+            cleanupEmptySnapshotDir()
             resolve(handleUnexpectedSnapshotError(cbError))
           })
         },

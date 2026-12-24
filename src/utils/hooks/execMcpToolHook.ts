@@ -91,9 +91,9 @@ export function isMcpToolHookConnectionOrSessionLostError(
 }
 
 /**
- * Official 2.1.353: `mcp_tool` hooks fail closed (block the guarded action)
- * when their MCP server connection or session is lost, unless the hook
- * explicitly specifies `"onFailure": "continue"`.
+ * Official 2.1.354 (#128): `mcp_tool` hooks retry once when their server
+ * restarts or drops its connection instead of blocking by default. Set
+ * `"onFailure": "block"` on the hook to block if the retry also fails.
  */
 export function shouldFailClosedMcpToolHook(
   hook: { type: string; onFailure?: 'continue' | 'block' },
@@ -102,7 +102,7 @@ export function shouldFailClosedMcpToolHook(
 ): boolean {
   if (hook.type !== 'mcp_tool') return false
   if (result.ok) return false
-  if (hook.onFailure === 'continue') return false
+  if (hook.onFailure !== 'block') return false
   if (MCP_FAIL_CLOSED_EXCLUDED_EVENTS.has(hookEvent)) return false
   return (
     result.connectionOrSessionLost === true ||
@@ -262,61 +262,126 @@ export async function execMcpToolHook(
         error: `MCP server '${hook.server}' not connected`,
         connectionOrSessionLost: true,
       }
-    const connection = createCombinedAbortSignal(combined.signal, {
-      timeoutMs: Math.min(remaining, getMcpTimeoutMs()),
-    })
-    let live: ConnectedMCPServer
-    let onAbort: (() => void) | undefined
-    try {
-      const aborted = new Promise<never>((_, reject) => {
-        onAbort = () =>
-          reject(new Error('MCP hook connection timed out or was cancelled'))
-        if (connection.signal.aborted) onAbort()
-        else
-          connection.signal.addEventListener('abort', onAbort, { once: true })
+    // Official 2.1.354 (#128): Retry once if the MCP server restarts or drops
+    // its connection mid-call so the hook can recover without blocking.
+    const maxAttempts = 2
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      let attemptClient: ConnectedMCPServer = client
+      if (attempt > 1) {
+        const refreshed = currentClients()?.find(
+          candidate => candidate.name === hook.server,
+        )
+        if (refreshed?.type === 'connected') {
+          attemptClient = refreshed
+        } else if (
+          refreshed?.type === 'pending' &&
+          !NON_BLOCKING_EVENTS.has(hookEvent)
+        ) {
+          const waited = await waitForClient(
+            hook.server,
+            Math.min(Math.max(1, deadline - Date.now()), getMcpTimeoutMs()),
+            combined.signal,
+          )
+          if (waited?.type === 'connected') {
+            attemptClient = waited
+          }
+        }
+      }
+      const attemptRemaining = deadline - Date.now()
+      if (attemptRemaining <= 0 || combined.signal.aborted) {
+        return { ok: false, body: '', aborted: true }
+      }
+      const connection = createCombinedAbortSignal(combined.signal, {
+        timeoutMs: Math.min(attemptRemaining, getMcpTimeoutMs()),
       })
-      live = await Promise.race([
-        ensureConnected(client, {
-          signal: connection.signal,
-          timeoutMs: Math.min(remaining, getMcpTimeoutMs()),
-          context: 'mcp_tool hook',
-        }),
-        aborted,
-      ])
-    } finally {
-      if (onAbort) connection.signal.removeEventListener('abort', onAbort)
-      connection.cleanup()
+      let live: ConnectedMCPServer
+      let onAbort: (() => void) | undefined
+      try {
+        try {
+          const aborted = new Promise<never>((_, reject) => {
+            onAbort = () =>
+              reject(
+                new Error('MCP hook connection timed out or was cancelled'),
+              )
+            if (connection.signal.aborted) onAbort()
+            else
+              connection.signal.addEventListener('abort', onAbort, {
+                once: true,
+              })
+          })
+          live = await Promise.race([
+            ensureConnected(attemptClient, {
+              signal: connection.signal,
+              timeoutMs: Math.min(attemptRemaining, getMcpTimeoutMs()),
+              context: 'mcp_tool hook',
+            }),
+            aborted,
+          ])
+        } finally {
+          if (onAbort) connection.signal.removeEventListener('abort', onAbort)
+          connection.cleanup()
+        }
+        if (combined.signal.aborted) {
+          return { ok: false, body: '', aborted: true }
+        }
+        if (memoryHookWithheld(live, hook.tool)) {
+          const error = `The account memory server's ${hook.tool} is not available to a hook in this session`
+          return { ok: false, body: '', error, withheld: true }
+        }
+        const memory = isAccountMemoryTool(live, 'memory_read')
+        const result = await live.client.callTool(
+          {
+            name: hook.tool,
+            arguments: args,
+            ...(memory
+              ? { _meta: { 'anthropic/memory.caller': 'worker' } }
+              : {}),
+          },
+          {
+            signal: combined.signal,
+            timeout: Math.max(1, deadline - Date.now()),
+          },
+        )
+        const body = Array.isArray(result.content)
+          ? result.content
+              .map(part =>
+                part.type === 'text' ? part.text : `[${part.type}]`,
+              )
+              .join('\n')
+          : ''
+        // Official #1910: 16 MiB cap on returned MCP hook answer.
+        if (Buffer.byteLength(body, 'utf8') > 16 * 1024 * 1024) {
+          const error = `MCP tool "${hook.tool}" on server "${hook.server}" gave no answer that could be read, because a message from the server was too large, so this hook gave no verdict. If this keeps happening, the tool must send a smaller answer.`
+          logForDebugging(`Hooks: mcp_tool hook refused — ${error}`, {
+            level: 'warn',
+          })
+          return { ok: false, body: '', error, withheld: true }
+        }
+        return result.isError
+          ? { ok: false, body, error: body || 'MCP tool returned an error' }
+          : { ok: true, body }
+      } catch (attemptError) {
+        if (
+          attempt < maxAttempts &&
+          !combined.signal.aborted &&
+          deadline - Date.now() > 0 &&
+          isMcpToolHookConnectionOrSessionLostError(attemptError)
+        ) {
+          logForDebugging(
+            `Hooks: mcp_tool hook '${hook.server}:${hook.tool}' lost connection (${errorMessage(attemptError)}); retrying once`,
+            { level: 'warn' },
+          )
+          continue
+        }
+        throw attemptError
+      }
     }
-    if (combined.signal.aborted) return { ok: false, body: '', aborted: true }
-    if (memoryHookWithheld(live, hook.tool)) {
-      const error = `The account memory server's ${hook.tool} is not available to a hook in this session`
-      return { ok: false, body: '', error, withheld: true }
+    return {
+      ok: false,
+      body: '',
+      error: `MCP server '${hook.server}' not connected`,
+      connectionOrSessionLost: true,
     }
-    const memory = isAccountMemoryTool(live, 'memory_read')
-    const result = await live.client.callTool(
-      {
-        name: hook.tool,
-        arguments: args,
-        ...(memory ? { _meta: { 'anthropic/memory.caller': 'worker' } } : {}),
-      },
-      { signal: combined.signal, timeout: Math.max(1, deadline - Date.now()) },
-    )
-    const body = Array.isArray(result.content)
-      ? result.content
-          .map(part => (part.type === 'text' ? part.text : `[${part.type}]`))
-          .join('\n')
-      : ''
-    // Official #1910: 16 MiB cap on returned MCP hook answer.
-    if (Buffer.byteLength(body, 'utf8') > 16 * 1024 * 1024) {
-      const error = `MCP tool "${hook.tool}" on server "${hook.server}" gave no answer that could be read, because a message from the server was too large, so this hook gave no verdict. If this keeps happening, the tool must send a smaller answer.`
-      logForDebugging(`Hooks: mcp_tool hook refused — ${error}`, {
-        level: 'warn',
-      })
-      return { ok: false, body: '', error, withheld: true }
-    }
-    return result.isError
-      ? { ok: false, body, error: body || 'MCP tool returned an error' }
-      : { ok: true, body }
   } catch (error) {
     const closeReason = (
       client as ConnectedMCPServer & {

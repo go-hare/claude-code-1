@@ -1,3 +1,4 @@
+import { homedir } from 'os'
 import { resolve } from 'path'
 import { isNativeToolDisabledInThisProcess } from 'src/Tool.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from 'src/services/analytics/growthbook.js'
@@ -20,6 +21,8 @@ import {
   isCurrentDirectoryBareGitRepo,
 } from 'src/utils/git.js'
 import type { PermissionResult } from 'src/utils/permissions/PermissionResult.js'
+import type { PermissionMode } from 'src/types/permissions.js'
+import { isAutoModeActive } from 'src/utils/permissions/autoModeState.js'
 import { getPlatform } from 'src/utils/platform.js'
 import { SandboxManager } from 'src/utils/sandbox/sandbox-adapter.js'
 import {
@@ -2456,18 +2459,33 @@ export function checkReadOnlyConstraints(
 }
 
 /**
- * Official 2.1.325 #2355 (`Cyo` / `qhr` @289958137):
- * When a read-only `git` command runs from a directory outside `originalCwd`,
- * verify that the git repository it resolves to belongs to the project, a
- * directory the user previously trusted, or a directory explicitly passed via
- * `--add-dir` (CLI `getAdditionalDirectoriesForClaudeMd()`), NOT merely from
- * the `permissions.additionalDirectories` setting.
+ * Official 2.1.325 #2355 (`Cyo` / `qhr` @289958137) + 2.1.349 #421:
+ * When a read-only `git` command (`git status`, `diff`, `log`, etc.) runs,
+ * verify that the git repository's TOP folder (`checkoutRoot` / canonical main
+ * repo root) is trusted — trusting only a subfolder inside the repository is
+ * NOT sufficient because git reads `.git/config` from the top folder.
+ *
+ * Exceptions:
+ * - Remote sessions (`CLAUDE_CODE_REMOTE`).
+ * - Auto mode (`permissionMode === 'auto'` or `isAutoModeActive()`): auto mode
+ *   handles safety classification without forcing a manual ask prompt.
+ * - Repository top folder itself matches `originalCwd`, persisted trust
+ *   (`isPathTrusted`), or an explicit CLI `--add-dir` (e.g. `--add-dir ~` if
+ *   the repository top folder is the user's home directory).
  */
 export function checkReadOnlyGitRepositoryTrust(
   cwd: string = getCwd(),
   originalCwd: string = getOriginalCwd(),
+  options?: { permissionMode?: PermissionMode },
 ): string | undefined {
   if (isEnvTruthy(process.env.CLAUDE_CODE_REMOTE)) {
+    return undefined
+  }
+  const effectiveAutoMode =
+    options?.permissionMode !== undefined
+      ? options.permissionMode === 'auto'
+      : isAutoModeActive()
+  if (effectiveAutoMode) {
     return undefined
   }
   const fs = getFsImplementation()
@@ -2478,55 +2496,55 @@ export function checkReadOnlyGitRepositoryTrust(
       return resolve(p)
     }
   }
-  const canonCwd = canon(cwd)
-  const canonOriginal = canon(originalCwd)
-  if (canonCwd === canonOriginal) {
-    return undefined
-  }
   const checkoutRoot = findGitRoot(cwd)
   if (checkoutRoot === null) {
     return undefined
   }
+  const canonOriginal = canon(originalCwd)
   const canonCheckout = canon(checkoutRoot)
   const canonCheckoutMain = canon(
     findCanonicalGitRoot(checkoutRoot) ?? checkoutRoot,
   )
 
-  const matchesRepo = (candidateDir: string): boolean => {
+  // Only trusting the repository's top folder (or its canonical main root)
+  // trusts its `.git/config`; trusting a subfolder strictly inside the repo
+  // does not.
+  const trustsTopFolder = (candidateDir: string): boolean => {
     const canonCand = canon(candidateDir)
-    if (canonCand === canonCheckout || canonCand === canonCheckoutMain) {
-      return true
-    }
-    const candGit = findGitRoot(candidateDir)
-    if (candGit !== null) {
-      const canonCandGit = canon(candGit)
-      const canonCandMain = canon(findCanonicalGitRoot(candGit) ?? candGit)
-      if (
-        canonCandGit === canonCheckout ||
-        canonCandMain === canonCheckoutMain
-      ) {
-        return true
-      }
-    }
-    return false
+    return canonCand === canonCheckout || canonCand === canonCheckoutMain
   }
 
-  // 1. Same repository as the project launch directory
-  if (matchesRepo(originalCwd)) {
+  // 1. Project launch directory is the repository's top folder (or canonical root)
+  if (trustsTopFolder(originalCwd)) {
     return undefined
   }
-  // 2. Persisted trust on this checkout or its canonical repo root
+  // 2. Persisted trust on this checkout's top folder or canonical repo root
   if (isPathTrusted(checkoutRoot) || isPathTrusted(canonCheckoutMain)) {
     return undefined
   }
-  // 3. Explicitly named with CLI `--add-dir` (NOT `additionalDirectories` setting)
+  // 3. Explicitly named with CLI `--add-dir` pointing to the repository's top folder
   for (const cliAddDir of getAdditionalDirectoriesForClaudeMd()) {
-    if (matchesRepo(cliAddDir)) {
+    if (trustsTopFolder(cliAddDir)) {
       return undefined
     }
   }
 
-  return `Git would use a repository that Claude Code cannot match to this project or to one you trusted. Its settings can make git run programs. If you trust it, start Claude Code there once and accept the trust dialog, or name it with --add-dir at the start, which also loads its skills and commands. Its folder: "${checkoutRoot}"`
+  const canonHome = canon(homedir())
+  const isHomeRepo =
+    canonCheckout === canonHome || canonCheckoutMain === canonHome
+  const originalInsideRepo =
+    canonOriginal !== canonCheckout &&
+    (canonOriginal.startsWith(`${canonCheckout}/`) ||
+      canonOriginal.startsWith(`${canonCheckout}\\`))
+
+  if (isHomeRepo) {
+    return `Git would use a repository at your home folder ("${checkoutRoot}"), and you only trusted a folder inside it. Its settings can make git run programs. Trust its top folder or pass --add-dir ~ when starting Claude Code.`
+  }
+  if (originalInsideRepo) {
+    return `Git would use a repository whose top folder ("${checkoutRoot}") is above the folder you trusted. Its settings can make git run programs. Trust its top folder (start Claude Code there once and accept the trust dialog) or pass --add-dir "${checkoutRoot}" at startup.`
+  }
+
+  return `Git would use a repository that Claude Code cannot match to this project or to one you trusted. Its settings can make git run programs. If you trust it, start Claude Code there once and accept the trust dialog, or name its top folder with --add-dir at the start, which also loads its skills and commands. Its folder: "${checkoutRoot}"`
 }
 
 export function isBashCommandReadOnly(input: BashToolInput): boolean {

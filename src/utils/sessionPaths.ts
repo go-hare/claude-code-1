@@ -242,6 +242,8 @@ export type AgentMetadata = {
   worktreePath?: string
   /** densable worktree branch name (paired with worktreePath). */
   worktreeBranch?: string
+  /** Official 2.1.354 (#29): records that this agent required worktree isolation. */
+  isolation?: 'worktree' | 'remote'
   /**
    * densable `cwd` — explicit cwd when not worktree-isolated (or host cwd
    * snapshot). Resume prefers meta.cwd, else live worktree path.

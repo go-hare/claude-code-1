@@ -99,7 +99,6 @@ import { ConfigurableShortcutHint } from '../ConfigurableShortcutHint.js';
 import { SentryErrorBoundary } from '../SentryErrorBoundary.js';
 import { interpolateColor, parseRGB, toRGBColor } from '../Spinner/utils.js';
 import { TokenWarning } from '../TokenWarning.js';
-import { SandboxPromptFooterHint } from './SandboxPromptFooterHint.js';
 import { isRemoteEnvEnabled } from '../../utils/residualFinalEnvGates.js';
 
 /* eslint-disable @typescript-eslint/no-require-imports */
@@ -1002,7 +1001,6 @@ function NotificationContent({
             </Box>
           )
         : null}
-      <SandboxPromptFooterHint />
       {isNotificationVisible(notifications.current, hold) && <NotificationBody notification={notifications.current} />}
       <MemoryUsageIndicator onShowingChange={onCriticalMemoryShowingChange} />
     </>

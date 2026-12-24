@@ -1398,7 +1398,6 @@ export const UNTRUSTED_WORKSPACE_STRIP_KEYS = [
   'allowedMcpServers',
   'skipWebFetchPreflight',
   'autoUploadSessions',
-  'xaaIdp',
   'claudeMdExcludes',
   'enableAllProjectMcpServers',
   'enabledMcpjsonServers',

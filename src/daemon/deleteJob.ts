@@ -44,6 +44,10 @@ import { killJobConfirmed, probeJobPresent } from './xyrRespawn.js'
 /** densable NHe — job short directory names are 8 hex chars. */
 export const JOB_SHORT_RE = /^[a-f0-9]{8}$/
 
+/** Official 2.1.354 (#46): full UUID session ID shown by `/status`. */
+export const FULL_SESSION_UUID_RE =
+  /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i
+
 export type KeptWorktreeReason =
   | 'dirty'
   | 'unpushed'
@@ -112,6 +116,8 @@ export function formatKeptWorktreeReason(
 /**
  * densable job short match: directory name under jobs/ starts with prefix.
  * densable NHe filter: only 8-char hex job dirs.
+ * Official 2.1.354 (#46): also accept the full session UUID shown by `/status`
+ * across `stop`, `attach`, `logs`, `respawn`, and `rm`.
  */
 export async function resolveJobShortByPrefix(
   prefix: string,
@@ -119,14 +125,39 @@ export async function resolveJobShortByPrefix(
   | { ok: true; short: string }
   | { ok: false; kind: 'none' | 'ambiguous'; matches: string[] }
 > {
+  const trimmed = prefix.trim()
+  if (!trimmed) return { ok: false, kind: 'none', matches: [] }
+  const lower = trimmed.toLowerCase()
   const base = getJobsBaseDir()
   const names = await readdir(base).catch(() => [] as string[])
-  const matches = names.filter(
-    n => JOB_SHORT_RE.test(n) && n.startsWith(prefix),
-  )
+  const shortDirs = names.filter(n => JOB_SHORT_RE.test(n))
+  const matches = shortDirs.filter(n => n.startsWith(lower))
   if (matches.length === 1) return { ok: true, short: matches[0]! }
-  if (matches.length === 0) return { ok: false, kind: 'none', matches: [] }
-  return { ok: false, kind: 'ambiguous', matches }
+  if (matches.length > 1) return { ok: false, kind: 'ambiguous', matches }
+
+  if (FULL_SESSION_UUID_RE.test(lower)) {
+    const uuidMatches: string[] = []
+    for (const short of shortDirs) {
+      const state = readBgJobState(short)
+      if (state?.sessionId?.toLowerCase() === lower) {
+        uuidMatches.push(short)
+      }
+    }
+    if (uuidMatches.length === 1) return { ok: true, short: uuidMatches[0]! }
+    if (uuidMatches.length > 1) {
+      return { ok: false, kind: 'ambiguous', matches: uuidMatches }
+    }
+    // Fallback only if the 8-hex prefix dir exists with no readable state.json
+    const shortPrefix = lower.slice(0, 8)
+    if (
+      shortDirs.includes(shortPrefix) &&
+      readBgJobState(shortPrefix) === null
+    ) {
+      return { ok: true, short: shortPrefix }
+    }
+  }
+
+  return { ok: false, kind: 'none', matches: [] }
 }
 
 /**
@@ -233,6 +264,34 @@ async function resolveWorktreeRecordPath(path: string): Promise<string> {
   return realpath(path).catch(() => path)
 }
 
+/**
+ * Official 2.1.354 (#28): check whether a sibling job's `worktreePath` or `cwd`
+ * is equal to or nested inside `wt` (`resolved` / `raw`).
+ */
+async function siblingPathMatchesOrInsideWorktree(
+  candidatePath: string | undefined,
+  resolved: string,
+  raw: string,
+): Promise<'match' | 'no_match' | 'unverifiable'> {
+  if (!candidatePath) return 'no_match'
+  const direct = worktreeRecordPathMatch(candidatePath, resolved, raw)
+  if (direct === 'match' || direct === 'unverifiable') return direct
+  if (
+    pathIsInsideWorktree(candidatePath, resolved) ||
+    pathIsInsideWorktree(candidatePath, raw)
+  ) {
+    return 'match'
+  }
+  const realCandidate = await resolveWorktreeRecordPath(candidatePath)
+  if (
+    worktreePathsIdentityEqual(realCandidate, resolved) ||
+    pathIsInsideWorktree(realCandidate, resolved)
+  ) {
+    return 'match'
+  }
+  return 'no_match'
+}
+
 /** densable El — another non-terminal job claims the same worktree (Ha/Ka). */
 async function worktreeClaimedByOtherJob(
   short: string,
@@ -244,32 +303,49 @@ async function worktreeClaimedByOtherJob(
   )
   for (const j of jobs) {
     if (j.short === short) continue
-    if (!j.state.worktreePath) continue
     if (isTerminalState(j.state)) continue
-    const hit = worktreeRecordPathMatch(j.state.worktreePath, resolved, raw)
-    if (hit === 'match' || hit === 'unverifiable') return true
-    const other = await resolveWorktreeRecordPath(j.state.worktreePath)
-    if (worktreePathsIdentityEqual(other, resolved)) return true
+    if (j.state.worktreePath) {
+      const hit = await siblingPathMatchesOrInsideWorktree(
+        j.state.worktreePath,
+        resolved,
+        raw,
+      )
+      if (hit === 'match' || hit === 'unverifiable') return true
+    }
+    if (j.state.cwd) {
+      const cwdHit = await siblingPathMatchesOrInsideWorktree(
+        j.state.cwd,
+        resolved,
+        raw,
+      )
+      if (cwdHit === 'match') return true
+    }
   }
   return false
 }
 
+export type SiblingSettledWorktreeMatch =
+  | { kind: 'claimed'; siblingShort: string; siblingCwd?: string }
+  | { kind: 'unreadable' }
+  | null
+
 /**
- * densable Al — sibling settled job recorded the same path.
+ * densable Al + Official 2.1.354 (#28) — sibling settled/stopped job recorded
+ * the same worktree path OR was started inside this worktree (`cwd` inside `wt`).
  * readdir ENOENT → skip (null). Unreadable sibling → unreadable.
  */
-async function siblingSettledWorktreeRecord(
+export async function findSiblingSettledWorktreeRecord(
   short: string,
   resolved: string,
   raw: string,
-): Promise<'claimed' | 'unreadable' | null> {
+): Promise<SiblingSettledWorktreeMatch> {
   const base = getJobsBaseDir()
   let names: string[]
   try {
     names = await readdir(base)
   } catch (error) {
     if (isENOENT(error)) return null
-    return 'unreadable'
+    return { kind: 'unreadable' }
   }
   for (const name of names) {
     if (name === short || name.startsWith('.')) continue
@@ -279,22 +355,48 @@ async function siblingSettledWorktreeRecord(
       rawState = await readFile(stateFile, 'utf-8')
     } catch (error) {
       if (isENOENT(error) || getErrnoCode(error) === 'ENOTDIR') continue
-      return 'unreadable'
+      return { kind: 'unreadable' }
     }
     let state: BgJobState
     try {
       state = JSON.parse(rawState) as BgJobState
     } catch {
-      return 'unreadable'
+      return { kind: 'unreadable' }
     }
-    if (!state.worktreePath || !isTerminalState(state)) continue
-    const hit = worktreeRecordPathMatch(state.worktreePath, resolved, raw)
-    if (hit === 'match') return 'claimed'
-    if (hit === 'unverifiable') return 'unreadable'
-    const other = await resolveWorktreeRecordPath(state.worktreePath)
-    if (worktreePathsIdentityEqual(other, resolved)) return 'claimed'
+    if (!isTerminalState(state)) continue
+    if (state.worktreePath) {
+      const hit = await siblingPathMatchesOrInsideWorktree(
+        state.worktreePath,
+        resolved,
+        raw,
+      )
+      if (hit === 'match') {
+        return { kind: 'claimed', siblingShort: name, siblingCwd: state.cwd }
+      }
+      if (hit === 'unverifiable') return { kind: 'unreadable' }
+    }
+    if (state.cwd) {
+      const cwdHit = await siblingPathMatchesOrInsideWorktree(
+        state.cwd,
+        resolved,
+        raw,
+      )
+      if (cwdHit === 'match') {
+        return { kind: 'claimed', siblingShort: name, siblingCwd: state.cwd }
+      }
+    }
   }
   return null
+}
+
+async function siblingSettledWorktreeRecord(
+  short: string,
+  resolved: string,
+  raw: string,
+): Promise<'claimed' | 'unreadable' | null> {
+  const match = await findSiblingSettledWorktreeRecord(short, resolved, raw)
+  if (!match) return null
+  return match.kind
 }
 
 async function jobStateFilePresence(
@@ -542,6 +644,42 @@ export async function deleteJob(
           `deleteJob: ${wt} is the working directory of a live session (pid ${occupant.pid}, ${occupant.kind}) — not ours to remove`,
           { level: 'warn' },
         )
+      }
+    }
+    // Official 2.1.354 (#28): never remove a worktree that holds uncommitted
+    // changes belonging to another stopped session started inside it — even
+    // when deleting the outer session with `force: true`.
+    if (
+      keptReason === undefined &&
+      (await worktreePathPresence(wt)) === 'present'
+    ) {
+      const stoppedSibling = await findSiblingSettledWorktreeRecord(
+        short,
+        resolved,
+        wt,
+      )
+      if (stoppedSibling?.kind === 'claimed') {
+        let siblingHasUncommittedChanges = dirty && !gitError
+        if (
+          !siblingHasUncommittedChanges &&
+          stoppedSibling.siblingCwd &&
+          !worktreePathsIdentityEqual(stoppedSibling.siblingCwd, resolved)
+        ) {
+          const siblingStatus = await worktreeDirtyAndGitError(
+            stoppedSibling.siblingCwd,
+            { hookBased: state.worktreeHookBased },
+          )
+          siblingHasUncommittedChanges =
+            siblingStatus.dirty && !siblingStatus.gitError
+        }
+        if (siblingHasUncommittedChanges) {
+          logForDebugging(
+            `deleteJob: ${wt} has uncommitted changes and stopped session ${stoppedSibling.siblingShort} was started inside it — keeping worktree`,
+            { level: 'warn' },
+          )
+          keptReason = 'shared_record'
+          keptErrorSummary = `stopped session ${stoppedSibling.siblingShort} has uncommitted changes inside this worktree`
+        }
       }
     }
     if (keptReason === undefined && dirty && !gitError && !opts.force) {

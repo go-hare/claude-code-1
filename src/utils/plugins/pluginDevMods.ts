@@ -1452,6 +1452,33 @@ export type DevModReloadStatusEvent =
   | { kind: 'folder-paused' }
   | { kind: 'removed'; stayedLoaded: boolean }
 
+/**
+ * Official 2.1.347 (#592): Routine mod lifecycle events (successful loads and
+ * reloads) stay out of the transcript; failures and actionable status lines
+ * still show.
+ */
+export function isRoutineDevModReloadEvent(
+  event: DevModReloadStatusEvent,
+): boolean {
+  return event.kind === 'reloaded' && event.refused === undefined
+}
+
+export function emitDevModReloadStatus(
+  plugin: string,
+  event: DevModReloadStatusEvent,
+): void {
+  const line = formatDevModReloadStatus(event)
+  if (line === undefined) return
+  const { recordPluginUiLog, recordPluginUiLogDebug } =
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    require('./pluginUiLog.js') as typeof import('./pluginUiLog.js')
+  if (isRoutineDevModReloadEvent(event)) {
+    recordPluginUiLogDebug(plugin, line)
+  } else {
+    recordPluginUiLog(plugin, line)
+  }
+}
+
 /** Upstream v2.1.304 `Yfo` / `Vfo` — human-readable mod status lines. */
 export function formatDevModReloadStatus(
   event: DevModReloadStatusEvent,
@@ -1522,7 +1549,7 @@ function devModLine(outcome: DevModLoad, loaded: boolean): string | undefined {
 }
 
 function recordDevModLines(folder: string, outcome: DevModLoad): void {
-  const { recordPluginUiLog } =
+  const { recordPluginUiLog, recordPluginUiLogDebug } =
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     require('./pluginUiLog.js') as typeof import('./pluginUiLog.js')
   const present = listPluginDevModChildren(folder) ?? []
@@ -1550,7 +1577,9 @@ function recordDevModLines(folder: string, outcome: DevModLoad): void {
     if (child === undefined) continue
     loadedChild.add(child)
     const text = devModLine('reloaded', true)
-    if (text !== undefined) recordPluginUiLog(plugin.name, text)
+    // Official 2.1.347 (#592): keep routine mod load lines out of the transcript
+    // (debug log only); failures / not-loaded lines still show below.
+    if (text !== undefined) recordPluginUiLogDebug(plugin.name, text)
   }
   const missing = devModLine('reloaded', false)
   if (missing === undefined) return

@@ -120,8 +120,6 @@ export function shouldSkipMcpNeedsReauthNotification(opts: {
    */
   configObject?: unknown
   url?: string
-  oauthXaa?: boolean
-  xaaEnabled: boolean
   isFirstPartyProvider: boolean
   hasClaudeAiAccessToken: boolean
 }): boolean {
@@ -129,10 +127,6 @@ export function shouldSkipMcpNeedsReauthNotification(opts: {
     // densable only special-cases sse/http for the silent gate; other types
     // still get the toast if emit fired (emit only from OAuth refresh).
     return false
-  }
-  // densable: oKn(...) || (Zge() && oauth.xaa) — XAA branch is OR'd outside oKn
-  if (opts.xaaEnabled && opts.oauthXaa) {
-    return true
   }
   // oKn = n5e || DYt || (Fce && firstParty && hasClaude)
   if (

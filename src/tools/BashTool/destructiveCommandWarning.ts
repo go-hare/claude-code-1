@@ -110,3 +110,118 @@ export function getDestructiveCommandWarning(command: string): string | null {
   }
   return null
 }
+
+const COMPOUND_OR_META_RE = /[;&|\n\r<>`]|(?:\$\()/
+
+function tokenizeSimpleShellWords(command: string): string[] | null {
+  const words: string[] = []
+  let current = ''
+  let quote: "'" | '"' | null = null
+  let hasToken = false
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null
+      } else {
+        current += ch
+      }
+      continue
+    }
+    if (quote === '"') {
+      if (ch === '\\' && i + 1 < command.length) {
+        current += command[i + 1]!
+        i++
+      } else if (ch === '"') {
+        quote = null
+      } else {
+        current += ch
+      }
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch
+      hasToken = true
+      continue
+    }
+    if (ch === '\\' && i + 1 < command.length) {
+      current += command[i + 1]!
+      hasToken = true
+      i++
+      continue
+    }
+    if (ch === ' ' || ch === '\t') {
+      if (hasToken) {
+        words.push(current)
+        current = ''
+        hasToken = false
+      }
+      continue
+    }
+    current += ch
+    hasToken = true
+  }
+  if (quote !== null) return null
+  if (hasToken) words.push(current)
+  return words
+}
+
+function isRelativeRmOperand(operand: string): boolean {
+  if (!operand) return false
+  if (
+    operand.startsWith('/') ||
+    operand.startsWith('~') ||
+    operand.startsWith('$') ||
+    /^[A-Za-z]:[\\/]/.test(operand)
+  ) {
+    return false
+  }
+  return true
+}
+
+/**
+ * Official 2.1.353 (#235): For a standalone `rm -r` command with at least one
+ * relative path operand (e.g., `rm -rf build`), return the folder the command
+ * runs in so the Bash permission prompt can show it clearly.
+ */
+export function getStandaloneRecursiveRmWorkingDir(
+  command: string,
+  cwd: string,
+): string | null {
+  const trimmed = command.trim()
+  if (!trimmed || trimmed.length > MAX_DESTRUCTIVE_SCAN_LEN) return null
+  if (COMPOUND_OR_META_RE.test(trimmed)) return null
+
+  const words = tokenizeSimpleShellWords(trimmed)
+  if (!words || words.length < 3) return null
+
+  const exe = words[0]!
+  if (exe !== 'rm' && exe !== '/bin/rm' && exe !== '/usr/bin/rm') {
+    return null
+  }
+
+  let hasRecursive = false
+  let endOfFlags = false
+  const operands: string[] = []
+
+  for (let i = 1; i < words.length; i++) {
+    const arg = words[i]!
+    if (!endOfFlags && arg === '--') {
+      endOfFlags = true
+      continue
+    }
+    if (!endOfFlags && arg.startsWith('-') && arg.length > 1) {
+      if (arg === '--recursive') {
+        hasRecursive = true
+      } else if (!arg.startsWith('--') && /[rR]/.test(arg.slice(1))) {
+        hasRecursive = true
+      }
+      continue
+    }
+    operands.push(arg)
+  }
+
+  if (!hasRecursive || operands.length === 0) return null
+  if (!operands.some(isRelativeRmOperand)) return null
+  return cwd
+}

@@ -52,7 +52,6 @@ describe('mcp reauth signal + gate (densable 2.1.216 #19)', () => {
       shouldSkipMcpNeedsReauthNotification({
         configType: 'http',
         headers: { Authorization: 'Bearer x' },
-        xaaEnabled: false,
         isFirstPartyProvider: true,
         hasClaudeAiAccessToken: false,
       }),
@@ -65,7 +64,6 @@ describe('mcp reauth signal + gate (densable 2.1.216 #19)', () => {
       shouldSkipMcpNeedsReauthNotification({
         configType: 'sse',
         // no configObject mark
-        xaaEnabled: false,
         isFirstPartyProvider: true,
         hasClaudeAiAccessToken: true,
       }),
@@ -77,7 +75,6 @@ describe('mcp reauth signal + gate (densable 2.1.216 #19)', () => {
       shouldSkipMcpNeedsReauthNotification({
         configType: 'http',
         configObject: cfg,
-        xaaEnabled: false,
         isFirstPartyProvider: true,
         hasClaudeAiAccessToken: true,
       }),
@@ -89,7 +86,6 @@ describe('mcp reauth signal + gate (densable 2.1.216 #19)', () => {
       shouldSkipMcpNeedsReauthNotification({
         configType: 'http',
         configObject: cfg,
-        xaaEnabled: false,
         isFirstPartyProvider: true,
         hasClaudeAiAccessToken: true,
       }),
@@ -100,7 +96,6 @@ describe('mcp reauth signal + gate (densable 2.1.216 #19)', () => {
       shouldSkipMcpNeedsReauthNotification({
         configType: 'http',
         configObject: { type: 'http', headersHelper: 'mint.sh' },
-        xaaEnabled: false,
         isFirstPartyProvider: true,
         hasClaudeAiAccessToken: true,
       }),
@@ -112,28 +107,6 @@ describe('mcp reauth signal + gate (densable 2.1.216 #19)', () => {
       shouldSkipMcpNeedsReauthNotification({
         configType: 'http',
         headers: { 'X-Custom': '1' },
-        xaaEnabled: false,
-        isFirstPartyProvider: true,
-        hasClaudeAiAccessToken: true,
-      }),
-    ).toBe(false)
-  })
-
-  test('shouldSkip: XAA when enabled', () => {
-    expect(
-      shouldSkipMcpNeedsReauthNotification({
-        configType: 'http',
-        oauthXaa: true,
-        xaaEnabled: true,
-        isFirstPartyProvider: true,
-        hasClaudeAiAccessToken: true,
-      }),
-    ).toBe(true)
-    expect(
-      shouldSkipMcpNeedsReauthNotification({
-        configType: 'http',
-        oauthXaa: true,
-        xaaEnabled: false,
         isFirstPartyProvider: true,
         hasClaudeAiAccessToken: true,
       }),
@@ -147,7 +120,6 @@ describe('mcp reauth signal + gate (densable 2.1.216 #19)', () => {
       shouldSkipMcpNeedsReauthNotification({
         configType: 'http',
         url,
-        xaaEnabled: false,
         isFirstPartyProvider: true,
         hasClaudeAiAccessToken: true,
       }),
@@ -156,7 +128,6 @@ describe('mcp reauth signal + gate (densable 2.1.216 #19)', () => {
       shouldSkipMcpNeedsReauthNotification({
         configType: 'http',
         url,
-        xaaEnabled: false,
         isFirstPartyProvider: false,
         hasClaudeAiAccessToken: true,
       }),
@@ -165,7 +136,6 @@ describe('mcp reauth signal + gate (densable 2.1.216 #19)', () => {
       shouldSkipMcpNeedsReauthNotification({
         configType: 'http',
         url,
-        xaaEnabled: false,
         isFirstPartyProvider: true,
         hasClaudeAiAccessToken: false,
       }),
@@ -177,7 +147,6 @@ describe('mcp reauth signal + gate (densable 2.1.216 #19)', () => {
       shouldSkipMcpNeedsReauthNotification({
         configType: 'http',
         url: 'https://mcp.example.com',
-        xaaEnabled: false,
         isFirstPartyProvider: true,
         hasClaudeAiAccessToken: true,
       }),

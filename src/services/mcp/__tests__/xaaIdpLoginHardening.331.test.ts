@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { createServer, type RequestListener, type Server } from 'node:http'
 import { brotliCompressSync, deflateSync, gzipSync } from 'node:zlib'
 import type { ssrfGuardedLookup } from '../../../utils/hooks/ssrfGuard.js'
-import { executeSsrfBoundFetchHop } from '../xaaIdpLogin.js'
+import { executeSsrfBoundFetchHop } from '../auth/ssrfOidcFetch.js'
 
 const servers: Server[] = []
 

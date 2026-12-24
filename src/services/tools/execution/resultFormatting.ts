@@ -409,12 +409,17 @@ export function rebuildMessagesWithReplacedToolResult(
     existingIdx !== -1
       ? priorRun.messages[existingIdx]?.contextLayers
       : undefined
+  // Official 2.1.354 (#129): when a managed PostToolUse hook rewrites the
+  // output of a failed tool call, preserve `is_error: true` so the hook
+  // cannot turn a failed tool call into a success.
   const contentBlocks: ContentBlockParam[] =
     existingUserMsg !== undefined &&
     Array.isArray(existingUserMsg.message.content)
       ? existingUserMsg.message.content.map(block =>
           block.type === 'tool_result' && block.tool_use_id === toolUseID
-            ? newBlock
+            ? block.is_error === true
+              ? { ...newBlock, is_error: true }
+              : newBlock
             : block,
         )
       : [newBlock]

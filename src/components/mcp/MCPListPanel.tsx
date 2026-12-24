@@ -36,9 +36,25 @@ export type SuppressedClaudeAiConnector = {
   duplicateOfScope?: ConfigScope | string;
 };
 
+/**
+ * Official 2.1.352 (#336): A project `.mcp.json` server that is not loaded
+ * because it is pending approval or was rejected.
+ */
+export type UnapprovedProjectMcpServer = {
+  name: string;
+  status: 'pending' | 'rejected';
+};
+
+export function formatUnapprovedProjectServerAction(status: 'pending' | 'rejected'): string {
+  return status === 'rejected'
+    ? 'rejected — run `claude mcp reset-project-choices`, restart, and approve'
+    : 'pending approval — restart Claude Code in this directory to review and approve';
+}
+
 type Props = {
   servers: ServerInfo[];
   suppressedClaudeAiConnectors?: SuppressedClaudeAiConnector[];
+  unapprovedProjectServers?: UnapprovedProjectMcpServer[];
   agentServers?: AgentMcpServerInfo[];
   onSelectServer: (server: ServerInfo) => void;
   onSelectAgentServer?: (agentServer: AgentMcpServerInfo) => void;
@@ -247,6 +263,7 @@ function renderSuppressedConnectorHint(s: SuppressedClaudeAiConnector): React.Re
 export function MCPListPanel({
   servers,
   suppressedClaudeAiConnectors = [],
+  unapprovedProjectServers = [],
   agentServers = [],
   onSelectServer,
   onSelectAgentServer,
@@ -397,6 +414,46 @@ export function MCPListPanel({
       }
       items.push({ type: 'heading', value: 'spacer-claudeai', label: <Text> </Text> });
     }
+    if (unapprovedProjectServers.length > 0) {
+      items.push({
+        type: 'heading',
+        value: 'heading-unapproved-project',
+        label: renderScopeHeading('Pending approval', describeMcpConfigFilePath('project')),
+      });
+      for (const entry of unapprovedProjectServers) {
+        const statusLabel = entry.status === 'rejected' ? 'rejected' : 'pending approval';
+        const hint =
+          entry.status === 'rejected'
+            ? 'run `claude mcp reset-project-choices`, restart, and approve'
+            : 'restart Claude Code in this directory to review and approve';
+        items.push({
+          type: 'heading',
+          value: `unapproved-${entry.name}`,
+          label: (
+            <Text wrap="truncate-end">
+              {entry.name}
+              <Text dimColor>
+                {' · '}
+                {figures.radioOff}
+                {` ${statusLabel}`}
+              </Text>
+            </Text>
+          ),
+        });
+        items.push({
+          type: 'heading',
+          value: `unapproved-hint-${entry.name}`,
+          label: (
+            <Box paddingLeft={2}>
+              <Text dimColor wrap="truncate-end">
+                {hint}
+              </Text>
+            </Box>
+          ),
+        });
+      }
+      items.push({ type: 'heading', value: 'unapproved-spacer-agent-mcps', label: <Text> </Text> });
+    }
     if (visibleAgentServers.length > 0) {
       items.push({
         type: 'heading',
@@ -437,7 +494,7 @@ export function MCPListPanel({
       }
       items.push({ type: 'heading', value: 'spacer-dynamic', label: <Text> </Text> });
     }
-    if (items.at(-1)?.value.startsWith('spacer-')) {
+    if (items.at(-1)?.value.startsWith('spacer-') || items.at(-1)?.value === 'unapproved-spacer-agent-mcps') {
       items.pop();
     }
     return items;
@@ -448,6 +505,7 @@ export function MCPListPanel({
     unusedClaudeAiServers,
     effectiveShowUnused,
     suppressedClaudeAiConnectors,
+    unapprovedProjectServers,
     visibleAgentServers,
     dynamicServers,
   ]);
@@ -512,11 +570,16 @@ export function MCPListPanel({
     });
   }, [selectableItems, toolCountsByServer, isScreenReader]);
 
-  if (servers.length === 0 && visibleAgentServers.length === 0 && suppressedClaudeAiConnectors.length === 0) {
+  if (
+    servers.length === 0 &&
+    visibleAgentServers.length === 0 &&
+    suppressedClaudeAiConnectors.length === 0 &&
+    unapprovedProjectServers.length === 0
+  ) {
     return null;
   }
 
-  const totalServers = servers.length + visibleAgentServers.length;
+  const totalServers = servers.length + visibleAgentServers.length + unapprovedProjectServers.length;
   const chromeRows = insideModal ? 6 : 12;
   const visibleOptionCount = Math.max(MIN_VISIBLE_ROWS, availableRows - chromeRows);
   const hasSelectableItems = selectableItems.some(entry => entry.type !== 'heading');

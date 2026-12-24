@@ -660,12 +660,19 @@ export async function pluginListHandler(options: {
         let mcpServers: Record<string, unknown> | undefined
 
         if (loadedPlugin) {
-          // Load MCP servers if not already cached
-          const servers =
-            loadedPlugin.mcpServers ||
-            (await loadPluginMcpServers(loadedPlugin))
+          // Official 2.1.352 (#350): preserve ${user_config.*} placeholders for
+          // .mcpb/.dxt servers in `claude plugin list --json` just like regular
+          // plugin MCP configs.
+          const servers = await loadPluginMcpServers(loadedPlugin, [], {
+            preserveUserConfigPlaceholders: true,
+          })
           if (servers && Object.keys(servers).length > 0) {
             mcpServers = servers
+          } else if (
+            loadedPlugin.mcpServers &&
+            Object.keys(loadedPlugin.mcpServers).length > 0
+          ) {
+            mcpServers = loadedPlugin.mcpServers
           }
         }
 
@@ -706,7 +713,10 @@ export async function pluginListHandler(options: {
     // (pluginLoader.ts loadInlinePlugins), so e.source !== p.source when
     // a dev checkout dir like ~/code/my-fork/ has manifest name 'cool-plugin'.
     for (const p of inlinePlugins) {
-      const servers = p.mcpServers || (await loadPluginMcpServers(p))
+      const servers =
+        (await loadPluginMcpServers(p, [], {
+          preserveUserConfigPlaceholders: true,
+        })) || p.mcpServers
       const pErrors = inlineLoadErrors
         .filter(
           e => e.source === p.source || ('plugin' in e && e.plugin === p.name),
@@ -752,7 +762,10 @@ export async function pluginListHandler(options: {
 
     // densable iN — claude.ai-synced plugins show as name@synced
     for (const p of syncedPlugins) {
-      const servers = p.mcpServers || (await loadPluginMcpServers(p))
+      const servers =
+        (await loadPluginMcpServers(p, [], {
+          preserveUserConfigPlaceholders: true,
+        })) || p.mcpServers
       const pErrors = syncedLoadErrors
         .filter(
           e => e.source === p.source || ('plugin' in e && e.plugin === p.name),

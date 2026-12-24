@@ -150,7 +150,7 @@ import {
 import { waitForPendingMcpServer } from './wave337PrintRuntime.js'
 import { randomUUID } from 'crypto'
 import type { SDKMessage } from 'src/entrypoints/agentSdkTypes.js'
-import { getRunningTasks } from '../../utils/task/framework.js'
+import { collectPendingPrintBgTasks } from '../printBgWait.js'
 import { isBackgroundTask } from '../../tasks/types.js'
 import { forwardParentToolUseSdkFrame } from 'src/bridge/subagentSdkFrames.js'
 import { executeFilePersistence } from 'src/utils/filePersistence/filePersistence.js'
@@ -1028,6 +1028,11 @@ export async function runDrainCommandQueue(
     // const-capture: TS loses `while ((command = dequeue()))` narrowing
     // inside the closure.
     const cmd = drainState.command
+    // Official 2.1.354 (#36): track whether this turn was woken by a background
+    // task completion so stale fallback `ScheduleWakeup` timers created before
+    // this turn are cancelled once all background work finishes.
+    drainState.lastTurnWokenByTask = cmd.mode === 'task-notification'
+    drainState.lastTurnStartedAt = Date.now()
     // Official 2.1.323 #1970: advance hook heartbeat turn ID on turn start.
     const currentHeartbeatTurn = ++streamCtx.hookHeartbeatTurnId
     setHookHeartbeatTurn(currentHeartbeatTurn)
@@ -1236,17 +1241,22 @@ export async function runDrainCommandQueue(
                   // Flush pending SDK events so they appear before result on the stream.
                   streamCtx.drainPrintSdkEvents(true)
 
-                  // Hold-back: don't emit result while background agents are running,
+                  // Hold-back: don't emit result while background agents are running
+                  // (or pending notification / Monitor / bash / inbound message, #34),
                   // unless Stop reached this turn (#176) — in which case emit
                   // immediately so Stop never stalls waiting on background agents.
                   const currentState = streamCtx.getAppState()
+                  const pendingBgForHold = collectPendingPrintBgTasks(
+                    Object.values(currentState.tasks ?? {}).filter(t =>
+                      isBackgroundTask(t),
+                    ),
+                    { queuedCommands: getCommandQueue() },
+                  )
                   if (
                     !streamCtx.sendNowDrainLatch.stopReachedTurn &&
-                    getRunningTasks(currentState).some(
+                    pendingBgForHold.some(
                       t =>
-                        (t.type === 'local_agent' ||
-                          t.type === 'local_workflow') &&
-                        isBackgroundTask(t),
+                        t.type === 'local_agent' || t.type === 'local_workflow',
                     )
                   ) {
                     streamCtx.heldBackResult =

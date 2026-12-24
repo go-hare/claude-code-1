@@ -22,7 +22,7 @@ import {
   wrapAuthFetchWithHeaders,
   wrapFetchWithOAuthRedirectGuard,
 } from '../../../services/mcp/auth.js'
-import { discoverOidc } from '../../../services/mcp/xaaIdpLogin.js'
+import { discoverOidc } from '../../../services/mcp/auth/ssrfOidcFetch.js'
 import { unzipFile } from '../../dxt/zip.js'
 import { downloadVersionFromBinaryRepo } from '../../nativeInstaller/download.js'
 import {

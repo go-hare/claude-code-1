@@ -5,6 +5,7 @@ import type { Message } from '../../types/message.js'
 import { isAgentSwarmsEnabled } from '../../utils/agentSwarmsEnabled.js'
 import { count } from '../../utils/array.js'
 import { isEnvDefinedFalsy, isEnvTruthy } from '../../utils/envUtils.js'
+import { hasMatchingFunctionHook } from '../../utils/plugins/functionHooks/state.js'
 import { toError } from '../../utils/errors.js'
 import { getEnvironmentKind } from '../../utils/filePersistence/outputsScanner.js'
 import {
@@ -347,6 +348,29 @@ export async function tryGenerateSuggestion(
   if (shouldBackOffUnattendedPromptSuggestion(messages)) {
     logSuggestionSuppressed('not_user_started', undefined, undefined, source)
     return null
+  }
+
+  // Official 2.1.348 #503: Offer prompt suggestion to `ui.offer` mods
+  // (`kind: "suggestion"`, `place: "prompt"`) BEFORE calling the model so a
+  // mod can decline it and save the model request. Skip async dispatch when no
+  // `ui.offer` mod matches so normal turns incur zero extra microtask ticks.
+  if (
+    hasMatchingFunctionHook('ui.offer', {
+      kind: 'suggestion',
+      place: 'prompt',
+      id: 'prompt-suggestion',
+    })
+  ) {
+    const { offerPromptSuggestionToMods } = await import(
+      '../../utils/plugins/functionHooks/uiRender.js'
+    )
+    const modAllowsSuggestion = await offerPromptSuggestionToMods(
+      abortController.signal,
+    )
+    if (!modAllowsSuggestion) {
+      logSuggestionSuppressed('mod_declined', undefined, undefined, source)
+      return null
+    }
   }
 
   const promptId = getPromptVariant()

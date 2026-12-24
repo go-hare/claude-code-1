@@ -47,6 +47,8 @@ const HEADLESS_LAST_MESSAGE_SKIP_TYPES: ReadonlySet<string> = new Set([
   'streamlined_text',
   'streamlined_tool_use_summary',
   'prompt_suggestion',
+  'rate_limit_event',
+  'auth_status',
 ])
 
 const HEADLESS_LAST_MESSAGE_SKIP_SYSTEM_SUBTYPES: ReadonlySet<string> = new Set(
@@ -806,5 +808,243 @@ export function formatSafeguardModelFallbackEvent(params: {
     ...(params.reason ? { reason: params.reason } : {}),
     session_id: params.sessionId,
     uuid: params.uuid,
+  }
+}
+
+/**
+ * Official 2.1.353 (#148): extract non-empty text answer from an earlier turn's
+ * SDK `result` message so `claude -p --output-format json` can include
+ * `earlier_results` when background work starts another turn.
+ */
+export function extractEarlierResultAnswer(
+  msg: { type?: string; subtype?: string; result?: unknown } | undefined,
+): string | undefined {
+  if (!msg || msg.type !== 'result') return undefined
+  if (typeof msg.result !== 'string') return undefined
+  if (msg.result.trim() === '') return undefined
+  return msg.result
+}
+
+/**
+ * Official 2.1.353 (#148): attach `earlier_results` onto the final JSON result
+ * object printed by `claude -p --output-format json` when prior turns produced
+ * non-empty answers before background work started another turn.
+ */
+export function attachEarlierResultsToJsonResult<
+  T extends Record<string, unknown>,
+>(
+  finalResult: T,
+  earlierResults: readonly string[],
+): T & { earlier_results?: string[] } {
+  if (earlierResults.length === 0) return finalResult
+  return {
+    ...finalResult,
+    earlier_results: [...earlierResults],
+  }
+}
+
+export type ManagedHookFailureReason =
+  | 'timed_out'
+  | 'invalid_json'
+  | 'failed_to_run'
+
+/**
+ * Official 2.1.348 (#429): decide whether `claude -p` should emit a stderr
+ * warning when a managed hook fails non-blockingly and execution continues.
+ * On macOS/Linux, always warn on stderr; on Windows, only warn with text output
+ * when stderr is attached to a terminal.
+ */
+export function shouldWarnManagedHookFailureOnStderr(opts: {
+  outputFormat?: string
+  platform?: NodeJS.Platform
+  stderrIsTerminal?: boolean
+}): boolean {
+  const platform = opts.platform ?? process.platform
+  if (platform !== 'win32') return true
+  const isTextOutput =
+    opts.outputFormat === undefined || opts.outputFormat === 'text'
+  const isTty = opts.stderrIsTerminal ?? process.stderr.isTTY === true
+  return isTextOutput && isTty
+}
+
+/**
+ * Official 2.1.348 (#429): classify whether a hook response represents a
+ * non-blocking continuation failure (couldn't run, timed out, or returned
+ * invalid JSON). Blocking exits (exitCode === 2) and successes return undefined.
+ */
+export function classifyManagedHookFailureReason(event: {
+  outcome?: string
+  exitCode?: number
+  exit_code?: number
+  stderr?: string
+  output?: string
+  stoppedAfterItsTimeout?: boolean
+}): ManagedHookFailureReason | undefined {
+  const exitCode = event.exitCode ?? event.exit_code
+  if (event.outcome === 'success' || event.outcome === 'blocking') {
+    return undefined
+  }
+  if (exitCode === 2) {
+    return undefined
+  }
+  const detail = `${event.stderr ?? ''}\n${event.output ?? ''}`
+  if (
+    event.stoppedAfterItsTimeout === true ||
+    /\btimed?\s*out\b/i.test(detail)
+  ) {
+    return 'timed_out'
+  }
+  if (event.outcome === 'cancelled') {
+    return undefined
+  }
+  if (
+    /invalid json|json validation failed|not a valid hook output|failed to parse.*json/i.test(
+      detail,
+    )
+  ) {
+    return 'invalid_json'
+  }
+  if (event.outcome === 'error' || (exitCode !== undefined && exitCode !== 0)) {
+    return 'failed_to_run'
+  }
+  return undefined
+}
+
+/**
+ * Official 2.1.348 (#429): format the stderr warning emitted when `claude -p`
+ * continues after a managed hook couldn't run, timed out, or returned invalid JSON.
+ */
+export function formatManagedHookFailureWarning(params: {
+  hookEvent: string
+  hookName: string
+  reason: ManagedHookFailureReason
+}): string {
+  const phrase =
+    params.reason === 'timed_out'
+      ? 'timed out'
+      : params.reason === 'invalid_json'
+        ? 'returned invalid JSON'
+        : "couldn't run"
+  return `Warning: Managed ${params.hookEvent} hook "${params.hookName}" ${phrase}; continuing.`
+}
+
+function isManagedHookInPolicySettings(
+  hookEvent: string,
+  hookName: string,
+): boolean {
+  try {
+    const { getSettingsForSource } =
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      require('src/utils/settings/settings.js') as typeof import('src/utils/settings/settings.js')
+    const policyHooks = getSettingsForSource('policySettings')?.hooks as
+      | Record<
+          string,
+          Array<{
+            hooks?: Array<{
+              command?: string
+              url?: string
+              prompt?: string
+              tool?: string
+            }>
+          }>
+        >
+      | undefined
+    const matchers = policyHooks?.[hookEvent]
+    if (!Array.isArray(matchers)) return false
+    for (const matcher of matchers) {
+      for (const h of matcher?.hooks ?? []) {
+        const display = h.command ?? h.url ?? h.prompt ?? h.tool
+        if (
+          typeof display === 'string' &&
+          display.length > 0 &&
+          (hookName === display || hookName.includes(display))
+        ) {
+          return true
+        }
+      }
+    }
+  } catch {
+    // settings lookup optional
+  }
+  return false
+}
+
+export type ManagedHookFailureObservation = {
+  hookId?: string
+  hook_id?: string
+  hookName?: string
+  hook_name?: string
+  hookEvent?: string
+  hook_event?: string
+  outcome?: string
+  exitCode?: number
+  exit_code?: number
+  stderr?: string
+  output?: string
+  isManagedHook?: boolean
+  hookSource?: string
+  stoppedAfterItsTimeout?: boolean
+}
+
+/**
+ * Official 2.1.348 (#429): emits a stderr warning in `claude -p` whenever a
+ * managed hook couldn't run, timed out, or returned invalid JSON and execution
+ * continued (on Windows, only with text output in a terminal).
+ */
+export class PrintManagedHookWarningWriter {
+  private readonly warnedHookIds = new Set<string>()
+  private readonly enabled: boolean
+
+  constructor(
+    outputFormat?: string,
+    private readonly deps: {
+      writeStderr?: (text: string) => void
+      platform?: NodeJS.Platform
+      stderrIsTerminal?: boolean
+      isManagedHook?: (hookEvent: string, hookName: string) => boolean
+    } = {},
+  ) {
+    this.enabled = shouldWarnManagedHookFailureOnStderr({
+      outputFormat,
+      platform: deps.platform,
+      stderrIsTerminal: deps.stderrIsTerminal,
+    })
+  }
+
+  observe(event: ManagedHookFailureObservation): string | undefined {
+    if (!this.enabled) return undefined
+    const hookId = event.hookId ?? event.hook_id
+    if (hookId && this.warnedHookIds.has(hookId)) return undefined
+
+    const hookEvent = event.hookEvent ?? event.hook_event ?? 'Hook'
+    const hookName = event.hookName ?? event.hook_name ?? ''
+    const isManaged =
+      event.isManagedHook === true ||
+      event.hookSource === 'policySettings' ||
+      (this.deps.isManagedHook
+        ? this.deps.isManagedHook(hookEvent, hookName)
+        : isManagedHookInPolicySettings(hookEvent, hookName))
+    if (!isManaged) return undefined
+
+    const reason = classifyManagedHookFailureReason(event)
+    if (!reason) return undefined
+
+    if (hookId) this.warnedHookIds.add(hookId)
+    const line = formatManagedHookFailureWarning({
+      hookEvent,
+      hookName: hookName || hookEvent,
+      reason,
+    })
+    const write =
+      this.deps.writeStderr ?? ((text: string) => process.stderr.write(text))
+    write(`${line}\n`)
+    return line
+  }
+
+  observeStreamMessage(message: Record<string, unknown>): string | undefined {
+    if (message.type === 'system' && message.subtype === 'hook_response') {
+      return this.observe(message as ManagedHookFailureObservation)
+    }
+    return undefined
   }
 }

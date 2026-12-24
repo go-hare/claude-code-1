@@ -1559,8 +1559,32 @@ export function pluginEngine(
       hookEnv: () => hostOp(environmentId, 'process.hookEnv', [{}]),
     },
     mcp: {
-      call: (server: unknown, tool: unknown, callArgs: unknown = {}) =>
-        hostOp(environmentId, 'mcp.call', [{ server, tool, args: callArgs }]),
+      call: (
+        server: unknown,
+        tool: unknown,
+        callArgs: unknown = {},
+        options?: unknown,
+      ) => {
+        if (options !== undefined && !isEventRecord(options)) {
+          return Promise.reject(
+            new Error(
+              `${mod.name}: $.mcp.call options, when given, must be an object ({ asApp? })`,
+            ),
+          )
+        }
+        const asApp =
+          isEventRecord(options) && options.asApp !== undefined
+            ? options.asApp
+            : undefined
+        return hostOp(environmentId, 'mcp.call', [
+          {
+            server,
+            tool,
+            args: callArgs,
+            ...(asApp !== undefined ? { asApp } : {}),
+          },
+        ])
+      },
       connect: (server: unknown) =>
         typeof server === 'string' && server.trim() !== ''
           ? hostOp(environmentId, 'mcp.connect', [{ server }])

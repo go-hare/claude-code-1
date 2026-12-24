@@ -31,7 +31,10 @@ import {
   setPluginToolServerKey,
   type PluginRegisteredToolSpec,
 } from '../pluginToolRegistry.js'
-import { getPluginToolSessionHost } from '../pluginToolSessionHost.js'
+import {
+  getAppOnlyMcpTools,
+  getPluginToolSessionHost,
+} from '../pluginToolSessionHost.js'
 import type { AgentDefinition } from 'src/tools/AgentTool/loadAgentsDir.js'
 import { isAbsolute } from 'path'
 import { isDeepStrictEqual } from 'util'
@@ -1723,12 +1726,14 @@ export async function runMcpCall(
   const server = input.server
   const tool = input.tool
   const callArgs = input.args
+  const asApp = input.asApp
   if (
     typeof server !== 'string' ||
     typeof tool !== 'string' ||
-    (callArgs !== undefined && !isEventRecord(callArgs))
+    (callArgs !== undefined && !isEventRecord(callArgs)) ||
+    (asApp !== undefined && typeof asApp !== 'boolean')
   ) {
-    hostCheck('mcp.call', 'takes { server, tool, args? }', plugin)
+    hostCheck('mcp.call', 'takes { server, tool, args?, asApp? }', plugin)
   }
   const prefix = plugin !== undefined && plugin !== '' ? `${plugin}: ` : ''
   const host = getPluginToolSessionHost()
@@ -1742,6 +1747,54 @@ export async function runMcpCall(
   // densable 2.1.289 ZOt: session order wins, not alias-set order. Tools
   // absent from this host cannot be called through an app-state MCP side door.
   const found = listed.find(item => names.has(item.name))
+  const argsBag = isEventRecord(callArgs) ? callArgs : {}
+
+  // Official 2.1.353 (#156): `{ asApp: true }` reaches MCP tools marked
+  // app-only (`_meta.ui.visibility: ["app"]`), which stay hidden from the model.
+  if (!found && asApp === true) {
+    const appCandidates = [
+      ...(host.appOnlyMcpTools?.() ?? []),
+      ...getAppOnlyMcpTools(),
+    ]
+    const appTool = appCandidates.find(item => names.has(item.name))
+    if (appTool) {
+      if (fhState().toolCallHandler) {
+        const result = await runHostToolCallXL(
+          cnoToolCallInput(appTool.name, argsBag),
+          { plugin },
+        )
+        if ('deny' in result) {
+          throw new Error(
+            `${prefix}$.mcp.call(${server}, ${tool}) refused: ${result.deny}`,
+          )
+        }
+        const content = Array.isArray(result.result)
+          ? result.result
+          : [{ type: 'text', text: result.text ?? '' }]
+        return { content, isError: result.isError === true }
+      }
+      if (typeof appTool.call === 'function') {
+        const context =
+          fhState().functionHooksToolUseContext?.getToolUseContext()
+        const rawRes = await appTool.call(argsBag, context)
+        const content = Array.isArray(rawRes?.data)
+          ? rawRes.data
+          : [
+              {
+                type: 'text',
+                text:
+                  typeof rawRes?.data === 'string'
+                    ? rawRes.data
+                    : rawRes?.data !== undefined
+                      ? JSON.stringify(rawRes.data)
+                      : '',
+              },
+            ]
+        return { content, isError: rawRes?.isError === true }
+      }
+    }
+  }
+
   if (!found) {
     const availableNames = listed.map(item => item.name)
     const serversLabel = mcpServersWithToolsLabel(availableNames)
@@ -1753,7 +1806,6 @@ export async function runMcpCall(
       `${prefix}$.mcp.call: no connected MCP tool "${tool}" on a server named "${server}"`,
     )
   }
-  const argsBag = isEventRecord(callArgs) ? callArgs : {}
   // densable eU always executes the shared tool host; a listed MCP client
   // alone is not an execution context and must never bypass permissions/hooks.
   const context = fhState().functionHooksToolUseContext?.getToolUseContext()

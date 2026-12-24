@@ -37,13 +37,16 @@ import {
 } from './print/startupAndAccount.js'
 import { setHeadlessPluginOutputFormat } from '../utils/plugins/functionHooksModules.js'
 import {
-  formatPrintEndedClaudeAiLoginWarning,
-  PrintTextResults,
-  PrintRetryNoticeWriter,
-  PrintPeerHoldNoticeWriter,
+  attachEarlierResultsToJsonResult,
   countsAsHeadlessLastMessage,
-  type PrintTextResultMessage,
+  extractEarlierResultAnswer,
+  formatPrintEndedClaudeAiLoginWarning,
   hasAutoModeNoCheckDenial,
+  PrintManagedHookWarningWriter,
+  PrintPeerHoldNoticeWriter,
+  PrintRetryNoticeWriter,
+  PrintTextResults,
+  type PrintTextResultMessage,
   resolveBuiltInCommandErrorResult,
 } from './print/outputFormatting.js'
 import { feature } from 'bun:bundle'
@@ -173,15 +176,22 @@ export {
   shouldInterruptParkedQuestionOnStreamClose,
 } from 'src/cli/headless/HeadlessControlPlane.js'
 export {
+  attachEarlierResultsToJsonResult,
   AUTO_MODE_NO_CHECK_EXIT_CODES,
+  classifyManagedHookFailureReason,
   enforceAutoModeNoCheckResultFailure,
+  extractEarlierResultAnswer,
   finalizeHeldBackResultForShutdown,
   formatApiRetryStatusLabel,
+  formatManagedHookFailureWarning,
   formatPrintEndedClaudeAiLoginWarning,
   formatPrintWaitNotice,
   hasAutoModeNoCheckDenial,
+  type ManagedHookFailureObservation,
+  type ManagedHookFailureReason,
   normalizeInformationalSdkMessage,
   PRINT_WAIT_NOTICE_DELAY_MS,
+  PrintManagedHookWarningWriter,
   PrintPeerHoldNoticeWriter,
   PrintRetryNoticeWriter,
   PrintTextResults,
@@ -189,6 +199,7 @@ export {
   sanitizePrintTextForTty,
   serializePrintWireMessage,
   shouldFlushHeldBackResultOnAbort,
+  shouldWarnManagedHookFailureOnStderr,
   shouldWriteWaitNoticeOnStderr,
 } from './print/outputFormatting.js'
 export {
@@ -747,53 +758,63 @@ export async function runHeadless<TState extends HeadlessAppState = AppState>(
       }
     }
 
-    if (options.outputFormat === 'stream-json' && options.verbose) {
-      registerHookEventHandler(event => {
-        const message: StdoutMessage = (() => {
-          switch (event.type) {
-            case 'started':
-              return {
-                type: 'system' as const,
-                subtype: 'hook_started' as const,
-                hook_id: event.hookId,
-                hook_name: event.hookName,
-                hook_event: event.hookEvent,
-                uuid: randomUUID(),
-                session_id: getSessionId(),
-              }
-            case 'progress':
-              return {
-                type: 'system' as const,
-                subtype: 'hook_progress' as const,
-                hook_id: event.hookId,
-                hook_name: event.hookName,
-                hook_event: event.hookEvent,
-                stdout: event.stdout,
-                stderr: event.stderr,
-                output: event.output,
-                uuid: randomUUID(),
-                session_id: getSessionId(),
-              }
-            case 'response':
-              return {
-                type: 'system' as const,
-                subtype: 'hook_response' as const,
-                hook_id: event.hookId,
-                hook_name: event.hookName,
-                hook_event: event.hookEvent,
-                output: event.output,
-                stdout: event.stdout,
-                stderr: event.stderr,
-                exit_code: event.exitCode,
-                outcome: event.outcome,
-                uuid: randomUUID(),
-                session_id: getSessionId(),
-              }
-          }
-        })()
-        void structuredIO.write(message)
-      })
-    }
+    // Official 2.1.348 (#429): warn on stderr when `claude -p` continues
+    // although a managed hook couldn't run, timed out, or returned invalid JSON
+    // (on Windows, only with text output in a terminal).
+    const managedHookWarningWriter = new PrintManagedHookWarningWriter(
+      options.outputFormat,
+    )
+    registerHookEventHandler(event => {
+      if (event.type === 'response') {
+        managedHookWarningWriter.observe(event)
+      }
+      if (options.outputFormat !== 'stream-json' || !options.verbose) {
+        return
+      }
+      const message: StdoutMessage = (() => {
+        switch (event.type) {
+          case 'started':
+            return {
+              type: 'system' as const,
+              subtype: 'hook_started' as const,
+              hook_id: event.hookId,
+              hook_name: event.hookName,
+              hook_event: event.hookEvent,
+              uuid: randomUUID(),
+              session_id: getSessionId(),
+            }
+          case 'progress':
+            return {
+              type: 'system' as const,
+              subtype: 'hook_progress' as const,
+              hook_id: event.hookId,
+              hook_name: event.hookName,
+              hook_event: event.hookEvent,
+              stdout: event.stdout,
+              stderr: event.stderr,
+              output: event.output,
+              uuid: randomUUID(),
+              session_id: getSessionId(),
+            }
+          case 'response':
+            return {
+              type: 'system' as const,
+              subtype: 'hook_response' as const,
+              hook_id: event.hookId,
+              hook_name: event.hookName,
+              hook_event: event.hookEvent,
+              output: event.output,
+              stdout: event.stdout,
+              stderr: event.stderr,
+              exit_code: event.exitCode,
+              outcome: event.outcome,
+              uuid: randomUUID(),
+              session_id: getSessionId(),
+            }
+        }
+      })()
+      void structuredIO.write(message)
+    })
 
     if (options.setupTrigger) {
       await processSetupHooks(options.setupTrigger)
@@ -1239,6 +1260,13 @@ export async function runHeadless<TState extends HeadlessAppState = AppState>(
     )
     const messages: SDKMessage[] = []
     let lastMessage: SDKMessage | undefined
+    // Official 2.1.353 (#148): track answers of earlier turns when background
+    // work starts another turn so `--output-format json` includes `earlier_results`.
+    const earlierResults: string[] = []
+    let lastResultMessage: SDKMessage | undefined
+    // Official 2.1.346 (#652) & 2.1.341 (#211): track local-command-stderr even
+    // when `needsFullArray` is false (non-verbose text and json modes).
+    let lastLocalCommandStderr: string | undefined
     // Streamlined mode transforms messages when CLAUDE_CODE_STREAMLINED_OUTPUT=true and using stream-json
     // Build flag gates this out of external builds; env var is the runtime opt-in for ant builds.
     // Official STREAMLINED_OUTPUT densable.
@@ -1252,172 +1280,139 @@ export async function runHeadless<TState extends HeadlessAppState = AppState>(
 
     headlessProfilerCheckpoint('before_runHeadlessStreaming')
     let emittedHeadlessPluginErrors = false
-    for await (const message of runHeadlessStreaming(
-      structuredIO,
-      appState.mcp.clients,
-      [...commands, ...appState.mcp.commands],
-      filteredTools,
-      initialMessages,
-      canUseTool,
-      sdkMcpConfigs,
-      getAppState,
-      setAppState,
-      agents,
-      {
-        ...options,
-        planModeOnResume,
-        deferredToolUse,
-        overdueSessionStartHooks,
-        codeModeWaitForNextPrompt,
-        rewindCut,
-      },
-      turnInterruptionState,
-      printRequestDialog,
-    )) {
-      // Official 2.1.326 #149: surface API retry status on stderr during long retries.
-      retryNoticeWriter.observe(
-        message as {
-          type?: string
-          subtype?: string
-          attempt?: number
-          max_retries?: number
-          retry_delay_ms?: number
-          error_status?: number | null
-          error?: string
-          no_response?: { waited_ms: number; retry_wait_ms: number }
+    let finalLastMessage: SDKMessage | undefined
+    // Official 2.1.354 (#37): hold SIGTERM/SIGINT shutdown until after stdout
+    // has printed the final reply (including flushed held-back replies).
+    let releaseShutdownFlush: (() => void) | undefined
+    try {
+      for await (const message of runHeadlessStreaming(
+        structuredIO,
+        appState.mcp.clients,
+        [...commands, ...appState.mcp.commands],
+        filteredTools,
+        initialMessages,
+        canUseTool,
+        sdkMcpConfigs,
+        getAppState,
+        setAppState,
+        agents,
+        {
+          ...options,
+          planModeOnResume,
+          deferredToolUse,
+          overdueSessionStartHooks,
+          codeModeWaitForNextPrompt,
+          rewindCut,
+          onRegisterShutdownFlush: release => {
+            releaseShutdownFlush = release
+          },
         },
-      )
-      // Official 2.1.328 (#659): surface held/dropped cross-session peer message
-      // notices on stderr in `-p` text output mode.
-      peerHoldNoticeWriter.observe(
-        message as {
-          type?: string
-          subtype?: string
-          from?: string
-          state?: string
-          outcome?: string
-          reason?: string
-          cause?: string
-        },
-      )
-      // Official 2.1.323 #2038: in `-p` text mode, write plugin load errors
-      // (`plugin-not-installed` / `engine-range-unsatisfied`) to stderr once.
-      if (
-        isTextOutput &&
-        !emittedHeadlessPluginErrors &&
-        message.type === 'system' &&
-        (message as { subtype?: string }).subtype === 'init'
-      ) {
-        emittedHeadlessPluginErrors = true
-        const initPluginErrors = (
+        turnInterruptionState,
+        printRequestDialog,
+      )) {
+        // Official 2.1.326 #149: surface API retry status on stderr during long retries.
+        retryNoticeWriter.observe(
           message as {
-            plugin_errors?: readonly { type?: string; message?: string }[]
-          }
-        ).plugin_errors
-        const formatted = formatHeadlessPluginErrors(initPluginErrors)
-        if (formatted) {
-          process.stderr.write(formatted)
-        }
-      }
-      // densable tao — one-shot billed-classifier notice on the drain
-      try {
-        /* eslint-disable @typescript-eslint/no-require-imports */
-        const {
-          isThirdPartyServerClassifierRefused,
-          takeServerClassifierFallbackAnnouncement,
-        } =
-          require('../bootstrap/state.js') as typeof import('../bootstrap/state.js')
-        const {
-          classifierGatewayHostPayload,
-          formatAutoModeClassifierBillingNotice,
-          sdkHostSupportsClassifierBillingNotice,
-          shouldShowAutoModeClassifierBillingNotice,
-        } =
-          require('../services/api/autoModeServerFallbackNotice.js') as typeof import('../services/api/autoModeServerFallbackNotice.js')
-        /* eslint-enable @typescript-eslint/no-require-imports */
-        if (
-          isThirdPartyServerClassifierRefused() &&
-          !sdkHostSupportsClassifierBillingNotice() &&
-          shouldShowAutoModeClassifierBillingNotice() &&
-          takeServerClassifierFallbackAnnouncement()
-        ) {
-          const text = formatAutoModeClassifierBillingNotice(
-            classifierGatewayHostPayload(),
-          )
-          // gold `$t(jr,"warning")` analog missing — else branch is stderr
-          process.stderr.write(`${text}\n`)
-        }
-      } catch {
-        // notice must never break the drain
-      }
-      if (transformToStreamlined) {
-        // Streamlined mode: transform messages and stream immediately
-        const transformed = transformToStreamlined(message)
-        if (transformed) {
-          await structuredIO.write(transformed)
-        }
-      } else if (options.outputFormat === 'stream-json' && options.verbose) {
-        await structuredIO.write(message)
-      }
-      // Should not be getting control messages or stream events in non-stream mode.
-      // Also filter out streamlined types since they're only produced by the transformer.
-      // SDK-only system events are excluded so lastMessage stays at the result
-      // (session_state_changed(idle) and any late task_notification drain after
-      // result in the finally block). command_lifecycle is Official 2.1 ack
-      // frames — not result content (densable oWK non-transcript).
-      // Official PD skips these system subtypes and message types so lastMessage
-      // stays on the result. thinking_tokens and model_fallback stay eligible.
-      if (countsAsHeadlessLastMessage(message)) {
-        if (needsFullArray) {
-          messages.push(message)
-        }
-        lastMessage = message
-        if (isTextOutput && message.type === 'result') {
-          textResults.printAtTurnEnd(message as PrintTextResultMessage)
-        }
-      }
-    }
-
-    // Official 2.1.337 (#396): mark result `is_error: true` and surface error
-    // line on text/stderr exit when auto mode could not check an action.
-    let finalLastMessage = lastMessage
-    let autoModeUncheckedLine: string | undefined
-    if (finalLastMessage?.type === 'result') {
-      try {
-        const {
-          applyAutoModeUncheckedResultError,
-          getAutoModeUncheckedErrorLine,
-        } = await import('./print/wave337PrintRuntime.js')
-        const checked = applyAutoModeUncheckedResultError(
-          finalLastMessage as unknown as Record<string, unknown>,
-          {
-            outputFormat: options.outputFormat,
-            sdkUrl: options.sdkUrl,
-            isInteractiveRemoteHost: structuredIO instanceof RemoteIO,
+            type?: string
+            subtype?: string
+            attempt?: number
+            max_retries?: number
+            retry_delay_ms?: number
+            error_status?: number | null
+            error?: string
+            no_response?: { waited_ms: number; retry_wait_ms: number }
           },
         )
-        autoModeUncheckedLine = getAutoModeUncheckedErrorLine(checked)
-        finalLastMessage = checked as unknown as typeof lastMessage
-      } catch {
-        // Keep original lastMessage
-      }
-    }
-
-    // Official 2.1.341 (#211): if a built-in slash command (e.g. /compact)
-    // failed and emitted `<local-command-stderr>` or an error message while
-    // leaving `result` blank, propagate the error into `finalLastMessage` so
-    // `claude -p` prints the error instead of a blank line.
-    if (finalLastMessage?.type === 'result') {
-      const resultText =
-        'result' in finalLastMessage &&
-        typeof finalLastMessage.result === 'string'
-          ? finalLastMessage.result.trim()
-          : ''
-      if (resultText === '') {
-        let builtInCmdError: string | undefined
-        for (let i = messages.length - 1; i >= 0; i--) {
-          const m = messages[i] as Record<string, unknown> | undefined
-          if (!m) continue
+        // Official 2.1.328 (#659): surface held/dropped cross-session peer message
+        // notices on stderr in `-p` text output mode.
+        peerHoldNoticeWriter.observe(
+          message as {
+            type?: string
+            subtype?: string
+            from?: string
+            state?: string
+            outcome?: string
+            reason?: string
+            cause?: string
+          },
+        )
+        // Official 2.1.323 #2038: in `-p` text mode, write plugin load errors
+        // (`plugin-not-installed` / `engine-range-unsatisfied`) to stderr once.
+        if (
+          isTextOutput &&
+          !emittedHeadlessPluginErrors &&
+          message.type === 'system' &&
+          (message as { subtype?: string }).subtype === 'init'
+        ) {
+          emittedHeadlessPluginErrors = true
+          const initPluginErrors = (
+            message as {
+              plugin_errors?: readonly { type?: string; message?: string }[]
+            }
+          ).plugin_errors
+          const formatted = formatHeadlessPluginErrors(initPluginErrors)
+          if (formatted) {
+            process.stderr.write(formatted)
+          }
+        }
+        // densable tao — one-shot billed-classifier notice on the drain
+        try {
+          /* eslint-disable @typescript-eslint/no-require-imports */
+          const {
+            isThirdPartyServerClassifierRefused,
+            takeServerClassifierFallbackAnnouncement,
+          } =
+            require('../bootstrap/state.js') as typeof import('../bootstrap/state.js')
+          const {
+            classifierGatewayHostPayload,
+            formatAutoModeClassifierBillingNotice,
+            sdkHostSupportsClassifierBillingNotice,
+            shouldShowAutoModeClassifierBillingNotice,
+          } =
+            require('../services/api/autoModeServerFallbackNotice.js') as typeof import('../services/api/autoModeServerFallbackNotice.js')
+          /* eslint-enable @typescript-eslint/no-require-imports */
+          if (
+            isThirdPartyServerClassifierRefused() &&
+            !sdkHostSupportsClassifierBillingNotice() &&
+            shouldShowAutoModeClassifierBillingNotice() &&
+            takeServerClassifierFallbackAnnouncement()
+          ) {
+            const text = formatAutoModeClassifierBillingNotice(
+              classifierGatewayHostPayload(),
+            )
+            // gold `$t(jr,"warning")` analog missing — else branch is stderr
+            process.stderr.write(`${text}\n`)
+          }
+        } catch {
+          // notice must never break the drain
+        }
+        if (transformToStreamlined) {
+          // Streamlined mode: transform messages and stream immediately
+          const transformed = transformToStreamlined(message)
+          if (transformed) {
+            await structuredIO.write(transformed)
+          }
+        } else if (options.outputFormat === 'stream-json' && options.verbose) {
+          await structuredIO.write(message)
+        }
+        // Should not be getting control messages or stream events in non-stream mode.
+        // Also filter out streamlined types since they're only produced by the transformer.
+        // SDK-only system events are excluded so lastMessage stays at the result
+        // (session_state_changed(idle) and any late task_notification drain after
+        // result in the finally block). command_lifecycle is Official 2.1 ack
+        // frames — not result content (densable oWK non-transcript).
+        // Official PD skips these system subtypes and message types so lastMessage
+        // stays on the result. thinking_tokens and model_fallback stay eligible.
+        // Official 2.1.348 (#429): surface stderr warning on non-blocking
+        // managed hook failure frames as well.
+        managedHookWarningWriter.observeStreamMessage(
+          message as unknown as Record<string, unknown>,
+        )
+        // Official 2.1.346 (#652) & 2.1.341 (#211): capture `<local-command-stderr>`
+        // or error-level system messages across all output formats (even when
+        // `messages` array is not accumulated).
+        {
+          const m = message as unknown as Record<string, unknown>
           const content =
             m.type === 'user' || m.type === 'assistant'
               ? (m.message as { content?: unknown } | undefined)?.content
@@ -1441,56 +1436,168 @@ export async function runHeadless<TState extends HeadlessAppState = AppState>(
             /<local-command-stderr>([\s\S]*?)<\/local-command-stderr>/,
           )
           if (stderrMatch?.[1]?.trim()) {
-            builtInCmdError = stderrMatch[1].trim()
-            break
-          }
-          if (
+            lastLocalCommandStderr = stderrMatch[1].trim()
+          } else if (
             m.type === 'system' &&
             (m.level === 'error' || m.isError === true) &&
             typeof m.content === 'string' &&
             m.content.trim()
           ) {
-            builtInCmdError = m.content.trim()
-            break
+            lastLocalCommandStderr = m.content.trim()
           }
         }
-        if (builtInCmdError) {
-          finalLastMessage = resolveBuiltInCommandErrorResult(
-            finalLastMessage as unknown as {
-              type?: string
-              subtype?: string
-              is_error?: boolean
-              result?: unknown
-              errors?: string[]
-            },
-            builtInCmdError,
-          ) as unknown as typeof finalLastMessage
+        if (countsAsHeadlessLastMessage(message)) {
+          if (needsFullArray) {
+            messages.push(message)
+          }
+          if (message.type === 'result') {
+            if (lastResultMessage !== undefined) {
+              const priorAnswer = extractEarlierResultAnswer(
+                lastResultMessage as {
+                  type?: string
+                  subtype?: string
+                  result?: unknown
+                },
+              )
+              if (priorAnswer !== undefined) {
+                earlierResults.push(priorAnswer)
+              }
+            }
+            lastResultMessage = message
+          }
+          lastMessage = message
+          if (isTextOutput && message.type === 'result') {
+            textResults.printAtTurnEnd(message as PrintTextResultMessage)
+          }
         }
       }
-    }
 
-    switch (options.outputFormat) {
-      case 'json':
-        if (!finalLastMessage || finalLastMessage.type !== 'result') {
-          throw new Error('No messages returned')
+      // Official 2.1.337 (#396): mark result `is_error: true` and surface error
+      // line on text/stderr exit when auto mode could not check an action.
+      finalLastMessage = lastMessage
+      let autoModeUncheckedLine: string | undefined
+      if (finalLastMessage?.type === 'result') {
+        try {
+          const {
+            applyAutoModeUncheckedResultError,
+            getAutoModeUncheckedErrorLine,
+          } = await import('./print/wave337PrintRuntime.js')
+          const checked = applyAutoModeUncheckedResultError(
+            finalLastMessage as unknown as Record<string, unknown>,
+            {
+              outputFormat: options.outputFormat,
+              sdkUrl: options.sdkUrl,
+              isInteractiveRemoteHost: structuredIO instanceof RemoteIO,
+            },
+          )
+          autoModeUncheckedLine = getAutoModeUncheckedErrorLine(checked)
+          finalLastMessage = checked as unknown as typeof lastMessage
+        } catch {
+          // Keep original lastMessage
         }
-        if (options.verbose) {
-          writeToStdout(jsonStringify(messages) + '\n')
+      }
+
+      // Official 2.1.341 (#211) & 2.1.346 (#652): if a built-in slash command,
+      // skill, or custom command failed (emitted `<local-command-stderr>` or an
+      // error message while leaving `result` blank), propagate the error into
+      // `finalLastMessage` with `is_error: true` so `claude -p` prints the error
+      // and exits with status 1 instead of 0.
+      if (finalLastMessage?.type === 'result') {
+        const resultText =
+          'result' in finalLastMessage &&
+          typeof finalLastMessage.result === 'string'
+            ? finalLastMessage.result.trim()
+            : ''
+        if (resultText === '') {
+          let builtInCmdError: string | undefined = lastLocalCommandStderr
+          if (!builtInCmdError) {
+            for (let i = messages.length - 1; i >= 0; i--) {
+              const m = messages[i] as Record<string, unknown> | undefined
+              if (!m) continue
+              const content =
+                m.type === 'user' || m.type === 'assistant'
+                  ? (m.message as { content?: unknown } | undefined)?.content
+                  : m.content
+              const rawStr =
+                typeof content === 'string'
+                  ? content
+                  : Array.isArray(content)
+                    ? content
+                        .map(b =>
+                          b &&
+                          typeof b === 'object' &&
+                          'text' in b &&
+                          typeof (b as { text?: unknown }).text === 'string'
+                            ? (b as { text: string }).text
+                            : '',
+                        )
+                        .join('\n')
+                    : ''
+              const stderrMatch = rawStr.match(
+                /<local-command-stderr>([\s\S]*?)<\/local-command-stderr>/,
+              )
+              if (stderrMatch?.[1]?.trim()) {
+                builtInCmdError = stderrMatch[1].trim()
+                break
+              }
+              if (
+                m.type === 'system' &&
+                (m.level === 'error' || m.isError === true) &&
+                typeof m.content === 'string' &&
+                m.content.trim()
+              ) {
+                builtInCmdError = m.content.trim()
+                break
+              }
+            }
+          }
+          if (builtInCmdError) {
+            finalLastMessage = resolveBuiltInCommandErrorResult(
+              finalLastMessage as unknown as {
+                type?: string
+                subtype?: string
+                is_error?: boolean
+                result?: unknown
+                errors?: string[]
+              },
+              builtInCmdError,
+            ) as unknown as typeof finalLastMessage
+          }
+        }
+      }
+
+      switch (options.outputFormat) {
+        case 'json':
+          if (!finalLastMessage || finalLastMessage.type !== 'result') {
+            throw new Error('No messages returned')
+          }
+          if (options.verbose) {
+            writeToStdout(jsonStringify(messages) + '\n')
+            break
+          }
+          writeToStdout(
+            jsonStringify(
+              attachEarlierResultsToJsonResult(
+                finalLastMessage as unknown as Record<string, unknown>,
+                earlierResults,
+              ),
+            ) + '\n',
+          )
           break
-        }
-        writeToStdout(jsonStringify(finalLastMessage) + '\n')
-        break
-      case 'stream-json':
-        // already logged above
-        break
-      default:
-        if (!finalLastMessage || finalLastMessage.type !== 'result') {
-          throw new Error('No messages returned')
-        }
-        textResults.printAtExit(finalLastMessage as PrintTextResultMessage)
-        if (autoModeUncheckedLine) {
-          process.stderr.write(`${autoModeUncheckedLine}\n`)
-        }
+        case 'stream-json':
+          // already logged above
+          break
+        default:
+          if (!finalLastMessage || finalLastMessage.type !== 'result') {
+            throw new Error('No messages returned')
+          }
+          textResults.printAtExit(finalLastMessage as PrintTextResultMessage)
+          if (autoModeUncheckedLine) {
+            process.stderr.write(`${autoModeUncheckedLine}\n`)
+          }
+      }
+    } finally {
+      releaseShutdownFlush?.()
     }
 
     // Log headless latency metrics for the final turn

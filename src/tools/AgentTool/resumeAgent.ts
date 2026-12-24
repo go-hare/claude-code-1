@@ -33,6 +33,7 @@ import {
   uniqueLiveRoots,
 } from 'src/utils/isolationWorktreePin.js'
 import { logForDebugging } from 'src/utils/debug.js'
+import { errorMessage } from 'src/utils/errors.js'
 import {
   DisklessRefusalError,
   isDisklessActive,
@@ -824,19 +825,34 @@ async function resumeAgentBackgroundAfterClaim({
     resumedMessages,
     transcript.contentReplacements,
   )
-  // Best-effort: if the original worktree was removed externally, fall back
-  // to parent cwd rather than crashing on chdir later.
-  const resumedWorktreePath = meta?.worktreePath
+  // Official 2.1.354 (#29): a subagent created with worktree isolation MUST NOT
+  // silently fall back to the parent/main checkout if its worktree is missing
+  // (e.g. after being cleaned up before resume following a usage/turn limit).
+  // Re-create a fresh isolated worktree when possible, or refuse the resume.
+  let resumedWorktreePath: string | undefined = meta?.worktreePath
     ? await fsp.stat(meta.worktreePath).then(
         s => (s.isDirectory() ? meta.worktreePath : undefined),
-        () => {
-          logForDebugging(
-            `Resumed worktree ${meta.worktreePath} no longer exists; falling back to parent cwd`,
-          )
-          return undefined
-        },
+        () => undefined,
       )
     : undefined
+  if (
+    !resumedWorktreePath &&
+    (meta?.worktreePath || meta?.isolation === 'worktree')
+  ) {
+    try {
+      const { createAgentWorktree } = await import('src/utils/worktree.js')
+      const recreated = await createAgentWorktree(`agent-${agentId}`)
+      resumedWorktreePath = recreated.worktreePath
+      logForDebugging(
+        `[worktree] Re-created isolated worktree ${resumedWorktreePath} for resumed agent ${agentId} instead of falling back to main checkout`,
+      )
+    } catch (recreateErr) {
+      clearResuming()
+      throw new AgentResumePermanentlyRefusedError(
+        `Cannot resume worktree-isolated agent ${agentId}: its worktree no longer exists and a new isolated worktree could not be created (${errorMessage(recreateErr)}). Refusing to run in the main checkout.`,
+      )
+    }
+  }
   if (resumedWorktreePath) {
     // densable 2.1.238 ODt parked-agent resume (both self-owning flags)
     const launchCwd = getCwd()

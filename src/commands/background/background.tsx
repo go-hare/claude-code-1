@@ -1,5 +1,9 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Box, Text } from '@anthropic/ink';
+import { Select } from '../../components/CustomSelect/select.js';
+import { isLocalShellTask, type LocalShellTaskState } from '../../tasks/LocalShellTask/guards.js';
+import { shouldUseSandbox } from '../../tools/BashTool/shouldUseSandbox.js';
+import { SandboxManager } from '../../utils/sandbox/sandbox-adapter.js';
 import { getMainLoopBusy, getOriginalCwd, getSessionId, isSessionPersistenceDisabled } from '../../bootstrap/state.js';
 import {
   buildExplicitLastPromptEntry,
@@ -122,6 +126,88 @@ function extractOrgUuidFromJwt(token: string): string | undefined {
 }
 
 export { buildExplicitLastPromptEntry, snapshotParentTranscript };
+
+/**
+ * Official 2.1.353 (#248): Identify running sandboxed commands that rely on
+ * this foreground process's sandbox network proxy and would lose their network
+ * access if `/background` exits the foreground CLI.
+ */
+export function findRunningSandboxedTasksLosingNetwork(
+  tasks: Record<string, unknown> | null | undefined,
+  sandboxEnabled: boolean = SandboxManager.isSandboxingEnabled(),
+): LocalShellTaskState[] {
+  if (!sandboxEnabled || !tasks) return [];
+  const affected: LocalShellTaskState[] = [];
+  for (const task of Object.values(tasks)) {
+    if (!isLocalShellTask(task)) continue;
+    if (task.status !== 'running') continue;
+    const isSandboxedTask =
+      task.sandboxed === true || (task.sandboxed !== false && shouldUseSandbox({ command: task.command }));
+    if (isSandboxedTask) {
+      affected.push(task);
+    }
+  }
+  return affected;
+}
+
+function BackgroundSandboxNetworkConfirm({
+  affectedTasks,
+  onConfirm,
+  onCancel,
+}: {
+  affectedTasks: readonly LocalShellTaskState[];
+  onConfirm: () => void;
+  onCancel: () => void;
+}): React.ReactNode {
+  const count = affectedTasks.length;
+  const noun = count === 1 ? 'running sandboxed command' : `${count} running sandboxed commands`;
+  return (
+    <Box flexDirection="column" paddingY={1}>
+      <Text color="warning" bold>
+        Moving to background will disconnect sandbox network access
+      </Text>
+      <Text>This session has {noun} that will lose network access when the foreground process exits.</Text>
+      <Box marginTop={1}>
+        <Select
+          options={[
+            { label: 'Move to background anyway', value: 'continue' },
+            { label: 'Stay in foreground', value: 'cancel' },
+          ]}
+          onChange={value => {
+            if (value === 'continue') {
+              onConfirm();
+            } else {
+              onCancel();
+            }
+          }}
+          onCancel={onCancel}
+        />
+      </Box>
+    </Box>
+  );
+}
+
+function BackgroundGate({
+  affectedTasks,
+  onCancel,
+  children,
+}: {
+  affectedTasks: readonly LocalShellTaskState[];
+  onCancel: () => void;
+  children: React.ReactNode;
+}): React.ReactNode {
+  const [confirmed, setConfirmed] = useState(affectedTasks.length === 0);
+  if (!confirmed) {
+    return (
+      <BackgroundSandboxNetworkConfirm
+        affectedTasks={affectedTasks}
+        onConfirm={() => setConfirmed(true)}
+        onCancel={onCancel}
+      />
+    );
+  }
+  return <>{children}</>;
+}
 
 function BackgroundWithPrompt({
   seed,
@@ -253,26 +339,35 @@ export async function call(
     }
   };
 
+  const affectedSandboxedTasks = findRunningSandboxedTasksLosingNetwork(getTasks());
+  const handleCancelNetworkLoss = () => {
+    onDone('Stayed in foreground.', { display: 'system' });
+  };
+
   if (!prompt) {
     return (
-      <BackgroundAndExit
-        messages={messages}
-        leafUuid={leafUuid}
-        isMidTurn={getMainLoopBusy()}
-        onDone={msg => onDone(msg, { display: 'system' })}
-        getTasks={getTasks}
-      />
+      <BackgroundGate affectedTasks={affectedSandboxedTasks} onCancel={handleCancelNetworkLoss}>
+        <BackgroundAndExit
+          messages={messages}
+          leafUuid={leafUuid}
+          isMidTurn={getMainLoopBusy()}
+          onDone={msg => onDone(msg, { display: 'system' })}
+          getTasks={getTasks}
+        />
+      </BackgroundGate>
     );
   }
 
   return (
-    <BackgroundWithPrompt
-      seed={seed}
-      isMidTurn={getMainLoopBusy()}
-      hasMessages={messages.length > 0}
-      leafUuid={leafUuid}
-      onDone={onDone}
-      getTasks={getTasks}
-    />
+    <BackgroundGate affectedTasks={affectedSandboxedTasks} onCancel={handleCancelNetworkLoss}>
+      <BackgroundWithPrompt
+        seed={seed}
+        isMidTurn={getMainLoopBusy()}
+        hasMessages={messages.length > 0}
+        leafUuid={leafUuid}
+        onDone={onDone}
+        getTasks={getTasks}
+      />
+    </BackgroundGate>
   );
 }

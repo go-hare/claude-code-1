@@ -10,10 +10,12 @@ import {
   type Node,
 } from 'src/utils/bash/parser.js'
 import { tryParseShellCommand } from 'src/utils/bash/shellQuote.js'
-import { resolve as resolvePath } from 'path'
+import { homedir } from 'os'
+import { join, resolve as resolvePath } from 'path'
 import { getCwd } from 'src/utils/cwd.js'
 import { isEnvTruthy } from 'src/utils/envUtils.js'
 import { AbortError } from 'src/utils/errors.js'
+import { getFsImplementation } from 'src/utils/fsOperations.js'
 import { expandTilde } from 'src/utils/permissions/pathValidation.js'
 import {
   classifyBashCommand,
@@ -49,6 +51,7 @@ import { shouldUseSandbox } from '../shouldUseSandbox.js'
 import { BASH_TOOL_NAME } from '../toolName.js'
 import type { BashToolInput } from '../types.js'
 import {
+  basenameCommand,
   dangerousRemovalAsk,
   extractBareEnvAssignmentNames,
   hasUnsafeBareEnvAssignment,
@@ -196,6 +199,159 @@ export function checkSandboxEnvAssignmentWhenAutoAllowOff(
     message: createPermissionRequestMessage(BASH_TOOL_NAME, decisionReason),
     suggestions: [],
   }
+}
+
+const SHELL_VAR_SETTING_BUILTINS = new Set([
+  'export',
+  'declare',
+  'typeset',
+  'readonly',
+  'local',
+])
+
+const LEADING_VAR_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=/
+const ENV_CMD_VAR_ASSIGN_RE =
+  /^(?:command\s+)?env(?:\s+-[^\s]+)*\s+[A-Za-z_][A-Za-z0-9_]*=/
+const BUILTIN_VAR_ASSIGN_RE =
+  /^(?:builtin\s+)?(?:export|declare|typeset|readonly|local)\s+(?:-[A-Za-z+]+\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=/
+
+/**
+ * Official 2.1.349 (#417): Returns true when the user's shell reads a startup
+ * file on every non-interactive `-c` command (such as zsh's `.zshenv` /
+ * `/etc/zshenv` / `/etc/zsh/zshenv`, bash's `$BASH_ENV`, or sh/ksh's `$ENV`).
+ */
+export function shellReadsStartupFilePerCommand(options?: {
+  shellPath?: string
+  env?: NodeJS.ProcessEnv
+  fileExists?: (path: string) => boolean
+}): boolean {
+  const env = options?.env ?? process.env
+  const shellPath = options?.shellPath ?? env.SHELL ?? ''
+  const shellBase = shellPath ? basenameCommand(shellPath) : ''
+  const exists =
+    options?.fileExists ??
+    ((p: string) => {
+      try {
+        return getFsImplementation().existsSync(p)
+      } catch {
+        return false
+      }
+    })
+
+  if (shellBase === 'zsh') {
+    const zdotdir =
+      env.ZDOTDIR?.trim() ||
+      (process.platform !== 'win32' ? env.HOME?.trim() : undefined) ||
+      homedir()
+    if (zdotdir && exists(join(zdotdir, '.zshenv'))) {
+      return true
+    }
+    if (exists('/etc/zshenv') || exists('/etc/zsh/zshenv')) {
+      return true
+    }
+    return false
+  }
+  if (shellBase === 'bash' || shellBase === 'rbash') {
+    return Boolean(env.BASH_ENV?.trim())
+  }
+  if (
+    shellBase === 'sh' ||
+    shellBase === 'dash' ||
+    shellBase === 'ksh' ||
+    shellBase === 'mksh' ||
+    shellBase === 'ash'
+  ) {
+    return Boolean(env.ENV?.trim())
+  }
+  return Boolean(env.BASH_ENV?.trim() || env.ENV?.trim())
+}
+
+/**
+ * Official 2.1.349 (#417): Detect whether a Bash command sets any shell or
+ * environment variable (leading assignment `VAR=val cmd`, bare assignment
+ * `VAR=val`, `+=` append, `env VAR=val cmd`, or `export`/`declare`/`typeset`/
+ * `readonly`/`local` assignment).
+ */
+export function bashCommandSetsVariable(
+  command: string,
+  astResult?: ParseForSecurityResult,
+): boolean {
+  if (astResult?.kind === 'simple') {
+    if (astResult.bareAssignmentNames.length > 0) {
+      return true
+    }
+    for (const sc of astResult.commands) {
+      if (sc.envVars.length > 0) {
+        return true
+      }
+      const cmdName = sc.argv[0] ? basenameCommand(sc.argv[0]) : ''
+      if (
+        SHELL_VAR_SETTING_BUILTINS.has(cmdName) &&
+        sc.argv.slice(1).some(arg => LEADING_VAR_ASSIGN_RE.test(arg))
+      ) {
+        return true
+      }
+      if (
+        cmdName === 'env' &&
+        sc.argv.slice(1).some(arg => /^[A-Za-z_][A-Za-z0-9_]*=/.test(arg))
+      ) {
+        return true
+      }
+    }
+  }
+  for (const part of splitCommand(command)) {
+    const trimmed = part.trim()
+    if (
+      LEADING_VAR_ASSIGN_RE.test(trimmed) ||
+      ENV_CMD_VAR_ASSIGN_RE.test(trimmed) ||
+      BUILTIN_VAR_ASSIGN_RE.test(trimmed)
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Official 2.1.349 (#417): In a sandboxed session, ask before a Bash command
+ * that sets a variable runs outside the sandbox (or refuse it in `claude -p`
+ * / `dontAsk`), if the user's shell reads a startup file like `.zshenv` for
+ * every command. Explicit `deny` results are preserved.
+ */
+export function enforceUnsandboxedVarAssignWithStartupFileAsk(
+  input: BashToolInput,
+  result: PermissionResult,
+  astResult?: ParseForSecurityResult,
+  options?: {
+    shellPath?: string
+    env?: NodeJS.ProcessEnv
+    fileExists?: (path: string) => boolean
+  },
+): PermissionResult {
+  if (
+    result.behavior === 'deny' ||
+    !SandboxManager.isSandboxingEnabled() ||
+    shouldUseSandbox(input) ||
+    !bashCommandSetsVariable(input.command, astResult) ||
+    !shellReadsStartupFilePerCommand(options)
+  ) {
+    return result
+  }
+  if (result.behavior === 'allow' || result.behavior === 'passthrough') {
+    const decisionReason: PermissionDecisionReason = {
+      type: 'other',
+      reason:
+        'Setting a variable in a command that runs outside the sandbox requires approval because your shell reads a startup file for every command',
+    }
+    return {
+      behavior: 'ask',
+      decisionReason,
+      message: createPermissionRequestMessage(BASH_TOOL_NAME, decisionReason),
+      suggestions: [],
+      suppressAlwaysAllowRule: true,
+    }
+  }
+  return result
 }
 
 const SHELL_COMPOUND_OR_CONTROL_KEYWORDS = new Set([

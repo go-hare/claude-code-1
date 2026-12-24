@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo } from 'react';
 import type { CommandResultDisplay } from '../../commands.js';
 import { ClaudeAuthProvider } from '../../services/mcp/auth.js';
+import { getMcpConfigsByScope } from '../../services/mcp/config.js';
+import { getProjectMcpServerStatus } from '../../services/mcp/projectApprovalStatus.js';
 import type {
   McpClaudeAIProxyServerConfig,
   McpHTTPServerConfig,
@@ -11,7 +13,7 @@ import { extractAgentMcpServers, filterToolsByServer } from '../../services/mcp/
 import { useAppState } from '../../state/AppState.js';
 import { getSessionIngressAuthToken } from '../../utils/sessionIngressAuth.js';
 import { MCPAgentServerMenu } from './MCPAgentServerMenu.js';
-import { MCPListPanel, type SuppressedClaudeAiConnector } from './MCPListPanel.js';
+import { MCPListPanel, type SuppressedClaudeAiConnector, type UnapprovedProjectMcpServer } from './MCPListPanel.js';
 import { MCPRemoteServerMenu } from './MCPRemoteServerMenu.js';
 import { MCPStdioServerMenu } from './MCPStdioServerMenu.js';
 import { MCPToolDetailView } from './MCPToolDetailView.js';
@@ -31,6 +33,31 @@ type Props = {
 
 export const NO_MCP_SERVERS_MESSAGE =
   "No MCP servers loaded. If you just added one, restart Claude Code. If you declined a project's server, run `claude mcp reset-project-choices` first. `claude doctor` finds config problems. To add one, run `claude mcp --help` or see https://code.claude.com/docs/en/mcp";
+
+/**
+ * Official 2.1.352 (#336): Collect project `.mcp.json` servers that are pending
+ * approval or rejected and therefore absent from active `mcp.clients`.
+ */
+export function getUnapprovedProjectMcpServers(
+  loadedServerNames: ReadonlySet<string>,
+  opts?: {
+    projectServers?: Record<string, unknown>;
+    getStatus?: (name: string) => 'approved' | 'rejected' | 'pending';
+  },
+): UnapprovedProjectMcpServer[] {
+  const projectServers = opts?.projectServers ?? getMcpConfigsByScope('project').servers;
+  const getStatus = opts?.getStatus ?? getProjectMcpServerStatus;
+  const result: UnapprovedProjectMcpServer[] = [];
+  for (const name of Object.keys(projectServers)) {
+    if (loadedServerNames.has(name)) continue;
+    const status = getStatus(name);
+    if (status === 'pending' || status === 'rejected') {
+      result.push({ name, status });
+    }
+  }
+  result.sort((a, b) => a.name.localeCompare(b.name));
+  return result;
+}
 
 export function MCPSettings({ onComplete }: Props): React.ReactNode {
   const mcp = useAppState(s => s.mcp);
@@ -59,6 +86,11 @@ export function MCPSettings({ onComplete }: Props): React.ReactNode {
   const filteredClients = React.useMemo(
     () => mcpClients.filter(client => client.name !== 'ide').sort((a, b) => a.name.localeCompare(b.name)),
     [mcpClients],
+  );
+
+  const unapprovedProjectServers = React.useMemo(
+    () => getUnapprovedProjectMcpServers(new Set(filteredClients.map(c => c.name))),
+    [filteredClients],
   );
 
   React.useEffect(() => {
@@ -141,8 +173,13 @@ export function MCPSettings({ onComplete }: Props): React.ReactNode {
       return;
     }
 
-    // Only show "no servers" message if no regular servers AND no agent servers
-    if (servers.length === 0 && agentMcpServers.length === 0 && (suppressedClaudeAiConnectors?.length ?? 0) === 0) {
+    // Only show "no servers" message if no regular servers, agent servers, suppressed connectors, or unapproved project servers
+    if (
+      servers.length === 0 &&
+      agentMcpServers.length === 0 &&
+      (suppressedClaudeAiConnectors?.length ?? 0) === 0 &&
+      unapprovedProjectServers.length === 0
+    ) {
       onComplete(NO_MCP_SERVERS_MESSAGE);
     }
   }, [
@@ -150,6 +187,7 @@ export function MCPSettings({ onComplete }: Props): React.ReactNode {
     filteredClients.length,
     agentMcpServers.length,
     suppressedClaudeAiConnectors?.length,
+    unapprovedProjectServers.length,
     onComplete,
   ]);
 
@@ -180,6 +218,7 @@ export function MCPSettings({ onComplete }: Props): React.ReactNode {
         <MCPListPanel
           servers={servers}
           suppressedClaudeAiConnectors={suppressedClaudeAiConnectors}
+          unapprovedProjectServers={unapprovedProjectServers}
           agentServers={agentMcpServers}
           onSelectServer={server =>
             setViewState({ type: 'server-menu', serverName: server.name, fallbackServer: server })

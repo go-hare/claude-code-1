@@ -52,8 +52,8 @@ const DEPRECATED_MODELS: Record<string, DeprecationEntry> = {
     remappedTo: 'Claude Opus',
     retirementDates: {
       firstParty: null,
-      bedrock: null,
-      vertex: null,
+      bedrock: 'January 8, 2027',
+      vertex: 'September 14, 2026',
       foundry: 'August 5, 2026',
       anthropicAws: null,
       anthropicGoogleCloud: null,

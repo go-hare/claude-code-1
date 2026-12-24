@@ -82,6 +82,8 @@ const outputSchema = lazySchema(() =>
       .optional(),
     /** densable dO: owner mailbox notify soft-failed after task update */
     ownerNotifyFailed: z.boolean().optional(),
+    /** Official 2.1.353 (#228): warning when claiming a task still blocked by unresolved tasks. */
+    blockedByWarning: z.string().optional(),
   }),
 )
 type OutputSchema = ReturnType<typeof outputSchema>
@@ -433,6 +435,29 @@ export const TaskUpdateTool = buildTool({
           }
         }
 
+        // Official 2.1.353 (#228): Warn when an agent claims a task (sets
+        // status to in_progress or claims ownership) that is still blocked by
+        // one or more non-completed tasks.
+        let blockedByWarning: string | undefined
+        const isClaimingTask =
+          updates.status === 'in_progress' ||
+          (updates.owner !== undefined && latestTask.status !== 'completed')
+        const effectiveBlockedBy = Array.from(
+          new Set([...existingTask.blockedBy, ...(addBlockedBy ?? [])]),
+        )
+        if (isClaimingTask && effectiveBlockedBy.length > 0) {
+          const unresolvedBlockers: string[] = []
+          for (const blockerId of effectiveBlockedBy) {
+            const blocker = await getTask(taskListId, blockerId)
+            if (blocker && blocker.status !== 'completed') {
+              unresolvedBlockers.push(blockerId)
+            }
+          }
+          if (unresolvedBlockers.length > 0) {
+            blockedByWarning = `Warning: Task #${taskId} is still blocked by ${unresolvedBlockers.map(id => `#${id}`).join(', ')}. Complete or resolve blocking tasks before proceeding.`
+          }
+        }
+
         return {
           data: {
             success: true,
@@ -446,6 +471,7 @@ export const TaskUpdateTool = buildTool({
                 ? { from: existingTask.status, to: updates.status }
                 : undefined,
             ownerNotifyFailed: ownerNotifyFailed || undefined,
+            ...(blockedByWarning !== undefined ? { blockedByWarning } : {}),
           },
           contextModifier: updateActiveTaskExecutionContext,
         }
@@ -460,6 +486,7 @@ export const TaskUpdateTool = buildTool({
       error,
       statusChange,
       ownerNotifyFailed,
+      blockedByWarning,
     } = content as Output
     if (!success) {
       // Return as non-error so it doesn't trigger sibling tool cancellation
@@ -479,6 +506,9 @@ export const TaskUpdateTool = buildTool({
     if (ownerNotifyFailed) {
       resultContent +=
         ' (owner assignment notification could not be written to mailbox — mailbox_write_failed)'
+    }
+    if (blockedByWarning) {
+      resultContent += `\n\n${blockedByWarning}`
     }
 
     // Add reminder for teammates when they complete a task (supports in-process teammates)

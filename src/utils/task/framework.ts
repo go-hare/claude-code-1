@@ -708,6 +708,8 @@ export function sweepStaleKeepaliveReasons(
     else if (reason.startsWith('workflow:'))
       childId = reason.slice('workflow:'.length)
     else if (reason.startsWith('bash:')) childId = reason.slice('bash:'.length)
+    else if (reason.startsWith('monitor:'))
+      childId = reason.slice('monitor:'.length)
     else continue
 
     if (pendingChildIds.has(childId)) continue
@@ -718,7 +720,9 @@ export function sweepStaleKeepaliveReasons(
       (child.type === 'local_agent' &&
         (child.notified || child.ownerAgentId !== ownerAgentId)) ||
       (child.type === 'local_workflow' && child.notified) ||
-      (child.type === 'local_bash' &&
+      ((child.type === 'local_bash' ||
+        child.type === 'monitor_mcp' ||
+        child.type === 'monitor_ws') &&
         child.notified &&
         isTerminalTaskStatus(child.status))
     if (shouldDetach) {

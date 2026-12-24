@@ -12,7 +12,6 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { Command } from '@commander-js/extra-typings'
 import { readMainSourceTree } from './readMainSourceTree.js'
-import { registerMcpXaaCommands } from '../handlers/mcpXaa.js'
 import { registerApplyProjectSettingsCommand } from '../handlers/applyProjectSettings.js'
 import { filterAutoModeRulesByLabel } from '../handlers/autoMode.js'
 import {
@@ -176,36 +175,6 @@ describe('Official 2.1.331 Commander subcommand registration', () => {
     expect(cmd.summary()).toContain('cloud sessions')
     expect(program.helpInformation()).not.toContain('apply-project-settings')
   })
-
-  test('registers `claude mcp xaa` subcommands (setup, login, show, clear) and flags', () => {
-    const mcp = new Command('mcp').exitOverride()
-    registerMcpXaaCommands(mcp)
-    const xaa = mcp.commands.find(c => c.name() === 'xaa')
-    expect(xaa).toBeDefined()
-    expect(xaa?.commands.map(c => c.name())).toEqual([
-      'setup',
-      'login',
-      'show',
-      'clear',
-    ])
-
-    const setupOpts = xaa?.commands
-      .find(c => c.name() === 'setup')
-      ?.options.map(o => o.long)
-    expect(setupOpts).toEqual(
-      expect.arrayContaining([
-        '--issuer',
-        '--client-id',
-        '--client-secret',
-        '--callback-port',
-      ]),
-    )
-
-    const loginOpts = xaa?.commands
-      .find(c => c.name() === 'login')
-      ?.options.map(o => o.long)
-    expect(loginOpts).toEqual(expect.arrayContaining(['--force', '--id-token']))
-  })
 })
 
 describe('Official 2.1.331 `src/main.tsx` and `src/entrypoints/cli.tsx` wiring', () => {
@@ -252,7 +221,6 @@ describe('Official 2.1.331 `src/main.tsx` and `src/entrypoints/cli.tsx` wiring',
       'registerWorktreeHookCommand(program)',
       'registerApplyProjectSettingsCommand(program)',
       'registerVscodeExtensionHostCommands(program)',
-      'registerMcpXaaCommands(mcp)',
       "command('purge [path]',",
       "command('project', { hidden: true })",
       // mcp serve / add

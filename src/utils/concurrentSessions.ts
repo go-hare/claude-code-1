@@ -680,6 +680,7 @@ export type LiveSessionRecord = {
   /** Official 2.1.337 (#212): session activity status (`busy` / `idle` / `waiting`). */
   status?: SessionStatus
   cwd?: string
+  entrypoint?: string
   hostSessionId?: string
   unwatched?: boolean
 }
@@ -759,6 +760,8 @@ export async function listLiveSessionRecords(): Promise<LiveSessionRecord[]> {
           ? data.status
           : undefined
       const cwd = typeof data.cwd === 'string' ? data.cwd : undefined
+      const entrypoint =
+        typeof data.entrypoint === 'string' ? data.entrypoint : undefined
       const hostSessionId =
         typeof data.hostSessionId === 'string' ? data.hostSessionId : undefined
       const unwatched = data.unwatched === true ? true : undefined
@@ -777,6 +780,7 @@ export async function listLiveSessionRecords(): Promise<LiveSessionRecord[]> {
         ...(data.spare === true ? { spare: true } : {}),
         ...(status !== undefined ? { status } : {}),
         ...(cwd !== undefined ? { cwd } : {}),
+        ...(entrypoint !== undefined ? { entrypoint } : {}),
         ...(hostSessionId !== undefined ? { hostSessionId } : {}),
         ...(unwatched !== undefined ? { unwatched } : {}),
       })
@@ -832,4 +836,56 @@ export async function countConcurrentSessions(): Promise<number> {
     void unlink(join(dir, file)).catch(() => {})
   }
   return count
+}
+
+/**
+ * Official 2.1.354 (#20): Notice shown when resuming a conversation in a
+ * terminal while it is still open in the desktop app or another terminal,
+ * because the two sessions cannot see each other's work.
+ */
+export function formatConcurrentResumeNotice(
+  otherHolders: ReadonlyArray<Pick<LiveSessionRecord, 'entrypoint' | 'kind'>>,
+): string | null {
+  if (otherHolders.length === 0) return null
+  const hasDesktop = otherHolders.some(
+    h =>
+      h.entrypoint === 'claude-desktop' ||
+      h.entrypoint === 'desktop' ||
+      h.entrypoint?.toLowerCase().includes('desktop'),
+  )
+  const hasTerminal = otherHolders.some(
+    h =>
+      !(
+        h.entrypoint === 'claude-desktop' ||
+        h.entrypoint === 'desktop' ||
+        h.entrypoint?.toLowerCase().includes('desktop')
+      ),
+  )
+  const where =
+    hasDesktop && hasTerminal
+      ? 'the desktop app and another terminal'
+      : hasDesktop
+        ? 'the desktop app'
+        : 'another terminal'
+  return `This conversation is still open in ${where} — the two can't see each other's work.`
+}
+
+export async function detectConcurrentOpenSessionNotice(
+  sessionId: string,
+  options?: {
+    currentPid?: number
+    listRecords?: () => Promise<LiveSessionRecord[]>
+  },
+): Promise<string | null> {
+  if (!sessionId) return null
+  const selfPid = options?.currentPid ?? process.pid
+  const records = await (options?.listRecords ?? listLiveSessionRecords)()
+  const otherHolders = records.filter(
+    rec =>
+      rec.pid !== selfPid &&
+      rec.sessionId === sessionId &&
+      rec.kind !== 'daemon' &&
+      rec.kind !== 'daemon-worker',
+  )
+  return formatConcurrentResumeNotice(otherHolders)
 }

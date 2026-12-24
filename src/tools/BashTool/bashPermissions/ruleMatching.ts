@@ -42,6 +42,7 @@ import {
   extractBareEnvAssignmentNames,
   hasUnsafeBareEnvAssignment,
   hasUnsafeEnvVarPrefix,
+  isReadOnlyBashAutoAllowBlockedForSdkOrActions,
   stripAllLeadingEnvVars,
 } from './constantsAndEnv.js'
 import { isSandboxFencingOutsideReadsForCall } from './outsideReadsHelpers.js'
@@ -368,11 +369,13 @@ function filterRulesByContentsMatchingInput(
                 if (normCmd.startsWith(normPrefix + ' ')) {
                   return true
                 }
-                // Also match "xargs <prefix>" for bare xargs with no flags.
-                // This allows Bash(grep:*) to match "xargs grep pattern",
-                // and deny rules like Bash(rm:*) to block "xargs rm file".
-                // Natural word-boundary: "xargs -n1 grep" does NOT start with
-                // "xargs grep " so flagged xargs invocations are not matched.
+                // Official 2.1.347 (#576): Bash allow rules such as `Bash(rm *)`
+                // and `Bash(sed *)` no longer cover those commands when `xargs`
+                // runs them — keep `xargs <prefix>` matching for deny/ask rules
+                // only (matching the wildcard rule behavior below).
+                if (!isDenyOrAsk) {
+                  return false
+                }
                 const xargsPrefix = 'xargs ' + normPrefix
                 if (normCmd === xargsPrefix) {
                   return true
@@ -754,9 +757,13 @@ export const bashToolCheckPermission = (
   // Official 2.1.326 #306/#231 (`Pjo` @295801680): never auto-allow as
   // read-only when the command carries an unsafe env-var prefix, `+=` append,
   // or non-allowlisted bare env assignment.
+  // Official 2.1.347 #577: in Agent SDK apps and Claude Code GitHub Actions,
+  // read-only Bash commands containing shell syntax (such as `$` or brackets)
+  // require the app's permission or an explicit `Bash` allow rule.
   const bareAssignNames = extractBareEnvAssignmentNames(command)
   if (
     isBashCommandReadOnly(input) &&
+    !isReadOnlyBashAutoAllowBlockedForSdkOrActions(command) &&
     !hasUnsafeEnvVarPrefix(command) &&
     !hasUnsafeBareEnvAssignment(
       bareAssignNames,

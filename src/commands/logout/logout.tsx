@@ -4,7 +4,12 @@ import { formatRevokeUnconfirmedMessage } from '../../services/oauth/designOauth
 import { clearEnterpriseAdminConsoleIdpSessions } from '../../services/oauth/gatewayIdp.js';
 import { clearHybridOrganizationLock } from '../../utils/auth/hybridOrgLock.js';
 import { gracefulShutdown } from '../../utils/gracefulShutdown.js';
-import { clearAuthRelatedCaches, performLogout, type PerformLogoutOutcome } from '../../utils/logoutCore.js';
+import {
+  clearAuthRelatedCaches,
+  performLogout,
+  performLogoutWithDetails,
+  type PerformLogoutOutcome,
+} from '../../utils/logoutCore.js';
 import { logOTelAuthEvent } from '../../utils/sessionSlots.js';
 
 export { clearAuthRelatedCaches, performLogout, type PerformLogoutOutcome };
@@ -39,22 +44,24 @@ export async function call(): Promise<React.ReactNode> {
   // credentials and hybrid organization lock on /logout.
   clearEnterpriseAdminConsoleIdpSessions();
   clearHybridOrganizationLock();
-  const outcome = await performLogout({ clearOnboarding: true });
+  const { outcome, mcpWarning } = await performLogoutWithDetails({ clearOnboarding: true });
   const isAltScreen = Ns().get(process.stdout)?.isAltScreenActive === true;
 
-  // Official 2.1.326 #238 & #67: surface revoke-unconfirmed notice and pass
-  // `finalMessage` to gracefulShutdown so fullscreen exits leave the message on screen.
+  // Official 2.1.326 #238 & #67 + 2.1.347 #525/#582: surface revoke-unconfirmed
+  // and unrevoked MCP login warnings, and pass `finalMessage` to gracefulShutdown.
   if (outcome === 'revoke_unconfirmed') {
-    const unconfirmedMessage = await formatRevokeUnconfirmedMessage();
+    const unconfirmedBase = await formatRevokeUnconfirmedMessage();
+    const unconfirmedMessage = mcpWarning ? `${unconfirmedBase}\n${mcpWarning}` : unconfirmedBase;
     setTimeout(() => {
       void gracefulShutdown(0, 'logout', { finalMessage: unconfirmedMessage });
     }, 200);
     return <Text>{isAltScreen ? '' : unconfirmedMessage}</Text>;
   }
 
+  const finalMessage = mcpWarning ? `${LOGOUT_SUCCESS_MESSAGE}\n${mcpWarning}` : LOGOUT_SUCCESS_MESSAGE;
   setTimeout(() => {
-    void gracefulShutdown(0, 'logout', isAltScreen ? { finalMessage: LOGOUT_SUCCESS_MESSAGE } : undefined);
+    void gracefulShutdown(0, 'logout', isAltScreen || mcpWarning ? { finalMessage } : undefined);
   }, 200);
 
-  return <Text>{LOGOUT_SUCCESS_MESSAGE}</Text>;
+  return <Text>{isAltScreen && mcpWarning ? '' : finalMessage}</Text>;
 }

@@ -30,6 +30,7 @@ import type { LogOption } from '../../types/logs.js'
 import type { Message as MessageType } from '../../types/message.js'
 import { count } from '../../utils/array.js'
 import { isClaudeAISubscriber } from '../../utils/auth.js'
+import { detectConcurrentOpenSessionNotice } from '../../utils/concurrentSessions.js'
 import { loadConversationForResume } from '../../utils/conversationRecovery.js'
 import { getCwd } from '../../utils/cwd.js'
 import { buildDeepLinkBanner } from '../../utils/deepLink/banner.js'
@@ -167,6 +168,22 @@ export async function enforceSessionOwnerOnResume(params: {
       ?.sessionOwner ??
     getLoadedSessionOwner(resultFullPath) ??
     getLoadedSessionOwner(sessionId)
+  if (!options.forkSession && !isNonInteractiveSession && sessionId) {
+    try {
+      const concurrentNotice =
+        await detectConcurrentOpenSessionNotice(sessionId)
+      if (concurrentNotice) {
+        initialNotifications.push({
+          key: `concurrent-resume-${sessionId}`,
+          text: concurrentNotice,
+          color: 'warning',
+          priority: 'high',
+        })
+      }
+    } catch {
+      // Best-effort notice — never block resume
+    }
+  }
   if (!recordedOwner || options.forkSession) {
     return true
   }

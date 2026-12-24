@@ -463,6 +463,8 @@ export type Attachment =
   | {
       type: 'auto_mode'
       reminderType: 'full' | 'sparse'
+      /** Official 2.1.353 (#243): formatted block rules from settings shown on every provider. */
+      blockRulesSection?: string
     }
   | {
       type: 'auto_mode_exit'

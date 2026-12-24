@@ -139,6 +139,8 @@ export type RunHeadlessStreamingOptions = {
    */
   sdkUrl?: string | undefined
   subscribeAppState?: (listener: () => void) => () => void
+  /** Official 2.1.354 (#37): lets `print.ts` release SIGTERM/SIGINT hold AFTER stdout reply is written. */
+  onRegisterShutdownFlush?: (release: () => void) => void
 }
 
 export type PromptSuggestionState = {
@@ -195,6 +197,10 @@ export type TurnRunDrainState = {
   >
   startGate: ReturnType<typeof createPrintStartGate>
   prewait: ReturnType<typeof createPrintPrewaitLatch>
+  /** Official 2.1.354 (#36): true when the most recent turn was woken by a background task notification. */
+  lastTurnWokenByTask: boolean
+  /** Official 2.1.354 (#36): timestamp when that woken turn started. */
+  lastTurnStartedAt: number | null
 }
 
 export type ControlRequestDispatchContext = {

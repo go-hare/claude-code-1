@@ -27,6 +27,7 @@ import type {
   ToolUseContext,
 } from 'src/Tool.js'
 import { toolMatchesName } from 'src/Tool.js'
+import { SYNTHETIC_OUTPUT_TOOL_NAME } from '../SyntheticOutputTool/SyntheticOutputTool.js'
 import {
   completeAgentTask as completeAsyncAgent,
   computeLocalAgentIsIdle,
@@ -310,6 +311,9 @@ export function resolveAgentTools(
   // cloud MCP artifact tools (server `artifacts` / `publishesArtifact` /
   // `familyParentToolName === 'Artifact'`) so subagents are not offered them.
   const allowedAvailableTools = filteredAvailableTools.filter(tool => {
+    // Official 2.1.354 (#39): keep StructuredOutput available on the main
+    // thread even when `--agent` defines `tools` or `disallowedTools`.
+    if (isMainThread && tool.name === SYNTHETIC_OUTPUT_TOOL_NAME) return true
     if (disallowedToolSet.has(tool.name)) return false
     if (disallowsArtifactFamily && isCloudArtifactMcpTool(tool)) return false
     return true
@@ -445,6 +449,19 @@ export function resolveAgentTools(
       }
     } else {
       invalidTools.push(toolSpec)
+    }
+  }
+
+  // Official 2.1.354 (#39): ensure `StructuredOutput` stays available for
+  // `claude -p --json-schema` even when `--agent` names an agent with an
+  // explicit `tools` list that omits `StructuredOutput`.
+  if (isMainThread) {
+    const structuredOutputTool = availableToolMap.get(
+      SYNTHETIC_OUTPUT_TOOL_NAME,
+    )
+    if (structuredOutputTool && !resolvedToolsSet.has(structuredOutputTool)) {
+      resolved.push(structuredOutputTool)
+      resolvedToolsSet.add(structuredOutputTool)
     }
   }
 
@@ -843,7 +860,9 @@ export function isSubagentSafeguardsRefusal(
   }
   return (
     raw.message?.stop_reason === 'refusal' ||
+    raw.message?.stop_reason === 'content_filter' ||
     raw.error === 'refusal' ||
+    raw.error === 'content_filter' ||
     raw.refusingModel !== undefined
   )
 }
@@ -1556,6 +1575,55 @@ function getCodeModeMsSinceLoopWaited(
   return Number.POSITIVE_INFINITY
 }
 
+export type WorktreeCleanupOptions = {
+  /** Official 2.1.354 (#29): keep an unchanged worktree when stopped by usage limit or turn limit so resume stays isolated. */
+  keepIfUnchanged?: boolean
+  reason?: 'max_turns' | 'usage_limit'
+}
+
+/**
+ * Official 2.1.354 (#29): detect when a background subagent stopped due to a
+ * usage/rate limit so its unchanged worktree is preserved for resume rather
+ * than deleted (which would cause resumed edits to hit the main checkout).
+ */
+export function isAgentUsageLimitStop(
+  agentMessages: readonly MessageType[],
+  error?: unknown,
+): boolean {
+  if (
+    error instanceof AgentApiErrorTerminationError &&
+    error.errorKind === 'rate_limit'
+  ) {
+    return true
+  }
+  const errStr =
+    error !== undefined
+      ? error instanceof Error
+        ? error.message
+        : String(error)
+      : ''
+  if (/usage limit|rate_limit|rate limit|over_limit|\b429\b/i.test(errStr)) {
+    return true
+  }
+  const lastAssistant = getLastAssistantMessage([...agentMessages])
+  if (!lastAssistant) return false
+  const raw = lastAssistant as MessageType & {
+    error?: unknown
+    isApiErrorMessage?: boolean
+  }
+  if (raw.error === 'rate_limit') return true
+  if (raw.isApiErrorMessage) {
+    const text = extractTextContent(
+      (lastAssistant.message?.content ?? []) as ContentItem[],
+      '\n',
+    )
+    if (/usage limit|rate_limit|rate limit|over_limit|\b429\b/i.test(text)) {
+      return true
+    }
+  }
+  return false
+}
+
 export async function runAsyncAgentLifecycle({
   taskId,
   abortController,
@@ -1583,7 +1651,7 @@ export async function runAsyncAgentLifecycle({
   rootSetAppState: SetAppState
   agentIdForCleanup: string
   enableSummarization: boolean
-  getWorktreeResult: () => Promise<{
+  getWorktreeResult: (opts?: WorktreeCleanupOptions) => Promise<{
     worktreePath?: string
     worktreeBranch?: string
   }>
@@ -1823,7 +1891,7 @@ export async function runAsyncAgentLifecycle({
     stopSummarization?.()
 
     // densable 2.1.247 aK: last assistant API error → l2e(tss()) before finalize.
-    const lastAssistant = getLastAssistantMessage(agentMessages)
+    const lastAssistant = getLastAssistantMessage([...agentMessages])
     if (lastAssistant?.isApiErrorMessage) {
       const model = metadata.resolvedAgentModel
       if (lastAssistant.error === 'model_not_found') {
@@ -1890,7 +1958,7 @@ export async function runAsyncAgentLifecycle({
       liveTaskBeforeFinalize.handbackRecipient !== undefined &&
       liveTaskBeforeFinalize.handbackReport !== undefined
     ) {
-      const lastAssistant = getLastAssistantMessage(agentMessages)
+      const lastAssistant = getLastAssistantMessage([...agentMessages])
       const hasPlainTextFollowUp =
         lastAssistant !== undefined &&
         Array.isArray(lastAssistant.message?.content) &&
@@ -1990,7 +2058,16 @@ export async function runAsyncAgentLifecycle({
       }
     }
 
-    const worktreeResult = await getWorktreeResult()
+    const maxTurnsReached = readMaxTurnsReached(agentMessages)
+    const hitUsageLimit = isAgentUsageLimitStop(agentMessages)
+    const worktreeResult = await getWorktreeResult(
+      maxTurnsReached !== undefined || hitUsageLimit
+        ? {
+            keepIfUnchanged: true,
+            reason: maxTurnsReached !== undefined ? 'max_turns' : 'usage_limit',
+          }
+        : undefined,
+    )
     const liveTaskAtNotify = toolUseContext.getAppState().tasks?.[taskId] as
       | {
           handbackContract?: true
@@ -2008,7 +2085,7 @@ export async function runAsyncAgentLifecycle({
       taskId,
       description,
       status: 'completed',
-      maxTurnsReached: readMaxTurnsReached(agentMessages),
+      maxTurnsReached,
       registry: createTaskRegistry(toolUseContext.getAppState, rootSetAppState),
       finalMessage,
       usage: {
@@ -2130,7 +2207,12 @@ export async function runAsyncAgentLifecycle({
     } catch {
       // densable optional
     }
-    const worktreeResult = await getWorktreeResult()
+    const hitUsageLimitOnError = isAgentUsageLimitStop(agentMessages, error)
+    const worktreeResult = await getWorktreeResult(
+      hitUsageLimitOnError
+        ? { keepIfUnchanged: true, reason: 'usage_limit' }
+        : undefined,
+    )
     enqueueAgentNotification({
       taskId,
       description,

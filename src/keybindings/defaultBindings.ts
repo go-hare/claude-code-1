@@ -107,6 +107,10 @@ export const DEFAULT_BINDINGS: KeybindingBlock[] = [
       'ctrl+x ctrl+a': 'abovePrompt:toggle',
       // densable Chat ctrl+x tab → abovePrompt:focus (gold Go ~185082382)
       'ctrl+x tab': 'abovePrompt:focus',
+      // Official 2.1.347–2.1.353 (#410, #149, #514): post-turn blocked site/action prompt chords
+      'ctrl+x y': 'permissionPrompt:allowBlockedAlways',
+      'ctrl+x o': 'permissionPrompt:allowBlockedOnce',
+      'ctrl+x d': 'permissionPrompt:denyBlocked',
       // Image paste shortcut (platform-specific key defined above)
       [IMAGE_PASTE_KEY]: 'chat:imagePaste',
       ...(feature('MESSAGE_ACTIONS')

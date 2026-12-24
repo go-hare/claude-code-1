@@ -13,7 +13,7 @@ import type { ToolPermissionContext } from '../../Tool.js'
 import { getRuleByContentsForToolName } from '../permissions/permissions.js'
 import { FILE_READ_TOOL_NAME } from 'src/tools/FileReadTool/prompt.js'
 import { join } from 'path'
-import { walkPermissionPaths } from '../fsOperations.js'
+import { getFsImplementation, walkPermissionPaths } from '../fsOperations.js'
 import {
   pathInAllowedWorkingPath,
   matchingRuleForInput,
@@ -383,6 +383,11 @@ export function filterAtMentionDirEntries(
             isFileReadDenied(p, toolPermissionContext) ||
             (toolPermissionContext.restricted &&
               !pathInAllowedWorkingPath(p, toolPermissionContext)),
+        ) ||
+        isSymlinkOutsideProjectWithoutReadAllow(
+          entryPath,
+          walked.paths,
+          toolPermissionContext,
         )
       ) {
         continue
@@ -431,4 +436,79 @@ export function isFileReadDenied(
         'deny',
       ) !== null,
   )
+}
+
+/**
+ * Official 2.1.354 (#134): `@`-mentions leave out symlinks that lead outside
+ * the project (allowed working directories) unless a `Read` allow rule covers
+ * the resolved target file.
+ */
+export function isSymlinkOutsideProjectWithoutReadAllow(
+  absolutePath: string,
+  walkedPaths: readonly string[],
+  toolPermissionContext: ToolPermissionContext,
+): boolean {
+  const outsideLandings = walkedPaths.filter(
+    p =>
+      p !== absolutePath &&
+      !pathInAllowedWorkingPath(p, toolPermissionContext, [p]),
+  )
+  if (outsideLandings.length === 0) {
+    return false
+  }
+  const spellingInside = pathInAllowedWorkingPath(
+    absolutePath,
+    toolPermissionContext,
+    [absolutePath],
+  )
+  const fs = getFsImplementation()
+  let leafIsSymlink = false
+  if (!spellingInside) {
+    try {
+      leafIsSymlink = fs.lstatSync(absolutePath).isSymbolicLink()
+    } catch {
+      leafIsSymlink = false
+    }
+  }
+  if (!spellingInside && !leafIsSymlink) {
+    return false
+  }
+  // Check the final resolved landing (plus any outside spelling that resolves
+  // to the exact same realpath, e.g. `/var/...` vs `/private/var/...` on macOS)
+  // so an intermediate hop cannot authorize a different final target while
+  // either canonical or symlink-ancestor spellings of the target work in rules.
+  const finalLanding = walkedPaths[walkedPaths.length - 1]
+  if (
+    finalLanding === undefined ||
+    pathInAllowedWorkingPath(finalLanding, toolPermissionContext, [
+      finalLanding,
+    ])
+  ) {
+    return false
+  }
+  let realFinal: string
+  try {
+    realFinal = fs.realpathSync(finalLanding)
+  } catch {
+    realFinal = finalLanding
+  }
+  const finalSpellings = new Set<string>([finalLanding, realFinal])
+  for (const candidate of outsideLandings) {
+    try {
+      if (fs.realpathSync(candidate) === realFinal) {
+        finalSpellings.add(candidate)
+      }
+    } catch {
+      // Ignore unresolvable intermediate spellings
+    }
+  }
+  for (const spelling of finalSpellings) {
+    if (
+      matchingRuleForInput(spelling, toolPermissionContext, 'read', 'allow') !==
+      null
+    ) {
+      return false
+    }
+  }
+  return true
 }

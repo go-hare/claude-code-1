@@ -1,7 +1,8 @@
 import { Text } from '@anthropic/ink';
 import * as React from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { SandboxManager } from 'src/utils/sandbox/sandbox-adapter.js';
+import { SandboxManager, shouldAllowManagedSandboxDomainsOnly } from 'src/utils/sandbox/sandbox-adapter.js';
+import { enqueueBlockedSandboxSiteOffer } from '../../utils/permissions/blockedActionOffer.js';
 import {
   classifySandboxNetworkAccess,
   resolveSandboxNetworkAskDecision,
@@ -173,7 +174,16 @@ export function useReplSandboxAndPermissions(params: {
         const sent = await sendSandboxPermissionRequestViaMailbox(hostPattern.host, requestId);
 
         if (!sent) {
-          return sandboxAsker.ask(hostPattern);
+          // Official 2.1.349 (#410): In interactive foreground sessions, a command
+          // reaching an unallowed site fails at once instead of hanging on a
+          // mid-command modal; enqueue a post-turn card where `ctrl+x o` allows
+          // this session, `ctrl+x y` always allows, and `ctrl+x d` denies (#149).
+          enqueueBlockedSandboxSiteOffer({
+            host: hostPattern.host,
+            port: hostPattern.port,
+            managedDomainsOnly: shouldAllowManagedSandboxDomainsOnly(),
+          });
+          return false;
         }
 
         return new Promise(resolveShouldAllowHost => {
@@ -193,7 +203,16 @@ export function useReplSandboxAndPermissions(params: {
         });
       }
 
-      return sandboxAsker.ask(hostPattern);
+      // Official 2.1.349 (#410): In interactive foreground sessions, a command
+      // reaching an unallowed site fails at once instead of hanging on a
+      // mid-command modal; enqueue a post-turn card where `ctrl+x o` allows
+      // this session, `ctrl+x y` always allows, and `ctrl+x d` denies (#149).
+      enqueueBlockedSandboxSiteOffer({
+        host: hostPattern.host,
+        port: hostPattern.port,
+        managedDomainsOnly: shouldAllowManagedSandboxDomainsOnly(),
+      });
+      return false;
     },
     [setAppState, store, sandboxAsker, messagesRef],
   );

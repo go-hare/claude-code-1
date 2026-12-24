@@ -33,6 +33,10 @@ import {
 import { getMessagesAfterCompactBoundary } from '../messages.js'
 import { formatCloudUserPromptSubmitBlockError } from '../hooks/hookErrorDisplay.js'
 import { getSettings_DEPRECATED } from '../settings/settings.js'
+import {
+  collectAutoModeBlockRules,
+  formatAutoModeBlockRulesSection,
+} from '../permissions/autoModeBlockRules.js'
 import { getOutputStyleConfig } from '../../constants/outputStyles.js'
 import { isEnvTruthy } from '../envUtils.js'
 import {
@@ -309,7 +313,22 @@ export async function getAutoModeAttachments(
       ? 'full'
       : 'sparse'
 
-  return [{ type: 'auto_mode', reminderType }]
+  // Official 2.1.353 (#243): include configured block rules (`permissions.deny`,
+  // `autoMode.soft_deny`, `autoMode.hard_deny`) in auto mode on every provider.
+  const blockRulesSection =
+    reminderType === 'full'
+      ? (formatAutoModeBlockRulesSection(
+          collectAutoModeBlockRules(permissionContext),
+        ) ?? undefined)
+      : undefined
+
+  return [
+    {
+      type: 'auto_mode',
+      reminderType,
+      ...(blockRulesSection ? { blockRulesSection } : {}),
+    },
+  ]
 }
 
 /**

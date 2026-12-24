@@ -59,8 +59,8 @@ describe('densable PKe / 2.1.328 Tje submit placeholder baseline', () => {
     )
   })
 
-  test('swarm mailbox soft-fail uses FRr asker, not tip sandbox queue', () => {
-    expect(replSrc).toContain('return sandboxAsker.ask(hostPattern)')
+  test('swarm mailbox soft-fail uses post-turn blocked-site offer, not tip sandbox queue (updated 2.1.349 #410)', () => {
+    expect(replSrc).toContain('enqueueBlockedSandboxSiteOffer(')
     // Mailbox soft-fail must not enqueue tip sandbox-permission UI
     expect(replSrc).not.toContain(
       "If we couldn't send via mailbox, fall back to local handling",

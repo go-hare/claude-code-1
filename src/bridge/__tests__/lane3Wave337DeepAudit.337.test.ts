@@ -738,9 +738,7 @@ describe('Lane 3 Deep-Audit P0/P1/P2 Regressions (2.1.337 1:1)', () => {
       join(import.meta.dir, '../../cli/print/streamingSession.ts'),
       'utf8',
     )
-    expect(streamingSrc).toContain(
-      'streamCtx.running || streamCtx.abortController !== undefined',
-    )
+    expect(streamingSrc).toContain('shouldHoldShutdownForPrintSignal(')
 
     const shutdownSrc = readFileSync(
       join(import.meta.dir, '../../utils/gracefulShutdown.ts'),

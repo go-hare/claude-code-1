@@ -54,6 +54,10 @@ export type LocalShellTaskState = TaskStateBase & {
   backgroundedByTurnAbort?: boolean
   /** Official 2.1.331 `onlyWaitsByLooking` — foreground sleep/wait polling loop eligible for wait-after-jobs grace move. */
   onlyWaitsByLooking?: boolean
+  /** Official 2.1.353 (#248): true when this command was launched inside the sandbox (and depends on this process's network proxy). */
+  sandboxed?: boolean
+  /** Official 2.1.354 (#140): number of distinct network sites blocked by the sandbox during this background command. */
+  sandboxBlockedSiteCount?: number
 }
 
 /** densable `backgroundTaskId !== undefined && cZe(agentContext)`. */

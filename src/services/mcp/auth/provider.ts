@@ -36,7 +36,7 @@ import { emitMcpNeedsReauth } from '../mcpReauthSignal.js'
 import { buildRedirectUri } from '../oauthPort.js'
 import type { McpHTTPServerConfig, McpSSEServerConfig } from '../types.js'
 import { getLoggingSafeMcpBaseUrl } from '../utils.js'
-import { isLoopbackHttpUrl, isXaaEnabled } from '../xaaIdpLogin.js'
+import { isLoopbackHttpUrl } from './ssrfOidcFetch.js'
 import {
   globalServedSignIns,
   invalidateMcpCredentialsInStorage,
@@ -83,7 +83,6 @@ import {
   markTransientMcpRefreshFailure,
   rejectedStoredTokens,
 } from './hostState.js'
-import { performMcpXaaSilentRefresh } from './xaaFlow.js'
 
 const PERMANENT_OAUTH_REFRESH_ERROR_CODES = new Set<string>([
   OAuthErrorCode.InvalidGrant,
@@ -484,79 +483,6 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
       rejectedStoredTokens.get(serverKey) === tokenData.accessToken
     ) {
       return undefined
-    }
-
-    // XAA: a cached id_token plays the same UX role as a refresh_token — run
-    // the silent exchange to get a fresh access_token without a browser. The
-    // id_token does expire (we re-acquire via `xaa login` when it does); the
-    // point is that while it's valid, re-auth is zero-interaction.
-    //
-    // Only fire when we don't have a refresh_token. If the AS returned one,
-    // the normal refresh path (below) is cheaper — 1 request vs the 4-request
-    // XAA chain. If that refresh is revoked, refreshAuthorization() clears it
-    // (invalidateCredentials('tokens')), and the next tokens() falls through
-    // to here.
-    //
-    // Fires on:
-    //   - never authed (!tokenData)                 → first connect, auto-auth
-    //   - SDK partial write {accessToken:''}        → stale from past session
-    //   - expired/expiring, no refresh_token        → proactive XAA re-auth
-    //
-    // No special-casing of {accessToken:'', expiresAt:0}. Yes, SDK auth()
-    // writes that mid-flow (saveClientInformation defaults). But with this
-    // auto-auth branch, the *first* tokens() call — before auth() writes
-    // anything — fires xaaRefresh. If id_token is cached, SDK short-circuits
-    // there and never reaches the write. If id_token isn't cached, xaaRefresh
-    // returns undefined in ~1 keychain read, auth() proceeds, writes the
-    // marker, calls tokens() again, xaaRefresh fails again identically.
-    // Harmless redundancy, not a wasted exchange. And guarding on `!==''`
-    // permanently bricks auto-auth when a *prior* session left that marker
-    // in keychain — real bug seen with xaa.dev.
-    //
-    // xaaRefresh() internally short-circuits to undefined when the id_token
-    // isn't cached (or settings.xaaIdp is gone) → we fall through to the
-    // existing needs-auth path → user runs `xaa login`.
-    //
-    if (
-      isXaaEnabled() &&
-      this.serverConfig.oauth?.xaa &&
-      !tokenData?.refreshToken &&
-      (!tokenData?.accessToken ||
-        (tokenData.expiresAt - Date.now()) / 1000 <=
-          this._unrefreshedTokens.marginSeconds(tokenData))
-    ) {
-      if (!this._refreshInProgress) {
-        logMCPDebug(
-          this.serverName,
-          tokenData
-            ? `XAA: access_token expiring, attempting silent exchange`
-            : `XAA: no access_token yet, attempting silent exchange`,
-        )
-        this._refreshInProgress = performMcpXaaSilentRefresh(
-          this.serverName,
-          this.serverConfig,
-        ).finally(() => {
-          this._refreshInProgress = undefined
-        })
-      }
-      try {
-        const refreshed = await this._refreshInProgress
-        if (refreshed) {
-          this._lastServedAccessToken = refreshed.access_token
-          return {
-            ...refreshed,
-            issuer: refreshed.issuer ?? tokenData?.issuer,
-          }
-        }
-      } catch (e) {
-        logMCPDebug(
-          this.serverName,
-          `XAA silent exchange failed: ${errorMessage(e)}`,
-        )
-      }
-      // Fall through. Either id_token isn't cached (xaaRefresh returned
-      // undefined) or the exchange errored. Normal path below handles both:
-      // !tokenData → undefined → 401 → needs-auth; expired → undefined → same.
     }
 
     if (!tokenData) {

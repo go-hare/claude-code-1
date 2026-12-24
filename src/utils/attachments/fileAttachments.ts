@@ -50,6 +50,7 @@ import {
   extractAtMentionedFiles,
   parseAtMentionedFileLines,
   isFileReadDenied,
+  isSymlinkOutsideProjectWithoutReadAllow,
   filterAtMentionDirEntries,
 } from './shared.js'
 
@@ -330,6 +331,20 @@ export async function processAtMentionedFiles(
         ) {
           logEvent('tengu_at_mention_extracting_filename_error', {
             reason: 'denied_at_landing',
+          } as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS)
+          return null
+        }
+        // Official 2.1.354 (#134): leave out symlinks that lead outside the
+        // project unless a `Read` allow rule covers the resolved target file.
+        if (
+          isSymlinkOutsideProjectWithoutReadAllow(
+            absoluteFilename,
+            walked.paths,
+            appState.toolPermissionContext,
+          )
+        ) {
+          logEvent('tengu_at_mention_extracting_filename_error', {
+            reason: 'symlink_outside_project',
           } as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS)
           return null
         }

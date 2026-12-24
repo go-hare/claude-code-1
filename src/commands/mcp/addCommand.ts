@@ -20,10 +20,6 @@ import {
   ensureTransport,
   parseHeaders,
 } from '../../services/mcp/utils.js'
-import {
-  getXaaIdpSettings,
-  isXaaEnabled,
-} from '../../services/mcp/xaaIdpLogin.js'
 import { parseEnvVars } from '../../utils/envUtils.js'
 import { jsonStringify } from '../../utils/slowOperations.js'
 
@@ -240,12 +236,6 @@ export function registerMcpAddCommand(mcp: Command): void {
     .helpOption('-h, --help', 'Display help for command')
     .addOption(
       new Option(
-        '--xaa',
-        "Enable XAA (SEP-990) for this server. Requires 'claude mcp xaa setup' first. Also requires --client-id and --client-secret (for the MCP server's AS).",
-      ).hideHelp(!isXaaEnabled()),
-    )
-    .addOption(
-      new Option(
         '--web',
         'Add the server as a claude.ai connector instead of to local config',
       ),
@@ -271,7 +261,6 @@ export function registerMcpAddCommand(mcp: Command): void {
         if (options.callbackPort !== undefined) {
           unsupported.push('--callback-port')
         }
-        if (options.xaa) unsupported.push('--xaa')
         if (actualArgs.length > 0) unsupported.push('extra arguments')
 
         const { runMcpAddWeb } = await import('../../services/mcp/mcpAddWeb.js')
@@ -301,27 +290,6 @@ export function registerMcpAddCommand(mcp: Command): void {
       try {
         const scope = ensureConfigScope(options.scope)
         const transport = ensureTransport(options.transport)
-
-        // XAA fail-fast: validate at add-time, not auth-time.
-        if (options.xaa && !isXaaEnabled()) {
-          cliError(
-            'Error: --xaa requires CLAUDE_CODE_ENABLE_XAA=1 in your environment',
-          )
-        }
-        const xaa = Boolean(options.xaa)
-        if (xaa) {
-          const missing: string[] = []
-          if (!options.clientId) missing.push('--client-id')
-          if (!options.clientSecret) missing.push('--client-secret')
-          if (!getXaaIdpSettings()) {
-            missing.push(
-              "'claude mcp xaa setup' (settings.xaaIdp not configured)",
-            )
-          }
-          if (missing.length) {
-            cliError(`Error: --xaa requires: ${missing.join(', ')}`)
-          }
-        }
 
         // Check if transport was explicitly provided
         const transportExplicit = options.transport !== undefined
@@ -359,11 +327,10 @@ export function registerMcpAddCommand(mcp: Command): void {
             ? parseInt(options.callbackPort, 10)
             : undefined
           const oauth =
-            options.clientId || callbackPort || xaa
+            options.clientId || callbackPort
               ? {
                   ...(options.clientId ? { clientId: options.clientId } : {}),
                   ...(callbackPort ? { callbackPort } : {}),
-                  ...(xaa ? { xaa: true } : {}),
                 }
               : undefined
 
@@ -405,11 +372,10 @@ export function registerMcpAddCommand(mcp: Command): void {
             ? parseInt(options.callbackPort, 10)
             : undefined
           const oauth =
-            options.clientId || callbackPort || xaa
+            options.clientId || callbackPort
               ? {
                   ...(options.clientId ? { clientId: options.clientId } : {}),
                   ...(callbackPort ? { callbackPort } : {}),
-                  ...(xaa ? { xaa: true } : {}),
                 }
               : undefined
 
@@ -442,11 +408,10 @@ export function registerMcpAddCommand(mcp: Command): void {
           if (
             options.clientId ||
             options.clientSecret ||
-            options.callbackPort ||
-            options.xaa
+            options.callbackPort
           ) {
             process.stderr.write(
-              `Warning: --client-id, --client-secret, --callback-port, and --xaa are only supported for HTTP/SSE transports and will be ignored for stdio.\n`,
+              `Warning: --client-id, --client-secret, and --callback-port are only supported for HTTP/SSE transports and will be ignored for stdio.\n`,
             )
           }
 

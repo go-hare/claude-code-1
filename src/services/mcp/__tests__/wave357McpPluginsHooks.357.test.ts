@@ -286,23 +286,31 @@ describe('Wave 2.1.346-2.1.357 Lane A3: Bundled Assets, MCP, Hooks, Plugins, Sub
         connectionOrSessionLost: true,
       }
 
-      // Fail closed by default on PreToolUse / UserPromptSubmit
+      // Official 2.1.354 (#128): mcp_tool hooks retry instead of blocking by
+      // default; only block when "onFailure": "block" is set.
       expect(
         shouldFailClosedMcpToolHook(
           { type: 'mcp_tool' },
           'PreToolUse',
           lostResult,
         ),
+      ).toBe(false)
+      expect(
+        shouldFailClosedMcpToolHook(
+          { type: 'mcp_tool', onFailure: 'block' },
+          'PreToolUse',
+          lostResult,
+        ),
       ).toBe(true)
       expect(
         shouldFailClosedMcpToolHook(
-          { type: 'mcp_tool' },
+          { type: 'mcp_tool', onFailure: 'block' },
           'UserPromptSubmit',
           lostResult,
         ),
       ).toBe(true)
 
-      // Opt-out via onFailure: 'continue'
+      // Explicit onFailure: 'continue' does not block
       expect(
         shouldFailClosedMcpToolHook(
           { type: 'mcp_tool', onFailure: 'continue' },
@@ -311,16 +319,20 @@ describe('Wave 2.1.346-2.1.357 Lane A3: Bundled Assets, MCP, Hooks, Plugins, Sub
         ),
       ).toBe(false)
 
-      // Non-blocking / Stop events do not trap the session
+      // Non-blocking / Stop events do not trap the session even with onFailure: 'block'
       expect(
         shouldFailClosedMcpToolHook(
-          { type: 'mcp_tool' },
+          { type: 'mcp_tool', onFailure: 'block' },
           'SessionStart',
           lostResult,
         ),
       ).toBe(false)
       expect(
-        shouldFailClosedMcpToolHook({ type: 'mcp_tool' }, 'Stop', lostResult),
+        shouldFailClosedMcpToolHook(
+          { type: 'mcp_tool', onFailure: 'block' },
+          'Stop',
+          lostResult,
+        ),
       ).toBe(false)
     })
   })

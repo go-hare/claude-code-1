@@ -471,7 +471,7 @@ export async function* runSingleMatchedHook({
           hook.type === 'mcp_tool' &&
           shouldFailClosedMcpToolHook(hook, hookEvent, httpResult)
         ) {
-          const reason = `${hookEvent} mcp_tool hook failed because its MCP server connection or session was lost (${stderr}); blocking by default (set "onFailure": "continue" on the hook to allow the action to proceed)`
+          const reason = `${hookEvent} mcp_tool hook failed because its MCP server connection or session was lost (${stderr}); blocking because "onFailure" is "block"`
           emitHookResponse({
             hookId,
             hookName,

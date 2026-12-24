@@ -32,7 +32,6 @@ import {
   hasRootFlag,
   lastValueSlot,
   looksLikeOption,
-  SHORT_HEX_ID_RE,
 } from './bg/argv.js'
 import { selectEngine } from './bg/engines/index.js'
 import {
@@ -2086,18 +2085,17 @@ export async function respawnHandler(
   }
 
   if (target !== '--all') {
-    const { listAllJobs } = await import('./jobState.js')
-    const jobs = await listAllJobs().catch(() => [])
-    const matches = jobs
-      .map(j => j.short)
-      .filter(id => SHORT_HEX_ID_RE.test(id) && id.startsWith(target))
-    if (matches.length !== 1) {
+    const { resolveJobShortByPrefix } = await import('./deleteJob.js')
+    const resolvedPrecheck = await resolveJobShortByPrefix(target)
+    if (!resolvedPrecheck.ok) {
       process.stderr.write(
-        matches.length === 0
+        resolvedPrecheck.kind === 'none'
           ? `No job matching '${target}'\n`
-          : `Ambiguous prefix '${target}', matches: ${matches.join(', ')}\n`,
+          : `Ambiguous prefix '${target}', matches: ${resolvedPrecheck.matches.join(', ')}\n`,
       )
-      await logRespawnBad(matches.length === 0 ? 'no_match' : 'ambiguous')
+      await logRespawnBad(
+        resolvedPrecheck.kind === 'none' ? 'no_match' : 'ambiguous',
+      )
       process.exitCode = 1
       return
     }

@@ -52,10 +52,16 @@ import {
 } from '../../utils/budgetHalt.js'
 import { getRunningTasks } from '../../utils/task/framework.js'
 import { isBackgroundTask } from '../../tasks/types.js'
-import { peek, enqueue } from 'src/utils/messageQueueManager.js'
+import {
+  getCommandQueue,
+  peek,
+  enqueue,
+} from 'src/utils/messageQueueManager.js'
 import { isPrintQueueableCommand } from 'src/cli/printPromptBatch.js'
 import { detachedToolCallsOweResult } from 'src/utils/detachedToolCallStore.js'
 import {
+  collectPendingPrintBgTasks,
+  findStaleFallbackWakeupIds,
   hasPendingSessionWakeup,
   getPrintBgWaitCeilingMs,
   advanceSharedPrintBgWaitFirstIdle,
@@ -63,13 +69,18 @@ import {
   formatPrintBgWaitHostGoneMessage,
   isPrintHostGoneDetectionEnabled,
   nextPrintBgWaitGate,
+  shouldApplyPrintBgWaitCeiling,
   shouldGiveUpForHostGone,
   shouldStopAgentsOnPrintBgCeiling,
   formatPrintWindDownMessage,
   PRINT_BG_WAIT_GRACE_MS,
   canReportSessionIdleWithBgActivity,
 } from '../printBgWait.js'
-import { getSessionCronTasks, getSessionId } from 'src/bootstrap/state.js'
+import {
+  getSessionCronTasks,
+  getSessionId,
+  removeSessionCronTasks,
+} from 'src/bootstrap/state.js'
 import {
   PRINT_WAIT_NOTICE_DELAY_MS,
   formatPrintWaitNotice,
@@ -526,6 +537,8 @@ export function createTurnRunner(
         taskNotificationCoalesce,
         startGate,
         prewait,
+        lastTurnWokenByTask: false,
+        lastTurnStartedAt: null,
       }
 
       // Use a do-while loop to drain commands and then wait for any
@@ -574,8 +587,15 @@ export function createTurnRunner(
             })
           }
 
-          const runningBg = getRunningTasks(state).filter(
-            t => isBackgroundTask(t) && t.type !== 'in_process_teammate',
+          // Official 2.1.354 (#34): keep waiting while any background task is
+          // running OR a background subagent is awaiting notification, parked
+          // on keepalive (Monitor/bash/workflow/child), resuming, or has an
+          // inbound message / queued command targeting it.
+          const runningBg = collectPendingPrintBgTasks(
+            Object.values(state.tasks ?? {}).filter(
+              t => isBackgroundTask(t) && t.type !== 'in_process_teammate',
+            ),
+            { queuedCommands: getCommandQueue() },
           )
           const hasRunningBg = runningBg.length > 0
           const hasMainThreadQueued =
@@ -586,6 +606,25 @@ export function createTurnRunner(
           )
           const detachedOwes =
             detachedToolCallsOweResult(Date.now()) && !maxBudgetHalted
+          // Official 2.1.354 (#36): when background work finished and woke this
+          // turn, cancel any stale fallback ScheduleWakeup timer set before
+          // that turn so `claude -p` exits on its answer instead of staying
+          // open for a second answer.
+          const staleFallbackIds = findStaleFallbackWakeupIds({
+            inputClosed: streamCtx.inputClosed,
+            wasWokenByBackgroundTask: drainState.lastTurnWokenByTask,
+            hasRunningBgTasks: hasRunningBg,
+            hasMainThreadQueued,
+            detachedOwes,
+            cronTasks: getSessionCronTasks(),
+            wokenTurnStartedAt: drainState.lastTurnStartedAt,
+          })
+          if (staleFallbackIds.length > 0) {
+            removeSessionCronTasks(staleFallbackIds)
+            logForDebugging(
+              `[print.ts] Cancelled ${staleFallbackIds.length} stale fallback ScheduleWakeup timer(s) after background work finished`,
+            )
+          }
           const hostGoneAt = streamCtx.getHostGoneAt()
           const pendingWakeup =
             hostGoneAt === null &&
@@ -658,8 +697,14 @@ export function createTurnRunner(
               })
               const waitOriginAt =
                 printBgWaitFirstIdleAt ?? printBgWaitStartedAt
-              const ceilingExceeded =
-                ceiling !== null && now - waitOriginAt >= ceiling
+              // Official 2.1.354 (#35): do not enforce the 10-minute ceiling
+              // to stop background subagents/workflows while a scheduled wakeup
+              // is still keeping the run open.
+              const ceilingExceeded = shouldApplyPrintBgWaitCeiling({
+                ceilingMs: ceiling,
+                elapsedMs: now - waitOriginAt,
+                hasPendingScheduledWakeup: pendingWakeup,
+              })
 
               // Official: stderr once when ceiling exceeded.
               if (
@@ -739,6 +784,7 @@ export function createTurnRunner(
                 holdForBackgroundShells,
                 holdForArmedMonitors,
                 ceilingExceeded,
+                hasPendingScheduledWakeup: pendingWakeup,
                 deadline: hostGoneDeadline ?? printBgWaitDeadline,
                 swept: printBgWaitSwept,
                 now,
@@ -867,6 +913,8 @@ export function createTurnRunner(
           ),
         )
         streamCtx.heldBackResult = null
+        // Official 2.1.354 (#37): signal that the held-back reply was flushed.
+        streamCtx.interruptedResultWait.noteResultWritten()
         // Release terminal command_lifecycle events that waited for heldBackResult
         // and drain them immediately so they precede pendingSuggestion and are
         // never dropped on shutdown early exit.
@@ -1272,7 +1320,13 @@ export function createTurnRunner(
           flushDeferredPrintTerminalCommandLifecycles(streamCtx)
           streamCtx.drainPrintSdkEvents()
           streamCtx.output.done()
-          streamCtx.interruptedResultWait.end()
+          // Official 2.1.354 (#37): when `print.ts` owns stdout flushing via
+          // `onRegisterShutdownFlush`, let `print.ts` release `interruptedResultWait`
+          // AFTER writing the final reply to stdout so SIGTERM/Ctrl+C never
+          // exits before the reply is printed.
+          if (!streamCtx.options.onRegisterShutdownFlush) {
+            streamCtx.interruptedResultWait.end()
+          }
         }
       }
     }

@@ -73,7 +73,11 @@ import {
 import { isBetaTracingEnabled } from './betaSessionTracing.js'
 import { BigQueryMetricsExporter } from './bigqueryExporter.js'
 import { ClaudeCodeDiagLogger } from './logger.js'
-import { createOtlpHttpAgentFactory } from './otlpHttpAgent.js'
+import {
+  createOtlpHttpAgentFactory,
+  parseOtlpEndpointAuth,
+  wrapOtlpHttpExporterWithRetry,
+} from './otlpHttpAgent.js'
 import { initializePerfettoTracing } from './perfettoTracing.js'
 import {
   endInteractionSpan,
@@ -577,10 +581,12 @@ async function getOtlpReaders() {
             '@opentelemetry/exporter-metrics-otlp-http'
           )
           exporters.push(
-            withSuppressedOtelHeadersEnv(
-              'METRICS',
-              onlyConfigHeaders,
-              () => new OTLPMetricExporter(httpConfig),
+            wrapOtlpHttpExporterWithRetry(
+              withSuppressedOtelHeadersEnv(
+                'METRICS',
+                onlyConfigHeaders,
+                () => new OTLPMetricExporter(httpConfig),
+              ),
             ),
           )
           break
@@ -590,10 +596,12 @@ async function getOtlpReaders() {
             '@opentelemetry/exporter-metrics-otlp-proto'
           )
           exporters.push(
-            withSuppressedOtelHeadersEnv(
-              'METRICS',
-              onlyConfigHeaders,
-              () => new OTLPMetricExporter(httpConfig),
+            wrapOtlpHttpExporterWithRetry(
+              withSuppressedOtelHeadersEnv(
+                'METRICS',
+                onlyConfigHeaders,
+                () => new OTLPMetricExporter(httpConfig),
+              ),
             ),
           )
           break
@@ -668,10 +676,12 @@ async function getOtlpLogExporters() {
             '@opentelemetry/exporter-logs-otlp-http'
           )
           exporters.push(
-            withSuppressedOtelHeadersEnv(
-              'LOGS',
-              onlyConfigHeaders,
-              () => new OTLPLogExporter(httpConfig),
+            wrapOtlpHttpExporterWithRetry(
+              withSuppressedOtelHeadersEnv(
+                'LOGS',
+                onlyConfigHeaders,
+                () => new OTLPLogExporter(httpConfig),
+              ),
             ),
           )
           break
@@ -681,10 +691,12 @@ async function getOtlpLogExporters() {
             '@opentelemetry/exporter-logs-otlp-proto'
           )
           exporters.push(
-            withSuppressedOtelHeadersEnv(
-              'LOGS',
-              onlyConfigHeaders,
-              () => new OTLPLogExporter(httpConfig),
+            wrapOtlpHttpExporterWithRetry(
+              withSuppressedOtelHeadersEnv(
+                'LOGS',
+                onlyConfigHeaders,
+                () => new OTLPLogExporter(httpConfig),
+              ),
             ),
           )
           break
@@ -737,10 +749,12 @@ async function getOtlpTraceExporters() {
             '@opentelemetry/exporter-trace-otlp-http'
           )
           exporters.push(
-            withSuppressedOtelHeadersEnv(
-              'TRACES',
-              onlyConfigHeaders,
-              () => new OTLPTraceExporter(httpConfig),
+            wrapOtlpHttpExporterWithRetry(
+              withSuppressedOtelHeadersEnv(
+                'TRACES',
+                onlyConfigHeaders,
+                () => new OTLPTraceExporter(httpConfig),
+              ),
             ),
           )
           break
@@ -750,10 +764,12 @@ async function getOtlpTraceExporters() {
             '@opentelemetry/exporter-trace-otlp-proto'
           )
           exporters.push(
-            withSuppressedOtelHeadersEnv(
-              'TRACES',
-              onlyConfigHeaders,
-              () => new OTLPTraceExporter(httpConfig),
+            wrapOtlpHttpExporterWithRetry(
+              withSuppressedOtelHeadersEnv(
+                'TRACES',
+                onlyConfigHeaders,
+                () => new OTLPTraceExporter(httpConfig),
+              ),
             ),
           )
           break
@@ -1575,6 +1591,32 @@ export function getOTLPExporterConfig(
           `OTEL_EXPORTER_OTLP_${OTLP_SIGNAL_ENV_SUFFIX[signal]}_ENDPOINT`
         ]
       : undefined) || process.env.OTEL_EXPORTER_OTLP_ENDPOINT
+  // Official 2.1.347 (#522): Support IPv6 addresses and `user:password@` in
+  // OTLP HTTP endpoints by extracting Basic auth and stripping credentials from URL.
+  if (isHttpProtocol && otelEndpoint) {
+    const resolvedUrl = signal
+      ? resolveOtlpEndpointForSignal(signal)
+      : otelEndpoint
+    const parsedEndpoint = parseOtlpEndpointAuth(resolvedUrl ?? otelEndpoint)
+    if (parsedEndpoint) {
+      if (parsedEndpoint.authorization) {
+        config.url = parsedEndpoint.url
+        const prevHeaders = config.headers as
+          | (() => Promise<Record<string, string>>)
+          | undefined
+        const basicAuth = parsedEndpoint.authorization
+        config.headers = async (): Promise<Record<string, string>> => {
+          const existing = prevHeaders ? await prevHeaders() : {}
+          const hasAuth = Object.keys(existing).some(
+            k => k.toLowerCase() === 'authorization',
+          )
+          return hasAuth ? existing : { Authorization: basicAuth, ...existing }
+        }
+      } else if (parsedEndpoint.url.includes('[')) {
+        config.url = parsedEndpoint.url
+      }
+    }
+  }
   config.httpAgentOptions = createOtlpHttpAgentFactory(otelEndpoint)
   return config
 }

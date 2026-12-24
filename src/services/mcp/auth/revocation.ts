@@ -13,7 +13,7 @@ import {
 import { logEvent } from '../../analytics/index.js'
 import type { AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS } from '../../analytics/metadata.js'
 import type { McpHTTPServerConfig, McpSSEServerConfig } from '../types.js'
-import { isLoopbackHttpUrl } from '../xaaIdpLogin.js'
+import { isLoopbackHttpUrl } from './ssrfOidcFetch.js'
 import { clearServerTokensFromLocalStorage } from './credentialStore.js'
 import {
   getServerKey,
@@ -479,4 +479,195 @@ export async function revokeServerTokens(
     logMCPDebug(serverName, 'Preserved step-up auth state across revocation')
   }
   return { cleared: true }
+}
+
+/**
+ * Official 2.1.347 (#525 & #582): Default window for treating a refresh-less
+ * MCP OAuth token as recently used vs. `long_expired` during logout revocation.
+ */
+export const MCP_LOGOUT_RECENT_EXPIRY_WINDOW_MS = 7 * 24 * 60 * 60 * 1000
+
+export type McpLogoutRevokeFailureReason =
+  | 'no_stored_auth_server'
+  | 'auth_server_not_https'
+  | 'server_revoke_failed'
+  | 'no_metadata'
+  | 'no_revocation_endpoint'
+  | 'issuer_echo_denied'
+
+export type McpLogoutRevokeEntryOutcome = {
+  serverName: string
+  status: 'revoked' | 'skipped_long_expired' | 'unrevoked'
+  reason?: McpLogoutRevokeFailureReason | 'long_expired' | 'no_tokens'
+}
+
+export type McpLogoutRevokeSummary = {
+  attempted: number
+  revokedServers: string[]
+  unrevokedServers: string[]
+  outcomes: McpLogoutRevokeEntryOutcome[]
+}
+
+/**
+ * Official 2.1.347 (#525 & #582): Ask MCP servers to revoke recently used
+ * stored OAuth logins during `/logout` and `claude auth logout`, returning
+ * the names of servers whose logins could not be revoked so the user gets
+ * a warning naming them.
+ */
+export async function revokeRecentMcpOAuthLoginsForLogout(
+  mcpOAuth: SecureStorageData['mcpOAuth'],
+  options?: {
+    nowMs?: number
+    recentWindowMs?: number
+    revokeAtServer?: typeof revokeTokensAtServer
+    fetchOptions?: McpRevocationFetchOptions
+  },
+): Promise<McpLogoutRevokeSummary> {
+  const summary: McpLogoutRevokeSummary = {
+    attempted: 0,
+    revokedServers: [],
+    unrevokedServers: [],
+    outcomes: [],
+  }
+  if (!mcpOAuth || typeof mcpOAuth !== 'object') {
+    return summary
+  }
+
+  const nowMs = options?.nowMs ?? Date.now()
+  const recentWindowMs =
+    options?.recentWindowMs ?? MCP_LOGOUT_RECENT_EXPIRY_WINDOW_MS
+  const doRevoke = options?.revokeAtServer ?? revokeTokensAtServer
+
+  const entries = Object.entries(mcpOAuth)
+  await Promise.all(
+    entries.map(async ([serverKey, rawEntry]) => {
+      if (!rawEntry || typeof rawEntry !== 'object') return
+      const entry = rawEntry as NonNullable<
+        NonNullable<SecureStorageData['mcpOAuth']>[string]
+      >
+      const hasRefresh =
+        typeof entry.refreshToken === 'string' && entry.refreshToken.length > 0
+      const hasAccess =
+        typeof entry.accessToken === 'string' && entry.accessToken.length > 0
+      if (!hasRefresh && !hasAccess) {
+        return
+      }
+      const serverName =
+        (typeof entry.serverName === 'string' && entry.serverName.trim()) ||
+        serverKey.split('|')[0] ||
+        serverKey
+
+      // Refresh-less access tokens that expired well in the past don't need a
+      // logout revocation roundtrip or user warning (`long_expired`).
+      if (
+        !hasRefresh &&
+        typeof entry.expiresAt === 'number' &&
+        entry.expiresAt > 0 &&
+        nowMs - entry.expiresAt > recentWindowMs
+      ) {
+        summary.outcomes.push({
+          serverName,
+          status: 'skipped_long_expired',
+          reason: 'long_expired',
+        })
+        return
+      }
+
+      const authServerUrl = entry.discoveryState?.authorizationServerUrl
+      if (!authServerUrl) {
+        summary.unrevokedServers.push(serverName)
+        summary.outcomes.push({
+          serverName,
+          status: 'unrevoked',
+          reason: 'no_stored_auth_server',
+        })
+        return
+      }
+      let parsedAs: URL | null = null
+      try {
+        parsedAs = new URL(authServerUrl)
+      } catch {
+        parsedAs = null
+      }
+      if (
+        !parsedAs ||
+        (parsedAs.protocol !== 'https:' && !isLoopbackHttpUrl(parsedAs))
+      ) {
+        summary.unrevokedServers.push(serverName)
+        summary.outcomes.push({
+          serverName,
+          status: 'unrevoked',
+          reason: 'auth_server_not_https',
+        })
+        return
+      }
+
+      summary.attempted++
+      const serverConfig: McpHTTPServerConfig = {
+        type: 'http',
+        url: entry.serverUrl || authServerUrl,
+      }
+      const snapshot: McpOAuthTokenSnapshot = {
+        accessToken: hasAccess ? entry.accessToken : undefined,
+        refreshToken: hasRefresh ? entry.refreshToken : undefined,
+        clientId: entry.clientId,
+        clientSecret: entry.clientSecret,
+        discoveryState: { authorizationServerUrl: authServerUrl },
+      }
+      try {
+        const failure = await doRevoke(
+          serverName,
+          serverConfig,
+          snapshot,
+          options?.fetchOptions,
+        )
+        if (failure) {
+          summary.unrevokedServers.push(serverName)
+          summary.outcomes.push({
+            serverName,
+            status: 'unrevoked',
+            reason: failure as McpLogoutRevokeFailureReason,
+          })
+        } else {
+          summary.revokedServers.push(serverName)
+          summary.outcomes.push({
+            serverName,
+            status: 'revoked',
+          })
+        }
+      } catch {
+        summary.unrevokedServers.push(serverName)
+        summary.outcomes.push({
+          serverName,
+          status: 'unrevoked',
+          reason: 'server_revoke_failed',
+        })
+      }
+    }),
+  )
+
+  summary.revokedServers.sort((a, b) => a.localeCompare(b))
+  summary.unrevokedServers.sort((a, b) => a.localeCompare(b))
+  return summary
+}
+
+/**
+ * Official 2.1.347 (#582): User-facing warning naming MCP server logins that
+ * could not be revoked during logout.
+ */
+export function formatUnrevokedMcpLoginsWarning(
+  unrevokedServers: readonly string[],
+  opts?: { unreadableCredentials?: boolean },
+): string | undefined {
+  if (opts?.unreadableCredentials) {
+    return "Couldn't read some saved credentials. Any MCP sign-ins among them may still work until you revoke them at each service."
+  }
+  const unique = Array.from(new Set(unrevokedServers.filter(Boolean)))
+  if (unique.length === 0) {
+    return undefined
+  }
+  if (unique.length === 1) {
+    return `Couldn't revoke the MCP sign-in for ${unique[0]}. Its token may still work until you revoke it at that service.`
+  }
+  return `Couldn't revoke ${unique.length} MCP sign-ins: ${unique.join(', ')}. Their tokens may still work until you revoke them at each service.`
 }

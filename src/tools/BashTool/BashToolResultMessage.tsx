@@ -1,7 +1,14 @@
-import React from 'react';
+import React, { useSyncExternalStore } from 'react';
 import { CtrlOToExpand } from 'src/components/CtrlOToExpand.js';
 import { FilePathLink } from 'src/components/FilePathLink.js';
 import { removeSandboxViolationTags } from 'src/utils/sandbox/sandbox-ui-utils.js';
+import { shouldAllowManagedSandboxDomainsOnly } from 'src/utils/sandbox/sandbox-adapter.js';
+import {
+  formatSandboxBlockedInlinePrompt,
+  getConfirmedSandboxSiteForHost,
+  getConfirmedSandboxSites,
+  subscribeBlockedActionOffers,
+} from 'src/utils/permissions/blockedActionOffer.js';
 import { KeyboardShortcutHint } from '@anthropic/ink';
 import { MessageResponse } from 'src/components/MessageResponse.js';
 import { OutputLine } from 'src/components/shell/OutputLine.js';
@@ -228,24 +235,59 @@ function BashEditDiffView({
 // Use (?:^|\n) to match either start of string or after a newline
 const SHELL_CWD_RESET_PATTERN = /(?:^|\n)(Shell cwd was reset to .+)$/;
 
+const SANDBOX_BLOCKED_HOST_PATTERNS = [
+  /(?:blocked\s+(?:network\s+)?(?:request\s+to|connection\s+to|host|domain|site)\s*[:=]?\s*|network-outbound\s+[^\s]*\s+)([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+)/gi,
+  /(?:host|domain)\s*[:=]\s*([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+)/gi,
+];
+
+/**
+ * Official 2.1.353–2.1.354 (#246, #140): Extract distinct sandbox-blocked
+ * network hostnames from `<sandbox_violations>...</sandbox_violations>` so
+ * blocked sites render directly under the command that was blocked.
+ */
+export function extractSandboxBlockedHosts(stderr: string): string[] {
+  const violationsMatch = stderr.match(/<sandbox_violations>([\s\S]*?)<\/sandbox_violations>/);
+  if (!violationsMatch?.[1]) {
+    return [];
+  }
+  const block = violationsMatch[1];
+  const hosts: string[] = [];
+  const seen = new Set<string>();
+  for (const pattern of SANDBOX_BLOCKED_HOST_PATTERNS) {
+    pattern.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = pattern.exec(block)) !== null) {
+      const candidate = m[1]?.trim().toLowerCase();
+      if (candidate && !seen.has(candidate)) {
+        seen.add(candidate);
+        hosts.push(candidate);
+      }
+    }
+  }
+  return hosts;
+}
+
 /**
  * Extracts sandbox violations from stderr if present
- * Returns both the cleaned stderr and the violations content
+ * Returns both the cleaned stderr and any blocked network hosts
  */
 function extractSandboxViolations(stderr: string): {
   cleanedStderr: string;
+  blockedHosts: string[];
 } {
   const violationsMatch = stderr.match(/<sandbox_violations>([\s\S]*?)<\/sandbox_violations>/);
 
   if (!violationsMatch) {
-    return { cleanedStderr: stderr };
+    return { cleanedStderr: stderr, blockedHosts: [] };
   }
 
   // Remove the sandbox violations section from stderr
   const cleanedStderr = removeSandboxViolationTags(stderr).trim();
+  const blockedHosts = extractSandboxBlockedHosts(stderr);
 
   return {
     cleanedStderr,
+    blockedHosts,
   };
 }
 
@@ -299,10 +341,14 @@ export default function BashToolResultMessage({
   command,
 }: Props): React.ReactNode {
   const treeMoved = bashEditDiff !== undefined && command !== undefined && commandHasGitStateSwitch(command);
+  // Subscribe so allowing a blocked site turns the 2-line prompt under this
+  // call into a green confirmation line immediately (#246).
+  useSyncExternalStore(subscribeBlockedActionOffers, getConfirmedSandboxSites, getConfirmedSandboxSites);
   // Extract sandbox violations from stderr as it feels cleaner on the UI
   // We want the model to see the violations, so it can explain what went wrong, and the
   // user can access them in the violation logs
-  const { cleanedStderr: stderrWithoutViolations } = extractSandboxViolations(stdErrWithViolations);
+  const { cleanedStderr: stderrWithoutViolations, blockedHosts } = extractSandboxViolations(stdErrWithViolations);
+  const managedDomainsOnly = blockedHosts.length > 0 ? shouldAllowManagedSandboxDomainsOnly() : false;
 
   // Extract "Shell cwd was reset" warning to render it with warning color instead of error
   const { cleanedStderr: stderr, cwdResetWarning } = extractCwdResetWarning(stderrWithoutViolations);
@@ -344,6 +390,27 @@ export default function BashToolResultMessage({
         </MessageResponse>
       ) : null}
       {stderr.trim() !== '' ? <OutputLine content={stderr} verbose={verbose} isError /> : null}
+      {blockedHosts.map(host => {
+        const confirmed = getConfirmedSandboxSiteForHost(host);
+        const prompt = formatSandboxBlockedInlinePrompt({
+          host,
+          managedDomainsOnly,
+          confirmedScope: confirmed?.scope,
+        });
+        return (
+          <MessageResponse key={`sandbox-blocked-${host}`}>
+            <Box flexDirection="column">
+              <Text
+                color={prompt.tone === 'success' ? 'success' : prompt.tone === 'prompt' ? 'warning' : undefined}
+                dimColor={prompt.tone === 'muted'}
+              >
+                {prompt.lines[0]}
+              </Text>
+              {prompt.lines[1] ? <Text dimColor>{prompt.lines[1]}</Text> : null}
+            </Box>
+          </MessageResponse>
+        );
+      })}
       {cwdResetWarning ? (
         <MessageResponse>
           <Text dimColor>{cwdResetWarning}</Text>

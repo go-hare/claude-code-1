@@ -162,6 +162,9 @@ import type { IDEExtensionInstallationStatus, IdeType } from '../utils/ide.js';
 import type { LeftArrowConfirmState } from '../utils/leftArrowConfirm.js';
 import { isPoppableEditableCommand, type MessageQueueInstance } from '../utils/messageQueueManager.js';
 import { createSystemMessage } from '../utils/messages.js';
+import { applyPermissionUpdate, persistPermissionUpdate } from '../utils/permissions/PermissionUpdate.js';
+import type { PermissionUpdate } from '../utils/permissions/PermissionUpdateSchema.js';
+import { PostTurnBlockedActionCard } from '../components/permissions/PostTurnBlockedActionCard.js';
 import {
   getPanesState,
   getRasterFrameVersion,
@@ -1309,6 +1312,39 @@ function REPLInner({
     addNotification,
   });
 
+  // Official 2.1.354 (#133): track user prompt UUIDs loaded from before a
+  // `--resume` / `/resume` / `/branch` so `/rewind` keeps the current
+  // permission mode when picking a pre-resume/pre-branch prompt (while a plan
+  // mode prompt still turns plan mode on).
+  const preResumeMessageUuidsRef = useRef<Set<string>>(
+    new Set((initialMessages ?? []).filter(m => m.type === 'user' && typeof m.uuid === 'string').map(m => m.uuid)),
+  );
+
+  const handlePostTurnBlockedPermissionUpdate = useCallback(
+    (update: PermissionUpdate, persist: boolean) => {
+      setAppState(prev => ({
+        ...prev,
+        toolPermissionContext: applyPermissionUpdate(prev.toolPermissionContext, update),
+      }));
+      if (persist) {
+        persistPermissionUpdate(update);
+      }
+    },
+    [setAppState],
+  );
+
+  const handlePostTurnBlockedRetry = useCallback(
+    (promptText: string) => {
+      messageQueue.enqueue({
+        mode: 'prompt',
+        value: promptText,
+        priority: 'next',
+        isMeta: true,
+      });
+    },
+    [messageQueue],
+  );
+
   // 6. Session lifecycle (/resume, /branch, resume-return, exit)
   const { resume, handleExit } = useReplSessionLifecycle({
     store,
@@ -1351,6 +1387,7 @@ function REPLInner({
     resumeReturnCompactRef,
     resumeReturnClearRef,
     setPke,
+    preResumeMessageUuidsRef,
   });
 
   // 7. ToolUseContext builder & stranded agent resume
@@ -1681,6 +1718,7 @@ function REPLInner({
       mainLoopModel,
       mainThreadAgentDefinition,
       scrollPin,
+      preResumeMessageUuidsRef,
     });
 
   // 12. Left-arrow background agents handoff
@@ -2298,6 +2336,11 @@ function REPLInner({
               abovePrompt={
                 <>
                   {dialogPanelVis.abovePrompt && <PromptBannerFooter hideSessionTitle={hideSessionTitle} />}
+                  <PostTurnBlockedActionCard
+                    isActive={!isLoading && !hasBlockingOpenDialogs && !viewedAgentTask}
+                    onApplyPermissionUpdate={handlePostTurnBlockedPermissionUpdate}
+                    onRetryWithPrompt={handlePostTurnBlockedRetry}
+                  />
                   <DialogHost variant="bottom" suppressReason={dialogSuppressReason} />
                   {!showSpinner &&
                     !toolJSX?.isLocalJSXCommand &&

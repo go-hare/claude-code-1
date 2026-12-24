@@ -66,6 +66,7 @@ import {
   ReadyIdleMonitor,
   SendNowAndDrainLatch,
   shouldEnableReadyIdleMonitor,
+  shouldHoldShutdownForPrintSignal,
   StopRetirementTracker,
   writeReadyIdle,
 } from './wave337PrintRuntime.js'
@@ -322,6 +323,8 @@ export function runHeadlessStreaming<
     subscribeAppState?: (listener: () => void) => () => void
     /** Official 2.1.335 (#42): rewind cut loaded from resumed transcript. */
     rewindCut?: import('src/utils/sessionStorage/transcriptLoader.js').LoadedRewindCut
+    /** Official 2.1.354 (#37): lets `print.ts` release SIGTERM/SIGINT hold AFTER stdout reply is written. */
+    onRegisterShutdownFlush?: (release: () => void) => void
   },
   turnInterruptionState?: TurnInterruptionState,
   /**
@@ -397,6 +400,9 @@ export function runHeadlessStreaming<
   )
   // Official 2.1.335-2.1.337 shared print runtime trackers
   const interruptedResultWait = new InterruptedResultWait()
+  options.onRegisterShutdownFlush?.(() => {
+    interruptedResultWait.end()
+  })
   const stopRetirementTracker = new StopRetirementTracker()
   if (options.rewindCut !== undefined) {
     stopRetirementTracker.setLoadedRewindCut(options.rewindCut)
@@ -1146,13 +1152,25 @@ export function runHeadlessStreaming<
     }
     streamCtx.shuttingDownForPrint = true
     cancelLoopWakeupsOnSignal('user_abort')
-    if (
-      streamCtx.abortController &&
+    const hasActiveAbort =
+      streamCtx.abortController !== undefined &&
       !streamCtx.abortController.signal.aborted
+    // Official 2.1.354 (#37): hold SIGINT shutdown briefly whenever a turn is
+    // running OR `claude -p` is waiting for background work with a held reply
+    // so the reply is flushed and printed before exit.
+    if (
+      shouldHoldShutdownForPrintSignal({
+        running: streamCtx.running,
+        hasActiveAbortController: hasActiveAbort,
+        hasHeldBackResult: streamCtx.heldBackResult !== null,
+        runPhase: streamCtx.runPhase,
+      })
     ) {
       armInterruptedResultShutdownHold()
       streamCtx.turnAbortedForShutdown = true
-      streamCtx.abortController.abort(createAbortErrorReason('user-cancel'))
+      if (hasActiveAbort) {
+        streamCtx.abortController!.abort(createAbortErrorReason('user-cancel'))
+      }
     }
     void streamCtx.hostEngine.interrupt('user-cancel')
     streamCtx.hostEngine.close()
@@ -1168,19 +1186,26 @@ export function runHeadlessStreaming<
     }
     streamCtx.shuttingDownForPrint = true
     cancelLoopWakeupsOnSignal('remote_cancel')
-    const hasActiveTurn =
-      streamCtx.running || streamCtx.abortController !== undefined
-    if (hasActiveTurn) {
-      // Official 2.1.335 (#18): hold SIGTERM shutdown briefly whenever a turn
-      // is active — even if `abortController` was already aborted milliseconds
-      // earlier — so active command tool_result + transcript flush can land.
+    const hasActiveAbort =
+      streamCtx.abortController !== undefined &&
+      !streamCtx.abortController.signal.aborted
+    // Official 2.1.335 (#18) & 2.1.354 (#37): hold SIGTERM shutdown briefly
+    // whenever a turn is active OR `claude -p` is waiting for background work
+    // with a held reply so the reply + transcript flush land before exit.
+    if (
+      shouldHoldShutdownForPrintSignal({
+        running: streamCtx.running,
+        hasActiveAbortController: streamCtx.abortController !== undefined,
+        hasHeldBackResult: streamCtx.heldBackResult !== null,
+        runPhase: streamCtx.runPhase,
+      })
+    ) {
       armInterruptedResultShutdownHold()
       streamCtx.turnAbortedForShutdown = true
-      if (
-        streamCtx.abortController &&
-        !streamCtx.abortController.signal.aborted
-      ) {
-        streamCtx.abortController.abort(createAbortErrorReason('remote-cancel'))
+      if (hasActiveAbort) {
+        streamCtx.abortController!.abort(
+          createAbortErrorReason('remote-cancel'),
+        )
       }
     }
     void streamCtx.hostEngine.interrupt('remote-cancel')

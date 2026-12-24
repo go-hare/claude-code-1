@@ -618,7 +618,15 @@ export function isSafeWorktreeLoopOrSourceCommand(
 export function resolveCapturedShellExportsForSpawn(
   shellType: ShellType,
   shouldUseSandbox: boolean,
+  sandboxSessionEnabled: boolean = SandboxManager.isSandboxingEnabled(),
 ): Record<string, string> | undefined {
+  // Official 2.1.349 (#416): in sandboxed sessions on macOS and Linux, shell
+  // startup files run in an empty folder and Claude Desktop does not load
+  // variables captured from shell startup files (set `env` in settings).
+  const platform = getPlatform()
+  if (sandboxSessionEnabled && (platform === 'macos' || platform === 'linux')) {
+    return undefined
+  }
   return shellType === 'bash' && !shouldUseSandbox
     ? getCapturedShellExports()
     : undefined
@@ -712,7 +720,10 @@ async function getShellConfigImpl(): Promise<ShellConfig> {
     findSuitableShell(),
     resolvePluginBinPaths(),
   ])
-  const provider = await createBashShellProvider(binShell, { pluginBinPaths })
+  const provider = await createBashShellProvider(binShell, {
+    pluginBinPaths,
+    sandboxEnabled: SandboxManager.isSandboxingEnabled(),
+  })
   return { provider }
 }
 

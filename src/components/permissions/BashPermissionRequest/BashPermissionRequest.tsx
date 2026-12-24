@@ -14,7 +14,11 @@ import {
 import { sanitizeToolNameForAnalytics } from '../../../services/analytics/metadata.js';
 import { BashTool } from 'src/tools/BashTool/BashTool.js';
 import { getFirstWordPrefix, getSimpleCommandPrefix } from 'src/tools/BashTool/bashPermissions.js';
-import { getDestructiveCommandWarning } from 'src/tools/BashTool/destructiveCommandWarning.js';
+import {
+  getDestructiveCommandWarning,
+  getStandaloneRecursiveRmWorkingDir,
+} from 'src/tools/BashTool/destructiveCommandWarning.js';
+import { getCwd } from '../../../utils/cwd.js';
 import { shouldUseSandbox } from 'src/tools/BashTool/shouldUseSandbox.js';
 import { getCompoundCommandPrefixesStatic } from '../../../utils/bash/prefix.js';
 import { extractRules } from '../../../utils/permissions/PermissionUpdate.js';
@@ -192,15 +196,19 @@ function BashPermissionRequestInner({
     };
   }, [command, isCompound]);
 
-  const { destructiveWarning, sandboxingEnabled, isSandboxed } = useMemo(() => {
+  const { destructiveWarning, standaloneRmWorkingDir, sandboxingEnabled, isSandboxed } = useMemo(() => {
     const destructiveWarning = getFeatureValue_CACHED_MAY_BE_STALE('tengu_destructive_command_warning', false)
       ? getDestructiveCommandWarning(command)
       : null;
 
+    // Official 2.1.353 (#235): show the folder the command runs in for standalone
+    // `rm -r` commands with a relative path (e.g. `rm -rf build`).
+    const standaloneRmWorkingDir = getStandaloneRecursiveRmWorkingDir(command, getCwd());
+
     const sandboxingEnabled = SandboxManager.isSandboxingEnabled();
     const isSandboxed = sandboxingEnabled && shouldUseSandbox(toolUseConfirm.input);
 
-    return { destructiveWarning, sandboxingEnabled, isSandboxed };
+    return { destructiveWarning, standaloneRmWorkingDir, sandboxingEnabled, isSandboxed };
   }, [command, toolUseConfirm.input]);
 
   const unaryEvent = useMemo<UnaryEvent>(() => ({ completion_type: 'tool_use_single', language_name: 'none' }), []);
@@ -339,6 +347,11 @@ function BashPermissionRequestInner({
           <Text>{BashTool.renderToolUseMessage({ command, description }, { theme, verbose: true })}</Text>
         </PermissionPreviewGutter>
       </PermissionOverflowBox>
+      {standaloneRmWorkingDir ? (
+        <Box paddingX={1} marginBottom={1}>
+          <Text dimColor>Runs in {standaloneRmWorkingDir}</Text>
+        </Box>
+      ) : null}
       <Box flexDirection="column" paddingX={1}>
         <PermissionRuleExplanation
           permissionResult={toolUseConfirm.permissionResult}

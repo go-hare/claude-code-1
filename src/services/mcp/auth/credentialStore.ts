@@ -20,7 +20,6 @@ import {
 } from '../../../utils/sessionRoot.js'
 import { sleep } from '../../../utils/sleep.js'
 import type { McpHTTPServerConfig, McpSSEServerConfig } from '../types.js'
-import { isXaaEnabled } from '../xaaIdpLogin.js'
 import {
   getServerKey,
   McpCredentialStoreUnavailableError,
@@ -254,13 +253,6 @@ export function hasMcpDiscoveryButNoToken(
   serverName: string,
   serverConfig: McpSSEServerConfig | McpHTTPServerConfig,
 ): boolean {
-  // XAA servers can silently re-auth via cached id_token even without an
-  // access/refresh token — tokens() fires the xaaRefresh path. Skipping the
-  // connection here would make that auto-auth branch unreachable after
-  // invalidateCredentials('tokens') clears the stored tokens.
-  if (isXaaEnabled() && serverConfig.oauth?.xaa) {
-    return false
-  }
   const serverKey = getServerKey(serverName, serverConfig)
   const entry = getSecureStorage().read()?.mcpOAuth?.[serverKey]
   // Official 325 #1915: guard against stored `null` entries (`!!entry` instead of `entry !== undefined`).

@@ -367,7 +367,6 @@ export function shouldOfferMcpStepUpReauth(input: {
   if (input.requestedScope === undefined) return false
   if (!isMcpStepUpAuthDialogEnabled()) return false
   if (input.config.type !== 'http') return false
-  if (input.config.oauth?.xaa === true) return false
   if (!mcpConfiguredScopesPermit(input.config, input.requestedScope)) {
     return false
   }

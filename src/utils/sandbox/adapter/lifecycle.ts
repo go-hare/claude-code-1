@@ -369,6 +369,18 @@ export function addSessionAllowedHost(host: string): void {
 }
 
 /**
+ * Official 2.1.353 (#247): remove a host from session-allowed hosts and
+ * immediately refresh the live sandbox config so deleting an "always allow"
+ * domain rule in `/permissions` ends access right away without a restart.
+ */
+export function removeSessionAllowedHost(host: string): void {
+  const normalized = normalizeSandboxSessionHost(host)
+  const { sessionAllowedHosts } = getSandboxHostState()
+  sessionAllowedHosts.delete(normalized)
+  refreshConfig()
+}
+
+/**
  * Reset sandbox state and clear memoized values for the current SessionHost.
  */
 export async function reset(): Promise<void> {

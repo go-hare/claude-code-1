@@ -568,7 +568,6 @@ export function ReplBottomPrePromptOverlays({
                 toolPermissionContext: applyPermissionUpdate(prev.toolPermissionContext, update),
               }));
 
-              SandboxManager.addSessionAllowedHost(approvedHost);
               persistPermissionUpdate(update);
               SandboxManager.refreshConfig();
             } else if (allow) {

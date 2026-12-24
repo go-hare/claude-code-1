@@ -167,10 +167,14 @@ export class SandboxNetworkAccessAsker {
       persistRow !== undefined &&
       Array.isArray(persistRow.applies)
     ) {
+      // Official 2.1.353 (#247): persist the WebFetch(domain:...) allow rule
+      // and refresh sandbox config without pinning the host in
+      // sessionAllowedHosts, so deleting the rule in `/permissions` revokes
+      // access immediately without restarting.
       for (const update of persistRow.applies) {
         this.deps.applyPermissionUpdate(update)
       }
-      SandboxManager.addSessionAllowedHost(host)
+      SandboxManager.refreshConfig()
     } else if (allow) {
       SandboxManager.addSessionAllowedHost(host)
     }

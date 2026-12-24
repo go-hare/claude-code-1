@@ -249,7 +249,6 @@ import {
   resolveAutoMemoryEnvOverride,
   resolvePromptSuggestionEnvOverride,
   resolveMaxRetriesOverride,
-  isXaaEnvEnabled,
   isLocalGatesDisabled,
   resolveDatadogFlushIntervalMs,
   isIncludePartialMessagesEnabled,
@@ -2941,7 +2940,6 @@ describe('DISABLE_CRON + BRIEF_UPLOAD densables', () => {
     ).toBeNull()
 
     // Official residual densables cont. 10
-    expect(isXaaEnvEnabled({ CLAUDE_CODE_ENABLE_XAA: '1' })).toBe(true)
     expect(isLocalGatesDisabled({ CLAUDE_CODE_DISABLE_LOCAL_GATES: '1' })).toBe(
       true,
     )

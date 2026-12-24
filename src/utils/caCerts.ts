@@ -42,6 +42,410 @@ const warnedExtraCertsHostSlot = new HostSlot<Set<string>>(() => new Set())
 
 const PEM_BLOCK_RE = /-----BEGIN ([A-Z0-9 ]+)-----[\s\S]*?-----END \1-----/g
 
+const OID_BASIC_CONSTRAINTS = '2.5.29.19'
+const OID_KEY_USAGE = '2.5.29.15'
+const OID_EXTENDED_KEY_USAGE = '2.5.29.37'
+const OID_EKU_SERVER_AUTH = '1.3.6.1.5.5.7.3.1'
+const OID_EKU_ANY = '2.5.29.37.0'
+
+type DerElement = {
+  tag: number
+  valueStart: number
+  valueEnd: number
+  nextOffset: number
+}
+
+function readDerElement(
+  buf: Uint8Array,
+  offset: number,
+  end: number,
+): DerElement {
+  if (offset + 2 > end) {
+    throw new Error('DER: truncated element header')
+  }
+  const tag = buf[offset]!
+  if ((tag & 0x1f) === 0x1f) {
+    throw new Error('DER: high-tag-number form is not supported')
+  }
+  const lenByte = buf[offset + 1]!
+  let length = 0
+  let valueStart = offset + 2
+  if (lenByte < 0x80) {
+    length = lenByte
+  } else if (lenByte === 0x80) {
+    throw new Error('DER: unsupported length encoding')
+  } else {
+    const numBytes = lenByte & 0x7f
+    if (numBytes > 4) {
+      throw new Error('DER: unsupported length encoding')
+    }
+    if (valueStart + numBytes > end) {
+      throw new Error('DER: truncated element header')
+    }
+    if (buf[valueStart] === 0x00) {
+      throw new Error('DER: non-minimal length encoding')
+    }
+    for (let i = 0; i < numBytes; i++) {
+      length = length * 256 + buf[valueStart + i]!
+    }
+    if (length < 0x80) {
+      throw new Error('DER: non-minimal length encoding')
+    }
+    valueStart += numBytes
+  }
+  const valueEnd = valueStart + length
+  if (valueEnd > end) {
+    throw new Error('DER: element overruns its container')
+  }
+  return { tag, valueStart, valueEnd, nextOffset: valueEnd }
+}
+
+function decodeDerOid(buf: Uint8Array, start: number, end: number): string {
+  if (start >= end) {
+    throw new Error('DER: unexpected tag')
+  }
+  const first = buf[start]!
+  const arcs: number[] =
+    first >= 80 ? [2, first - 80] : [Math.floor(first / 40), first % 40]
+  let pos = start + 1
+  while (pos < end) {
+    if (buf[pos] === 0x80) {
+      throw new Error('DER: non-minimal length encoding')
+    }
+    let val = 0
+    let done = false
+    while (pos < end) {
+      const b = buf[pos++]!
+      val = val * 128 + (b & 0x7f)
+      if ((b & 0x80) === 0) {
+        done = true
+        break
+      }
+    }
+    if (!done) {
+      throw new Error('DER: element overruns its container')
+    }
+    arcs.push(val)
+  }
+  return arcs.join('.')
+}
+
+function validateDerNonNegativeInt(
+  buf: Uint8Array,
+  start: number,
+  end: number,
+): void {
+  const len = end - start
+  if (len === 0) {
+    throw new Error('DER: empty INTEGER')
+  }
+  const first = buf[start]!
+  if ((first & 0x80) !== 0) {
+    throw new Error('DER: negative pathLenConstraint')
+  }
+  if (len > 1 && first === 0x00 && (buf[start + 1]! & 0x80) === 0) {
+    throw new Error('DER: non-minimal INTEGER')
+  }
+  if (len > 4) {
+    throw new Error('DER: pathLenConstraint out of range')
+  }
+}
+
+export type TrustedCAValidationResult =
+  | { ok: true }
+  | { ok: false; reason: string }
+
+/**
+ * Official 2.1.347 (#575): Validate that a trusted root or intermediate CA
+ * certificate is explicitly marked as a certificate authority
+ * (`basicConstraints` CA:TRUE) and is not restricted to another use
+ * (`keyUsage` must include `keyCertSign` when present; `extendedKeyUsage`
+ * must include `serverAuth` or `anyExtendedKeyUsage` when present).
+ */
+export function validateTrustedCACertificate(
+  certOrPem: X509Certificate | string,
+): TrustedCAValidationResult {
+  let cert: X509Certificate
+  try {
+    cert =
+      typeof certOrPem === 'string' ? new X509Certificate(certOrPem) : certOrPem
+  } catch (err) {
+    return { ok: false, reason: `unparseable certificate: ${err}` }
+  }
+
+  try {
+    const raw = cert.raw
+    const certSeq = readDerElement(raw, 0, raw.length)
+    if (certSeq.tag !== 0x30) {
+      return { ok: false, reason: 'DER: unexpected tag' }
+    }
+    if (certSeq.nextOffset !== raw.length) {
+      return { ok: false, reason: 'DER: bytes after the Certificate' }
+    }
+
+    const tbsSeq = readDerElement(raw, certSeq.valueStart, certSeq.valueEnd)
+    if (tbsSeq.tag !== 0x30) {
+      return { ok: false, reason: 'DER: unexpected tag' }
+    }
+
+    let pos = tbsSeq.valueStart
+    const tbsEnd = tbsSeq.valueEnd
+    // Optional [0] version
+    if (pos < tbsEnd && raw[pos] === 0xa0) {
+      pos = readDerElement(raw, pos, tbsEnd).nextOffset
+    }
+    // 6 required fields: serialNumber, signature, issuer, validity, subject, subjectPublicKeyInfo
+    for (let i = 0; i < 6; i++) {
+      pos = readDerElement(raw, pos, tbsEnd).nextOffset
+    }
+    // Optional [1] issuerUniqueID and [2] subjectUniqueID
+    if (pos < tbsEnd && (raw[pos] === 0x81 || raw[pos] === 0xa1)) {
+      pos = readDerElement(raw, pos, tbsEnd).nextOffset
+    }
+    if (pos < tbsEnd && (raw[pos] === 0x82 || raw[pos] === 0xa2)) {
+      pos = readDerElement(raw, pos, tbsEnd).nextOffset
+    }
+    if (pos >= tbsEnd || raw[pos] !== 0xa3) {
+      return {
+        ok: false,
+        reason:
+          'Certificate is missing basicConstraints extension and cannot be used as a CA',
+      }
+    }
+
+    const extWrapper = readDerElement(raw, pos, tbsEnd)
+    const extSeq = readDerElement(
+      raw,
+      extWrapper.valueStart,
+      extWrapper.valueEnd,
+    )
+    if (extSeq.tag !== 0x30 || extSeq.nextOffset !== extWrapper.valueEnd) {
+      return {
+        ok: false,
+        reason: 'DER: [3] must wrap exactly one Extensions sequence',
+      }
+    }
+
+    let seenBasicConstraints = false
+    let isCa = false
+    let seenKeyUsage = false
+    let missingKeyCertSign = false
+    let seenEku = false
+    let missingServerAuth = false
+
+    let extPos = extSeq.valueStart
+    while (extPos < extSeq.valueEnd) {
+      const extItem = readDerElement(raw, extPos, extSeq.valueEnd)
+      extPos = extItem.nextOffset
+      if (extItem.tag !== 0x30) {
+        return {
+          ok: false,
+          reason: 'DER: Extension is not { extnID, critical?, extnValue }',
+        }
+      }
+      let itemPos = extItem.valueStart
+      const oidEl = readDerElement(raw, itemPos, extItem.valueEnd)
+      if (oidEl.tag !== 0x06) {
+        return {
+          ok: false,
+          reason: 'DER: Extension is not { extnID, critical?, extnValue }',
+        }
+      }
+      const oid = decodeDerOid(raw, oidEl.valueStart, oidEl.valueEnd)
+      itemPos = oidEl.nextOffset
+
+      if (itemPos < extItem.valueEnd && raw[itemPos] === 0x01) {
+        const critEl = readDerElement(raw, itemPos, extItem.valueEnd)
+        itemPos = critEl.nextOffset
+      }
+      if (itemPos >= extItem.valueEnd) {
+        return {
+          ok: false,
+          reason: 'DER: Extension is not { extnID, critical?, extnValue }',
+        }
+      }
+      const valEl = readDerElement(raw, itemPos, extItem.valueEnd)
+      if (valEl.tag !== 0x04 || valEl.nextOffset !== extItem.valueEnd) {
+        return {
+          ok: false,
+          reason: 'DER: Extension is not { extnID, critical?, extnValue }',
+        }
+      }
+
+      if (oid === OID_BASIC_CONSTRAINTS) {
+        if (seenBasicConstraints) {
+          return {
+            ok: false,
+            reason: 'DER: duplicate basicConstraints extension',
+          }
+        }
+        seenBasicConstraints = true
+        const bcSeq = readDerElement(raw, valEl.valueStart, valEl.valueEnd)
+        if (bcSeq.tag !== 0x30) {
+          return { ok: false, reason: 'DER: unexpected tag' }
+        }
+        if (bcSeq.nextOffset !== valEl.valueEnd) {
+          return { ok: false, reason: 'DER: bytes after BasicConstraints' }
+        }
+        let bcPos = bcSeq.valueStart
+        if (bcPos < bcSeq.valueEnd && raw[bcPos] === 0x01) {
+          const caEl = readDerElement(raw, bcPos, bcSeq.valueEnd)
+          if (caEl.valueEnd - caEl.valueStart !== 1) {
+            return { ok: false, reason: 'DER: unexpected tag' }
+          }
+          isCa = raw[caEl.valueStart] !== 0x00
+          bcPos = caEl.nextOffset
+        }
+        if (bcPos < bcSeq.valueEnd && raw[bcPos] === 0x02) {
+          const pathLenEl = readDerElement(raw, bcPos, bcSeq.valueEnd)
+          validateDerNonNegativeInt(
+            raw,
+            pathLenEl.valueStart,
+            pathLenEl.valueEnd,
+          )
+          bcPos = pathLenEl.nextOffset
+        }
+        if (bcPos !== bcSeq.valueEnd) {
+          return {
+            ok: false,
+            reason: 'DER: BasicConstraints has extra members',
+          }
+        }
+      } else if (oid === OID_KEY_USAGE) {
+        if (seenKeyUsage) {
+          return { ok: false, reason: 'DER: duplicate keyUsage extension' }
+        }
+        seenKeyUsage = true
+        const kuBits = readDerElement(raw, valEl.valueStart, valEl.valueEnd)
+        if (kuBits.tag !== 0x03 || kuBits.nextOffset !== valEl.valueEnd) {
+          return { ok: false, reason: 'DER: unexpected tag' }
+        }
+        const byteCount = kuBits.valueEnd - kuBits.valueStart
+        if (byteCount < 1) {
+          return { ok: false, reason: 'DER: invalid keyUsage BIT STRING' }
+        }
+        const unusedBits = raw[kuBits.valueStart]!
+        if (unusedBits > 7) {
+          return { ok: false, reason: 'DER: invalid keyUsage unused bits' }
+        }
+        const totalBits = (byteCount - 1) * 8 - unusedBits
+        const hasKeyCertSign =
+          byteCount >= 2 &&
+          totalBits > 5 &&
+          (raw[kuBits.valueStart + 1]! & 0x04) !== 0
+        if (!hasKeyCertSign) {
+          missingKeyCertSign = true
+        }
+      } else if (oid === OID_EXTENDED_KEY_USAGE) {
+        if (seenEku) {
+          return {
+            ok: false,
+            reason: 'DER: duplicate extendedKeyUsage extension',
+          }
+        }
+        seenEku = true
+        const ekuSeq = readDerElement(raw, valEl.valueStart, valEl.valueEnd)
+        if (ekuSeq.tag !== 0x30 || ekuSeq.nextOffset !== valEl.valueEnd) {
+          return { ok: false, reason: 'DER: unexpected tag' }
+        }
+        let ekuPos = ekuSeq.valueStart
+        let allowsServerAuth = false
+        let oidCount = 0
+        while (ekuPos < ekuSeq.valueEnd) {
+          const purposeEl = readDerElement(raw, ekuPos, ekuSeq.valueEnd)
+          if (purposeEl.tag !== 0x06) {
+            return { ok: false, reason: 'DER: unexpected tag' }
+          }
+          oidCount++
+          const purposeOid = decodeDerOid(
+            raw,
+            purposeEl.valueStart,
+            purposeEl.valueEnd,
+          )
+          if (
+            purposeOid === OID_EKU_SERVER_AUTH ||
+            purposeOid === OID_EKU_ANY
+          ) {
+            allowsServerAuth = true
+          }
+          ekuPos = purposeEl.nextOffset
+        }
+        if (oidCount === 0 || !allowsServerAuth) {
+          missingServerAuth = true
+        }
+      }
+    }
+
+    if (!seenBasicConstraints) {
+      return {
+        ok: false,
+        reason:
+          'Certificate is missing basicConstraints extension and cannot be used as a CA',
+      }
+    }
+    if (!isCa) {
+      return {
+        ok: false,
+        reason:
+          'Certificate basicConstraints indicates the certificate is not a CA',
+      }
+    }
+    if (missingKeyCertSign) {
+      return {
+        ok: false,
+        reason:
+          'Certificate keyUsage does not include keyCertSign and cannot be used as a CA',
+      }
+    }
+    if (missingServerAuth) {
+      return {
+        ok: false,
+        reason:
+          'Certificate extendedKeyUsage is limited to another use and does not include serverAuth',
+      }
+    }
+    return { ok: true }
+  } catch (err) {
+    return {
+      ok: false,
+      reason: err instanceof Error ? err.message : String(err),
+    }
+  }
+}
+
+/**
+ * Official 2.1.347 (#575): Remove trusted root/intermediate certificates that
+ * are not marked as a CA (`basicConstraints` CA:TRUE) or are restricted to
+ * another use (`keyUsage` without `keyCertSign`, or `extendedKeyUsage` without
+ * `serverAuth` / `anyExtendedKeyUsage`).
+ */
+export function filterTrustedCACertificates(
+  certs: readonly string[],
+  sourceLabel = 'CA store',
+): string[] {
+  const kept: string[] = []
+  for (const entry of certs) {
+    const blocks = entry.match(PEM_BLOCK_RE)
+    if (!blocks || blocks.length === 0) continue
+    const validBlocks: string[] = []
+    for (const block of blocks) {
+      const validation = validateTrustedCACertificate(block)
+      if (validation.ok) {
+        validBlocks.push(block)
+      } else {
+        logForDebugging(
+          `CA certs: Refused non-CA or restricted certificate from ${sourceLabel}: ${validation.reason}`,
+          { level: 'warn' },
+        )
+      }
+    }
+    if (validBlocks.length > 0) {
+      kept.push(validBlocks.join('\n'))
+    }
+  }
+  return kept
+}
+
 /**
  * Official 2.1.334 `chunk-azexcmtz.js` (`_e`, `Zmi`, `els`, `ehi`):
  * SHA-256 deny lists for revoked/distrusted CA certificates and SPKI public keys.
@@ -628,13 +1032,14 @@ export const getCACertificates = memoizePerHost((): string[] | undefined => {
   }
 
   const withoutLoopedCross = filterLoopedCrossCertificates(certs)
-  const filtered = filterSelfNamedCertificates(
+  const withoutInvalidSelfNamed = filterSelfNamedCertificates(
     withoutLoopedCross,
     tls.rootCertificates,
     parsedExtraCerts,
     process.env,
     lookupKnownRoot,
   )
+  const filtered = filterTrustedCACertificates(withoutInvalidSelfNamed)
 
   return filtered.length > 0 ? filtered : undefined
 })

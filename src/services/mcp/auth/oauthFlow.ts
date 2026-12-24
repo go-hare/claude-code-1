@@ -24,7 +24,7 @@ import {
 } from '../oauthPort.js'
 import type { McpHTTPServerConfig, McpSSEServerConfig } from '../types.js'
 import { getLoggingSafeMcpBaseUrl } from '../utils.js'
-import { isLoopbackHttpUrl, isXaaEnabled } from '../xaaIdpLogin.js'
+import { isLoopbackHttpUrl } from './ssrfOidcFetch.js'
 import {
   clearMcpOAuthStubIfTokenless,
   clearServerTokensFromLocalStorage,
@@ -50,7 +50,6 @@ import {
   revokeReplacedServerTokens,
   snapshotServerTokens,
 } from './revocation.js'
-import { performMCPXaaAuth } from './xaaFlow.js'
 
 export async function performMCPOAuthFlow(
   serverName: string,
@@ -67,52 +66,6 @@ export async function performMCPOAuthFlow(
     onWaitingForCallback?: (submit: (callbackUrl: string) => void) => void
   },
 ): Promise<void> {
-  // XAA (SEP-990): if configured, bypass the per-server consent dance.
-  // If the IdP id_token isn't cached, this pops the browser once at the IdP
-  // (shared across all XAA servers for that issuer). Subsequent servers hit
-  // the cache and are silent. Tokens land in the same keychain slot, so the
-  // rest of CC's transport wiring (ClaudeAuthProvider.tokens() in client.ts)
-  // works unchanged.
-  //
-  // No silent fallback: if `oauth.xaa` is set, XAA is the only path. We
-  // never fall through to the consent flow — that would be surprising (the
-  // user explicitly asked for XAA) and security-relevant (consent flow may
-  // have a different trust/scope posture than the org's IdP policy).
-  //
-  // Servers with `oauth.xaa` but CLAUDE_CODE_ENABLE_XAA unset hard-fail with
-  // actionable copy rather than silently degrade to consent.
-  if (serverConfig.oauth?.xaa) {
-    if (!isXaaEnabled()) {
-      throw new Error(
-        `XAA is not enabled (set CLAUDE_CODE_ENABLE_XAA=1). Remove 'oauth.xaa' from server '${serverName}' to use the standard consent flow.`,
-      )
-    }
-    logEvent('tengu_mcp_oauth_flow_start', {
-      isOAuthFlow: true,
-      authMethod:
-        'xaa' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-      transportType:
-        serverConfig.type as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-      ...(getLoggingSafeMcpBaseUrl(serverConfig)
-        ? {
-            mcpServerBaseUrl: getLoggingSafeMcpBaseUrl(
-              serverConfig,
-            ) as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-          }
-        : {}),
-    })
-    // performMCPXaaAuth logs its own success/failure events (with
-    // idTokenCacheHit + xaaFailureStage).
-    await performMCPXaaAuth(
-      serverName,
-      serverConfig,
-      onAuthorizationUrl,
-      abortSignal,
-      options?.skipBrowserOpen,
-    )
-    return
-  }
-
   // densable FLv: read cached OAuth entry BEFORE clear — port/client reuse for
   // pre-registered clients (Slack) depends on prior redirectUri + clientId.
   // Also snapshot prior tokens before re-auth so replaced tokens can be

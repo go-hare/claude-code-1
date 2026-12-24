@@ -51,6 +51,17 @@ export type PluginToolSessionHost = {
   removeMcpServer?: (name: string) => void | Promise<void>
   /** Current session tools (including MCP). */
   tools: () => ReadonlyArray<{ name: string }>
+  /**
+   * Official 2.1.353 (#156): Optional app-only MCP tools (`_meta.ui.visibility: ["app"]`)
+   * reachable only via `$.mcp.call(server, tool, args, { asApp: true })`.
+   */
+  appOnlyMcpTools?: () => ReadonlyArray<{
+    name: string
+    call?: (
+      args: Record<string, unknown>,
+      context: unknown,
+    ) => Promise<{ data?: unknown; isError?: boolean }>
+  }>
   /** Configured MCP server names. */
   mcpServers: () => readonly string[]
   /**
@@ -79,4 +90,65 @@ export function setPluginToolSessionHost(
 
 export function getPluginToolSessionHost(): PluginToolSessionHost | undefined {
   return hostPluginToolSessionHostSlot.of(getBootstrapSessionHost()).sessionHost
+}
+
+/**
+ * Official 2.1.353 (#156): True when an MCP tool's `_meta.ui.visibility` marks
+ * it as app-only (includes `"app"` and excludes `"model"`), so it stays hidden
+ * from the model and is callable only via `$.mcp.call(..., { asApp: true })`.
+ */
+export function isAppOnlyMcpToolMeta(meta: unknown): boolean {
+  if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return false
+  const ui = (meta as { ui?: unknown }).ui
+  if (!ui || typeof ui !== 'object' || Array.isArray(ui)) return false
+  const visibility = (ui as { visibility?: unknown }).visibility
+  if (!Array.isArray(visibility)) return false
+  const normalized = visibility.filter(
+    (entry): entry is string => typeof entry === 'string',
+  )
+  return normalized.includes('app') && !normalized.includes('model')
+}
+
+export type AppOnlyMcpToolEntry = {
+  name: string
+  serverName: string
+  toolName: string
+  call?: (
+    args: Record<string, unknown>,
+    context: unknown,
+  ) => Promise<{ data?: unknown; isError?: boolean }>
+}
+
+const appOnlyMcpToolsSlot = new HostSlot<Map<string, AppOnlyMcpToolEntry[]>>(
+  () => new Map(),
+)
+
+export function registerAppOnlyMcpTools(
+  serverName: string,
+  tools: readonly AppOnlyMcpToolEntry[],
+): void {
+  const map = appOnlyMcpToolsSlot.of(getBootstrapSessionHost())
+  if (tools.length === 0) {
+    map.delete(serverName)
+  } else {
+    map.set(serverName, [...tools])
+  }
+}
+
+export function getAppOnlyMcpTools(): AppOnlyMcpToolEntry[] {
+  const map = appOnlyMcpToolsSlot.of(getBootstrapSessionHost())
+  const result: AppOnlyMcpToolEntry[] = []
+  for (const list of map.values()) {
+    result.push(...list)
+  }
+  return result
+}
+
+export function clearAppOnlyMcpTools(serverName?: string): void {
+  const map = appOnlyMcpToolsSlot.of(getBootstrapSessionHost())
+  if (serverName !== undefined) {
+    map.delete(serverName)
+  } else {
+    map.clear()
+  }
 }

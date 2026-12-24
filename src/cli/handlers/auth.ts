@@ -36,7 +36,7 @@ import {
 import { errorMessage } from '../../utils/errors.js'
 import { oauthLoginOrgUUIDHint } from '../../utils/forceLoginOrg.js'
 import { logError } from '../../utils/log.js'
-import { performLogout } from '../../utils/logoutCore.js'
+import { performLogoutWithDetails } from '../../utils/logoutCore.js'
 import { getAPIProvider } from '../../utils/model/providers.js'
 import { getSecureStorage } from '../../utils/secureStorage/index.js'
 import { SECURE_STORAGE_READ_FAILED } from '../../utils/secureStorage/types.js'
@@ -756,12 +756,11 @@ export async function authLogout(
   options: { json?: boolean } = {},
 ): Promise<void> {
   logOTelAuthEvent({ action: 'logout', success: true, authMethod: 'oauth' })
-  // Official 2.1.326 #238: performLogout revokes OAuth refresh tokens via
-  // revokeOAuthRefreshTokenWithRetry and returns 'revoke_unconfirmed' if server
-  // revocation could not be confirmed.
-  let outcome: Awaited<ReturnType<typeof performLogout>>
+  // Official 2.1.326 #238 + 2.1.347 #525/#582: performLogoutWithDetails revokes
+  // OAuth refresh tokens and recently used MCP logins, warning on unrevoked logins.
+  let details: Awaited<ReturnType<typeof performLogoutWithDetails>>
   try {
-    outcome = await performLogout({ clearOnboarding: false })
+    details = await performLogoutWithDetails({ clearOnboarding: false })
   } catch (err) {
     logError(err)
     process.stderr.write(
@@ -770,16 +769,29 @@ export async function authLogout(
     await releaseAllHeldWifLocks()
     process.exit(1)
   }
-  const unconfirmed = outcome === 'revoke_unconfirmed'
-  const message = unconfirmed
+  const unconfirmed = details.outcome === 'revoke_unconfirmed'
+  const baseMessage = unconfirmed
     ? await formatRevokeUnconfirmedMessage()
     : 'Successfully logged out from your Anthropic account.'
+  const mcpWarning = details.mcpWarning
+  const message = mcpWarning ? `${baseMessage}\n${mcpWarning}` : baseMessage
   if (options.json) {
-    process.stdout.write(`${jsonStringify({ message })}\n`)
+    process.stdout.write(
+      `${jsonStringify({
+        message,
+        ...(details.unrevokedMcpServers.length > 0
+          ? { unrevokedMcpServers: details.unrevokedMcpServers }
+          : {}),
+        ...(mcpWarning ? { mcpWarning } : {}),
+      })}\n`,
+    )
   } else if (unconfirmed) {
     process.stdout.write(`${formatCliWarning(message, '')}\n`)
   } else {
-    process.stdout.write(`${formatCliActionSuccess(message, '')}\n`)
+    process.stdout.write(`${formatCliActionSuccess(baseMessage, '')}\n`)
+    if (mcpWarning) {
+      process.stdout.write(`${formatCliWarning(mcpWarning, '')}\n`)
+    }
   }
   await Promise.all([
     waitForHeldOAuthRefresh(getOAuthRefreshExitWaitMs(true)),

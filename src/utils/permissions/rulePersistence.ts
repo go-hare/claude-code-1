@@ -68,6 +68,24 @@ export async function deletePermissionRule({
 
   // Update React state with updated context
   setToolPermissionContext(updatedContext)
+
+  // Official 2.1.353 (#247): deleting a sandbox site's "always allow" rule
+  // (`WebFetch(domain:<host>)`) in `/permissions` ends access immediately
+  // without restarting, in foreground sessions.
+  if (
+    rule.ruleBehavior === 'allow' &&
+    rule.ruleValue.toolName === 'WebFetch' &&
+    typeof rule.ruleValue.ruleContent === 'string' &&
+    rule.ruleValue.ruleContent.startsWith('domain:')
+  ) {
+    const { SandboxManager } = await import('../sandbox/sandbox-adapter.js')
+    const domain = rule.ruleValue.ruleContent.slice('domain:'.length).trim()
+    if (domain) {
+      SandboxManager.removeSessionAllowedHost(domain)
+    } else {
+      SandboxManager.refreshConfig()
+    }
+  }
 }
 
 /**

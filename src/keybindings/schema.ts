@@ -182,6 +182,10 @@ export const KEYBINDING_ACTIONS = [
   'confirm:cycleMode',
   'confirm:toggle',
   'confirm:toggleExplanation',
+  // Official 2.1.347–2.1.353 (#410, #149, #514): post-turn blocked site/action shortcuts
+  'permissionPrompt:allowBlockedAlways',
+  'permissionPrompt:allowBlockedOnce',
+  'permissionPrompt:denyBlocked',
   // Tabs navigation actions
   'tabs:next',
   'tabs:previous',

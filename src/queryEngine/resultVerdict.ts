@@ -44,8 +44,39 @@ type QueryResultVerdictInput = {
   lastTurnAssistantText: string
   structuredOutput: unknown
   refusalDroppedStructuredOutput: boolean
+  /** Official 2.1.354 (#24): true when --json-schema / structured output is required. */
+  hasJsonSchema?: boolean
   stoppedByPermissionCheck: boolean
   permissionStopMessage?: string
+}
+
+/**
+ * Official 2.1.354 (#24): true when the API stopped a reply due to a content
+ * filter / safeguards refusal (`refusal` or `content_filter`).
+ */
+export function isContentFilterStopReason(
+  stopReason: string | null | undefined,
+): boolean {
+  return stopReason === 'refusal' || stopReason === 'content_filter'
+}
+
+/**
+ * Official 2.1.354 (#24): true when an assistant message was stopped by the
+ * content filter (`stop_reason` or `error` is `'refusal'` or `'content_filter'`).
+ */
+export function isContentFilterAssistantMessage(
+  message: Message | undefined,
+): boolean {
+  if (!message || message.type !== 'assistant') return false
+  const raw = message as Message & {
+    error?: unknown
+    message?: { stop_reason?: string | null }
+  }
+  return (
+    isContentFilterStopReason(raw.message?.stop_reason) ||
+    raw.error === 'refusal' ||
+    raw.error === 'content_filter'
+  )
 }
 
 type QueryResultVerdict =
@@ -127,7 +158,13 @@ export function resolveQueryEngineResultVerdict(
     input.isApiErrorLatched ||
     (input.result?.type === 'assistant' &&
       Boolean(input.result.isApiErrorMessage))
-  const effectiveStructuredOutput = input.refusalDroppedStructuredOutput
+  const contentFilteredForSchema =
+    Boolean(input.hasJsonSchema) &&
+    (isContentFilterStopReason(input.lastStopReason) ||
+      isContentFilterAssistantMessage(input.result))
+  const effectiveRefusalDropped =
+    input.refusalDroppedStructuredOutput || contentFilteredForSchema
+  const effectiveStructuredOutput = effectiveRefusalDropped
     ? undefined
     : input.structuredOutput
   let textResult = isApiError ? input.apiErrorText : input.lastTurnAssistantText
@@ -148,7 +185,7 @@ export function resolveQueryEngineResultVerdict(
   }
   return {
     subtype: 'success',
-    isError: isApiError || input.refusalDroppedStructuredOutput,
+    isError: isApiError || effectiveRefusalDropped,
     resultText: input.deferredThisTurn ? '' : textResult,
     structuredOutput: effectiveStructuredOutput,
     apiErrorStatus: input.apiErrorStatus,
@@ -341,8 +378,12 @@ export async function* emitTurnTerminalResult(params: {
     autoModeNoVerdictStopMessage ??
     (abortReasonName === 'permission-stop' ? autoModeStopNotice : undefined)
 
+  const contentFiltered =
+    isContentFilterStopReason(lastStopReason) ||
+    isContentFilterAssistantMessage(result)
   const refusalDroppedStructuredOutput =
-    lastStopReason === 'refusal' && survivingStructuredOutputs.length > 0
+    contentFiltered &&
+    (survivingStructuredOutputs.length > 0 || jsonSchema !== undefined)
   const deferredAtEnd = deferredThisTurn
 
   const verdict = resolveQueryEngineResultVerdict({
@@ -361,6 +402,7 @@ export async function* emitTurnTerminalResult(params: {
     lastTurnAssistantText,
     structuredOutput: structuredOutputFromTool,
     refusalDroppedStructuredOutput,
+    hasJsonSchema: jsonSchema !== undefined,
     stoppedByPermissionCheck,
     permissionStopMessage,
   })

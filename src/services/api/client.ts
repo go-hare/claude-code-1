@@ -607,6 +607,33 @@ export function resolveFirstResponseTimeoutMs(opts: {
   return isCustomOr3P ? 300_000 : 600_000
 }
 
+export function resolveFirstPartyClientApiKey(opts?: {
+  explicitApiKey?: string
+  env?: NodeJS.ProcessEnv
+  getApiKeyWithSource?: typeof getAnthropicApiKeyWithSource
+}): string | null {
+  if (opts?.explicitApiKey) {
+    return opts.explicitApiKey
+  }
+  const env = opts?.env ?? process.env
+  const getWithSource =
+    opts?.getApiKeyWithSource ?? getAnthropicApiKeyWithSource
+  const { key, source } = getWithSource()
+  // Official 2.1.353 (#242): when ANTHROPIC_AUTH_TOKEN and a custom
+  // ANTHROPIC_BASE_URL are set, only ANTHROPIC_API_KEY, apiKeyHelper, or a
+  // custom header may set x-api-key — never send a saved /login managed key.
+  if (
+    env.ANTHROPIC_AUTH_TOKEN &&
+    Boolean(env.ANTHROPIC_BASE_URL) &&
+    !isFirstPartyAnthropicBaseUrl(env)
+  ) {
+    return source === 'ANTHROPIC_API_KEY' || source === 'apiKeyHelper'
+      ? key
+      : null
+  }
+  return key
+}
+
 export async function getAnthropicClient({
   apiKey,
   maxRetries,
@@ -1556,6 +1583,16 @@ export async function getAnthropicClient({
     Object.assign(defaultHeaders, profileWire.extraHeaders)
   }
 
+  let cachedResolvedFirstPartyApiKey: string | null | undefined
+  const getResolvedFirstPartyApiKey = (): string | null => {
+    if (cachedResolvedFirstPartyApiKey === undefined) {
+      cachedResolvedFirstPartyApiKey = resolveFirstPartyClientApiKey({
+        explicitApiKey: apiKey,
+      })
+    }
+    return cachedResolvedFirstPartyApiKey
+  }
+
   // Determine authentication method based on available tokens
   const clientConfig: ConstructorParameters<typeof Anthropic>[0] = {
     apiKey: gatewaySession
@@ -1566,7 +1603,7 @@ export async function getAnthropicClient({
           ? null
           : isClaudeAISubscriber()
             ? null
-            : apiKey || getAnthropicApiKey(),
+            : getResolvedFirstPartyApiKey(),
     authToken: gatewaySession
       ? gatewaySession.jwt
       : firstPartyGatewayIdpBearer
@@ -1597,7 +1634,7 @@ export async function getAnthropicClient({
     !gatewaySession &&
     !firstPartyGatewayIdpBearer &&
     !profileWire &&
-    !(apiKey || getAnthropicApiKey()) &&
+    !getResolvedFirstPartyApiKey() &&
     !getClaudeAIOAuthTokens() &&
     !extractAuthorizationHeader(defaultHeaders).value &&
     (await isOAuthRefreshDead(credentials))
@@ -1628,7 +1665,7 @@ export async function getAnthropicClient({
       profileWire ||
       oauthSubscriber
         ? null
-        : apiKey || getAnthropicApiKey(),
+        : getResolvedFirstPartyApiKey(),
     getApiKeySource: () => {
       const { source } = getAnthropicApiKeyWithSource({
         skipRetrievingKeyFromApiKeyHelper: true,

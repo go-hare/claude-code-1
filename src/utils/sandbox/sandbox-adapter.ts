@@ -63,6 +63,7 @@ import {
   ensureInitializedForWrap,
   initialize,
   refreshConfig,
+  removeSessionAllowedHost,
   reset,
   scrubAfterCommand,
 } from './adapter/lifecycle.js'
@@ -303,6 +304,8 @@ export interface ISandboxManager {
   refreshConfig(): void
   /** densable zvb — session-scoped host allow → allowedDomains via refreshConfig */
   addSessionAllowedHost(host: string): void
+  /** Official 2.1.353 (#247) — revoke host from sessionAllowedHosts & refreshConfig immediately */
+  removeSessionAllowedHost(host: string): void
   /** Official 2.1.331 `hl` — active Windows sandbox backend (`sandboxuser` | `mxc`) */
   getWindowsSandboxBackend(): WindowsSandboxBackend
   /** Official 2.1.331 `b1` — true when Windows MXC backend refuses Bash commands */
@@ -399,6 +402,7 @@ export const SandboxManager: ISandboxManager = {
   wrapWithSandboxArgv,
   refreshConfig,
   addSessionAllowedHost,
+  removeSessionAllowedHost,
   getWindowsSandboxBackend,
   isBashRefusedByMxcBackend,
   isBashToolWithheldForMxcBackend,
@@ -506,6 +510,7 @@ export {
 export {
   addSessionAllowedHost,
   ensureInitializedForWrap,
+  removeSessionAllowedHost,
 } from './adapter/lifecycle.js'
 export {
   collectSensitiveHomeDenyWritePaths,

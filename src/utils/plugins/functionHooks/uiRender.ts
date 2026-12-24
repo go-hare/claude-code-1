@@ -673,16 +673,21 @@ export async function dispatchUiKeyEvent(
   }
 }
 
+export const UI_OFFER_PROMPT_SUGGESTION_ID = 'prompt-suggestion'
+
+export type UiOfferInput = {
+  kind: 'upsell' | 'hint' | 'suggestion'
+  place: 'toast' | 'prompt'
+  id: string
+}
+
 /**
- * Official 2.1.333 (#323): dispatch `ui.offer` so a mod can decline offers
- * including the `"Your issue has been closed"` notice (`closed-issue-notice`).
+ * Official 2.1.333 (#323) + 2.1.348 (#503): dispatch `ui.offer` so a mod can
+ * decline upsell/hint toasts (`place: "toast"`) or prompt suggestion
+ * generation (`kind: "suggestion"`, `place: "prompt"`).
  */
 export async function dispatchUiOfferHook(
-  offer: {
-    kind: 'upsell' | 'hint'
-    place: 'toast'
-    id: string
-  },
+  offer: UiOfferInput,
   options?: { signal?: AbortSignal },
 ): Promise<{ isShown: boolean }> {
   if (!hasMatchingFunctionHook('ui.offer', offer)) {
@@ -700,6 +705,29 @@ export async function dispatchUiOfferHook(
     return { isShown: result.isShown }
   }
   return { isShown: true }
+}
+
+/**
+ * Official 2.1.348 (#503): Ask `ui.offer` mods whether a prompt suggestion
+ * should be generated before making the model request. Never cached across turns.
+ */
+export async function offerPromptSuggestionToMods(
+  signal?: AbortSignal,
+): Promise<boolean> {
+  try {
+    const decision = await dispatchUiOfferHook(
+      {
+        kind: 'suggestion',
+        place: 'prompt',
+        id: UI_OFFER_PROMPT_SUGGESTION_ID,
+      },
+      signal ? { signal } : undefined,
+    )
+    return decision.isShown
+  } catch {
+    // Failing ui.offer hook passes through as shown
+    return true
+  }
 }
 
 export function isClosedIssueNoticeOfferId(id: string): boolean {

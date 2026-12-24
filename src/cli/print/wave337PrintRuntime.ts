@@ -79,6 +79,25 @@ export const INTERRUPTED_RESULT_WAIT_MAX_MS = 2_000
 export const INTERRUPTED_RESULT_FLUSH_MAX_MS = 1_000
 export const INTERRUPTED_RESULT_SHORTEN_MS = 500
 
+/**
+ * Official 2.1.354 (#37): decide whether SIGTERM / SIGINT (Ctrl+C) in
+ * `claude -p` must hold shutdown briefly so a reply (including a held-back
+ * result while waiting for background work) can be flushed and printed.
+ */
+export function shouldHoldShutdownForPrintSignal(opts: {
+  running: boolean
+  hasActiveAbortController: boolean
+  hasHeldBackResult: boolean
+  runPhase?: string
+}): boolean {
+  return (
+    opts.running ||
+    opts.hasActiveAbortController ||
+    opts.hasHeldBackResult ||
+    opts.runPhase === 'waiting_for_agents'
+  )
+}
+
 export class InterruptedResultWait {
   private held: { until: 'output_end' | 'result'; atMs: number } | undefined
   private resolveEnded!: () => void

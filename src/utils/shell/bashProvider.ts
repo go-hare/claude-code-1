@@ -43,12 +43,18 @@ function getDisableExtglobCommand(shellPath: string): string | null {
 
 export async function createBashShellProvider(
   shellPath: string,
-  options?: { skipSnapshot?: boolean; pluginBinPaths?: string[] },
+  options?: {
+    skipSnapshot?: boolean
+    pluginBinPaths?: string[]
+    sandboxEnabled?: boolean
+  },
 ): Promise<ShellProvider> {
   let currentSandboxTmpDir: string | undefined
   const snapshotPromise: Promise<string | undefined> = options?.skipSnapshot
     ? Promise.resolve(undefined)
-    : createAndSaveSnapshot(shellPath, options?.pluginBinPaths).catch(error => {
+    : createAndSaveSnapshot(shellPath, options?.pluginBinPaths, {
+        sandboxEnabled: options?.sandboxEnabled,
+      }).catch(error => {
         logForDebugging(`Failed to create shell snapshot: ${error}`)
         return undefined
       })

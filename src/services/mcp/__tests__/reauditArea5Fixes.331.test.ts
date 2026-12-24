@@ -42,7 +42,7 @@ import {
   recreateMcpTransportForPinnedLegacy,
 } from '../client/connectTransports.js'
 import { markCliOwnedConfig } from '../cliOwnedConfigs.js'
-import { ssrfGuardedOidcFetch } from '../xaaIdpLogin.js'
+import { ssrfGuardedOidcFetch } from '../auth/ssrfOidcFetch.js'
 
 const REPO_ROOT = resolve(import.meta.dir, '../../../..')
 

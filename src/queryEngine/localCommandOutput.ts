@@ -60,49 +60,81 @@ export async function* emitLocalCommandResult(params: {
   // Use messagesFromUserInput (not replayableMessages) for command output
   // because selectableUserMessagesFilter excludes local-command-stdout tags.
   for (const msg of messagesFromUserInput) {
-    if (
-      msg.type === 'user' &&
-      typeof msg.message!.content === 'string' &&
-      (msg.message!.content.includes(`<${LOCAL_COMMAND_STDOUT_TAG}>`) ||
-        msg.message!.content.includes(`<${LOCAL_COMMAND_STDERR_TAG}>`) ||
-        msg.isCompactSummary)
-    ) {
-      const stripped = stripAnsi(msg.message!.content)
-      if (msg.message!.content.includes(`<${LOCAL_COMMAND_STDERR_TAG}>`)) {
-        localCommandFailed = true
-        localCommandFallbackText ??= stripped
-          .replace(
-            new RegExp(
-              `<${LOCAL_COMMAND_STDERR_TAG}>([\\s\\S]*?)</${LOCAL_COMMAND_STDERR_TAG}>`,
-            ),
-            '$1',
-          )
-          .trim()
-      } else if (
-        msg.message!.content.includes(`<${LOCAL_COMMAND_STDOUT_TAG}>`)
+    if (msg.type === 'user') {
+      const rawContent = msg.message?.content
+      const contentStr =
+        typeof rawContent === 'string'
+          ? rawContent
+          : Array.isArray(rawContent)
+            ? rawContent
+                .map(block =>
+                  block &&
+                  typeof block === 'object' &&
+                  'type' in block &&
+                  block.type === 'text' &&
+                  'text' in block &&
+                  typeof block.text === 'string'
+                    ? block.text
+                    : '',
+                )
+                .filter(Boolean)
+                .join('\n')
+            : ''
+      if (
+        contentStr &&
+        (contentStr.includes(`<${LOCAL_COMMAND_STDOUT_TAG}>`) ||
+          contentStr.includes(`<${LOCAL_COMMAND_STDERR_TAG}>`) ||
+          msg.isCompactSummary)
       ) {
-        localCommandFallbackText ??= stripped
-          .replace(
-            new RegExp(
-              `<${LOCAL_COMMAND_STDOUT_TAG}>([\\s\\S]*?)</${LOCAL_COMMAND_STDOUT_TAG}>`,
-            ),
-            '$1',
-          )
-          .trim()
+        const stripped = stripAnsi(contentStr)
+        if (contentStr.includes(`<${LOCAL_COMMAND_STDERR_TAG}>`)) {
+          localCommandFailed = true
+          localCommandFallbackText ??= stripped
+            .replace(
+              new RegExp(
+                `[\\s\\S]*<${LOCAL_COMMAND_STDERR_TAG}>([\\s\\S]*?)</${LOCAL_COMMAND_STDERR_TAG}>[\\s\\S]*`,
+              ),
+              '$1',
+            )
+            .trim()
+        } else if (contentStr.includes(`<${LOCAL_COMMAND_STDOUT_TAG}>`)) {
+          localCommandFallbackText ??= stripped
+            .replace(
+              new RegExp(
+                `[\\s\\S]*<${LOCAL_COMMAND_STDOUT_TAG}>([\\s\\S]*?)</${LOCAL_COMMAND_STDOUT_TAG}>[\\s\\S]*`,
+              ),
+              '$1',
+            )
+            .trim()
+        }
+        yield {
+          type: 'user',
+          message: {
+            ...msg.message,
+            content:
+              typeof rawContent === 'string' ? stripped : msg.message!.content,
+          },
+          session_id: getSessionId(),
+          parent_tool_use_id: null,
+          uuid: msg.uuid,
+          timestamp: msg.timestamp,
+          isReplay: !msg.isCompactSummary,
+          isSynthetic: msg.isMeta || msg.isVisibleInTranscriptOnly,
+        } as unknown as SDKUserMessageReplay
       }
-      yield {
-        type: 'user',
-        message: {
-          ...msg.message,
-          content: stripped,
-        },
-        session_id: getSessionId(),
-        parent_tool_use_id: null,
-        uuid: msg.uuid,
-        timestamp: msg.timestamp,
-        isReplay: !msg.isCompactSummary,
-        isSynthetic: msg.isMeta || msg.isVisibleInTranscriptOnly,
-      } as unknown as SDKUserMessageReplay
+    }
+
+    // Official 2.1.346 (#652): error-level system messages emitted when a
+    // skill/custom command fails to build its prompt must mark is_error=true.
+    if (
+      msg.type === 'system' &&
+      (msg.level === 'error' ||
+        (msg as { isError?: boolean }).isError === true) &&
+      typeof msg.content === 'string' &&
+      msg.content.trim().length > 0
+    ) {
+      localCommandFailed = true
+      localCommandFallbackText ??= stripAnsi(msg.content).trim()
     }
 
     // Local command output — yield as a synthetic assistant message so

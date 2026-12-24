@@ -207,15 +207,28 @@ export function substituteArguments(
     return wrap(val)
   })
 
-  e = e.replace(/\$(\d+)(?!\w)/g, (full, indexStr: string) => {
-    const index = parseInt(indexStr, 10)
-    const val = getParsedArg(index)
-    if (val === undefined) {
-      return full
-    }
-    anyHit = true
-    return wrap(val)
-  })
+  // Official 2.1.347 (#581): Keep `$N` immediately after one or two capital
+  // letters (e.g. `ID$1`, `A$1`, `US$10`) as written; use `$ARGUMENTS[1]` instead.
+  e = e.replace(
+    /(^|[^A-Za-z0-9_])([A-Z]{1,2}\$\d+(?!\w))|\$(\d+)(?!\w)/g,
+    (
+      full,
+      prefix: string | undefined,
+      capitalPrefixed: string | undefined,
+      indexStr: string | undefined,
+    ) => {
+      if (capitalPrefixed !== undefined) {
+        return `${prefix ?? ''}${capitalPrefixed}`
+      }
+      const index = parseInt(indexStr!, 10)
+      const val = getParsedArg(index)
+      if (val === undefined) {
+        return full
+      }
+      anyHit = true
+      return wrap(val)
+    },
+  )
 
   e = e.replaceAll('$ARGUMENTS', () => {
     anyHit = true

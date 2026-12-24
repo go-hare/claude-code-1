@@ -186,6 +186,8 @@ export function useReplSessionLifecycle(params: {
   resumeReturnCompactRef: React.RefObject<() => void>;
   resumeReturnClearRef: React.RefObject<() => void>;
   setPke: React.Dispatch<React.SetStateAction<PkeState>>;
+  /** Official 2.1.354 (#133): record user prompt UUIDs loaded from before a resume or `/branch`. */
+  preResumeMessageUuidsRef?: React.RefObject<Set<string>>;
 }): {
   offerResumeReturnIfNeeded: (msgs: readonly MessageType[]) => void;
   resume: (
@@ -237,6 +239,7 @@ export function useReplSessionLifecycle(params: {
     resumeReturnCompactRef,
     resumeReturnClearRef,
     setPke,
+    preResumeMessageUuidsRef,
   } = params;
 
   const offerResumeReturnIfNeeded = useCallback(
@@ -762,6 +765,15 @@ export function useReplSessionLifecycle(params: {
           );
         }
 
+        if (preResumeMessageUuidsRef) {
+          const preResumeUuids = new Set<string>();
+          for (const msg of messages) {
+            if (msg.type === 'user' && typeof msg.uuid === 'string') {
+              preResumeUuids.add(msg.uuid);
+            }
+          }
+          preResumeMessageUuidsRef.current = preResumeUuids;
+        }
         setMessages(() => messages);
         const resumedTurnCount = countUserPromptsInMessages(messages);
         const resumedUserMessageCount = messages.filter(m => m.type === 'user').length;

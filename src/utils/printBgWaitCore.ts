@@ -53,6 +53,8 @@ export type PrintBgWaitGateInput = {
   holdForArmedMonitors?: boolean
   /** True when elapsed already exceeds the ceiling (or ceiling is null=false). */
   ceilingExceeded: boolean
+  /** Official 2.1.354 (#35): true when a scheduled wakeup keeps the run open. */
+  hasPendingScheduledWakeup?: boolean
   deadline: number | null
   swept: boolean
   now: number
@@ -77,12 +79,16 @@ export function nextPrintBgWaitGate(
   input: PrintBgWaitGateInput,
 ): PrintBgWaitGateResult {
   const graceMs = input.graceMs ?? PRINT_BG_WAIT_GRACE_MS
+  // Official 2.1.354 (#35): do not enforce the 10-minute bg wait ceiling while
+  // a scheduled wakeup is still keeping the run open.
+  const effectiveCeilingExceeded =
+    input.ceilingExceeded && input.hasPendingScheduledWakeup !== true
   const canWind =
     input.inputClosed &&
     !input.hasMainThreadQueued &&
     !input.hasActiveTeammates &&
     input.runningBackgroundTasks.length > 0 &&
-    (input.ceilingExceeded ||
+    (effectiveCeilingExceeded ||
       (!input.hasPendingNotification &&
         !input.runningBackgroundTasks.some(
           t =>
@@ -97,7 +103,7 @@ export function nextPrintBgWaitGate(
 
   if (input.deadline === null) {
     // First trigger: if already past ceiling, sweep immediately; else set grace deadline.
-    if (input.ceilingExceeded) {
+    if (effectiveCeilingExceeded) {
       return { deadline: input.now, swept: true, shouldSweep: true }
     }
     return {
@@ -124,10 +130,145 @@ export function nextPrintBgWaitGate(
 
 /**
  * Tasks that should not force early wind-down while still "must wait"
- * (official $7 — local_agent keeps waiting).
+ * (official $7 — local_agent and local_workflow keep waiting).
  */
 export function isPrintBgWaitForeverTask(task: { type: string }): boolean {
-  return task.type === 'local_agent'
+  return task.type === 'local_agent' || task.type === 'local_workflow'
+}
+
+/**
+ * Official 2.1.354 (#35): evaluate whether the 10-minute print-mode background
+ * wait ceiling should fire. Returns false whenever a scheduled wakeup is still
+ * keeping the run open so background subagents and workflows are not stopped
+ * prematurely while the session remains open for the wakeup.
+ */
+export function shouldApplyPrintBgWaitCeiling(opts: {
+  ceilingMs: number | null
+  elapsedMs: number
+  hasPendingScheduledWakeup: boolean
+}): boolean {
+  if (opts.ceilingMs === null) return false
+  if (opts.hasPendingScheduledWakeup) return false
+  return opts.elapsedMs >= opts.ceilingMs
+}
+
+export type PendingPrintBgTaskCandidate = {
+  id: string
+  type: string
+  status?: string
+  isBackgrounded?: boolean
+  notified?: boolean
+  isResuming?: boolean
+  keepaliveReasons?: Iterable<string>
+  pendingMessages?: readonly unknown[]
+}
+
+/**
+ * Official 2.1.354 (#34): determine whether a background task still requires
+ * `claude -p` to wait before exiting.
+ *
+ * In addition to `status === 'running'`, a background `local_agent` must still
+ * be awaited while:
+ * - its completion notification has not yet been sent (`notified !== true`), OR
+ * - it holds active keepalive reasons (e.g. a Monitor, background command,
+ *   workflow, or child subagent), OR
+ * - it has unread `pendingMessages`, OR
+ * - a queued command (Monitor event, background command completion, or inbound
+ *   message) targets its `agentId`, OR
+ * - it is actively resuming (`resumingAgentIds.has(task.id)`).
+ */
+export function isPrintBgTaskStillPending(
+  task: PendingPrintBgTaskCandidate,
+  opts: {
+    queuedAgentIds?: ReadonlySet<string>
+    resumingAgentIds?: ReadonlySet<string>
+  } = {},
+): boolean {
+  if (task.type === 'in_process_teammate') return false
+  if (task.isBackgrounded === false) return false
+  if (task.status === 'running') return true
+  if (task.type !== 'local_agent') return false
+  if (task.isResuming === true) return true
+  if (task.status === 'completed' && task.notified !== true) return true
+  if (task.keepaliveReasons) {
+    for (const _ of task.keepaliveReasons) {
+      return true
+    }
+  }
+  if (task.pendingMessages && task.pendingMessages.length > 0) return true
+  if (opts.queuedAgentIds?.has(task.id)) return true
+  if (opts.resumingAgentIds?.has(task.id)) return true
+  return false
+}
+
+/**
+ * Official 2.1.354 (#34): collect all background tasks that `claude -p` must
+ * wait for before exiting.
+ */
+export function collectPendingPrintBgTasks<
+  T extends PendingPrintBgTaskCandidate,
+>(
+  tasks: readonly T[],
+  opts: {
+    queuedCommands?: readonly { agentId?: string }[]
+    resumingAgentIds?: ReadonlySet<string>
+  } = {},
+): T[] {
+  const queuedAgentIds = new Set<string>()
+  for (const cmd of opts.queuedCommands ?? []) {
+    if (typeof cmd.agentId === 'string' && cmd.agentId.length > 0) {
+      queuedAgentIds.add(cmd.agentId)
+    }
+  }
+  return tasks.filter(task =>
+    isPrintBgTaskStillPending(task, {
+      queuedAgentIds,
+      resumingAgentIds: opts.resumingAgentIds,
+    }),
+  )
+}
+
+/**
+ * Official 2.1.354 (#36): identify stale fallback `ScheduleWakeup` (`kind: 'loop'`)
+ * timers set before background work finished.
+ *
+ * When a turn was woken by a finished background task (`wasWokenByBackgroundTask`),
+ * all background work is now done (`!hasRunningBgTasks && !hasMainThreadQueued &&
+ * !detachedOwes`), and `inputClosed` is true, any `kind: 'loop'` wakeup that
+ * was created BEFORE that woken turn started is a stale fallback timer that
+ * Claude did not re-arm — cancel it so `claude -p` exits on its answer instead
+ * of staying open and ending on a second answer.
+ */
+export function findStaleFallbackWakeupIds(opts: {
+  inputClosed: boolean
+  wasWokenByBackgroundTask: boolean
+  hasRunningBgTasks: boolean
+  hasMainThreadQueued: boolean
+  detachedOwes: boolean
+  cronTasks: readonly { id: string; kind?: string; createdAt?: number }[]
+  wokenTurnStartedAt: number | null
+}): string[] {
+  if (
+    !opts.inputClosed ||
+    !opts.wasWokenByBackgroundTask ||
+    opts.hasRunningBgTasks ||
+    opts.hasMainThreadQueued ||
+    opts.detachedOwes ||
+    opts.wokenTurnStartedAt === null
+  ) {
+    return []
+  }
+  const stale: string[] = []
+  for (const t of opts.cronTasks) {
+    if (
+      t.kind === 'loop' &&
+      typeof t.createdAt === 'number' &&
+      t.createdAt < opts.wokenTurnStartedAt
+    ) {
+      stale.push(t.id)
+    }
+  }
+  return stale
 }
 
 /**

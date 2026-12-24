@@ -134,6 +134,18 @@ function withCapturedShellAls<T>(captured: CapturedShellAls | undefined, fn: () 
 export const BACKGROUND_BASH_SUMMARY_PREFIX = 'Background command ';
 
 /**
+ * Official 2.1.354 (#140): Format the blocked-site suffix appended to the
+ * notice when a background shell command ends after the sandbox blocked
+ * one or more network sites.
+ */
+export function formatBackgroundCommandSandboxBlockedSuffix(blockedSiteCount: number | undefined): string {
+  if (!blockedSiteCount || blockedSiteCount <= 0) {
+    return '';
+  }
+  return `; the sandbox blocked ${blockedSiteCount} ${blockedSiteCount === 1 ? 'site' : 'sites'}`;
+}
+
+/**
  * Official `E7` / `SU(text, 500, 300, JYn)` (2.1.321 #1956):
  * Truncate notification summaries over 1,000 characters by keeping the first
  * 500 chars and last 300 chars (preserving UTF-16 surrogate pairs).
@@ -1044,15 +1056,16 @@ export async function enqueueShellNotification(
         break;
     }
   } else {
+    const blockedSuffix = formatBackgroundCommandSandboxBlockedSuffix(claimedTask?.sandboxBlockedSiteCount);
     switch (status) {
       case 'completed':
-        summary = `${BACKGROUND_BASH_SUMMARY_PREFIX}"${description}" completed${exitCode !== undefined ? formatCompletedExitCodeSuffix(exitCode, exitNote) : ''}`;
+        summary = `${BACKGROUND_BASH_SUMMARY_PREFIX}"${description}" completed${exitCode !== undefined ? formatCompletedExitCodeSuffix(exitCode, exitNote) : ''}${blockedSuffix}`;
         break;
       case 'failed':
-        summary = `${BACKGROUND_BASH_SUMMARY_PREFIX}"${description}" failed${exitCode !== undefined ? ` with exit code ${exitCode}` : ''}`;
+        summary = `${BACKGROUND_BASH_SUMMARY_PREFIX}"${description}" failed${exitCode !== undefined ? ` with exit code ${exitCode}` : ''}${blockedSuffix}`;
         break;
       case 'killed':
-        summary = `${BACKGROUND_BASH_SUMMARY_PREFIX}"${description}" was ${stopCause ? STOP_CAUSE_SHORT[stopCause] : 'stopped'}`;
+        summary = `${BACKGROUND_BASH_SUMMARY_PREFIX}"${description}" was ${stopCause ? STOP_CAUSE_SHORT[stopCause] : 'stopped'}${blockedSuffix}`;
         break;
     }
   }

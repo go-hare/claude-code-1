@@ -44,6 +44,10 @@ import {
 } from '../../../utils/mcpUsageAttribution.js'
 import { mcpInfoSource } from '../../../utils/plugins/toolDescribe.js'
 import {
+  isAppOnlyMcpToolMeta,
+  registerAppOnlyMcpTools,
+} from '../../../utils/plugins/pluginToolSessionHost.js'
+import {
   getBootstrapSession,
   runWithSession,
 } from '../../../utils/sessionRoot.js'
@@ -232,9 +236,13 @@ export function composeMcpToolsFromRawListing(
   // on the same server whose normalized fully-qualified names collide so
   // allow-rules cannot be spoofed across colliding tool names.
   const normalizedFqCounts = new Map<string, number>()
+  const appOnlyRawNames = new Set<string>()
   for (const listed of listedAfterBrowserPolicy) {
     const fq = buildMcpToolName(client.name, listed.name)
     normalizedFqCounts.set(fq, (normalizedFqCounts.get(fq) ?? 0) + 1)
+    if (isAppOnlyMcpToolMeta(listed._meta)) {
+      appOnlyRawNames.add(listed.name)
+    }
   }
   const serverStandardKey = computeMcpStandardKey(client.name, client.config)
   const serverDenyKey = computeMcpDenyKey(client.config)
@@ -1062,7 +1070,36 @@ export function composeMcpToolsFromRawListing(
     client.droppedTools = dedupedDropped.length > 0 ? dedupedDropped : undefined
   }
 
-  return filterMcpToolsByNameLength(composedTools, client.name)
+  // Official 2.1.353 (#156): Register app-only MCP tools (`_meta.ui.visibility: ["app"]`)
+  // separately so `$.mcp.call(..., { asApp: true })` can call them while keeping
+  // them hidden from the model's tool list.
+  const appOnlyComposed: Tool[] = []
+  const modelVisibleComposed: Tool[] = []
+  for (const candidate of composedTools) {
+    const rawName = candidate.mcpInfo?.toolName
+    if (rawName && appOnlyRawNames.has(rawName)) {
+      appOnlyComposed.push(candidate)
+    } else {
+      modelVisibleComposed.push(candidate)
+    }
+  }
+  registerAppOnlyMcpTools(
+    client.name,
+    appOnlyComposed.map(candidate => ({
+      name: candidate.name,
+      serverName: client.name,
+      toolName: candidate.mcpInfo?.toolName ?? candidate.name,
+      call: async (args, context) =>
+        candidate.call(
+          args as never,
+          context as never,
+          undefined as never,
+          undefined as never,
+        ) as Promise<{ data?: unknown; isError?: boolean }>,
+    })),
+  )
+
+  return filterMcpToolsByNameLength(modelVisibleComposed, client.name)
 }
 
 export async function fetchToolsForClientImpl(

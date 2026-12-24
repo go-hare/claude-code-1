@@ -6,7 +6,6 @@ import { dirname, join } from 'path'
 import type * as React from 'react'
 import { useEffect, useRef, useState } from 'react'
 import { getAntAuthFallbackNotice } from 'src/commands/login/getAuthStatus.js'
-import { getAutoModeDescription } from 'src/components/AutoModeOptInDialog.js'
 import { useCanSwitchToExistingSubscription } from 'src/hooks/notifs/useCanSwitchToExistingSubscription.js'
 import { useDeprecationWarningNotification } from 'src/hooks/notifs/useDeprecationWarningNotification.js'
 import { useFastModeNotification } from 'src/hooks/notifs/useFastModeNotification.js'
@@ -1029,41 +1028,8 @@ export function useReplStartupAndNotices(params: {
     })
   }, [store])
 
-  // Show auto permissions warning when entering auto mode (up to 3 times across sessions)
-  const safeYoloMessageShownRef = useRef(false)
-  useEffect(() => {
-    if (feature('TRANSCRIPT_CLASSIFIER')) {
-      if (toolPermissionContext.mode !== 'auto') {
-        safeYoloMessageShownRef.current = false
-        return
-      }
-      if (safeYoloMessageShownRef.current) return
-      const config = getGlobalConfig()
-      const count = config.autoPermissionsNotificationCount ?? 0
-      if (count >= 3) return
-      const timer = setTimeout(
-        (ref, setMsgs) => {
-          ref.current = true
-          saveGlobalConfig(prev => {
-            const prevCount = prev.autoPermissionsNotificationCount ?? 0
-            if (prevCount >= 3) return prev
-            return {
-              ...prev,
-              autoPermissionsNotificationCount: prevCount + 1,
-            }
-          })
-          setMsgs(prev => [
-            ...prev,
-            createSystemMessage(getAutoModeDescription(), 'warning'),
-          ])
-        },
-        800,
-        safeYoloMessageShownRef,
-        setMessages,
-      )
-      return () => clearTimeout(timer)
-    }
-  }, [toolPermissionContext.mode, setMessages])
+  // Official 2.1.353 (#259): removed the long first-time terminal notice shown
+  // when switching to auto mode.
 
   // Official 2.1.299 (#575): one-time notice when plan mode won't ask before most edits
   const planModeBypassNoticeShownRef = useRef(false)

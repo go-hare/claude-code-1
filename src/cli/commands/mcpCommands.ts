@@ -3,8 +3,6 @@ import {
   Option,
 } from '@commander-js/extra-typings'
 import { registerMcpAddCommand } from '../../commands/mcp/addCommand.js'
-import { isXaaEnabled } from '../../services/mcp/xaaIdpLogin.js'
-import { registerMcpXaaCommands } from '../handlers/mcpXaa.js'
 import { createSortedHelpConfig } from './shared.js'
 
 export function registerMcpCommands(program: CommanderCommand): void {
@@ -74,11 +72,6 @@ export function registerMcpCommands(program: CommanderCommand): void {
 
   // Register the mcp add subcommand (extracted for testability)
   registerMcpAddCommand(mcp)
-
-  if (isXaaEnabled()) {
-    // Supersedes legacy registerMcpXaaIdpCommand(mcp) with chunk #2465 handler module
-    registerMcpXaaCommands(mcp)
-  }
 
   mcp
     .command('remove <name>')

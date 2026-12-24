@@ -2,6 +2,7 @@ import { logEvent } from 'src/services/analytics/index.js'
 import type { ToolPermissionContext } from 'src/Tool.js'
 import type { SimpleCommand } from 'src/utils/bash/ast.js'
 import { splitCommand_DEPRECATED } from 'src/utils/bash/commands.js'
+import { isEnvTruthy } from 'src/utils/envUtils.js'
 import type {
   PermissionDecisionReason,
   PermissionResult,
@@ -91,8 +92,11 @@ export const SAFE_ENV_VARS = new Set([
   'RUST_BACKTRACE', // backtrace verbosity
   'RUST_LOG', // logging filter
 
-  // Node - environment name only (not NODE_OPTIONS!)
+  // Node - environment name & sandbox env proxy opt-in (not NODE_OPTIONS!)
   'NODE_ENV',
+  // Official 2.1.352 (#338): sandbox auto-allow accepts NODE_USE_ENV_PROXY=1
+  // so Node's fetch/http/https can reach allowed hosts via the sandbox proxy.
+  'NODE_USE_ENV_PROXY',
 
   // Python - behavior flags only (not PYTHONPATH!)
   'PYTHONUNBUFFERED', // disable buffering
@@ -248,6 +252,14 @@ export function isSafeEnvVarValue(varName: string, rawValue: string): boolean {
       varName === 'LANG' &&
       (rawValue === '' || rawValue === '""' || rawValue === "''")
     )
+  ) {
+    return false
+  }
+  if (
+    varName === 'NODE_USE_ENV_PROXY' &&
+    rawValue !== '1' &&
+    rawValue !== '"1"' &&
+    rawValue !== "'1'"
   ) {
     return false
   }
@@ -557,3 +569,48 @@ export function dangerousRemovalAsk(
 }
 
 export const TIME_KEYWORD_PREFIX_RE = /^(?:time[ \t]+(?:--[ \t]+)?)+/
+
+/**
+ * Official 2.1.347 (#577): Entrypoints corresponding to Agent SDK apps and
+ * Claude Code GitHub Actions where read-only Bash commands containing shell
+ * syntax (such as `$` or brackets) must obtain the app's permission or an
+ * explicit `Bash` allow rule instead of being silently auto-allowed.
+ */
+const AGENT_SDK_AND_GITHUB_ACTIONS_ENTRYPOINTS = new Set([
+  'sdk-ts',
+  'sdk-py',
+  'sdk-cli',
+  'claude-code-github-action',
+])
+
+export const READ_ONLY_BASH_SHELL_SYNTAX_RE = /[$[\]{}()`<>]/
+
+export function isAgentSdkOrGithubActionsEnvironment(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const entrypoint = env.CLAUDE_CODE_ENTRYPOINT?.trim()
+  if (
+    entrypoint !== undefined &&
+    AGENT_SDK_AND_GITHUB_ACTIONS_ENTRYPOINTS.has(entrypoint)
+  ) {
+    return true
+  }
+  if (isEnvTruthy(env.CLAUDE_CODE_ACTION)) {
+    return true
+  }
+  return Boolean(env.CLAUDE_AGENT_SDK_VERSION?.trim())
+}
+
+export function hasReadOnlyBashShellSyntax(command: string): boolean {
+  return READ_ONLY_BASH_SHELL_SYNTAX_RE.test(command)
+}
+
+export function isReadOnlyBashAutoAllowBlockedForSdkOrActions(
+  command: string,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  return (
+    isAgentSdkOrGithubActionsEnvironment(env) &&
+    hasReadOnlyBashShellSyntax(command)
+  )
+}

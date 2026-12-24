@@ -23,7 +23,7 @@ import {
   executeSsrfBoundFetchHop,
   isLoopbackHttpUrl,
   stripCrossOriginCredentialHeaders,
-} from '../xaaIdpLogin.js'
+} from './ssrfOidcFetch.js'
 import { IssuerEchoCrossOriginError } from './errorsAndKeys.js'
 
 /**

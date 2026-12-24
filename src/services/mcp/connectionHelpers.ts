@@ -902,12 +902,6 @@ export function shouldSkipPersistingMcpNeedsAuthCache(options: {
   if (options.transportType !== 'http' && options.transportType !== 'sse') {
     return false
   }
-  const hasXaa =
-    (options.serverRef.type === 'http' || options.serverRef.type === 'sse') &&
-    Boolean(options.serverRef.oauth?.xaa)
-  if (hasXaa) {
-    return false
-  }
   const hasRefresh =
     options.hasStoredRefreshToken ??
     (options.serverRef.type === 'http' || options.serverRef.type === 'sse'

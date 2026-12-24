@@ -38,6 +38,7 @@ async function loadMcpServersFromMcpb(
   plugin: LoadedPlugin,
   mcpbPath: string,
   errors: PluginError[],
+  options?: { preserveUserConfigPlaceholders?: boolean },
 ): Promise<Record<string, McpServerConfig> | null> {
   try {
     logForDebugging(`Loading MCP servers from MCPB: ${mcpbPath}`)
@@ -52,6 +53,9 @@ async function loadMcpServersFromMcpb(
       status => {
         logForDebugging(`MCPB [${plugin.name}]: ${status}`)
       },
+      undefined,
+      undefined,
+      options,
     )
 
     // Check if MCPB needs user configuration
@@ -134,6 +138,7 @@ async function loadMcpServersFromMcpb(
 export async function loadPluginMcpServers(
   plugin: LoadedPlugin,
   errors: PluginError[] = [],
+  options?: { preserveUserConfigPlaceholders?: boolean },
 ): Promise<Record<string, McpServerConfig> | undefined> {
   // densable: if (e.skipMcpDiscovery) return {}
   if (plugin.skipMcpDiscovery) {
@@ -165,6 +170,7 @@ export async function loadPluginMcpServers(
           plugin,
           mcpServersSpec,
           errors,
+          options,
         )
         if (mcpbServers) {
           servers = { ...servers, ...mcpbServers }
@@ -191,7 +197,12 @@ export async function loadPluginMcpServers(
             if (typeof spec === 'string') {
               // Check if it's an MCPB file
               if (isMcpbSource(spec)) {
-                return await loadMcpServersFromMcpb(plugin, spec, errors)
+                return await loadMcpServersFromMcpb(
+                  plugin,
+                  spec,
+                  errors,
+                  options,
+                )
               }
               // Path to JSON file
               return await loadMcpServersFromFile(

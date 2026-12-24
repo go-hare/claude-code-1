@@ -26,6 +26,13 @@ import { resetUserCache } from './user.js'
 
 export type PerformLogoutOutcome = 'revoke_unconfirmed' | undefined
 
+export type PerformLogoutDetails = {
+  outcome: PerformLogoutOutcome
+  unrevokedMcpServers: string[]
+  mcpCredentialsUnreadable: boolean
+  mcpWarning?: string
+}
+
 function clearChatGPTSettingsAuthMode(): void {
   delete process.env.OPENAI_AUTH_MODE
   const userSettings = getSettingsForSource('userSettings') ?? {}
@@ -49,17 +56,49 @@ export async function performLogout({
 }: {
   clearOnboarding?: boolean
 }): Promise<PerformLogoutOutcome> {
+  const details = await performLogoutWithDetails({ clearOnboarding })
+  return details.outcome
+}
+
+export async function performLogoutWithDetails({
+  clearOnboarding = false,
+}: {
+  clearOnboarding?: boolean
+}): Promise<PerformLogoutDetails> {
   // Flush telemetry BEFORE clearing credentials to prevent org data leakage
   const { flushTelemetry } = await import('./telemetry/instrumentation.js')
   await flushTelemetry()
 
   // Official 2.1.326 #238 (`$Ye`): revoke OAuth refresh tokens on firstParty before
   // wiping local secure storage, retrying once on transient failures.
+  // Official 2.1.347 #525/#582: also attempt best-effort server-side revocation
+  // of recently used MCP OAuth logins before clearing storage, and track any
+  // servers that could not be revoked so callers warn the user.
   const secureStorage = getSecureStorage()
   let revokeUnconfirmed = false
+  let unrevokedMcpServers: string[] = []
+  let mcpCredentialsUnreadable = false
+  let mcpWarning: string | undefined
+
+  secureStorage.invalidateCache?.()
+  const stored = await secureStorage.readAsync()
+  if (stored === null && secureStorage.readAsyncStrict) {
+    try {
+      const { SECURE_STORAGE_READ_FAILED } = await import(
+        './secureStorage/types.js'
+      )
+      const strict = await secureStorage.readAsyncStrict(undefined, {
+        inaccessibleAs: 'failure',
+      })
+      if (strict === SECURE_STORAGE_READ_FAILED) {
+        mcpCredentialsUnreadable = true
+      }
+    } catch {
+      // ignore strict-read probe failures
+    }
+  }
+
   if (getAPIProvider() === 'firstParty') {
-    secureStorage.invalidateCache?.()
-    const stored = await secureStorage.readAsync()
     const mainOauth = stored?.claudeAiOauth as
       | { refreshToken?: string; clientId?: string }
       | undefined
@@ -90,6 +129,26 @@ export async function performLogout({
         cloudSessionsOauth.clientId,
       )
     }
+  }
+
+  try {
+    const {
+      formatUnrevokedMcpLoginsWarning,
+      revokeRecentMcpOAuthLoginsForLogout,
+    } = await import('../services/mcp/auth/revocation.js')
+    if (mcpCredentialsUnreadable) {
+      mcpWarning = formatUnrevokedMcpLoginsWarning([], {
+        unreadableCredentials: true,
+      })
+    } else if (stored?.mcpOAuth && Object.keys(stored.mcpOAuth).length > 0) {
+      const mcpSummary = await revokeRecentMcpOAuthLoginsForLogout(
+        stored.mcpOAuth,
+      )
+      unrevokedMcpServers = mcpSummary.unrevokedServers
+      mcpWarning = formatUnrevokedMcpLoginsWarning(unrevokedMcpServers)
+    }
+  } catch {
+    // MCP revocation helper optional in isolation
   }
 
   // Official 2.1.323 Tze (#2206): clear in-process OAuth token env var and
@@ -184,7 +243,12 @@ export async function performLogout({
   } catch {
     // artifactAutoReact optional in isolation
   }
-  return revokeUnconfirmed ? 'revoke_unconfirmed' : undefined
+  return {
+    outcome: revokeUnconfirmed ? 'revoke_unconfirmed' : undefined,
+    unrevokedMcpServers,
+    mcpCredentialsUnreadable,
+    mcpWarning,
+  }
 }
 
 // clearing anything memoized that must be invalidated when user/session/auth changes

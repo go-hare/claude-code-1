@@ -115,7 +115,6 @@ import {
   shouldSkipMcpNeedsReauthNotification,
   subscribeMcpNeedsReauth,
 } from './mcpReauthSignal.js'
-import { isXaaEnabled } from './xaaIdpLogin.js'
 import {
   CHANNEL_MESSAGE_METHOD,
   CHANNEL_PERMISSION_METHOD,
@@ -215,7 +214,7 @@ export function isEligibleForSlowBackgroundReconnect(
   if (config.type !== 'http' && config.type !== 'sse') {
     return false
   }
-  if (config.oauth?.xaa || config.oauth?.authServerMetadataUrl) {
+  if (config.oauth?.authServerMetadataUrl) {
     return false
   }
   return isRemoteHttpsHostnameUrl(config.url, opts?.localHostname)
@@ -918,23 +917,12 @@ export function useManageMCPConnections(
         cfg && typeof cfg === 'object' && 'url' in cfg
           ? (cfg.url as string | undefined)
           : undefined
-      const oauthXaa =
-        cfg &&
-        typeof cfg === 'object' &&
-        'oauth' in cfg &&
-        cfg.oauth &&
-        typeof cfg.oauth === 'object' &&
-        'xaa' in cfg.oauth
-          ? Boolean((cfg.oauth as { xaa?: unknown }).xaa)
-          : false
       if (
         shouldSkipMcpNeedsReauthNotification({
           configType: cfg?.type,
           headers,
           configObject: cfg,
           url,
-          oauthXaa,
-          xaaEnabled: isXaaEnabled(),
           isFirstPartyProvider: getAPIProvider() === 'firstParty',
           hasClaudeAiAccessToken: Boolean(
             getClaudeAIOAuthTokens()?.accessToken,

@@ -147,6 +147,7 @@ import {
   extractPartialResult,
   finalizeAgentTool,
   formatSubagentSafeguardsGuidance,
+  isAgentUsageLimitStop,
   isSubagentSafeguardsRefusal,
   getLastToolUseName,
   markSubagentCreatedInCurrentProcess,
@@ -1506,7 +1507,10 @@ async function executeAgentCall(
   };
 
   // Helper to clean up worktree after agent completes
-  const cleanupWorktreeIfNeeded = async (): Promise<{
+  const cleanupWorktreeIfNeeded = async (opts?: {
+    keepIfUnchanged?: boolean;
+    reason?: 'max_turns' | 'usage_limit';
+  }): Promise<{
     worktreePath?: string;
     worktreeBranch?: string;
   }> => {
@@ -1556,6 +1560,21 @@ async function executeAgentCall(
         await releaseAgentLock();
         return { worktreePath, worktreeBranch };
       }
+      // Official 2.1.354 (#29): when a background subagent with its own worktree
+      // stops at a usage limit or its turn limit before making any changes,
+      // keep the worktree so resuming it stays isolated instead of editing the
+      // user's main checkout.
+      if (!changed && opts?.keepIfUnchanged) {
+        logForDebugging(
+          `Agent worktree ${worktreePath} kept (${opts.reason ?? 'resumable_stop'}) so resume stays isolated`,
+        );
+        logEvent('tengu_agent_worktree_kept', {
+          reason: (opts.reason ?? 'resumable_stop') as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+          changed,
+        });
+        await releaseAgentLock();
+        return { worktreePath, worktreeBranch };
+      }
       if (!changed) {
         await removeAgentWorktree(
           worktreePath,
@@ -1569,11 +1588,12 @@ async function executeAgentCall(
           ownerToken,
         );
         // Clear worktreePath from metadata so resume doesn't try to use
-        // a deleted directory. Fire-and-forget to match runAgent's
-        // writeAgentMetadata handling.
+        // a deleted directory, while recording `isolation: 'worktree'` (#29) so
+        // resume never silently falls back to editing the main checkout.
         void writeAgentMetadata(asAgentId(earlyAgentId), {
           agentType: selectedAgent.agentType,
           description,
+          isolation: 'worktree',
           ...(name ? { name } : {}),
         }).catch(_err => logForDebugging(`Failed to clear worktree metadata: ${_err}`));
         return {};
@@ -2248,14 +2268,24 @@ async function executeAgentCall(
                         }
                       }
 
-                      // Clean up worktree before notification so we can include it
-                      const worktreeResult = await cleanupWorktreeIfNeeded();
+                      // Clean up worktree before notification so we can include it.
+                      // Official 2.1.354 (#29): keep unchanged worktree on max_turns or usage limit.
+                      const midBgMaxTurns = readMaxTurnsReached(agentMessages);
+                      const midBgUsageLimit = isAgentUsageLimitStop(agentMessages);
+                      const worktreeResult = await cleanupWorktreeIfNeeded(
+                        midBgMaxTurns !== undefined || midBgUsageLimit
+                          ? {
+                              keepIfUnchanged: true,
+                              reason: midBgMaxTurns !== undefined ? 'max_turns' : 'usage_limit',
+                            }
+                          : undefined,
+                      );
 
                       enqueueAgentNotification({
                         taskId: backgroundedTaskId,
                         description,
                         status: 'completed',
-                        maxTurnsReached: readMaxTurnsReached(agentMessages),
+                        maxTurnsReached: midBgMaxTurns,
                         registry: createTaskRegistry(toolUseContext.getAppState, rootSetAppState),
                         finalMessage,
                         usage: {
@@ -2324,7 +2354,10 @@ async function executeAgentCall(
                       } catch {
                         // densable optional
                       }
-                      const worktreeResult = await cleanupWorktreeIfNeeded();
+                      const midBgErrorUsageLimit = isAgentUsageLimitStop(agentMessages, error);
+                      const worktreeResult = await cleanupWorktreeIfNeeded(
+                        midBgErrorUsageLimit ? { keepIfUnchanged: true, reason: 'usage_limit' } : undefined,
+                      );
                       enqueueAgentNotification({
                         taskId: backgroundedTaskId,
                         description,

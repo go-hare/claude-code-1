@@ -37,6 +37,7 @@ import {
 import { isDisklessActive } from './disklessGuards.js'
 import { filterCompilableIgnorePatterns } from './ignorePatterns.js'
 import { settingsHaveBlockReadsOutsideWorkingDirectories } from './permissions/outsideReads.js'
+import { homedir } from 'os'
 import {
   basename,
   dirname,
@@ -1613,6 +1614,41 @@ export function getEligibleInstructionDirectories(): string[] {
   )
 }
 
+/**
+ * Official 2.1.347 (#574): When `CLAUDE_CONFIG_DIR` is set, stop loading
+ * `~/.claude` instructions (`~/.claude/CLAUDE.md` and `~/.claude/rules`)
+ * during the upward/nested project directory walk. Users who want them can
+ * explicitly add `@~/.claude/CLAUDE.md` in `$CLAUDE_CONFIG_DIR/CLAUDE.md` and
+ * symlink `$CLAUDE_CONFIG_DIR/rules` to `~/.claude/rules`.
+ */
+export function shouldSkipDefaultHomeDotClaudeInstructions(
+  dir: string,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (!env.CLAUDE_CONFIG_DIR?.trim()) {
+    return false
+  }
+  const homeDir =
+    (process.platform !== 'win32' ? env.HOME?.trim() : undefined) || homedir()
+  if (!homeDir) {
+    return false
+  }
+  if (normalizePathForComparison(dir) === normalizePathForComparison(homeDir)) {
+    return true
+  }
+  try {
+    const fs = getFsImplementation()
+    const resolvedDir = safeResolvePath(fs, dir)
+    const resolvedHome = safeResolvePath(fs, homeDir)
+    return (
+      normalizePathForComparison(resolvedDir.resolvedPath) ===
+      normalizePathForComparison(resolvedHome.resolvedPath)
+    )
+  } catch {
+    return false
+  }
+}
+
 export const getMemoryFiles = memoizePerRootSession(
   async (forceIncludeExternal: boolean = false): Promise<MemoryFileInfo[]> => {
     if (isDisklessActive()) {
@@ -1760,32 +1796,36 @@ export const getMemoryFiles = memoizePerRootSession(
           )),
         )
 
-        // Try reading .claude/CLAUDE.md (Project)
-        const dotClaudePath = join(dir, '.claude', 'CLAUDE.md')
-        result.push(
-          ...(await processMemoryFile(
-            dotClaudePath,
-            'Project',
-            processedPaths,
-            includeExternal,
-            0,
-            undefined,
-            dirPermissionReader,
-          )),
-        )
+        // Official 2.1.347 (#574): when CLAUDE_CONFIG_DIR is set, skip
+        // `~/.claude/CLAUDE.md` and `~/.claude/rules` during the project walk.
+        if (!shouldSkipDefaultHomeDotClaudeInstructions(dir)) {
+          // Try reading .claude/CLAUDE.md (Project)
+          const dotClaudePath = join(dir, '.claude', 'CLAUDE.md')
+          result.push(
+            ...(await processMemoryFile(
+              dotClaudePath,
+              'Project',
+              processedPaths,
+              includeExternal,
+              0,
+              undefined,
+              dirPermissionReader,
+            )),
+          )
 
-        // Try reading .claude/rules/*.md files (Project)
-        const rulesDir = join(dir, '.claude', 'rules')
-        result.push(
-          ...(await processMdRules({
-            rulesDir,
-            type: 'Project',
-            processedPaths,
-            includeExternal,
-            conditionalRule: false,
-            permissionReader: dirPermissionReader,
-          })),
-        )
+          // Try reading .claude/rules/*.md files (Project)
+          const rulesDir = join(dir, '.claude', 'rules')
+          result.push(
+            ...(await processMdRules({
+              rulesDir,
+              type: 'Project',
+              processedPaths,
+              includeExternal,
+              conditionalRule: false,
+              permissionReader: dirPermissionReader,
+            })),
+          )
+        }
       }
 
       // Try reading CLAUDE.local.md (Local) - only if localSettings is enabled
@@ -2224,6 +2264,8 @@ export async function getMemoryFilesForNestedDirectory(
   const effectivePermissionReader =
     permissionReader ?? getDefaultPermissionReaderForMemoryType('Project')
 
+  const skipHomeDotClaude = shouldSkipDefaultHomeDotClaudeInstructions(dir)
+
   // Process project memory files (CLAUDE.md and .claude/CLAUDE.md)
   if (isSettingSourceEnabled('projectSettings')) {
     const projectPath = join(dir, 'CLAUDE.md')
@@ -2238,18 +2280,20 @@ export async function getMemoryFilesForNestedDirectory(
         effectivePermissionReader,
       )),
     )
-    const dotClaudePath = join(dir, '.claude', 'CLAUDE.md')
-    result.push(
-      ...(await processMemoryFile(
-        dotClaudePath,
-        'Project',
-        processedPaths,
-        false,
-        0,
-        undefined,
-        effectivePermissionReader,
-      )),
-    )
+    if (!skipHomeDotClaude) {
+      const dotClaudePath = join(dir, '.claude', 'CLAUDE.md')
+      result.push(
+        ...(await processMemoryFile(
+          dotClaudePath,
+          'Project',
+          processedPaths,
+          false,
+          0,
+          undefined,
+          effectivePermissionReader,
+        )),
+      )
+    }
   }
 
   // Process local memory file (CLAUDE.local.md)
@@ -2268,37 +2312,39 @@ export async function getMemoryFilesForNestedDirectory(
     )
   }
 
-  const rulesDir = join(dir, '.claude', 'rules')
+  if (!skipHomeDotClaude) {
+    const rulesDir = join(dir, '.claude', 'rules')
 
-  // Process project unconditional .claude/rules/*.md files, which were not eagerly loaded
-  // Use a separate processedPaths set to avoid marking conditional rule files as processed
-  const unconditionalProcessedPaths = new Set(processedPaths)
-  result.push(
-    ...(await processMdRules({
-      rulesDir,
-      type: 'Project',
-      processedPaths: unconditionalProcessedPaths,
-      includeExternal: false,
-      conditionalRule: false,
-      permissionReader: effectivePermissionReader,
-    })),
-  )
+    // Process project unconditional .claude/rules/*.md files, which were not eagerly loaded
+    // Use a separate processedPaths set to avoid marking conditional rule files as processed
+    const unconditionalProcessedPaths = new Set(processedPaths)
+    result.push(
+      ...(await processMdRules({
+        rulesDir,
+        type: 'Project',
+        processedPaths: unconditionalProcessedPaths,
+        includeExternal: false,
+        conditionalRule: false,
+        permissionReader: effectivePermissionReader,
+      })),
+    )
 
-  // Process project conditional .claude/rules/*.md files
-  result.push(
-    ...(await processConditionedMdRules(
-      targetPath,
-      rulesDir,
-      'Project',
-      processedPaths,
-      false,
-      effectivePermissionReader,
-    )),
-  )
+    // Process project conditional .claude/rules/*.md files
+    result.push(
+      ...(await processConditionedMdRules(
+        targetPath,
+        rulesDir,
+        'Project',
+        processedPaths,
+        false,
+        effectivePermissionReader,
+      )),
+    )
 
-  // processedPaths must be seeded with unconditional paths for subsequent directories
-  for (const path of unconditionalProcessedPaths) {
-    processedPaths.add(path)
+    // processedPaths must be seeded with unconditional paths for subsequent directories
+    for (const path of unconditionalProcessedPaths) {
+      processedPaths.add(path)
+    }
   }
 
   return result
@@ -2319,6 +2365,9 @@ export async function getConditionalRulesForCwdLevelDirectory(
   processedPaths: Set<string>,
   permissionReader?: MemoryFilePermissionReader,
 ): Promise<MemoryFileInfo[]> {
+  if (shouldSkipDefaultHomeDotClaudeInstructions(dir)) {
+    return []
+  }
   const rulesDir = join(dir, '.claude', 'rules')
   return processConditionedMdRules(
     targetPath,

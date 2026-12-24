@@ -234,7 +234,7 @@ describe('function-hooks classic pattern', () => {
       'takes { model, prompt }',
     )
     await expect(handleHostOp('mcp.call', [{}])).rejects.toThrow(
-      'takes { server, tool, args? }',
+      'takes { server, tool, args?, asApp? }',
     )
     const ran = await handleHostOp('process.run', [
       [process.execPath, '-e', 'process.stdout.write("ok")'],

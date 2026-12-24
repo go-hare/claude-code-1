@@ -619,6 +619,290 @@ export function detectOtelMissingEndpointWarnings(
   })
 }
 
+/**
+ * Official 2.1.353 (#155): Detect Windows-style sandbox paths in user/project/local
+ * settings on macOS and Linux, and detect when managed `sandbox.enabled: false`
+ * overrides the user's own `sandbox.enabled: true` setting.
+ */
+const WINDOWS_DRIVE_PATH_RE = /^[A-Za-z]:[\\/]/
+const WINDOWS_UNC_PATH_RE = /^\\\\[^\\]/
+
+export function isWindowsStyleSandboxPath(pathValue: string): boolean {
+  const trimmed = pathValue.trim()
+  if (!trimmed) return false
+  if (WINDOWS_DRIVE_PATH_RE.test(trimmed)) return true
+  if (WINDOWS_UNC_PATH_RE.test(trimmed)) return true
+  // Backslash path separators (not escaped whitespace like `foo\ bar`)
+  if (/\\[^\s]/.test(trimmed) && !trimmed.startsWith('/')) return true
+  return false
+}
+
+export type SandboxSettingsSourceSnapshot = {
+  userSettings?: {
+    sandbox?: {
+      enabled?: boolean
+      filesystem?: {
+        allowRead?: string[]
+        denyRead?: string[]
+        allowWrite?: string[]
+        denyWrite?: string[]
+      }
+    }
+  } | null
+  projectSettings?: {
+    sandbox?: {
+      enabled?: boolean
+      filesystem?: {
+        allowRead?: string[]
+        denyRead?: string[]
+        allowWrite?: string[]
+        denyWrite?: string[]
+      }
+    }
+  } | null
+  localSettings?: {
+    sandbox?: {
+      enabled?: boolean
+      filesystem?: {
+        allowRead?: string[]
+        denyRead?: string[]
+        allowWrite?: string[]
+        denyWrite?: string[]
+      }
+    }
+  } | null
+  flagSettings?: {
+    sandbox?: {
+      enabled?: boolean
+      filesystem?: {
+        allowRead?: string[]
+        denyRead?: string[]
+        allowWrite?: string[]
+        denyWrite?: string[]
+      }
+    }
+  } | null
+  policySettings?: {
+    sandbox?: {
+      enabled?: boolean
+    }
+  } | null
+}
+
+export function detectSandboxSettingsDoctorWarnings(options?: {
+  platform?: ReturnType<typeof getPlatform>
+  sources?: SandboxSettingsSourceSnapshot
+}): Array<{ issue: string; fix: string }> {
+  const warnings: Array<{ issue: string; fix: string }> = []
+  const platform = options?.platform ?? getPlatform()
+  let sources = options?.sources
+  if (!sources) {
+    try {
+      const { getSettingsForSource } =
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        require('./settings/settings.js') as typeof import('./settings/settings.js')
+      sources = {
+        userSettings: getSettingsForSource('userSettings'),
+        projectSettings: getSettingsForSource('projectSettings'),
+        localSettings: getSettingsForSource('localSettings'),
+        flagSettings: getSettingsForSource('flagSettings'),
+        policySettings: getSettingsForSource('policySettings'),
+      }
+    } catch {
+      return warnings
+    }
+  }
+
+  const ownSources = [
+    sources.userSettings,
+    sources.projectSettings,
+    sources.localSettings,
+    sources.flagSettings,
+  ]
+
+  // 1. Windows-style sandbox paths on macOS and Linux
+  if (platform === 'macos' || platform === 'linux' || platform === 'wsl') {
+    const windowsPaths: string[] = []
+    for (const src of ownSources) {
+      const fsCfg = src?.sandbox?.filesystem
+      if (!fsCfg) continue
+      const lists = [
+        fsCfg.allowRead,
+        fsCfg.denyRead,
+        fsCfg.allowWrite,
+        fsCfg.denyWrite,
+      ]
+      for (const list of lists) {
+        if (!Array.isArray(list)) continue
+        for (const entry of list) {
+          if (typeof entry === 'string' && isWindowsStyleSandboxPath(entry)) {
+            windowsPaths.push(entry)
+          }
+        }
+      }
+    }
+    const uniqueWindowsPaths = Array.from(new Set(windowsPaths))
+    if (uniqueWindowsPaths.length > 0) {
+      warnings.push({
+        issue:
+          'Windows-style sandbox paths in your settings are ignored on macOS and Linux',
+        fix: `Found: ${formatFoundList(uniqueWindowsPaths)}. Replace Windows-style paths in sandbox.filesystem settings with POSIX paths (such as /path/to/dir or ~/...).`,
+      })
+    }
+  }
+
+  // 2. Managed `sandbox.enabled: false` overriding user's `sandbox.enabled: true`
+  const managedSandboxDisabled =
+    sources.policySettings?.sandbox?.enabled === false
+  const ownSandboxEnabled = ownSources.some(
+    src => src?.sandbox?.enabled === true,
+  )
+  if (managedSandboxDisabled && ownSandboxEnabled) {
+    warnings.push({
+      issue:
+        'Managed settings set sandbox.enabled: false, turning off your sandbox.enabled: true setting',
+      fix: "Your organization's managed settings disable sandboxing and override your own sandbox.enabled setting. Contact your administrator if you need the sandbox enabled.",
+    })
+  }
+
+  return warnings
+}
+
+/**
+ * Official 2.1.352 (#273): Thresholds and checks for macOS `fseventsd` memory
+ * usage and bare shell startup latency (without startup files).
+ */
+export const FSEVENTSD_MEMORY_WARNING_THRESHOLD_MB = 1024
+export const SHELL_START_SLOW_THRESHOLD_MS = 150
+
+const FSEVENTSD_TOP_LINE_RE = /^fseventsd +(\d+(?:\.\d+)?)([BKMG])/m
+
+export function parseFseventsdMemoryMb(topOutput: string): number | null {
+  const match = FSEVENTSD_TOP_LINE_RE.exec(topOutput)
+  if (!match) return null
+  const value = Number(match[1])
+  const unit = match[2]
+  if (!Number.isFinite(value) || value < 0) return null
+  switch (unit) {
+    case 'B':
+      return value / (1024 * 1024)
+    case 'K':
+      return value / 1024
+    case 'M':
+      return value
+    case 'G':
+      return value * 1024
+    default:
+      return null
+  }
+}
+
+function formatMemoryMbForDoctor(mb: number): string {
+  if (mb >= 1024) {
+    return `${(mb / 1024).toFixed(1)} GB`
+  }
+  return `${Math.round(mb)} MB`
+}
+
+export async function detectMacOsFseventsdMemoryWarning(options?: {
+  platform?: ReturnType<typeof getPlatform>
+  runTop?: () => Promise<string | null>
+  thresholdMb?: number
+}): Promise<{ issue: string; fix: string } | null> {
+  const platform = options?.platform ?? getPlatform()
+  if (platform !== 'macos') return null
+  const thresholdMb =
+    options?.thresholdMb ?? FSEVENTSD_MEMORY_WARNING_THRESHOLD_MB
+
+  let output: string | null = null
+  if (options?.runTop) {
+    output = await options.runTop()
+  } else {
+    try {
+      const res = await execFileNoThrow(
+        '/usr/bin/top',
+        ['-l', '1', '-stats', 'command,mem'],
+        { timeout: 3000 },
+      )
+      if (res.code === 0) {
+        output = res.stdout
+      }
+    } catch {
+      return null
+    }
+  }
+  if (!output) return null
+  const mb = parseFseventsdMemoryMb(output)
+  if (mb === null || mb < thresholdMb) return null
+  return {
+    issue: `Memory used by macOS's file-watching service (fseventsd): ${formatMemoryMbForDoctor(mb)}`,
+    fix: 'Restart this Mac. Or run `sudo killall fseventsd` to restart only that service, then restart your open Claude Code sessions so they still detect changes to your settings.',
+  }
+}
+
+export function getBareShellStartupArgs(shellPath: string): {
+  cmd: string
+  args: string[]
+} {
+  const base = shellPath.split(/[\\/]/).pop()?.toLowerCase() ?? 'sh'
+  if (base === 'zsh') {
+    return { cmd: shellPath, args: ['-f', '-c', ''] }
+  }
+  if (base === 'bash') {
+    return { cmd: shellPath, args: ['--norc', '--noprofile', '-c', ''] }
+  }
+  if (base === 'fish') {
+    return { cmd: shellPath, args: ['--no-config', '-c', ''] }
+  }
+  return { cmd: shellPath, args: ['-c', ''] }
+}
+
+export async function detectSlowBareShellStartupWarning(options?: {
+  platform?: ReturnType<typeof getPlatform>
+  shell?: string
+  runs?: number
+  thresholdMs?: number
+  trusted?: boolean
+  measureOnce?: () => Promise<number | null>
+}): Promise<{ issue: string; fix: string } | null> {
+  const platform = options?.platform ?? getPlatform()
+  if (platform === 'windows') return null
+  const trusted = options?.trusted ?? true
+  if (!trusted) return null
+
+  const runs = Math.max(1, options?.runs ?? 3)
+  const thresholdMs = options?.thresholdMs ?? SHELL_START_SLOW_THRESHOLD_MS
+  const shell = options?.shell ?? process.env.SHELL ?? '/bin/sh'
+  const { cmd, args } = getBareShellStartupArgs(shell)
+
+  let fastestMs: number | null = null
+  for (let i = 0; i < runs; i++) {
+    let elapsedMs: number | null
+    if (options?.measureOnce) {
+      elapsedMs = await options.measureOnce()
+    } else {
+      const start = performance.now()
+      try {
+        const res = await execFileNoThrow(cmd, args, { timeout: 3000 })
+        elapsedMs = res.code === 0 ? performance.now() - start : null
+      } catch {
+        elapsedMs = null
+      }
+    }
+    if (elapsedMs !== null && Number.isFinite(elapsedMs)) {
+      fastestMs =
+        fastestMs === null ? elapsedMs : Math.min(fastestMs, elapsedMs)
+    }
+  }
+
+  if (fastestMs === null || fastestMs < thresholdMs) return null
+  const rounded = Math.round(fastestMs)
+  return {
+    issue: `Shell start, without startup files: ${rounded} ms (fastest of ${runs}). That command normally takes under ${thresholdMs} ms. Slow starts delay the commands and hooks that Claude Code runs.`,
+    fix: 'Check again when this machine is idle. If the command is still slow, show this to your IT team. A common cause is security software that scans every new process.',
+  }
+}
+
 export async function getDoctorDiagnostic(): Promise<DiagnosticInfo> {
   const installationType = await getCurrentInstallationType()
   const version =
@@ -635,6 +919,18 @@ export async function getDoctorDiagnostic(): Promise<DiagnosticInfo> {
   warnings.push(...detectUnbracketedIpv6InjectHostWarnings())
   // Official 2.1.328 (#544) — OTLP exporter enabled without endpoint
   warnings.push(...detectOtelMissingEndpointWarnings())
+  // Official 2.1.353 (#155) — Windows-style sandbox paths on macOS/Linux &
+  // managed sandbox.enabled: false overriding own sandbox.enabled: true
+  warnings.push(...detectSandboxSettingsDoctorWarnings())
+  // Official 2.1.352 (#273) — macOS fseventsd memory & bare shell startup speed
+  if (process.env.NODE_ENV !== 'test') {
+    const [fseventsdWarning, shellStartupWarning] = await Promise.all([
+      detectMacOsFseventsdMemoryWarning().catch(() => null),
+      detectSlowBareShellStartupWarning().catch(() => null),
+    ])
+    if (fseventsdWarning) warnings.push(fseventsdWarning)
+    if (shellStartupWarning) warnings.push(shellStartupWarning)
+  }
 
   // Add warnings for leftover npm installations when running native
   if (installationType === 'native') {

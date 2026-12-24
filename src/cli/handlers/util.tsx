@@ -53,6 +53,7 @@ import {
 import {
   formatManagedDocumentLinkWarning,
   getInitialSettings,
+  getSettingsForSource,
   inspectManagedDocumentLink,
 } from '../../utils/settings/settings.js';
 import type { ValidationError } from '../../utils/settings/validation.js';
@@ -428,6 +429,83 @@ export function formatDoctorSummaryLines(
   ];
 }
 
+export type ClaudeInChromeDoctorInfo = {
+  enabled: boolean;
+  disabledByPolicyKey?: string;
+  reason?: string;
+};
+
+/**
+ * Official 2.1.353 (#154): Collect Claude in Chrome availability and org-policy
+ * disable status, naming the blocking policy key when disabled by policy.
+ */
+export function collectClaudeInChromeDoctorInfo(opts?: {
+  allowBrowserExtensionPolicy?: boolean;
+  hasManagedMcpConfig?: boolean;
+  allowClaudeInChromeWithManagedMcp?: boolean;
+  deniedMcpServers?: ReadonlyArray<{ serverName?: string }>;
+}): ClaudeInChromeDoctorInfo {
+  const allowBrowserExtension =
+    opts?.allowBrowserExtensionPolicy ?? isRemotePolicyAllowed('allow_claude_browser_extension');
+  if (!allowBrowserExtension) {
+    return {
+      enabled: false,
+      disabledByPolicyKey: 'allow_claude_browser_extension',
+      reason: "Disabled by your organization's policy (allow_claude_browser_extension).",
+    };
+  }
+
+  const policySettings = getSettingsForSource('policySettings');
+  const allowWithManagedMcp =
+    opts?.allowClaudeInChromeWithManagedMcp ?? policySettings?.allowClaudeInChromeWithManagedMcp === true;
+  const hasManagedMcp = opts?.hasManagedMcpConfig ?? policySettings?.allowManagedMcpServersOnly === true;
+  if (hasManagedMcp && !allowWithManagedMcp) {
+    return {
+      enabled: false,
+      disabledByPolicyKey: 'allowClaudeInChromeWithManagedMcp',
+      reason:
+        "Claude in Chrome is blocked by your organization's managed MCP configuration (managed-mcp.json). An administrator can allow it with allowClaudeInChromeWithManagedMcp in device policy.",
+    };
+  }
+
+  const deniedMcpServers =
+    opts?.deniedMcpServers ??
+    (policySettings?.deniedMcpServers as ReadonlyArray<{ serverName?: string }> | undefined) ??
+    [];
+  const isDeniedByMcpPolicy = deniedMcpServers.some(
+    entry => typeof entry?.serverName === 'string' && entry.serverName.toLowerCase() === 'claude-in-chrome',
+  );
+  if (isDeniedByMcpPolicy) {
+    return {
+      enabled: false,
+      disabledByPolicyKey: 'deniedMcpServers',
+      reason: "Disabled by your organization's managed MCP deny policy (deniedMcpServers).",
+    };
+  }
+
+  return {
+    enabled: true,
+    reason: 'Available (use --chrome or /chrome to enable in a session)',
+  };
+}
+
+export function formatClaudeInChromeDoctorLines(info: ClaudeInChromeDoctorInfo): string[] {
+  const lines: string[] = ['', 'Claude in Chrome'];
+  if (!info.enabled) {
+    lines.push(
+      sanitizeLineText(
+        info.reason ??
+          (info.disabledByPolicyKey
+            ? `Disabled by your organization's policy (${info.disabledByPolicyKey}).`
+            : 'Disabled.'),
+      ),
+    );
+    return lines;
+  }
+  lines.push(sanitizeLineText(info.reason ?? 'Available'));
+  return lines;
+}
+
 export function formatDoctorDiagnosticSections(input: {
   diagnostic: DiagnosticInfo;
   channel: string | undefined;
@@ -439,6 +517,7 @@ export function formatDoctorDiagnosticSections(input: {
   linkWarnings?: ReadonlyArray<[string, string]>;
   envIssues: ReadonlyArray<{ name: string; status: string; message?: string }>;
   remoteControl?: RemoteControlDoctorInfo | null;
+  claudeInChrome?: ClaudeInChromeDoctorInfo | null;
   interactiveTty?: boolean;
 }): string[] {
   const {
@@ -452,6 +531,7 @@ export function formatDoctorDiagnosticSections(input: {
     linkWarnings = [],
     envIssues,
     remoteControl,
+    claudeInChrome,
     interactiveTty,
   } = input;
 
@@ -512,6 +592,10 @@ export function formatDoctorDiagnosticSections(input: {
 
   if (remoteControl) {
     lines.push(...formatRemoteControlDoctorLines(remoteControl));
+  }
+
+  if (claudeInChrome) {
+    lines.push(...formatClaudeInChromeDoctorLines(claudeInChrome));
   }
 
   if (diagnostic.warnings.length > 0) {
@@ -583,6 +667,7 @@ export async function doctorHandler(root?: Root): Promise<void> {
   }
 
   const orgPolicyLine = formatOrgPolicyDoctorStatus();
+  const claudeInChrome = collectClaudeInChromeDoctorInfo();
 
   const lines = formatDoctorDiagnosticSections({
     diagnostic,
@@ -594,6 +679,7 @@ export async function doctorHandler(root?: Root): Promise<void> {
     linkWarnings,
     envIssues,
     remoteControl,
+    claudeInChrome,
   });
 
   process.stdout.write(`${lines.join('\n')}\n`);

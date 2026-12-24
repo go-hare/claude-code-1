@@ -45,6 +45,10 @@ import {
   recordDenial,
 } from './denialTracking.js'
 import {
+  consumeAutoModePostTurnAllowance,
+  enqueueBlockedAutoModeOffer,
+} from './blockedActionOffer.js'
+import {
   DONT_ASK_REJECT_MESSAGE,
   AUTO_REJECT_MESSAGE,
   buildClassifierUnavailableMessage,
@@ -540,6 +544,28 @@ export const evaluateToolPermission: CanUseToolFn = async (
           }
         }
         return allowDecision
+      }
+
+      // Official 2.1.347–2.1.348 (#514, #490): honor one-shot (`ctrl+x o`) or
+      // session-scoped (`ctrl+x y` for compound `|`/`&&` commands) post-turn
+      // approval granted by the user after auto mode blocked this action.
+      const inputCommand =
+        typeof (input as { command?: unknown })?.command === 'string'
+          ? (input as { command: string }).command
+          : undefined
+      const postTurnAllowance = consumeAutoModePostTurnAllowance(
+        tool.name,
+        inputCommand,
+      )
+      if (postTurnAllowance !== null) {
+        return finalizeAutoAllow({
+          behavior: 'allow',
+          updatedInput: result.updatedInput ?? input,
+          decisionReason: {
+            type: 'mode',
+            mode: 'auto',
+          },
+        })
       }
 
       // densable 2.1.218 W9 + ctn:
@@ -1957,6 +1983,41 @@ export const evaluateToolPermission: CanUseToolFn = async (
             )
         if (denialLimitResult) {
           return denialLimitResult
+        }
+
+        // Official 2.1.347 / 2.1.348 / 2.1.353 (#514, #236, #490): enqueue a
+        // post-turn allow prompt card when auto mode blocked the action with a
+        // real reason (never for stand-in / missing reasons), preserving
+        // Claude's command description and enabling session-allow for pipes/`&&`.
+        if (
+          !layeredPermissionContext.shouldAvoidPermissionPrompts &&
+          !context.options?.isNonInteractiveSession &&
+          !classifyAskUserQuestion
+        ) {
+          const cmdStr =
+            typeof (input as { command?: unknown })?.command === 'string'
+              ? (input as { command: string }).command
+              : undefined
+          const descStr =
+            typeof (input as { description?: unknown })?.description ===
+            'string'
+              ? (input as { description: string }).description
+              : undefined
+          enqueueBlockedAutoModeOffer({
+            toolName: tool.name,
+            toolUseId: toolUseID,
+            command: cmdStr,
+            description: descStr,
+            reason: classifierResult.reason,
+            isStandInReason:
+              (classifierResult as { isStandInReason?: boolean })
+                .isStandInReason === true,
+            noVerdict:
+              (classifierResult as { noVerdict?: boolean }).noVerdict === true,
+            isOrgAskCapped:
+              (tool.mcpInfo as { effectiveMaxPermission?: string } | undefined)
+                ?.effectiveMaxPermission === 'ask',
+          })
         }
 
         return {
