@@ -1658,6 +1658,89 @@ async function callInner(
         : undefined,
     )
     if (pageCount !== null && pageCount > PDF_AT_MENTION_INLINE_THRESHOLD) {
+      // Official 2.1.347 (#569): On Bedrock, Vertex, Foundry, first-party, and
+      // with telemetry off, reading a long PDF without an explicit `pages`
+      // parameter automatically reads the first 10 pages instead of failing.
+      const autoPages = `1-${PDF_AT_MENTION_INLINE_THRESHOLD}`
+      const autoExtract = await extractPDFPages(resolvedFilePath, {
+        firstPage: 1,
+        lastPage: PDF_AT_MENTION_INLINE_THRESHOLD,
+        held: openedHandle,
+        signal: callCtx.signal,
+      })
+      if (autoExtract.success) {
+        const autoDir = autoExtract.data.file.outputDir
+        const autoCleanup = createUntilHooksEndStack()
+        if (autoDir) {
+          autoCleanup.defer(() => {
+            try {
+              rmSync(autoDir, { recursive: true, force: true })
+            } catch {
+              // Best-effort cleanup
+            }
+          })
+        }
+        try {
+          logEvent('tengu_pdf_page_extraction', {
+            success: true,
+            pageCount: autoExtract.data.file.count,
+            fileSize: autoExtract.data.file.originalSize,
+            hasPageRange: false,
+          })
+          logFileOperation({
+            operation: 'read',
+            tool: 'FileReadTool',
+            filePath: fullFilePath,
+            content: `PDF pages ${autoPages} of ${pageCount}`,
+          })
+          const entries = await readdir(autoExtract.data.file.outputDir)
+          const imageFiles = entries.filter(f => f.endsWith('.jpg')).sort()
+          const imageBlocks = await Promise.all(
+            imageFiles.map(async f => {
+              const imgPath = path.join(autoExtract.data.file.outputDir, f)
+              const imgBuffer = await readFileAsync(imgPath)
+              const resized = await maybeResizeAndDownsampleImageBuffer(
+                imgBuffer,
+                imgBuffer.length,
+                'jpeg',
+              )
+              return {
+                type: 'image' as const,
+                source: {
+                  type: 'base64' as const,
+                  media_type:
+                    `image/${resized.mediaType}` as Base64ImageSource['media_type'],
+                  data: resized.buffer.toString('base64'),
+                },
+              }
+            }),
+          )
+          const untilHooksEnd = resolveToolUseContext(
+            deps,
+            callCtx,
+          )?.untilHooksEnd
+          if (untilHooksEnd?.disposed === false) {
+            untilHooksEnd.use(autoCleanup.move())
+          }
+          return {
+            data: autoExtract.data,
+            newMessages: [
+              createUserMessage({
+                content: [
+                  ...imageBlocks,
+                  {
+                    type: 'text' as const,
+                    text: `Showing pages ${autoPages} of ${pageCount} from ${fullFilePath}. Use the pages parameter (e.g., pages: "${PDF_AT_MENTION_INLINE_THRESHOLD + 1}-${Math.min(pageCount, PDF_AT_MENTION_INLINE_THRESHOLD * 2)}") to read additional pages.`,
+                  },
+                ],
+                isMeta: true,
+              }),
+            ],
+          }
+        } finally {
+          autoCleanup.dispose()
+        }
+      }
       throw new Error(
         `This PDF has ${pageCount} pages, which is too many to read at once. ` +
           `Use the pages parameter to read specific page ranges (e.g., pages: "1-5"). ` +

@@ -43,6 +43,7 @@ declare global {
         hotkey?: string
         wait?: DOMElement['wait']
         no?: DOMElement['no']
+        hitSlop?: DOMElement['hitSlop']
         style?: Styles
         stickyScroll?: boolean
         /** Official 2.1.207: default true; false disables non-sticky growth follow. */

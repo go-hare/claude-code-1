@@ -604,6 +604,23 @@ export function isTypedUltrathinkPrompt({
   )
 }
 
+/**
+ * Official 2.1.347 (#568): Resolve the effort level used by `ultrathink` for
+ * `model`. Allows `xhigh` on Bedrock, Google Cloud (Vertex), Claude apps
+ * gateway, and first-party whenever the model supports `xhigh`.
+ */
+export function resolveUltrathinkEffortLevel(model?: string): 'high' | 'xhigh' {
+  if (model) {
+    const { modelSupportsXhighEffort } =
+      // Lazy require avoids static cycle risk (effort ↔ attachments via messages).
+      require('../effort.js') as typeof import('../effort.js')
+    if (modelSupportsXhighEffort(model)) {
+      return 'xhigh'
+    }
+  }
+  return 'high'
+}
+
 export function getUltrathinkEffortAttachment(
   input: string | null,
   model?: string,
@@ -638,17 +655,7 @@ export function getUltrathinkEffortAttachment(
     return []
   }
   logEvent('tengu_ultrathink', {})
-  let level: 'high' | 'xhigh' = 'high'
-  if (model) {
-    const { modelSupportsXhighEffort } =
-      // Lazy require avoids static cycle risk (effort ↔ attachments via messages).
-      require('../effort.js') as typeof import('../effort.js')
-    const { getAPIProvider } =
-      require('../model/providers.js') as typeof import('../model/providers.js')
-    if (getAPIProvider() === 'firstParty' && modelSupportsXhighEffort(model)) {
-      level = 'xhigh'
-    }
-  }
+  const level = resolveUltrathinkEffortLevel(model)
   return [{ type: 'ultrathink_effort', level }]
 }
 

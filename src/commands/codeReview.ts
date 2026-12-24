@@ -23,13 +23,20 @@ import { getPrintOutputFormat } from '../bootstrap/state.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../services/analytics/growthbook.js'
 import { isBundledSkillKillSwitchOn } from '../skills/bundledSkills.js'
 import {
+  CODE_REVIEW_CATEGORY_LABELS,
   CODE_REVIEW_NO_ISSUES,
   CODE_REVIEW_SEVERITIES,
   CODE_REVIEW_SEVERITY_LABELS,
+  type CodeReviewLabeledCategory,
   type CodeReviewSeverity,
   formatCodeReviewFindings,
   formatCodeReviewForegroundForkResult,
 } from '../utils/codeReviewFormat.js'
+import {
+  detectStackedBranchParent,
+  formatStackedBranchReviewInstructions,
+  type StackedBranchInfo,
+} from './review/stackBranch.js'
 import { getGlobalConfig, saveGlobalConfig } from '../utils/config.js'
 import {
   detectCurrentRepositoryWithHost,
@@ -38,9 +45,11 @@ import {
 import { isUltrareviewEnabled } from './review/ultrareviewEnabled.js'
 
 export {
+  CODE_REVIEW_CATEGORY_LABELS,
   CODE_REVIEW_NO_ISSUES,
   CODE_REVIEW_SEVERITIES,
   CODE_REVIEW_SEVERITY_LABELS,
+  type CodeReviewLabeledCategory,
   type CodeReviewSeverity,
   formatCodeReviewFindings,
   formatCodeReviewForegroundForkResult,
@@ -681,6 +690,7 @@ export function buildPrompt(
     base?: string
     includeNits?: boolean
     includePreExisting?: boolean
+    stackedBranch?: StackedBranchInfo | null
   },
 ): string {
   const isBugsOnlyCell = (cell ?? '').startsWith('bugs-')
@@ -689,6 +699,14 @@ export function buildPrompt(
   const stackInstr = extraFlags?.stack
     ? '\n\n## Branch Stack Review (--stack)\nThe `--stack` flag was passed. Review the entire branch stack from the base branch (e.g. `origin/main...HEAD`) plus any uncommitted changes, rather than only the current branch in a Graphite or git-town stack.'
     : ''
+
+  const stackedLayerInstr =
+    !target &&
+    !extraFlags?.base &&
+    !extraFlags?.stack &&
+    extraFlags?.stackedBranch
+      ? `\n\n## Current Stack Layer\n${formatStackedBranchReviewInstructions(extraFlags.stackedBranch)}`
+      : ''
 
   const baseBranch = extraFlags?.base
   const baseInstr = baseBranch
@@ -713,7 +731,9 @@ export function buildPrompt(
     ? `Review target: \`${target}\`\n\nIf this is a PR number, run \`gh pr diff ${target}\` to get the diff. If it's a file path, read the file. If empty, review the current git diff (\`git diff HEAD\`).${baseInstr}${stackInstr}`
     : baseBranch
       ? `Review your changes against base branch \`${baseBranch}\`: run \`git diff ${baseBranch}...HEAD\` (plus any uncommitted changes via \`git diff HEAD\`).${baseInstr}${stackInstr}`
-      : `Review the current changes: run \`git diff HEAD\` (or \`git diff --cached\` if staged).${stackInstr}`
+      : extraFlags?.stackedBranch && !extraFlags?.stack
+        ? `Review the current branch layer of the stack: run \`git diff ${extraFlags.stackedBranch.parentBranch}...HEAD\` plus any uncommitted working tree changes (\`git diff HEAD\`).${stackedLayerInstr}`
+        : `Review the current changes: run \`git diff HEAD\` (or \`git diff --cached\` if staged).${stackInstr}`
 
   const cap =
     maxFindingsCap === 'all'
@@ -767,7 +787,7 @@ ${
 
   const reportSection = usesReportFindings
     ? isBugsOnlyCell
-      ? `Call the \`ReportFindings\` tool once with \`{level, findings}\` ranked most-severe first. Each entry has \`file\`, \`line\`, \`summary\`, \`short_summary\` (<=60 chars), \`failure_scenario\`, \`severity\` (\`important\`, \`pre_existing\`, or \`nit\`), and \`category\` (\`correctness\` or \`conventions\`). If nothing survives, call it with an empty array and do not also print the findings as text.\n\n${BUGS_SEVERITY_GUIDANCE}`
+      ? `Call the \`ReportFindings\` tool once with \`{level, findings}\` ranked most-severe first. Each entry has \`file\`, \`line\`, \`summary\`, \`short_summary\` (<=60 chars), \`failure_scenario\`, \`severity\` (\`important\`, \`pre_existing\`, or \`nit\`), and \`category\` (\`security\` for security issues, \`review-md\` for a break of a REVIEW.md rule, or \`correctness\`/\`conventions\`). If nothing survives, call it with an empty array and do not also print the findings as text.\n\n${BUGS_SEVERITY_GUIDANCE}`
       : `Call the \`ReportFindings\` tool once with the verified findings ranked most-severe first (pass an empty array if nothing survived verification) and do not also print the findings as text.`
     : isBugsOnlyCell
       ? `Return findings as a JSON array (most severe first), or \`[]\` if nothing survives:
@@ -778,10 +798,13 @@ ${
     "line": 123,
     "summary": "the problem, where it happens and what sets it off. Fix: the change to make",
     "failure_scenario": "concrete inputs/state → wrong output/crash",
-    "severity": "one of: important, nit, pre_existing"
+    "severity": "one of: important, nit, pre_existing",
+    "category": "optional: security (for security issues) or review-md (for a break of a REVIEW.md rule)"
   }
 ]
 \`\`\`
+
+Give security findings the category \`security\`, and a break of a REVIEW.md rule the category \`review-md\`. Findings with no label are shown as important by default.
 
 ${BUGS_SEVERITY_GUIDANCE}`
       : `Present confirmed findings as a numbered list (never as a raw JSON array):
@@ -1115,6 +1138,14 @@ const codeReview = {
       }
     }
 
+    // Official 2.1.347 (#583): when invoked with no target and without --stack
+    // or --base, detect Graphite / git-town stacked branch metadata so we review
+    // only the current branch layer by default.
+    const stackedBranch =
+      !target && !base && !stack && !context.options?.isSkillPreload
+        ? await detectStackedBranchParent().catch(() => null)
+        : null
+
     const prompt = buildPrompt(
       level,
       target,
@@ -1131,7 +1162,7 @@ const codeReview = {
       cell,
       usesReportFindings,
       reviewMdText,
-      { stack, base, includeNits, includePreExisting },
+      { stack, base, includeNits, includePreExisting, stackedBranch },
     )
     return [{ type: 'text', text: prompt }]
   },

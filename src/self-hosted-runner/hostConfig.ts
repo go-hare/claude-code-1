@@ -642,8 +642,9 @@ export async function snapshotHostConfig(
     onStatus(w)
   }
 
-  // Official 2.1.345 (#67): validate settings.json (settings/rules/hooks/env)
-  // read from a host or read-only Kubernetes ConfigMap/Secret mount.
+  // Official 2.1.345 (#67) + Official 2.1.352 (#354): validate settings.json
+  // read from a host or read-only Kubernetes ConfigMap/Secret mount, and warn
+  // if `mcpServers` is placed in settings.json (it is ignored there).
   const settingsFile = files.get('settings.json')
   if (settingsFile) {
     try {
@@ -656,6 +657,13 @@ export async function snapshotHostConfig(
         onStatus(
           `[runner:warn] ${join(sourceDir, 'settings.json')} is not a JSON object — review its settings, rules, hooks and env`,
         )
+      } else {
+        const obj = parsed as Record<string, unknown>
+        if ('mcpServers' in obj && obj.mcpServers !== undefined) {
+          onStatus(
+            `[runner:warn] ${join(sourceDir, 'settings.json')} defines "mcpServers", which is ignored there — move host MCP servers to .claude.json or managed-mcp.json`,
+          )
+        }
       }
     } catch (parseErr) {
       onStatus(
@@ -721,5 +729,293 @@ export async function snapshotHostConfig(
     files,
     mcpServers,
     ...(warnings.length > 0 ? { warnings } : {}),
+  }
+}
+
+export type ManagedConfigValidationResult = {
+  warnings: string[]
+}
+
+/**
+ * Official 2.1.352 (#354): validate machine-level `managed-mcp.json` and
+ * `managed-settings.json` on runner startup and emit `[runner:warn]` log lines
+ * when either file is broken or invalid.
+ */
+export async function validateManagedConfigForRunner(
+  onStatus: (msg: string) => void,
+  opts?: {
+    managedDir?: string
+    managedMcpPath?: string
+    managedSettingsPath?: string
+  },
+): Promise<ManagedConfigValidationResult> {
+  const warnings: string[] = []
+  const emit = (msg: string): void => {
+    warnings.push(msg)
+    onStatus(msg)
+  }
+
+  let managedDir = opts?.managedDir
+  if (!managedDir) {
+    try {
+      const { getManagedFilePath } = await import(
+        '../utils/settings/managedPath.js'
+      )
+      managedDir = getManagedFilePath()
+    } catch {
+      managedDir = undefined
+    }
+  }
+
+  const managedMcpPath =
+    opts?.managedMcpPath ??
+    (managedDir ? join(managedDir, 'managed-mcp.json') : undefined)
+  if (managedMcpPath) {
+    let raw: string | undefined
+    try {
+      raw = await readFile(managedMcpPath, 'utf8')
+    } catch (err) {
+      if (!isNotFound(err)) {
+        emit(
+          `[runner:warn] broken managed-mcp.json at ${managedMcpPath}: could not read file (${err instanceof Error ? err.message : String(err)})`,
+        )
+      }
+    }
+    if (raw !== undefined) {
+      try {
+        const parsed: unknown = JSON.parse(raw)
+        if (
+          parsed === null ||
+          typeof parsed !== 'object' ||
+          Array.isArray(parsed)
+        ) {
+          emit(
+            `[runner:warn] broken managed-mcp.json at ${managedMcpPath}: expected a JSON object with an "mcpServers" map`,
+          )
+        } else {
+          const mcpServers = (parsed as Record<string, unknown>).mcpServers
+          if (
+            mcpServers === undefined ||
+            mcpServers === null ||
+            typeof mcpServers !== 'object' ||
+            Array.isArray(mcpServers)
+          ) {
+            emit(
+              `[runner:warn] broken managed-mcp.json at ${managedMcpPath}: missing or invalid "mcpServers" object`,
+            )
+          } else {
+            for (const [name, entry] of Object.entries(
+              mcpServers as Record<string, unknown>,
+            )) {
+              const problem = mcpServerEntryProblem(entry)
+              if (problem !== undefined) {
+                emit(
+                  `[runner:warn] broken managed-mcp.json at ${managedMcpPath}: server "${name}" has ${problem}`,
+                )
+              }
+            }
+          }
+        }
+      } catch (parseErr) {
+        emit(
+          `[runner:warn] broken managed-mcp.json at ${managedMcpPath}: invalid JSON (${parseErr instanceof Error ? parseErr.message : String(parseErr)})`,
+        )
+      }
+    }
+  }
+
+  const managedSettingsPath =
+    opts?.managedSettingsPath ??
+    (managedDir ? join(managedDir, 'managed-settings.json') : undefined)
+  if (managedSettingsPath) {
+    let raw: string | undefined
+    try {
+      raw = await readFile(managedSettingsPath, 'utf8')
+    } catch (err) {
+      if (!isNotFound(err)) {
+        emit(
+          `[runner:warn] invalid managed settings at ${managedSettingsPath}: could not read file (${err instanceof Error ? err.message : String(err)})`,
+        )
+      }
+    }
+    if (raw !== undefined) {
+      try {
+        const parsed: unknown = JSON.parse(raw)
+        if (
+          parsed === null ||
+          typeof parsed !== 'object' ||
+          Array.isArray(parsed)
+        ) {
+          emit(
+            `[runner:warn] invalid managed settings at ${managedSettingsPath}: expected a JSON object`,
+          )
+        } else {
+          const obj = parsed as Record<string, unknown>
+          if (
+            obj.env !== undefined &&
+            (obj.env === null ||
+              typeof obj.env !== 'object' ||
+              Array.isArray(obj.env))
+          ) {
+            emit(
+              `[runner:warn] invalid managed settings at ${managedSettingsPath}: "env" must be an object`,
+            )
+          }
+          if (
+            obj.permissions !== undefined &&
+            (obj.permissions === null ||
+              typeof obj.permissions !== 'object' ||
+              Array.isArray(obj.permissions))
+          ) {
+            emit(
+              `[runner:warn] invalid managed settings at ${managedSettingsPath}: "permissions" must be an object`,
+            )
+          }
+          if (
+            obj.fallbackModel !== undefined &&
+            typeof obj.fallbackModel !== 'string' &&
+            !(
+              Array.isArray(obj.fallbackModel) &&
+              obj.fallbackModel.every(v => typeof v === 'string')
+            )
+          ) {
+            emit(
+              `[runner:warn] invalid managed settings at ${managedSettingsPath}: "fallbackModel" must be a string or array of strings`,
+            )
+          }
+        }
+      } catch (parseErr) {
+        emit(
+          `[runner:warn] invalid managed settings at ${managedSettingsPath}: invalid JSON (${parseErr instanceof Error ? parseErr.message : String(parseErr)})`,
+        )
+      }
+    }
+  }
+
+  return { warnings }
+}
+
+export type RunnerModelDefaultsAndFallback = {
+  defaultOpusModel?: string
+  defaultSonnetModel?: string
+  fallbackModels: string[]
+  /** Resolved fallback model to use when the session explicitly requests `requestedModel` and the gateway lacks it. */
+  gatewayFallbackForRequestedModel?: string
+}
+
+/**
+ * Normalize `fallbackModel` from runner settings (accepts string or string[]).
+ */
+export function normalizeRunnerFallbackModelSetting(raw: unknown): string[] {
+  if (typeof raw === 'string') {
+    return raw
+      .split(',')
+      .map(s => s.trim())
+      .filter(Boolean)
+  }
+  if (Array.isArray(raw)) {
+    const out: string[] = []
+    for (const item of raw) {
+      if (typeof item === 'string') {
+        for (const part of item.split(',')) {
+          const trimmed = part.trim()
+          if (trimmed) out.push(trimmed)
+        }
+      }
+    }
+    return out
+  }
+  return []
+}
+
+/**
+ * Official 2.1.354 (#144 & #145): resolve `ANTHROPIC_DEFAULT_OPUS_MODEL` /
+ * `ANTHROPIC_DEFAULT_SONNET_MODEL` defaults and `"fallbackModel"` (array or
+ * string, e.g. `["claude-opus-5-5"]` or `"claude-opus-5-5"`) from runner
+ * settings & env when a session explicitly requests `claude-opus-5-6` (or
+ * `claude-sonnet-5-6`) and the gateway lacks it.
+ */
+export function resolveRunnerModelDefaultsAndFallback(opts: {
+  hostSnapshot?: HostConfigSnapshot
+  managedSettings?: {
+    env?: Record<string, unknown> | null
+    fallbackModel?: unknown
+  } | null
+  procEnv?: NodeJS.ProcessEnv
+  requestedModel?: string
+  gatewayLacksRequestedModel?: boolean
+}): RunnerModelDefaultsAndFallback {
+  const procEnv = opts.procEnv ?? process.env
+  const hostSettings = parseSnapshotSettingsObject(opts.hostSnapshot)
+  const hostEnv =
+    hostSettings?.env &&
+    typeof hostSettings.env === 'object' &&
+    !Array.isArray(hostSettings.env)
+      ? (hostSettings.env as Record<string, unknown>)
+      : undefined
+  const managedEnv =
+    opts.managedSettings?.env &&
+    typeof opts.managedSettings.env === 'object' &&
+    !Array.isArray(opts.managedSettings.env)
+      ? opts.managedSettings.env
+      : undefined
+
+  const readEnvStr = (key: string): string | undefined => {
+    const fromManaged = managedEnv?.[key]
+    if (typeof fromManaged === 'string' && fromManaged.trim() !== '') {
+      return fromManaged.trim()
+    }
+    const fromHost = hostEnv?.[key]
+    if (typeof fromHost === 'string' && fromHost.trim() !== '') {
+      return fromHost.trim()
+    }
+    const fromProc = procEnv[key]
+    if (typeof fromProc === 'string' && fromProc.trim() !== '') {
+      return fromProc.trim()
+    }
+    return undefined
+  }
+
+  const defaultOpusModel = readEnvStr('ANTHROPIC_DEFAULT_OPUS_MODEL')
+  const defaultSonnetModel = readEnvStr('ANTHROPIC_DEFAULT_SONNET_MODEL')
+
+  const managedFb = normalizeRunnerFallbackModelSetting(
+    opts.managedSettings?.fallbackModel,
+  )
+  const hostFb = normalizeRunnerFallbackModelSetting(
+    hostSettings?.fallbackModel,
+  )
+  const fallbackModels = managedFb.length > 0 ? managedFb : hostFb
+
+  let gatewayFallbackForRequestedModel: string | undefined
+  if (opts.gatewayLacksRequestedModel && opts.requestedModel) {
+    const reqLower = opts.requestedModel.trim().toLowerCase()
+    const firstDistinctFallback = fallbackModels.find(
+      m => m.toLowerCase() !== reqLower,
+    )
+    if (firstDistinctFallback) {
+      gatewayFallbackForRequestedModel = firstDistinctFallback
+    } else if (
+      reqLower.includes('opus') &&
+      defaultOpusModel &&
+      defaultOpusModel.toLowerCase() !== reqLower
+    ) {
+      gatewayFallbackForRequestedModel = defaultOpusModel
+    } else if (
+      reqLower.includes('sonnet') &&
+      defaultSonnetModel &&
+      defaultSonnetModel.toLowerCase() !== reqLower
+    ) {
+      gatewayFallbackForRequestedModel = defaultSonnetModel
+    }
+  }
+
+  return {
+    ...(defaultOpusModel ? { defaultOpusModel } : {}),
+    ...(defaultSonnetModel ? { defaultSonnetModel } : {}),
+    fallbackModels,
+    ...(gatewayFallbackForRequestedModel
+      ? { gatewayFallbackForRequestedModel }
+      : {}),
   }
 }

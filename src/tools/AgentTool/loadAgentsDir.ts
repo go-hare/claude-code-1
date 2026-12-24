@@ -1,6 +1,7 @@
 import { feature } from 'bun:bundle'
 import { basename } from 'path'
 import { getBootstrapSessionHost, HostSlot } from 'src/utils/sessionHost.js'
+import { checkHasTrustDialogAccepted } from 'src/utils/config/trust.js'
 import type { SettingSource } from 'src/utils/settings/constants.js'
 import { z } from 'zod/v4'
 import { isAutoMemoryEnabled } from 'src/memdir/paths.js'
@@ -157,16 +158,32 @@ export {
 
 export function getActiveAgentsFromList(
   allAgents: AgentDefinition[],
+  opts?: { trustWorkspace?: boolean },
 ): AgentDefinition[] {
   const builtInAgents = allAgents.filter(a => a.source === 'built-in')
+  const builtInNames = new Set(
+    builtInAgents.map(a => a.agentType.toLowerCase()),
+  )
+  const hasTrust = opts?.trustWorkspace ?? checkHasTrustDialogAccepted()
   const pluginAgents = allAgents.filter(a => a.source === 'plugin')
   const userAgents = allAgents.filter(a => a.source === 'userSettings')
+  // Official 2.1.349 (#424): without workspace trust, ignore any repository
+  // agent named like a built-in one (e.g. Explore, Plan, general-purpose),
+  // along with its tool and turn limits.
+  const isBlockedUntrustedNamesake = (a: AgentDefinition): boolean =>
+    !hasTrust && builtInNames.has(a.agentType.toLowerCase())
   const projectAgents = [
     ...allAgents.filter(
-      a => a.source === 'projectSettings' && a.fromAdditionalDirectory,
+      a =>
+        (a.source === 'projectSettings' || a.source === 'localSettings') &&
+        a.fromAdditionalDirectory &&
+        !isBlockedUntrustedNamesake(a),
     ),
     ...allAgents.filter(
-      a => a.source === 'projectSettings' && !a.fromAdditionalDirectory,
+      a =>
+        (a.source === 'projectSettings' || a.source === 'localSettings') &&
+        !a.fromAdditionalDirectory &&
+        !isBlockedUntrustedNamesake(a),
     ),
   ]
   const managedAgents = allAgents.filter(a => a.source === 'policySettings')

@@ -1265,13 +1265,14 @@ export const SettingsSchema = lazySchema(() =>
         .string()
         .optional()
         .describe('Override the default model used by Claude Code'),
-      // densable fallbackModel: array of model names/aliases tried in order
+      // Official 2.1.354 (#144/#145): fallbackModel accepts an array of model names/aliases
+      // or a single string (normalized when read).
       fallbackModel: z
-        .array(z.string())
+        .union([z.array(z.string()), z.string()])
         .optional()
         .describe(
           'Fallback model(s) tried in order when the primary model is overloaded or unavailable. ' +
-            'Each element accepts a model name or alias; "default" expands to the default model. ' +
+            'Accepts a string or array of model names or aliases; "default" expands to the default model. ' +
             'CLI --fallback-model takes precedence when set.',
         ),
       // Enterprise allowlist of models

@@ -29,6 +29,7 @@ import {
 } from '../plugins/pluginIdentifier.js'
 import { SERVER_PLUGIN_ID_RE } from '../plugins/syncedPluginHydrate.js'
 import { HostSlot } from '../hostSlot.js'
+import { isEnvDefinedFalsy } from '../envUtils.js'
 import { getBootstrapSessionHost } from '../sessionRoot.js'
 import { logOTelEvent, shouldLogOTelToolNames } from './events.js'
 
@@ -524,12 +525,46 @@ export function deriveAttributionFromQuerySource(
  * plugin. A user-defined subagent launched by an official plugin's skill therefore
  * gets `agent.name = 'custom'` instead of leaking the user-defined name.
  */
+/**
+ * Official 2.1.348 (#498): When signed in to Claude, OpenTelemetry cost, token,
+ * and API request data names third-party plugins and their skills by default;
+ * setting `OTEL_LOG_TOOL_DETAILS=0` keeps those names out.
+ */
+export function shouldExposeThirdPartyPluginDetailsInOTel(options?: {
+  isSignedInToClaude?: boolean
+  env?: NodeJS.ProcessEnv
+}): boolean {
+  const env = options?.env ?? process.env
+  if (isEnvDefinedFalsy(env.OTEL_LOG_TOOL_DETAILS)) {
+    return false
+  }
+  if (shouldLogOTelToolNames(env)) {
+    return true
+  }
+  if (options?.isSignedInToClaude !== undefined) {
+    return options.isSignedInToClaude === true
+  }
+  try {
+    // Lazy require avoids pulling pluginTelemetry into the auth↔telemetry SCC.
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { isClaudeAISubscriber } =
+      require('../auth.js') as typeof import('../auth.js')
+    return isClaudeAISubscriber() === true
+  } catch {
+    return false
+  }
+}
+
 export function sanitizeAttributionForOTel(
   querySource: string | undefined,
   attribution: OTelAttributionInput,
   firstPartyPlugins:
     | ReadonlyMap<string, string>
     | ReadonlySet<string> = getFirstPartyPluginsRegistry(),
+  options?: {
+    isSignedInToClaude?: boolean
+    env?: NodeJS.ProcessEnv
+  },
 ): OTelAttributionInput {
   const {
     attributionAgent,
@@ -563,8 +598,9 @@ export function sanitizeAttributionForOTel(
     }
   }
 
+  const exposeThirdParty = shouldExposeThirdPartyPluginDetailsInOTel(options)
   if (attributionPlugin !== undefined) {
-    if (firstPartyPlugins.has(attributionPlugin) || shouldLogOTelToolNames()) {
+    if (firstPartyPlugins.has(attributionPlugin) || exposeThirdParty) {
       sanitized.attributionPlugin = attributionPlugin
       if (attributionSkill !== undefined) {
         sanitized.attributionSkill = attributionSkill
@@ -619,11 +655,16 @@ export function buildOTelAttributionAttributes(
   firstPartyPlugins:
     | ReadonlyMap<string, string>
     | ReadonlySet<string> = getFirstPartyPluginsRegistry(),
+  options?: {
+    isSignedInToClaude?: boolean
+    env?: NodeJS.ProcessEnv
+  },
 ): Record<string, string> {
   const sanitized = sanitizeAttributionForOTel(
     querySource,
     attribution,
     firstPartyPlugins,
+    options,
   )
   const marketplace =
     sanitized.attributionPlugin && firstPartyPlugins instanceof Map

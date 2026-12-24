@@ -16,11 +16,38 @@ export const CODE_REVIEW_SEVERITIES = [
 
 export type CodeReviewSeverity = (typeof CODE_REVIEW_SEVERITIES)[number]
 
-/** Official `Kt` (2.1.328 #665) — display badges for formatted findings. */
+/**
+ * Official 2.1.347 (#584): `"Important"` label is gone because any finding
+ * with no label is important. Only `pre_existing` and `nit` carry severity
+ * badges; `security` and `review-md` carry category labels.
+ */
 export const CODE_REVIEW_SEVERITY_LABELS: Record<CodeReviewSeverity, string> = {
-  important: '🔴 Important',
+  important: '',
   pre_existing: '🟣 Pre-existing',
   nit: '🟡 Nit',
+}
+
+/** Official 2.1.347 (#584): category labels for security and REVIEW.md findings. */
+export const CODE_REVIEW_CATEGORY_LABELS = {
+  security: 'Security',
+  'review-md': 'REVIEW.md',
+} as const
+
+export type CodeReviewLabeledCategory = keyof typeof CODE_REVIEW_CATEGORY_LABELS
+
+function normalizeCodeReviewCategory(
+  raw: unknown,
+): CodeReviewLabeledCategory | undefined {
+  if (typeof raw !== 'string') return undefined
+  const normalized = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[_\s]+/g, '-')
+  if (normalized === 'security') return 'security'
+  if (normalized === 'review-md' || normalized === 'review.md') {
+    return 'review-md'
+  }
+  return undefined
 }
 
 /** Official clean-review text (2.1.328 #665). */
@@ -47,6 +74,7 @@ type ParsedCodeReviewFinding = {
   summary: string
   failure_scenario?: string | null
   severity?: CodeReviewSeverity
+  category?: CodeReviewLabeledCategory
 }
 
 function parseCodeReviewFindingsArray(
@@ -82,6 +110,7 @@ function parseCodeReviewFindingsArray(
       summary: rec.summary,
       failure_scenario: rec.failure_scenario,
       severity: normalizeCodeReviewSeverity(rec.severity),
+      category: normalizeCodeReviewCategory(rec.category),
     })
   }
   return findings
@@ -109,9 +138,17 @@ export function formatCodeReviewFindings(raw: string): string | undefined {
       ? `\n\nFailure scenario: ${item.failure_scenario}`
       : ''
     const prefix = `${idx + 1}. `
-    const badge = item.severity
-      ? `${CODE_REVIEW_SEVERITY_LABELS[item.severity]} `
+    const labels: string[] = []
+    if (item.category) {
+      labels.push(`[${CODE_REVIEW_CATEGORY_LABELS[item.category]}]`)
+    }
+    const sevLabel = item.severity
+      ? CODE_REVIEW_SEVERITY_LABELS[item.severity]
       : ''
+    if (sevLabel) {
+      labels.push(sevLabel)
+    }
+    const badge = labels.length > 0 ? `${labels.join(' ')} ` : ''
     // Official 2.1.328 `oF(...)` — strip invisible/control Unicode characters
     // (preserving newlines/tabs) before indenting multiline findings.
     const sanitized = partiallySanitizeUnicode(
@@ -120,19 +157,30 @@ export function formatCodeReviewFindings(raw: string): string | undefined {
     return sanitized.replace(/\n(?=[^\n])/g, `\n${' '.repeat(prefix.length)}`)
   })
 
-  const breakdown = buckets.flatMap(bucket => {
+  const labeledBreakdown = buckets.flatMap(bucket => {
     const first = bucket[0]
-    if (!first) return []
-    const label = first.severity
-      ? CODE_REVIEW_SEVERITY_LABELS[first.severity]
-      : 'with no severity'
+    if (!first || !first.severity) return []
+    const label = CODE_REVIEW_SEVERITY_LABELS[first.severity]
+    if (!label) return []
     return [`${bucket.length} ${label}`]
   })
+  const securityCount = ordered.filter(i => i.category === 'security').length
+  const reviewMdCount = ordered.filter(i => i.category === 'review-md').length
+  const breakdown: string[] = []
+  if (securityCount > 0) {
+    breakdown.push(`${securityCount} ${CODE_REVIEW_CATEGORY_LABELS.security}`)
+  }
+  if (reviewMdCount > 0) {
+    breakdown.push(
+      `${reviewMdCount} ${CODE_REVIEW_CATEGORY_LABELS['review-md']}`,
+    )
+  }
+  breakdown.push(...labeledBreakdown)
 
   const headerSuffix =
     ordered.length === 1
       ? ''
-      : ordered.some(item => item.severity !== undefined)
+      : breakdown.length > 0
         ? ` (${breakdown.join(', ')})`
         : ', most severe first'
 

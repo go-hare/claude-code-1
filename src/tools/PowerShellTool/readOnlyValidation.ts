@@ -2040,19 +2040,10 @@ function isGitSafeCore(args: string[]): boolean {
 
   const flagArgs = args.slice(idx + subcommandTokens)
 
-  // densable 2.1.216 JIu ls-remote: reject ANY positional (URL or not), including
-  // after `--`. Network/exfil surface is too wide for RO auto-allow.
+  // Official 2.1.348 (#510): `git ls-remote` always asks first on Windows too
+  // (never auto-allowed as read-only, even with no positional args).
   if (first === 'ls-remote') {
-    let afterDoubleDash = false
-    for (const arg of flagArgs) {
-      if (!afterDoubleDash && arg === '--') {
-        afterDoubleDash = true
-        continue
-      }
-      if (afterDoubleDash || arg === '-' || !arg.startsWith('-')) {
-        return false
-      }
-    }
+    return false
   }
 
   if (

@@ -22,12 +22,14 @@ import {
   isClaudeInChromeMCPServer,
 } from '../../utils/claudeInChrome/common.js'
 import {
+  checkHasTrustDialogAccepted,
   getCurrentProjectConfig,
   getGlobalConfig,
   getProjectPathForConfig,
   saveCurrentProjectConfig,
   saveGlobalConfig,
 } from '../../utils/config.js'
+import { evaluateWindowsProjectUncLink } from '../../utils/permissions/trustedNetworkDirectories.js'
 import {
   COMPUTER_USE_MCP_SERVER_NAME,
   isComputerUseMCPServer,
@@ -2908,12 +2910,54 @@ export function parseMcpConfigFromFilePath(params: {
   bridgeSessionId?: string
   /** densable `hostCarrier` — force carrier-child arm. */
   hostCarrier?: boolean
+  /** Official 2.1.354 (#139): optional trust/platform overrides for project UNC link checks. */
+  isFolderTrusted?: boolean
+  platform?: string
+  lstatSyncFn?: (p: string) => { isSymbolicLink: () => boolean }
+  readlinkSyncFn?: (p: string) => string
 }): {
   config: McpJsonConfig | null
   errors: ValidationError[]
 } {
   const { filePath, expandVars, scope, bridgeSessionId, hostCarrier } = params
   const fs = getFsImplementation()
+
+  // Official 2.1.354 (#139): on Windows, project `.mcp.json` files that link to
+  // a UNC network share (`\\server\share`) are blocked until the folder is
+  // trusted, and load once the folder is trusted.
+  if (scope === 'project') {
+    const uncVerdict = evaluateWindowsProjectUncLink(filePath, {
+      kind: 'mcp.json',
+      isFolderTrusted: params.isFolderTrusted ?? checkHasTrustDialogAccepted(),
+      platform: params.platform,
+      lstatSyncFn: params.lstatSyncFn,
+      readlinkSyncFn: params.readlinkSyncFn,
+    })
+    if (!uncVerdict.allowed) {
+      logForDebugging(
+        `[mcp] Blocking untrusted Windows UNC link for project .mcp.json: ${filePath} -> ${uncVerdict.target}`,
+      )
+      return {
+        config: null,
+        errors: [
+          {
+            file: filePath,
+            path: '',
+            message:
+              uncVerdict.reason === 'nt_namespace'
+                ? `Refused NT device-namespace link for .mcp.json: ${filePath}`
+                : `Skipped .mcp.json linking to UNC network share until folder is trusted: ${filePath}`,
+            suggestion:
+              'Trust this folder to load project .mcp.json files linked to a UNC network share',
+            mcpErrorMetadata: {
+              scope,
+              severity: 'warning',
+            },
+          },
+        ],
+      }
+    }
+  }
 
   let configContent: string
   try {

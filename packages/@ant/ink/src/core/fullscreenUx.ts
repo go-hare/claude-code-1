@@ -10,6 +10,12 @@
  */
 import { execFileSync } from 'node:child_process'
 import { stringWidth } from './stringWidth.js'
+import {
+  type ImageProtocol,
+  isIterm2VersionAtLeast379,
+  xtversionAllowsKittyGraphics,
+} from './terminalCapabilities.js'
+import { supportsPointerShapes } from './termio/osc.js'
 import sliceAnsi from './utils/sliceAnsi.js'
 
 function isEnvExplicitlyDisabled(raw: string | undefined): boolean {
@@ -300,4 +306,152 @@ export function resolveWheelScrollAccelerationEnabled(
     return false
   }
   return true
+}
+
+/**
+ * Official 2.1.353 (#150): `CLAUDE_CODE_IMAGE_THUMBNAILS=0` turns off image
+ * thumbnails in the fullscreen transcript. Defaults to `true`.
+ */
+export function isImageThumbnailsEnvEnabled(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  return !isEnvExplicitlyDisabled(env.CLAUDE_CODE_IMAGE_THUMBNAILS)
+}
+
+export type TranscriptThumbnailEligibilityInput = {
+  isFullscreen: boolean
+  isFirstParty: boolean
+  xtversion: string | null
+  isTmux: boolean
+  kittyGraphics: boolean
+  itermImages: boolean
+  env?: NodeJS.ProcessEnv
+}
+
+/**
+ * Official 2.1.353 (#150) & 2.1.354 (#23):
+ * Resolve which terminal image protocol (if any) should render fullscreen
+ * transcript image thumbnails:
+ * - Ghostty and kitty (`'kitty'`), except on third-party providers
+ * - iTerm2 3.7.9+ (`'iterm'`), except in tmux and on third-party providers
+ * - Disabled when not fullscreen or when `CLAUDE_CODE_IMAGE_THUMBNAILS=0`
+ */
+export function resolveTranscriptImageThumbnailProtocol(
+  input: TranscriptThumbnailEligibilityInput,
+): ImageProtocol | null {
+  const env = input.env ?? process.env
+  if (!input.isFullscreen || !input.isFirstParty) return null
+  if (!isImageThumbnailsEnvEnabled(env)) return null
+
+  const term = (env.TERM ?? '').trim().toLowerCase()
+  const termProgram = (env.TERM_PROGRAM ?? '').trim().toLowerCase()
+  const isGhosttyOrKitty =
+    xtversionAllowsKittyGraphics(input.xtversion) ||
+    termProgram === 'ghostty' ||
+    termProgram === 'kitty' ||
+    term === 'xterm-ghostty' ||
+    term.includes('kitty') ||
+    Boolean(env.KITTY_WINDOW_ID)
+
+  if (isGhosttyOrKitty && input.kittyGraphics) {
+    return 'kitty'
+  }
+
+  if (
+    !input.isTmux &&
+    !env.TMUX &&
+    isIterm2VersionAtLeast379(input.xtversion) &&
+    input.itermImages
+  ) {
+    return 'iterm'
+  }
+
+  return null
+}
+
+/**
+ * Official 2.1.353 (#150): compact thumbnail dimensions vs click-to-enlarge dimensions.
+ */
+export function computeThumbnailDimensions(opts: {
+  enlarged: boolean
+  maxColumns?: number
+}): { columns: number; rows: number } {
+  const cap = Math.max(8, Math.floor(opts.maxColumns ?? 60))
+  if (opts.enlarged) {
+    return { columns: Math.min(48, cap), rows: 18 }
+  }
+  return { columns: Math.min(16, cap), rows: 6 }
+}
+
+/**
+ * Official 2.1.353 (#151): link address hover tooltips in fullscreen mode,
+ * except on third-party providers.
+ */
+export function isLinkHoverTooltipEnabled(opts: {
+  isFullscreen: boolean
+  isFirstParty: boolean
+}): boolean {
+  return opts.isFullscreen && opts.isFirstParty
+}
+
+/**
+ * Official 2.1.353 (#151): format a hovered link URL for the floating tooltip
+ * overlay, clamping to `maxWidth` with a trailing ellipsis.
+ */
+export function formatLinkTooltipText(url: string, maxWidth: number): string {
+  const clean = url.replace(/[\r\n\t]+/g, ' ').trim()
+  if (maxWidth <= 0 || clean.length === 0) return ''
+  const padded = ` ${clean} `
+  if (stringWidth(padded) <= maxWidth) return padded
+  if (maxWidth <= 3) return padded.slice(0, maxWidth)
+  const budget = maxWidth - 3 // leading space + ellipsis + trailing space
+  let acc = ''
+  let w = 0
+  for (const ch of clean) {
+    const cw = stringWidth(ch)
+    if (w + cw > budget) break
+    acc += ch
+    w += cw
+  }
+  return ` ${acc}… `
+}
+
+/**
+ * Official 2.1.353 (#151): compute `(col, row)` placement for a link hover
+ * tooltip so it sits 1 row above the hovered link (or 1 row below when on row 0)
+ * and stays inside screen bounds.
+ */
+export function computeLinkTooltipPosition(opts: {
+  anchorCol: number
+  anchorRow: number
+  tooltipWidth: number
+  screenWidth: number
+  screenHeight: number
+}): { col: number; row: number } | null {
+  const { anchorCol, anchorRow, tooltipWidth, screenWidth, screenHeight } = opts
+  if (tooltipWidth <= 0 || screenWidth <= 0 || screenHeight <= 1) return null
+  const row =
+    anchorRow > 0
+      ? anchorRow - 1
+      : anchorRow + 1 < screenHeight
+        ? anchorRow + 1
+        : -1
+  if (row < 0) return null
+  const maxCol = Math.max(0, screenWidth - tooltipWidth)
+  const col = Math.max(0, Math.min(anchorCol, maxCol))
+  return { col, row }
+}
+
+/**
+ * Official 2.1.353 (#152): determine whether OSC 22 hand pointer shapes should
+ * be emitted in fullscreen mode (Ghostty, kitty, foot; first-party only).
+ */
+export function shouldEnableHandPointer(opts: {
+  isFullscreen: boolean
+  isFirstParty: boolean
+  xtversion?: string | null
+  env?: NodeJS.ProcessEnv
+}): boolean {
+  if (!opts.isFullscreen || !opts.isFirstParty) return false
+  return supportsPointerShapes({ xtversion: opts.xtversion, env: opts.env })
 }

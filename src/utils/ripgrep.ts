@@ -5,6 +5,7 @@ import { homedir } from 'os'
 import * as path from 'path'
 import { logEvent } from 'src/services/analytics/index.js'
 import { isInBundledMode } from './bundledMode.js'
+import { registerCleanup } from './cleanupRegistry.js'
 import { logForDebugging } from './debug.js'
 import { distRoot } from './distRoot.js'
 import { isEnvDefinedFalsy, parsePositiveEnvInt } from './envUtils.js'
@@ -871,6 +872,25 @@ export async function ripGrep(
     logError(error)
   })
 
+  // Official 2.1.352 (#339): On Windows, reuse one search process for Grep and
+  // Glob across all providers (including Bedrock, Vertex, and Foundry) unless
+  // opted out via USE_BUILTIN_RIPGREP=0 with system `rg` on PATH.
+  if (
+    shouldReuseWindowsRipgrepProcess({
+      mode: getRipgrepConfig().mode,
+    })
+  ) {
+    const reused = await tryRunThroughWindowsRipgrepPool(
+      args,
+      target,
+      abortSignal,
+      options,
+    )
+    if (reused !== null) {
+      return reused
+    }
+  }
+
   return new Promise((resolve, reject) => {
     const handleResult = (
       error: ExecFileException | null,
@@ -1361,4 +1381,425 @@ async function codesignRipgrepIfNecessary() {
   } catch (e) {
     logError(e)
   }
+}
+
+// ============================================================================
+// Official 2.1.352 (#339): Windows reusable search process for Grep & Glob
+// (enabled across all providers including Bedrock, Vertex, and Foundry;
+// opt out by setting USE_BUILTIN_RIPGREP=0 with system `rg` on PATH).
+// ============================================================================
+
+export const WINDOWS_RIPGREP_IDLE_TIMEOUT_MS = 60_000
+
+export type WindowsRipgrepSearchRequest = {
+  args: string[]
+  target: string
+  cwd?: string
+  rgPath: string
+  rgArgs: string[]
+}
+
+export type WindowsRipgrepSearchResponse = {
+  code: number
+  stdout: string
+  stderr: string
+}
+
+export type WindowsRipgrepWorkerTransport = {
+  pid?: number
+  isAlive: () => boolean
+  run: (
+    request: WindowsRipgrepSearchRequest,
+    abortSignal: AbortSignal,
+  ) => Promise<WindowsRipgrepSearchResponse>
+  dispose: () => void
+}
+
+export type WindowsRipgrepWorkerFactory = (
+  rgPath: string,
+  rgArgs: string[],
+) => WindowsRipgrepWorkerTransport | null
+
+export type WindowsRipgrepPoolStats = {
+  spawnCount: number
+  reuseCount: number
+  fallbackCount: number
+  active: boolean
+  lastUsedAt: number | null
+}
+
+type WindowsRipgrepPoolHostState = {
+  worker: WindowsRipgrepWorkerTransport | null
+  workerRgPath: string | null
+  idleTimer: ReturnType<typeof setTimeout> | null
+  unregisterCleanup: (() => void) | null
+  queue: Promise<void>
+  spawnCount: number
+  reuseCount: number
+  fallbackCount: number
+  lastUsedAt: number | null
+  customFactory: WindowsRipgrepWorkerFactory | null
+  platformOverrideForTesting: NodeJS.Platform | 'windows' | null
+}
+
+const windowsRipgrepPoolSlot = new HostSlot<WindowsRipgrepPoolHostState>(
+  () => ({
+    worker: null,
+    workerRgPath: null,
+    idleTimer: null,
+    unregisterCleanup: null,
+    queue: Promise.resolve(),
+    spawnCount: 0,
+    reuseCount: 0,
+    fallbackCount: 0,
+    lastUsedAt: null,
+    customFactory: null,
+    platformOverrideForTesting: null,
+  }),
+)
+
+function getWindowsRipgrepPoolState(): WindowsRipgrepPoolHostState {
+  return windowsRipgrepPoolSlot.of(getBootstrapSessionHost())
+}
+
+/**
+ * Official 2.1.352 (#339): Decide whether Grep/Glob should reuse a single
+ * search process on Windows. Enabled across all API providers (including
+ * Bedrock, Vertex, and Foundry) and when telemetry is disabled; opted out when
+ * `USE_BUILTIN_RIPGREP=0` and `rg` is available on `PATH`.
+ */
+export function shouldReuseWindowsRipgrepProcess(opts?: {
+  platform?: NodeJS.Platform | 'windows'
+  env?: NodeJS.ProcessEnv
+  mode?: RipgrepConfig['mode']
+  hasSystemRg?: boolean
+  provider?: string
+}): boolean {
+  const hostState = getWindowsRipgrepPoolState()
+  const platform =
+    opts?.platform ?? hostState.platformOverrideForTesting ?? process.platform
+  if (platform !== 'win32' && platform !== 'windows') {
+    return false
+  }
+  const env = opts?.env ?? process.env
+  if (isEnvDefinedFalsy(env.USE_BUILTIN_RIPGREP)) {
+    const systemRgPresent =
+      opts?.hasSystemRg ??
+      (opts?.mode === 'system' || findExecutable('rg', []).cmd !== 'rg')
+    if (systemRgPresent) {
+      return false
+    }
+  }
+  // Explicitly provider-agnostic (firstParty, bedrock, vertex, foundry, etc.)
+  void opts?.provider
+  return true
+}
+
+/**
+ * Default persistent Windows search broker worker: spawns a single long-lived
+ * helper process (node/bun runtime script) that receives JSON search requests
+ * over stdin and returns framed JSON responses over stdout, reusing one host
+ * broker process across Grep & Glob calls without per-call process setup.
+ * Returns `null` when unavailable so callers fall back to `ripGrepRaw`.
+ */
+function createDefaultWindowsRipgrepWorker(
+  rgPath: string,
+  rgArgs: string[],
+): WindowsRipgrepWorkerTransport | null {
+  if (process.platform !== 'win32') {
+    return null
+  }
+  const brokerScript = [
+    "const { spawn } = require('child_process');",
+    "const readline = require('readline');",
+    'const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });',
+    'rl.on("line", line => {',
+    '  if (!line.trim()) return;',
+    '  let req; try { req = JSON.parse(line); } catch { return; }',
+    '  const child = spawn(req.rgPath, [...(req.rgArgs || []), ...(req.args || []), req.target], { cwd: req.cwd || undefined, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });',
+    '  let stdout = "", stderr = "";',
+    '  child.stdout.on("data", d => { if (stdout.length < 20000000) stdout += d.toString(); });',
+    '  child.stderr.on("data", d => { if (stderr.length < 20000000) stderr += d.toString(); });',
+    '  child.on("error", err => { process.stdout.write(JSON.stringify({ id: req.id, code: -1, stdout, stderr: String(err) }) + "\\n"); });',
+    '  child.on("close", code => { process.stdout.write(JSON.stringify({ id: req.id, code: code ?? 1, stdout, stderr }) + "\\n"); });',
+    '});',
+  ].join(' ')
+
+  let child: ChildProcess
+  try {
+    child = spawn(process.execPath, ['-e', brokerScript], {
+      env: internalToolSubprocessEnv(),
+      stdio: ['pipe', 'pipe', 'ignore'],
+      windowsHide: true,
+    })
+  } catch {
+    return null
+  }
+
+  let alive = true
+  let nextId = 1
+  const pending = new Map<
+    number,
+    {
+      resolve: (res: WindowsRipgrepSearchResponse) => void
+      reject: (err: Error) => void
+    }
+  >()
+  let buffer = ''
+
+  const failAll = (err: Error) => {
+    alive = false
+    for (const entry of pending.values()) {
+      entry.reject(err)
+    }
+    pending.clear()
+  }
+
+  child.stdout?.on('data', (chunk: Buffer) => {
+    buffer += chunk.toString('utf8')
+    let idx = buffer.indexOf('\n')
+    while (idx !== -1) {
+      const line = buffer.slice(0, idx)
+      buffer = buffer.slice(idx + 1)
+      if (line.trim()) {
+        try {
+          const parsed = JSON.parse(line) as {
+            id: number
+            code: number
+            stdout: string
+            stderr: string
+          }
+          const waiter = pending.get(parsed.id)
+          if (waiter) {
+            pending.delete(parsed.id)
+            waiter.resolve({
+              code: parsed.code,
+              stdout: parsed.stdout,
+              stderr: parsed.stderr,
+            })
+          }
+        } catch {
+          // Ignore malformed framing line
+        }
+      }
+      idx = buffer.indexOf('\n')
+    }
+  })
+
+  child.once('error', err => failAll(err))
+  child.once('exit', () => failAll(new Error('Windows ripgrep worker exited')))
+
+  // Keep reference to rgPath/rgArgs for diagnostics
+  void rgPath
+  void rgArgs
+
+  return {
+    pid: child.pid,
+    isAlive: () =>
+      alive &&
+      child.pid !== undefined &&
+      child.exitCode === null &&
+      child.signalCode === null,
+    run: (request, abortSignal) =>
+      new Promise<WindowsRipgrepSearchResponse>((resolve, reject) => {
+        if (abortSignal.aborted) {
+          const abortErr = new Error('The operation was aborted')
+          abortErr.name = 'AbortError'
+          reject(abortErr)
+          return
+        }
+        if (!alive || !child.stdin || child.stdin.destroyed) {
+          reject(new Error('Windows ripgrep worker is not alive'))
+          return
+        }
+        const id = nextId++
+        const onAbort = () => {
+          if (pending.delete(id)) {
+            const abortErr = new Error('The operation was aborted')
+            abortErr.name = 'AbortError'
+            reject(abortErr)
+          }
+        }
+        abortSignal.addEventListener('abort', onAbort, { once: true })
+        pending.set(id, {
+          resolve: res => {
+            abortSignal.removeEventListener('abort', onAbort)
+            resolve(res)
+          },
+          reject: err => {
+            abortSignal.removeEventListener('abort', onAbort)
+            reject(err)
+          },
+        })
+        child.stdin.write(JSON.stringify({ id, ...request }) + '\n')
+      }),
+    dispose: () => {
+      alive = false
+      try {
+        child.stdin?.end()
+      } catch {
+        // ignore
+      }
+      try {
+        child.kill()
+      } catch {
+        // ignore
+      }
+      failAll(new Error('Windows ripgrep worker disposed'))
+    },
+  }
+}
+
+export function disposeWindowsRipgrepPool(): void {
+  const state = getWindowsRipgrepPoolState()
+  if (state.idleTimer !== null) {
+    clearTimeout(state.idleTimer)
+    state.idleTimer = null
+  }
+  if (state.worker !== null) {
+    state.worker.dispose()
+    state.worker = null
+    state.workerRgPath = null
+  }
+  state.unregisterCleanup?.()
+  state.unregisterCleanup = null
+}
+
+function scheduleWindowsRipgrepIdleDispose(
+  state: WindowsRipgrepPoolHostState,
+): void {
+  if (state.idleTimer !== null) {
+    clearTimeout(state.idleTimer)
+  }
+  state.idleTimer = setTimeout(() => {
+    disposeWindowsRipgrepPool()
+  }, WINDOWS_RIPGREP_IDLE_TIMEOUT_MS)
+  state.idleTimer.unref?.()
+}
+
+async function tryRunThroughWindowsRipgrepPool(
+  args: string[],
+  target: string,
+  abortSignal: AbortSignal,
+  options?: RipGrepOptions,
+): Promise<string[] | null> {
+  const state = getWindowsRipgrepPoolState()
+  const { rgPath, rgArgs } = ripgrepCommand()
+  const factory = state.customFactory ?? createDefaultWindowsRipgrepWorker
+
+  const runOnPool = async (): Promise<string[] | null> => {
+    let worker = state.worker
+    if (worker === null || !worker.isAlive() || state.workerRgPath !== rgPath) {
+      if (worker !== null) {
+        worker.dispose()
+        state.worker = null
+      }
+      worker = factory(rgPath, rgArgs)
+      if (worker === null) {
+        state.fallbackCount++
+        return null
+      }
+      state.worker = worker
+      state.workerRgPath = rgPath
+      state.spawnCount++
+      if (state.unregisterCleanup === null) {
+        state.unregisterCleanup = registerCleanup(() => {
+          disposeWindowsRipgrepPool()
+        })
+      }
+    } else {
+      state.reuseCount++
+    }
+    state.lastUsedAt = Date.now()
+    scheduleWindowsRipgrepIdleDispose(state)
+
+    try {
+      const res = await worker.run(
+        { args, target, cwd: options?.cwd, rgPath, rgArgs },
+        abortSignal,
+      )
+      if (res.code === 0) {
+        if (options?.rejectOnPartial && res.stdout.length >= MAX_BUFFER_SIZE) {
+          throw new RipgrepTimeoutError(
+            'Ripgrep output exceeded the output buffer and was truncated.',
+            [],
+          )
+        }
+        return res.stdout
+          .trim()
+          .split('\n')
+          .map(line => line.replace(/\r$/, ''))
+          .filter(Boolean)
+      }
+      if (res.code === 1) {
+        return []
+      }
+      if (
+        options?.rejectOnInputError &&
+        res.code === 2 &&
+        RIPGREP_INPUT_ERROR_RE.test(res.stderr)
+      ) {
+        throw new RipgrepUsageError(res.stderr)
+      }
+      // Fall back to direct ripGrepRaw on unexpected worker failure codes
+      state.fallbackCount++
+      return null
+    } catch (err) {
+      if (
+        err instanceof RipgrepTimeoutError ||
+        err instanceof RipgrepUsageError ||
+        (err instanceof Error && err.name === 'AbortError')
+      ) {
+        throw err
+      }
+      // Dispose unhealthy worker and fall back cleanly to one-shot ripGrepRaw
+      if (state.worker === worker) {
+        worker.dispose()
+        state.worker = null
+        state.workerRgPath = null
+      }
+      state.fallbackCount++
+      return null
+    }
+  }
+
+  // Serialize requests over the single reusable search process
+  const resultPromise = state.queue.then(runOnPool, runOnPool)
+  state.queue = resultPromise.then(
+    () => undefined,
+    () => undefined,
+  )
+  return resultPromise
+}
+
+export function getWindowsRipgrepPoolStats(): WindowsRipgrepPoolStats {
+  const state = getWindowsRipgrepPoolState()
+  return {
+    spawnCount: state.spawnCount,
+    reuseCount: state.reuseCount,
+    fallbackCount: state.fallbackCount,
+    active: state.worker !== null && state.worker.isAlive(),
+    lastUsedAt: state.lastUsedAt,
+  }
+}
+
+export function setWindowsRipgrepWorkerFactoryForTesting(
+  factory: WindowsRipgrepWorkerFactory | null,
+  platformOverride: NodeJS.Platform | 'windows' | null = null,
+): void {
+  const state = getWindowsRipgrepPoolState()
+  disposeWindowsRipgrepPool()
+  state.customFactory = factory
+  state.platformOverrideForTesting = platformOverride
+}
+
+export function resetWindowsRipgrepPoolForTesting(): void {
+  const state = getWindowsRipgrepPoolState()
+  disposeWindowsRipgrepPool()
+  state.spawnCount = 0
+  state.reuseCount = 0
+  state.fallbackCount = 0
+  state.lastUsedAt = null
+  state.customFactory = null
+  state.platformOverrideForTesting = null
 }

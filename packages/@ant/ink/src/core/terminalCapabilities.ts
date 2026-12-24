@@ -357,6 +357,27 @@ export function isIterm2VersionAtLeast35(xtversion: string | null): boolean {
   return major > 3 || (major === 3 && minor >= 5)
 }
 
+/**
+ * Official 2.1.354 (#23): iTerm2 3.7.9+ supports fullscreen transcript image
+ * thumbnails (outside tmux and on first-party providers).
+ */
+export function isIterm2VersionAtLeast379(xtversion: string | null): boolean {
+  if (xtversion === null || !/^iTerm2\s/.test(xtversion)) return false
+  const match = xtversion
+    .slice(6)
+    .trim()
+    .match(/^(\d+)\.(\d+)(?:\.(\d+))?/)
+  if (!match) return false
+  const major = Number(match[1])
+  const minor = Number(match[2])
+  const patch = match[3] !== undefined ? Number(match[3]) : 0
+  return (
+    major > 3 ||
+    (major === 3 && minor > 7) ||
+    (major === 3 && minor === 7 && patch >= 9)
+  )
+}
+
 function itermImagesSeed(input: {
   terminal: string | null
   bgWorker: boolean

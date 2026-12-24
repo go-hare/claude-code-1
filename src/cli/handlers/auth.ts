@@ -14,6 +14,7 @@ import {
   getAnthropicApiKeyWithSource,
   getAuthTokenSource,
   getCredentialExpiresAtField,
+  getEnterpriseAdminConsoleExpiryInfo,
   getNonOrigin403HintFromError,
   getOauthAccountInfo,
   getOAuthRefreshExitWaitMs,
@@ -705,6 +706,12 @@ export async function authStatus(opts: {
     if (!hasAuthProperty && hasApiKeyEnvVar) {
       process.stdout.write('API key: ANTHROPIC_API_KEY\n')
     }
+    const adminExpiry = getEnterpriseAdminConsoleExpiryInfo()
+    if (adminExpiry?.isWithinWarningWindow) {
+      process.stdout.write(
+        `${formatCliWarning(adminExpiry.warningMessage, '')}\n`,
+      )
+    }
     if (!loggedIn) {
       process.stdout.write(
         'Not logged in. Run claude auth login to authenticate.\n',
@@ -718,14 +725,26 @@ export async function authStatus(opts: {
         : hasApiKeyEnvVar
           ? 'ANTHROPIC_API_KEY'
           : null
+    const adminExpiry = getEnterpriseAdminConsoleExpiryInfo()
+    const credentialExpiresAt =
+      getCredentialExpiresAtField().credential_expires_at ??
+      adminExpiry?.expiresAtIso ??
+      null
     const output: Record<string, string | boolean | string[] | null> = {
       loggedIn,
       authMethod,
       apiProvider,
       projectsDirectory: resolveStatusProjectsDirectory(),
       configDirectory: getClaudeConfigHomeDir(),
-      loginExpiresAt:
-        getCredentialExpiresAtField().credential_expires_at ?? null,
+      loginExpiresAt: credentialExpiresAt,
+      ...(adminExpiry
+        ? {
+            loginExpiresDate: adminExpiry.expiresDate,
+            ...(adminExpiry.isWithinWarningWindow
+              ? { loginExpiryWarning: adminExpiry.warningMessage }
+              : {}),
+          }
+        : {}),
     }
     const allowedProviders = getAllowedProviders()
     if (allowedProviders !== undefined) {

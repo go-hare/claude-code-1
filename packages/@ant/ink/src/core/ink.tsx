@@ -46,11 +46,14 @@ import {
   dispatchPointer,
   findPointerHoverTarget,
   findScrollBoxAncestor,
+  hasInteractiveClickTarget,
   hitPointerHover,
   hitTest,
   nodeContainsPoint,
   nodeHasWheelHandler,
 } from './hit-test.js';
+import { shouldEnableHandPointer } from './fullscreenUx.js';
+import { getInkHostAdapter } from './hostAdapter.js';
 import { Ns } from './instances.js';
 import { FrameScheduler } from './frame-scheduler.js';
 import { LayoutController } from './layout-controller.js';
@@ -128,6 +131,7 @@ import { eraseViewportInPlace } from './clearTerminal.js';
 import {
   getCellPixels,
   getMousePixelsSupported,
+  getXtversionName,
   isITerm2OrTmuxXtversion,
   isSynchronizedOutputSupported,
   isXtermJs,
@@ -191,7 +195,7 @@ import {
   SHOW_CURSOR,
   type MouseTrackingMode,
 } from './termio/dec.js';
-import { LINK_END, printsUnknownSequences, setClipboard } from './termio/osc.js';
+import { LINK_END, type PointerShape, printsUnknownSequences, setClipboard, setPointerShapeSeq } from './termio/osc.js';
 import { TerminalWriteProvider } from '../hooks/useTerminalNotification.js';
 
 // Alt-screen: renderer.ts sets cursor.visible = !isTTY || screen.height===0,
@@ -573,8 +577,18 @@ export default class Ink {
    * frames until content above them changes (or growth exceeds KC=3).
    */
   private srHeldAnnouncements: string[] = [];
-  /** densable `BXo` — `a.CLAUDE_AX_REWRITE_HELD_ANNOUNCEMENT??!1`. */
-  private srRewriteHeldAnnouncement = Boolean(process.env.CLAUDE_AX_REWRITE_HELD_ANNOUNCEMENT ?? false);
+  /**
+   * densable `BXo` + Official 2.1.353 (#226): default true in macOS Terminal
+   * (`Apple_Terminal`) so held VoiceOver announcements (e.g. permission mode
+   * changes and finished replies) survive concurrent UI updates.
+   */
+  private srRewriteHeldAnnouncement =
+    process.env.CLAUDE_AX_REWRITE_HELD_ANNOUNCEMENT !== undefined
+      ? process.env.CLAUDE_AX_REWRITE_HELD_ANNOUNCEMENT !== '0' &&
+        process.env.CLAUDE_AX_REWRITE_HELD_ANNOUNCEMENT !== 'false'
+      : process.env.TERM_PROGRAM === 'Apple_Terminal';
+  /** Official 2.1.353 (#152): active OSC 22 pointer shape in fullscreen mode. */
+  private currentPointerShape: PointerShape = 'default';
   /** densable `KC` — max extra held-announcement rows before drop. */
   private static readonly SR_HELD_ANNOUNCEMENT_MAX_EXTRA = 3;
   /** Official prevScreenReaderLines — last written SR frame lines. */
@@ -3882,11 +3896,47 @@ export default class Ink {
     this.pointer.hoverFollowStreak = 0;
     this.pointer.hoverFollowHeldUntil = 0;
     dispatchHover(this.rootNode, col, row, this.pointer.hoveredNodes, this.frontFrame.screen);
+    this.updatePointerShape(col, row);
+  }
+
+  /**
+   * Official 2.1.353 (#152): emit OSC 22 hand pointer (`pointer` / `default`)
+   * over clickable buttons and hyperlinks in fullscreen mode on Ghostty, kitty,
+   * and foot (first-party providers only).
+   */
+  updatePointerShape(col: number, row: number): void {
+    const enabled =
+      this.altScreenActive &&
+      this.isHoverTracked() &&
+      shouldEnableHandPointer({
+        isFullscreen: this.altScreenActive,
+        isFirstParty: getInkHostAdapter().isFirstPartyProvider?.() ?? true,
+        xtversion: getXtversionName(),
+      });
+    if (!enabled) {
+      this.resetPointerShape();
+      return;
+    }
+    const overLink = this.overlays.hoveredLink !== undefined;
+    const hit = overLink ? null : hitTest(this.rootNode, col, row);
+    const nextShape: PointerShape = overLink || hasInteractiveClickTarget(hit) ? 'pointer' : 'default';
+    if (nextShape === this.currentPointerShape) return;
+    this.currentPointerShape = nextShape;
+    const seq = setPointerShapeSeq(nextShape);
+    if (seq) this.writeContent(seq);
+  }
+
+  private resetPointerShape(): void {
+    if (this.currentPointerShape === 'default') return;
+    this.currentPointerShape = 'default';
+    const seq = setPointerShapeSeq('default');
+    if (seq) this.writeContent(seq);
   }
 
   forgetPointer(): void {
     this.pointer.clearHoverCoords();
     this.overlays.clearHoveredLink();
+    this.resetPointerShape();
     const app = this.appRef.current;
     if (app !== null) {
       app.lastHoverCol = -1;

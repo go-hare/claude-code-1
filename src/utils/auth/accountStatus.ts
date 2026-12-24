@@ -804,3 +804,106 @@ export function isEnterpriseAdminConsoleSignIn(): boolean {
   }
   return false
 }
+
+/** Official 2.1.347 (#521): Warn in the last 7 days before an Enterprise Admin Console sign-in expires. */
+export const ENTERPRISE_ADMIN_CONSOLE_EXPIRY_WARNING_DAYS = 7
+const MS_PER_DAY = 86_400_000
+
+export type EnterpriseAdminConsoleExpiryInfo = {
+  expiresAtMs: number
+  expiresAtIso: string
+  /** YYYY-MM-DD calendar date shown in `claude auth status` and warnings. */
+  expiresDate: string
+  daysRemaining: number
+  isWithinWarningWindow: boolean
+  warningMessage: string
+}
+
+/**
+ * Official 2.1.347 (#521): Compute Enterprise Admin Console sign-in expiry
+ * info and the 7-day pre-expiry warning message for startup, `claude -p`
+ * stderr, and `claude auth status`.
+ */
+export function getEnterpriseAdminConsoleExpiryInfo(opts?: {
+  expiresAtMs?: number | null
+  isAdminConsole?: boolean
+  nowMs?: number
+}): EnterpriseAdminConsoleExpiryInfo | null {
+  const isAdmin = opts?.isAdminConsole ?? isEnterpriseAdminConsoleSignIn()
+  if (!isAdmin) {
+    return null
+  }
+
+  let expiresAtMs = opts?.expiresAtMs ?? null
+  if (expiresAtMs === null) {
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const { getActiveGatewayIdpSession } =
+        require('../../services/oauth/gatewayIdp.js') as typeof import('../../services/oauth/gatewayIdp.js')
+      const session =
+        getActiveGatewayIdpSession('firstParty') ??
+        getActiveGatewayIdpSession('bedrock')
+      if (
+        session &&
+        typeof session.tokens?.expiresAtMs === 'number' &&
+        Number.isFinite(session.tokens.expiresAtMs)
+      ) {
+        expiresAtMs = session.tokens.expiresAtMs
+      }
+    } catch {
+      // Optional module
+    }
+  }
+  if (expiresAtMs === null) {
+    const loginExp = getLoginExpirationDate()
+    if (loginExp) {
+      expiresAtMs = loginExp.getTime()
+    }
+  }
+  if (
+    expiresAtMs === null ||
+    typeof expiresAtMs !== 'number' ||
+    !Number.isFinite(expiresAtMs) ||
+    expiresAtMs <= 0
+  ) {
+    return null
+  }
+
+  const nowMs = opts?.nowMs ?? Date.now()
+  const remainingMs = expiresAtMs - nowMs
+  const expiresObj = new Date(expiresAtMs)
+  const expiresAtIso = expiresObj.toISOString()
+  const expiresDate = expiresAtIso.slice(0, 10)
+  const daysRemaining = Math.max(0, Math.ceil(remainingMs / MS_PER_DAY))
+  const isWithinWarningWindow =
+    remainingMs > 0 &&
+    remainingMs <= ENTERPRISE_ADMIN_CONSOLE_EXPIRY_WARNING_DAYS * MS_PER_DAY
+
+  const dayLabel = daysRemaining === 1 ? '1 day' : `${daysRemaining} days`
+  const warningMessage = `Your Enterprise Admin Console sign-in expires on ${expiresDate} (${dayLabel} remaining). Run \`claude auth login\` to renew it.`
+
+  return {
+    expiresAtMs,
+    expiresAtIso,
+    expiresDate,
+    daysRemaining,
+    isWithinWarningWindow,
+    warningMessage,
+  }
+}
+
+/**
+ * Official 2.1.347 (#521): Return the startup / `claude -p` stderr warning
+ * string when an Enterprise Admin Console sign-in is within 7 days of expiring.
+ */
+export function getEnterpriseAdminConsoleExpiryStartupWarning(opts?: {
+  expiresAtMs?: number | null
+  isAdminConsole?: boolean
+  nowMs?: number
+}): string | null {
+  const info = getEnterpriseAdminConsoleExpiryInfo(opts)
+  if (!info || !info.isWithinWarningWindow) {
+    return null
+  }
+  return info.warningMessage
+}

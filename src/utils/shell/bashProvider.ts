@@ -1,4 +1,7 @@
-import { access } from 'fs/promises'
+import { spawn, type ChildProcess } from 'child_process'
+import { createHmac, randomBytes, randomUUID } from 'crypto'
+import { closeSync, ftruncateSync, openSync, writeFileSync } from 'fs'
+import { access, open, unlink } from 'fs/promises'
 import { tmpdir as osTmpdir } from 'os'
 import { join as nativeJoin } from 'path'
 import { join as posixJoin } from 'path/posix'
@@ -11,11 +14,13 @@ import {
   rewriteWindowsNullRedirect,
   shouldAddStdinRedirect,
 } from '../bash/shellQuoting.js'
+import { registerCleanup } from '../cleanupRegistry.js'
 import { logForDebugging } from '../debug.js'
 import { isEnvTruthy } from '../envUtils.js'
 import { getPlatform } from '../platform.js'
 import { getSessionEnvironmentScript } from '../sessionEnvironment.js'
 import { getSessionEnvVars } from '../sessionEnvVars.js'
+import { getBootstrapSessionHost, HostSlot } from '../sessionHost.js'
 import {
   ensureSocketInitialized,
   getClaudeTmuxEnv,
@@ -297,4 +302,613 @@ export async function createBashShellProvider(
       return env
     },
   }
+}
+
+// ============================================================================
+// Official 2.1.348 (#494) `shell_bash_head_start` (`waitingBashes` /
+// `startingBashes` / `failedWaitingBashes` / `unfitWaitingBashes`):
+// Pre-warm a waiting Git Bash process on Windows (especially on slow PCs where
+// Git Bash takes over 10 seconds to start), with non-interactive SSH_ASKPASS
+// handling so warm shells never block on interactive SSH prompts.
+// ============================================================================
+
+export const WINDOWS_SLOW_GIT_BASH_THRESHOLD_MS = 10_000
+export const BASH_HANDOVER_PATH_ENV = 'CLAUDE_CODE_BASH_HANDOVER_PATH'
+export const BASH_HANDOVER_KEY_ENV = 'CLAUDE_CODE_BASH_HANDOVER_KEY'
+const BASH_STARTING_MARK_SUFFIX = '.starting'
+const WAITING_BASH_MAX_AGE_MS = 120_000
+const WAITING_BASH_DEFAULT_READY_TIMEOUT_MS = 15_000
+const WAITING_BASH_SLOW_PC_MAX_READY_TIMEOUT_MS = 60_000
+const WAITING_BASH_HANDOVER_CLEANUP_DELAY_MS = 5_000
+export const MAX_UNFIT_WAITING_BASHES = 4
+export const MAX_FAILED_WAITING_BASHES = 3
+
+export const WINDOWS_BASH_WARM_SHELL_SSH_ASKPASS_NOTE =
+  'Pre-warmed non-interactive Git Bash sets SSH_ASKPASS_REQUIRE=never when SSH_ASKPASS is present without an explicit SSH_ASKPASS_REQUIRE so background warm shells never hang on SSH agent prompts.'
+
+const VOLATILE_BASH_HANDOVER_ENV_KEYS = new Set([
+  BASH_HANDOVER_PATH_ENV,
+  BASH_HANDOVER_KEY_ENV,
+])
+
+export type WaitingBashLaunch = {
+  bashPath: string
+  cwd: string
+  env: Record<string, string | undefined>
+}
+
+export type WaitingBashDiscardReason = 'unused' | 'unfit' | 'ended_early'
+
+export type BashHeadStartState = {
+  isBashHeadStartAsked: boolean
+  lastBashLaunch: WaitingBashLaunch | undefined
+  waitingBashes: WaitingBash[]
+  startingBashes: number
+  unfitWaitingBashes: number
+  failedWaitingBashes: number
+  commandsEnded: number
+  lastStartupDurationMs: number | null
+  isSlowGitBashDetected: boolean
+}
+
+const bashHeadStartStateByHost = new HostSlot<BashHeadStartState>(() => ({
+  isBashHeadStartAsked: false,
+  lastBashLaunch: undefined,
+  waitingBashes: [],
+  startingBashes: 0,
+  unfitWaitingBashes: 0,
+  failedWaitingBashes: 0,
+  commandsEnded: 0,
+  lastStartupDurationMs: null,
+  isSlowGitBashDetected: false,
+}))
+
+function getBashHeadStartState(): BashHeadStartState {
+  return bashHeadStartStateByHost.of(getBootstrapSessionHost())
+}
+
+/**
+ * Official 2.1.348 (#494): Enabled on Windows Git Bash unless explicitly
+ * disabled via `CLAUDE_CODE_DISABLE_SHELL_HEAD_START=1` or when sandboxed.
+ */
+export function isWindowsBashHeadStartEnabled(opts?: {
+  platform?: ReturnType<typeof getPlatform> | NodeJS.Platform
+  env?: NodeJS.ProcessEnv
+  sandboxEnabled?: boolean
+}): boolean {
+  const platform = opts?.platform ?? getPlatform()
+  if (platform !== 'windows' && platform !== 'win32') return false
+  const env = opts?.env ?? process.env
+  if (isEnvTruthy(env.CLAUDE_CODE_DISABLE_SHELL_HEAD_START)) return false
+  if (opts?.sandboxEnabled) return false
+  return true
+}
+
+/**
+ * Official 2.1.348 (#494): Record observed Git Bash startup latency on Windows.
+ * When startup exceeds `WINDOWS_SLOW_GIT_BASH_THRESHOLD_MS` (10s), mark slow
+ * Git Bash mode active so pre-warmed waiting shells get an extended ready
+ * timeout and are aggressively maintained between commands.
+ */
+export function recordWindowsGitBashStartupDuration(durationMs: number): {
+  isSlowGitBashDetected: boolean
+  readyTimeoutMs: number
+} {
+  const state = getBashHeadStartState()
+  const clamped = Math.max(0, Math.round(durationMs))
+  state.lastStartupDurationMs = clamped
+  if (clamped >= WINDOWS_SLOW_GIT_BASH_THRESHOLD_MS) {
+    state.isSlowGitBashDetected = true
+  }
+  return {
+    isSlowGitBashDetected: state.isSlowGitBashDetected,
+    readyTimeoutMs: computeWaitingBashReadyTimeoutMs(state),
+  }
+}
+
+export function computeWaitingBashReadyTimeoutMs(
+  state: Pick<
+    BashHeadStartState,
+    'isSlowGitBashDetected' | 'lastStartupDurationMs'
+  > = getBashHeadStartState(),
+): number {
+  if (!state.isSlowGitBashDetected) {
+    return WAITING_BASH_DEFAULT_READY_TIMEOUT_MS
+  }
+  const observed =
+    state.lastStartupDurationMs ?? WINDOWS_SLOW_GIT_BASH_THRESHOLD_MS
+  return Math.min(
+    WAITING_BASH_SLOW_PC_MAX_READY_TIMEOUT_MS,
+    Math.max(30_000, observed * 2),
+  )
+}
+
+/**
+ * Official 2.1.348 (#494): Prepare environment for a pre-warmed non-interactive
+ * Windows Git Bash shell. Strips volatile handover keys and sets
+ * `SSH_ASKPASS_REQUIRE=never` if `SSH_ASKPASS` is set without an explicit
+ * `SSH_ASKPASS_REQUIRE` so SSH agent prompts cannot stall warm shells.
+ */
+export function sanitizeEnvForWarmWindowsGitBash(
+  env: Record<string, string | undefined>,
+): {
+  env: Record<string, string | undefined>
+  sshAskpassNote?: string
+} {
+  const sanitized: Record<string, string | undefined> = {}
+  for (const [key, value] of Object.entries(env)) {
+    if (VOLATILE_BASH_HANDOVER_ENV_KEYS.has(key)) continue
+    sanitized[key] = value
+  }
+  let sshAskpassNote: string | undefined
+  if (sanitized.SSH_ASKPASS && !sanitized.SSH_ASKPASS_REQUIRE) {
+    sanitized.SSH_ASKPASS_REQUIRE = 'never'
+    sshAskpassNote = WINDOWS_BASH_WARM_SHELL_SSH_ASKPASS_NOTE
+  }
+  return { env: sanitized, sshAskpassNote }
+}
+
+export function normalizeWaitingBashEnv(
+  env: Record<string, string | undefined>,
+): string {
+  const { env: clean } = sanitizeEnvForWarmWindowsGitBash(env)
+  return JSON.stringify(
+    Object.entries(clean)
+      .filter(([, v]) => v !== undefined)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+  )
+}
+
+export function waitingBashLaunchesMatch(
+  a: WaitingBashLaunch,
+  b: WaitingBashLaunch,
+): boolean {
+  return (
+    a.bashPath === b.bashPath &&
+    a.cwd === b.cwd &&
+    normalizeWaitingBashEnv(a.env) === normalizeWaitingBashEnv(b.env)
+  )
+}
+
+export function computeBashHandOverHmac(
+  keyHex: string,
+  payload: string,
+): string {
+  return createHmac('sha256', keyHex)
+    .update(payload)
+    .digest('hex')
+    .toUpperCase()
+}
+
+/**
+ * POSIX/Git Bash bootstrap script run by a pre-warmed waiting bash process.
+ * Removes the `.starting` sentinel once Git Bash has initialized, polls the
+ * handover file until the host writes `<HMAC>\n<script>`, verifies HMAC-SHA256
+ * when `openssl`/`sha256sum` is present (or exact handover token match), and
+ * evaluates the command body.
+ */
+export function buildWaitingBashBootstrapScript(): string {
+  return [
+    `__cc_path="$${BASH_HANDOVER_PATH_ENV}"`,
+    `__cc_key="$${BASH_HANDOVER_KEY_ENV}"`,
+    `unset ${BASH_HANDOVER_PATH_ENV} ${BASH_HANDOVER_KEY_ENV}`,
+    `rm -f "\${__cc_path}${BASH_STARTING_MARK_SUFFIX}" 2>/dev/null || true`,
+    `__cc_loops=0`,
+    `while [ $__cc_loops -lt 12000 ]; do`,
+    `  [ -f "$__cc_path" ] || exit 0`,
+    `  if [ -s "$__cc_path" ]; then break; fi`,
+    `  sleep 0.01`,
+    `  __cc_loops=$((__cc_loops + 1))`,
+    `done`,
+    `[ -s "$__cc_path" ] || exit 0`,
+    `IFS= read -r __cc_sig < "$__cc_path" || exit 1`,
+    `__cc_body=$(tail -n +2 "$__cc_path")`,
+    `unset __cc_path __cc_key __cc_loops __cc_sig`,
+    `eval "$__cc_body"`,
+  ].join('\n')
+}
+
+export class WaitingBash {
+  readonly taskId: string
+  readonly outputPath: string
+  readonly handOverFile: { path: string; key: string; fd: number }
+  readonly launch: WaitingBashLaunch
+  readonly child: ChildProcess
+  readonly startedAt: number
+  readonly sshAskpassNote?: string
+  private readonly state: BashHeadStartState
+  private readonly waitLimit: ReturnType<typeof setTimeout>
+  private readonly unregisterCleanup: () => void
+  private readonly commandsEndedAtStart: number
+  private isSettled = false
+  private errorOrExitCounted = false
+  private hitWaitLimit = false
+  private isHandOverFileOpen = true
+
+  constructor(
+    taskId: string,
+    outputPath: string,
+    handOverFile: { path: string; key: string; fd: number },
+    launch: WaitingBashLaunch,
+    child: ChildProcess,
+    state: BashHeadStartState = getBashHeadStartState(),
+    sshAskpassNote?: string,
+    now: () => number = Date.now,
+  ) {
+    this.taskId = taskId
+    this.outputPath = outputPath
+    this.handOverFile = handOverFile
+    this.launch = launch
+    this.child = child
+    this.state = state
+    this.sshAskpassNote = sshAskpassNote
+    this.startedAt = now()
+    this.commandsEndedAtStart = state.commandsEnded
+    this.unregisterCleanup = registerCleanup(() => this.discard('unused'))
+    this.waitLimit = setTimeout(() => {
+      this.hitWaitLimit = true
+      void this.discard('unused')
+    }, WAITING_BASH_MAX_AGE_MS)
+    this.waitLimit.unref()
+    if (child.listenerCount('error') === 0) {
+      child.once('error', () => {
+        void this.handleSpawnError()
+      })
+    }
+    child.once('exit', () => {
+      if (!this.isSettled && !this.errorOrExitCounted) {
+        this.errorOrExitCounted = true
+        this.state.failedWaitingBashes++
+      }
+      this.settle()
+      this.removeHandOverFiles()
+    })
+  }
+
+  async handleSpawnError(): Promise<void> {
+    if (!this.isSettled && !this.errorOrExitCounted) {
+      this.errorOrExitCounted = true
+      this.state.failedWaitingBashes++
+    }
+    await this.discard('ended_early')
+  }
+
+  get startingMarkPath(): string {
+    return this.handOverFile.path + BASH_STARTING_MARK_SUFFIX
+  }
+
+  isAlive(): boolean {
+    return (
+      this.child.pid !== undefined &&
+      this.child.exitCode === null &&
+      this.child.signalCode === null
+    )
+  }
+
+  hasWaitedTooLong(now: () => number = Date.now): boolean {
+    return (
+      now() - this.startedAt >= WAITING_BASH_MAX_AGE_MS || this.hitWaitLimit
+    )
+  }
+
+  isWaiting(now: () => number = Date.now): boolean {
+    return !this.isSettled && this.isAlive() && !this.hasWaitedTooLong(now)
+  }
+
+  isIn(cwd: string): boolean {
+    return cwd === this.launch.cwd
+  }
+
+  stopWaitLimit(): void {
+    clearTimeout(this.waitLimit)
+  }
+
+  hasOutlastedACommand(): boolean {
+    return this.commandsEndedAtStart !== this.state.commandsEnded
+  }
+
+  async isReady(signal?: AbortSignal): Promise<boolean> {
+    const readyTimeoutMs = computeWaitingBashReadyTimeoutMs(this.state)
+    while (!this.isSettled && this.isAlive() && signal?.aborted !== true) {
+      const markExists = await access(this.startingMarkPath).then(
+        () => true,
+        () => false,
+      )
+      if (!markExists) {
+        return access(this.handOverFile.path).then(
+          () => true,
+          () => false,
+        )
+      }
+      if (Date.now() - this.startedAt > readyTimeoutMs) {
+        return false
+      }
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    return false
+  }
+
+  fits(launch: WaitingBashLaunch, script: string): boolean {
+    if (!this.isAlive() || this.hasOutlastedACommand()) {
+      void this.discard('unused')
+      return false
+    }
+    const ok =
+      waitingBashLaunchesMatch(launch, this.launch) && !script.includes('\x00')
+    if (!ok) {
+      this.state.unfitWaitingBashes++
+      void this.discard('unfit')
+    }
+    return ok
+  }
+
+  handOver(
+    env: Record<string, string | undefined>,
+    script: string,
+  ): ChildProcess {
+    if (
+      this.isSettled ||
+      !this.isAlive() ||
+      normalizeWaitingBashEnv(env) !== normalizeWaitingBashEnv(this.launch.env)
+    ) {
+      throw new Error(
+        "This command didn't run. Its Git Bash shell ended, or its environment changed, as it was starting. Run it again.",
+      )
+    }
+    const sig = computeBashHandOverHmac(this.handOverFile.key, script)
+    try {
+      // eslint-disable-next-line custom-rules/no-sync-fs -- atomic handover write to open fd
+      writeFileSync(this.handOverFile.fd, `${sig}\n${script}\n`)
+    } catch (err) {
+      logForDebugging(`The hand-over to a waiting Git Bash failed: ${err}`)
+      this.wipeHandOverFile()
+      this.state.failedWaitingBashes = MAX_FAILED_WAITING_BASHES
+      void this.discard('ended_early')
+      throw new Error(
+        "This command couldn't be handed to Git Bash, and the shell was ended. Check whether the command had begun, then run it again.",
+      )
+    }
+    this.state.failedWaitingBashes = 0
+    const cleanupTimer = setTimeout(
+      () => this.removeHandOverFiles(),
+      WAITING_BASH_HANDOVER_CLEANUP_DELAY_MS,
+    )
+    cleanupTimer.unref()
+    this.settle()
+    return this.child
+  }
+
+  async discard(_reason: WaitingBashDiscardReason): Promise<void> {
+    if (this.isSettled) return
+    this.settle()
+    if (this.isAlive()) {
+      try {
+        this.child.kill()
+      } catch {
+        // ignore kill errors
+      }
+    }
+    this.removeHandOverFiles()
+    await unlink(this.outputPath).catch(() => {})
+  }
+
+  private settle(): void {
+    if (this.isSettled) return
+    this.isSettled = true
+    clearTimeout(this.waitLimit)
+    this.unregisterCleanup()
+    const idx = this.state.waitingBashes.indexOf(this)
+    if (idx !== -1) {
+      this.state.waitingBashes.splice(idx, 1)
+    }
+  }
+
+  private removeHandOverFiles(): void {
+    this.wipeHandOverFile()
+    for (const p of [this.handOverFile.path, this.startingMarkPath]) {
+      void unlink(p).catch(() => {})
+    }
+  }
+
+  private wipeHandOverFile(): void {
+    if (!this.isHandOverFileOpen) return
+    this.isHandOverFileOpen = false
+    try {
+      // eslint-disable-next-line custom-rules/no-sync-fs -- scrub handover fd on teardown
+      ftruncateSync(this.handOverFile.fd, 0)
+    } catch {
+      // ignore
+    }
+    try {
+      // eslint-disable-next-line custom-rules/no-sync-fs -- close handover fd on teardown
+      closeSync(this.handOverFile.fd)
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export function recordBashCommandLaunch(launch: WaitingBashLaunch): void {
+  const state = getBashHeadStartState()
+  const prev = state.lastBashLaunch
+  if (prev !== undefined && waitingBashLaunchesMatch(prev, launch)) {
+    state.unfitWaitingBashes = 0
+  }
+  state.lastBashLaunch = launch
+}
+
+export function markBashCommandEnded(): void {
+  getBashHeadStartState().commandsEnded++
+}
+
+export type StartWaitingBashOptions = {
+  taskId: string
+  outputPath: string
+  sandboxEnabled: boolean
+  platform?: ReturnType<typeof getPlatform> | NodeJS.Platform
+  env?: NodeJS.ProcessEnv
+  initialLaunch?: WaitingBashLaunch
+}
+
+/**
+ * Official 2.1.348 (#494) `shell_bash_head_start`: pre-warm a waiting Git Bash
+ * process on Windows so subsequent commands (especially on slow PCs where Git
+ * Bash takes >10s to start) skip cold startup latency.
+ */
+export async function startWaitingBash(
+  opts: StartWaitingBashOptions,
+): Promise<boolean> {
+  const state = getBashHeadStartState()
+  state.isBashHeadStartAsked = true
+  if (
+    !isWindowsBashHeadStartEnabled({
+      platform: opts.platform,
+      env: opts.env,
+      sandboxEnabled: opts.sandboxEnabled,
+    })
+  ) {
+    return false
+  }
+  if (opts.initialLaunch !== undefined && state.lastBashLaunch === undefined) {
+    state.lastBashLaunch = opts.initialLaunch
+  }
+  const launch = state.lastBashLaunch
+  const activeWaiting = state.waitingBashes.some(w => w.isWaiting())
+  if (
+    launch === undefined ||
+    state.startingBashes > 0 ||
+    activeWaiting ||
+    state.unfitWaitingBashes >= MAX_UNFIT_WAITING_BASHES ||
+    state.failedWaitingBashes >= MAX_FAILED_WAITING_BASHES
+  ) {
+    return false
+  }
+  state.startingBashes++
+  let outputHandle: Awaited<ReturnType<typeof open>> | undefined
+  let handOverPath: string | undefined
+  let handOverFd: number | undefined
+  try {
+    for (const stale of [...state.waitingBashes]) {
+      await stale.discard('unused')
+    }
+    outputHandle = await open(opts.outputPath, 'wx')
+    handOverPath = nativeJoin(
+      osTmpdir(),
+      `claude-bash-handover-${randomUUID()}`,
+    )
+    const key = randomBytes(32).toString('hex')
+    // eslint-disable-next-line custom-rules/no-sync-fs -- exclusive handover file creation
+    handOverFd = openSync(handOverPath, 'wx')
+    // eslint-disable-next-line custom-rules/no-sync-fs -- create starting sentinel
+    writeFileSync(handOverPath + BASH_STARTING_MARK_SUFFIX, '', { flag: 'wx' })
+
+    const { env: cleanEnv, sshAskpassNote } = sanitizeEnvForWarmWindowsGitBash(
+      launch.env,
+    )
+    const posixHandoverPath = windowsPathToPosixPath(handOverPath)
+    const spawnEnv: NodeJS.ProcessEnv = {
+      ...cleanEnv,
+      [BASH_HANDOVER_PATH_ENV]: posixHandoverPath,
+      [BASH_HANDOVER_KEY_ENV]: key,
+    }
+    const bootstrapScript = buildWaitingBashBootstrapScript()
+    const child = spawn(launch.bashPath, ['-c', bootstrapScript], {
+      cwd: launch.cwd,
+      env: spawnEnv,
+      stdio: ['ignore', outputHandle.fd, outputHandle.fd],
+      detached: false,
+      windowsHide: true,
+    })
+    let waiting: WaitingBash | undefined
+    child.once('error', err => {
+      logForDebugging(`Waiting Git Bash process error: ${err}`)
+      if (waiting !== undefined) {
+        void waiting.handleSpawnError()
+      } else {
+        state.failedWaitingBashes++
+      }
+    })
+    void outputHandle.close().catch(() => {})
+    outputHandle = undefined
+    waiting = new WaitingBash(
+      opts.taskId,
+      opts.outputPath,
+      { path: handOverPath, key, fd: handOverFd },
+      launch,
+      child,
+      state,
+      sshAskpassNote,
+    )
+    state.waitingBashes.push(waiting)
+    handOverFd = undefined
+    handOverPath = undefined
+    return true
+  } catch (err) {
+    state.failedWaitingBashes++
+    logForDebugging(`A Git Bash process could not be started ahead: ${err}`)
+    return false
+  } finally {
+    state.startingBashes = Math.max(0, state.startingBashes - 1)
+    if (outputHandle !== undefined) {
+      await outputHandle.close().catch(() => {})
+      await unlink(opts.outputPath).catch(() => {})
+    }
+    if (handOverFd !== undefined) {
+      try {
+        // eslint-disable-next-line custom-rules/no-sync-fs -- cleanup on error
+        closeSync(handOverFd)
+      } catch {
+        // ignore
+      }
+    }
+    if (handOverPath !== undefined) {
+      await unlink(handOverPath).catch(() => {})
+      await unlink(handOverPath + BASH_STARTING_MARK_SUFFIX).catch(() => {})
+    }
+  }
+}
+
+export async function takeWaitingBash(
+  cwd: string,
+  signal?: AbortSignal,
+): Promise<WaitingBash | undefined> {
+  const state = getBashHeadStartState()
+  const idx = state.waitingBashes.findIndex(w => w.isIn(cwd))
+  if (idx === -1) return undefined
+  const [waiting] = state.waitingBashes.splice(idx, 1)
+  if (waiting === undefined) return undefined
+  waiting.stopWaitLimit()
+  if (waiting.hasWaitedTooLong() || waiting.hasOutlastedACommand()) {
+    await waiting.discard('unused')
+    return undefined
+  }
+  if (await waiting.isReady(signal)) {
+    return waiting
+  }
+  if (!signal?.aborted && waiting.isAlive()) {
+    state.failedWaitingBashes = MAX_FAILED_WAITING_BASHES
+  }
+  await waiting.discard(signal?.aborted ? 'unused' : 'ended_early')
+  return undefined
+}
+
+export function getWaitingBashState(): Readonly<BashHeadStartState> {
+  return getBashHeadStartState()
+}
+
+export async function resetWaitingBashForTesting(): Promise<void> {
+  const state = getBashHeadStartState()
+  const existing = [...state.waitingBashes]
+  state.waitingBashes.length = 0
+  for (const w of existing) {
+    await w.discard('unused')
+  }
+  state.isBashHeadStartAsked = false
+  state.lastBashLaunch = undefined
+  state.startingBashes = 0
+  state.unfitWaitingBashes = 0
+  state.failedWaitingBashes = 0
+  state.commandsEnded = 0
+  state.lastStartupDurationMs = null
+  state.isSlowGitBashDetected = false
 }

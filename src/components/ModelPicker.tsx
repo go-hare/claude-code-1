@@ -332,6 +332,8 @@ export function ModelEffortSlider({
   isAdjustable,
   note,
   isNarrow,
+  onDecrease,
+  onIncrease,
 }: {
   effort: EffortLevel;
   levels: readonly EffortLevel[];
@@ -339,6 +341,8 @@ export function ModelEffortSlider({
   isAdjustable: boolean;
   note?: string;
   isNarrow?: boolean;
+  onDecrease?: () => void;
+  onIncrease?: () => void;
 }): React.ReactNode {
   const isScreenReader = useContext(AccessibilityContext) || isScreenReaderModeEnabled();
   const idx = Math.max(0, levels.indexOf(effort));
@@ -370,22 +374,79 @@ export function ModelEffortSlider({
           <Text dimColor>←/→ to adjust</Text>
         ) : null
       ) : isNarrow ? (
-        <Text dimColor>
-          <Text dimColor={leftDim}>←</Text> <Text color={accentColor}>{filledDots}</Text>
-          <Text dimColor>{emptyDots}</Text> <Text dimColor={rightDim}>→</Text>
-          {isAdjustable ? '\n←/→ to adjust' : ''}
-        </Text>
+        <Box flexDirection="column">
+          <Box flexDirection="row">
+            <Box
+              hitSlop={{ left: 1, right: 1 }}
+              onClick={
+                !leftDim && onDecrease
+                  ? e => {
+                      e.stopImmediatePropagation();
+                      onDecrease();
+                    }
+                  : undefined
+              }
+            >
+              <Text dimColor={leftDim}>←</Text>
+            </Box>
+            <Text dimColor>
+              {' '}
+              <Text color={accentColor}>{filledDots}</Text>
+              <Text dimColor>{emptyDots}</Text>{' '}
+            </Text>
+            <Box
+              hitSlop={{ left: 1, right: 1 }}
+              onClick={
+                !rightDim && onIncrease
+                  ? e => {
+                      e.stopImmediatePropagation();
+                      onIncrease();
+                    }
+                  : undefined
+              }
+            >
+              <Text dimColor={rightDim}>→</Text>
+            </Box>
+          </Box>
+          {isAdjustable ? <Text dimColor>←/→ to adjust</Text> : null}
+        </Box>
       ) : (
-        <Text>
-          <Text dimColor={leftDim}>←</Text>
-          {'  '}
-          <Text color={accentColor}>{filledDots}</Text>
-          <Text dimColor>
-            {emptyDots}
+        <Box flexDirection="row">
+          <Box
+            hitSlop={{ left: 1, right: 1 }}
+            onClick={
+              !leftDim && onDecrease
+                ? e => {
+                    e.stopImmediatePropagation();
+                    onDecrease();
+                  }
+                : undefined
+            }
+          >
+            <Text dimColor={leftDim}>←</Text>
+          </Box>
+          <Text>
             {'  '}
+            <Text color={accentColor}>{filledDots}</Text>
+            <Text dimColor>
+              {emptyDots}
+              {'  '}
+            </Text>
           </Text>
-          <Text dimColor={rightDim}>→</Text>
-        </Text>
+          <Box
+            hitSlop={{ left: 1, right: 1 }}
+            onClick={
+              !rightDim && onIncrease
+                ? e => {
+                    e.stopImmediatePropagation();
+                    onIncrease();
+                  }
+                : undefined
+            }
+          >
+            <Text dimColor={rightDim}>→</Text>
+          </Box>
+        </Box>
       )}
     </>
   );
@@ -878,6 +939,8 @@ export function ModelPicker({
                     isAdjustable={isEffortAdjustable}
                     note={effortSliderNote}
                     isNarrow={isNarrow}
+                    onDecrease={() => handleCycleEffort('left')}
+                    onIncrease={() => handleCycleEffort('right')}
                   />
                   {displayEffort === 'max' ? (
                     showMaxReminder ? (

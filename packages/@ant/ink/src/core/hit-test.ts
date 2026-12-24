@@ -1,4 +1,4 @@
-import type { DOMElement } from './dom.js'
+import type { DOMElement, HitSlop } from './dom.js'
 import { ClickEvent } from './events/click-event.js'
 import type { EventHandlerProps } from './events/event-handlers.js'
 import { MouseActionEvent } from './events/mouse-action-event.js'
@@ -43,8 +43,75 @@ function rectContains(
 }
 
 /**
- * Official 2.1.339 (#22): check whether a DOM node's rendered bounding rect
- * contains pointer `(col, row)`.
+ * Official 2.1.347 (#571): resolve numeric or directional `hitSlop` into
+ * non-negative insets `{ top, right, bottom, left }`.
+ */
+export function resolveHitSlop(hitSlop: HitSlop | undefined): {
+  top: number
+  right: number
+  bottom: number
+  left: number
+} {
+  if (hitSlop === undefined) {
+    return { top: 0, right: 0, bottom: 0, left: 0 }
+  }
+  if (typeof hitSlop === 'number') {
+    const n = Math.max(0, Math.floor(hitSlop))
+    return { top: n, right: n, bottom: n, left: n }
+  }
+  return {
+    top: Math.max(0, Math.floor(hitSlop.top ?? 0)),
+    right: Math.max(0, Math.floor(hitSlop.right ?? 0)),
+    bottom: Math.max(0, Math.floor(hitSlop.bottom ?? 0)),
+    left: Math.max(0, Math.floor(hitSlop.left ?? 0)),
+  }
+}
+
+function rectContainsWithHitSlop(
+  node: DOMElement,
+  rect: { x: number; y: number; width: number; height: number },
+  col: number,
+  row: number,
+): boolean {
+  if (node.hitSlop === undefined) return false
+  const slop = resolveHitSlop(node.hitSlop)
+  if (
+    slop.top === 0 &&
+    slop.right === 0 &&
+    slop.bottom === 0 &&
+    slop.left === 0
+  ) {
+    return false
+  }
+  return (
+    col >= rect.x - slop.left &&
+    col < rect.x + rect.width + slop.right &&
+    row >= rect.y - slop.top &&
+    row < rect.y + rect.height + slop.bottom
+  )
+}
+
+/**
+ * Official 2.1.353 (#152): walk ancestors from `hit` to detect whether the
+ * pointer is over an interactive clickable control (`onClick` / `onPointer`)
+ * that should display the OSC 22 hand pointer shape.
+ */
+export function hasInteractiveClickTarget(
+  hit: DOMElement | null | undefined,
+): boolean {
+  let walk = hit ?? undefined
+  while (walk) {
+    if (walk._eventHandlers?.onClick || walk._eventHandlers?.onPointer) {
+      return true
+    }
+    walk = walk.parentNode
+  }
+  return false
+}
+
+/**
+ * Official 2.1.339 (#22) + 2.1.347 (#571): check whether a DOM node's rendered
+ * bounding rect (including any `hitSlop`) contains pointer `(col, row)`.
  */
 export function nodeContainsPoint(
   node: DOMElement | null | undefined,
@@ -54,7 +121,10 @@ export function nodeContainsPoint(
   if (!node) return false
   const rect = layoutRect(node)
   if (!rect) return false
-  return rectContains(rect, col, row)
+  return (
+    rectContains(rect, col, row) ||
+    rectContainsWithHitSlop(node, rect, col, row)
+  )
 }
 
 /**
@@ -93,8 +163,9 @@ export function hitTest(
   const y = layoutRect(node)
   if (!y) return null
   const g = rectContains(y, col, row)
-  if (!g && !hasAbsoluteDescendant(node)) return null
-  if (!g) {
+  const gSlop = !g && rectContainsWithHitSlop(node, y, col, row)
+  if (!g && !gSlop && !hasAbsoluteDescendant(node)) return null
+  if (!g && !gSlop) {
     const overflowX = node.style.overflowX ?? node.style.overflow
     const overflowY = node.style.overflowY ?? node.style.overflow
     const clipX =
@@ -106,6 +177,7 @@ export function hitTest(
     if (clipX || clipY) return null
   }
   let hit: DOMElement | null = null
+  let slopHit: DOMElement | null = null
   let absHit = false
   for (let i = node.childNodes.length - 1; i >= 0; i--) {
     const childNode = node.childNodes[i]!
@@ -114,10 +186,16 @@ export function hitTest(
     const childRect = layoutRect(child)
     if (!childRect) continue
     const childContains = rectContains(childRect, col, row)
-    if (!childContains && !hasAbsoluteDescendant(child)) continue
+    const childSlop =
+      !childContains && rectContainsWithHitSlop(child, childRect, col, row)
+    if (!childContains && !childSlop && !hasAbsoluteDescendant(child)) continue
     if (hit !== null && childContains) continue
     const nested = hitTest(child, col, row, depth + 1)
     if (!nested) continue
+    if (childSlop) {
+      if (slopHit === null) slopHit = nested
+      continue
+    }
     const fromAbs = !childContains
     if (hit === null || (fromAbs && !absHit)) {
       hit = nested
@@ -125,7 +203,22 @@ export function hitTest(
     }
     if (absHit) break
   }
-  return hit ?? (g ? node : null)
+  if (hit !== null) {
+    // Official 2.1.347 (#571): if an interactive sibling's hitSlop covers this
+    // cell and the exact hit is a passive non-interactive node (e.g. spacer),
+    // prefer the hitSlop target so scrollbars, close marks, and slider arrows
+    // are easier to click.
+    if (
+      slopHit !== null &&
+      hasInteractiveClickTarget(slopHit) &&
+      !hasInteractiveClickTarget(hit)
+    ) {
+      return slopHit
+    }
+    return hit
+  }
+  if (slopHit !== null) return slopHit
+  return g || gSlop ? node : null
 }
 
 function findFocusableAncestor(node: DOMElement): DOMElement | undefined {

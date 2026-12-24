@@ -48,6 +48,12 @@ const inputSchema = lazySchema(() =>
 )
 type InputSchema = ReturnType<typeof inputSchema>
 
+/**
+ * Official 2.1.347 (#569): Default Glob file limit raised to 500 across all
+ * providers (including Bedrock, Vertex, Foundry, and with telemetry off).
+ */
+export const DEFAULT_GLOB_MAX_RESULTS = 500
+
 const outputSchema = lazySchema(() =>
   z.object({
     durationMs: z
@@ -59,7 +65,9 @@ const outputSchema = lazySchema(() =>
       .describe('Array of file paths that match the pattern'),
     truncated: z
       .boolean()
-      .describe('Whether results were truncated (limited to 100 files)'),
+      .describe(
+        `Whether results were truncated (limited to ${DEFAULT_GLOB_MAX_RESULTS} files)`,
+      ),
     timedOut: z
       .boolean()
       .optional()
@@ -212,7 +220,7 @@ export const GlobTool = buildTool({
       },
       async call(input, callCtx): Promise<ToolResult<Output>> {
         const start = Date.now()
-        const limit = callCtx.globLimits?.maxResults ?? 100
+        const limit = callCtx.globLimits?.maxResults ?? DEFAULT_GLOB_MAX_RESULTS
         const effectiveCwd = getEffectiveCwd()
         const { files, truncated, timedOut } = await glob(
           input.pattern,

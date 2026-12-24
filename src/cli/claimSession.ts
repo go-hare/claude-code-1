@@ -306,7 +306,10 @@ export function checkClaimProjectSettings(
     }
     if (typeof r.agent === 'string' && r.agent !== '') return n('agent')
     if (typeof r.model === 'string' && r.model !== '') return n('model')
-    if (Array.isArray(r.fallbackModel) && r.fallbackModel.length > 0) {
+    if (
+      (Array.isArray(r.fallbackModel) && r.fallbackModel.length > 0) ||
+      (typeof r.fallbackModel === 'string' && r.fallbackModel.trim() !== '')
+    ) {
       return n('fallbackModel')
     }
     const d =

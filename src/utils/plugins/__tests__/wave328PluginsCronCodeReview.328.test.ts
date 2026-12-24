@@ -402,7 +402,8 @@ describe('Wave 327-328 Plugins / Mods / Cron / ArtifactTool / CodeReview', () =>
       'bugs-conventions-v1',
     )
     expect(CODE_REVIEW_SEVERITIES).toEqual(['important', 'pre_existing', 'nit'])
-    expect(CODE_REVIEW_SEVERITY_LABELS.important).toContain('Important')
+    // Official 2.1.347 (#584): "Important" label is gone because unlabelled findings are important.
+    expect(CODE_REVIEW_SEVERITY_LABELS.important).toBe('')
     expect(codeReviewCommand.description).toContain('/simplify')
 
     expect(formatCodeReviewFindings(JSON.stringify([]))).toBe(
@@ -419,7 +420,7 @@ describe('Wave 327-328 Plugins / Mods / Cron / ArtifactTool / CodeReview', () =>
         },
       ]),
     )
-    expect(formatted).toContain('🔴 Important')
+    expect(formatted).not.toContain('Important')
     expect(formatted).toContain('src/foo.ts:42')
     expect(formatted).toContain('Null dereference')
 

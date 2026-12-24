@@ -1473,6 +1473,12 @@ export type OrchestratorHealthState = {
   warm_hints_dispatched: number
   spawnHooks: { ok: number; retryable: number; nonRetryable: number }
   pollErrors: ReturnType<typeof emptyRunnerErrorCounts>
+  /** Official 2.1.348 (#504): NackSpawnHint failures that could not be reported to Anthropic. */
+  nackErrors?: ReturnType<typeof emptyRunnerErrorCounts>
+  /** Official 2.1.348 (#504): max parallel spawn-runner hook slots (--hook-concurrency). */
+  spawnHookSlots?: number
+  /** Official 2.1.348 (#504): currently occupied spawn-runner hook slots (hook running or nack in flight). */
+  spawnHookSlotsBusy?: number
   /** densable UFh — present always for YFh histogram series */
   spawnHookDurations: OrchHistogram
   /** densable qFh — present always; seat hints only */
@@ -1537,6 +1543,12 @@ export function renderOrchestratorMetrics(
   out += `claude_code_self_hosted_orchestrator_spawn_hooks_total{result="ok"} ${state.spawnHooks.ok}\n`
   out += `claude_code_self_hosted_orchestrator_spawn_hooks_total{result="retryable"} ${state.spawnHooks.retryable}\n`
   out += `claude_code_self_hosted_orchestrator_spawn_hooks_total{result="non_retryable"} ${state.spawnHooks.nonRetryable}\n`
+  out += `# HELP claude_code_self_hosted_orchestrator_spawn_hook_slots How many spawn-runner hooks this orchestrator runs at once at most (--hook-concurrency).\n`
+  out += `# TYPE claude_code_self_hosted_orchestrator_spawn_hook_slots gauge\n`
+  out += `claude_code_self_hosted_orchestrator_spawn_hook_slots ${state.spawnHookSlots ?? ORCH_DEFAULT_HOOK_CONCURRENCY}\n`
+  out += `# HELP claude_code_self_hosted_orchestrator_spawn_hook_slots_busy How many of claude_code_self_hosted_orchestrator_spawn_hook_slots are taken: by a running hook, or by telling Anthropic that one failed. While all are, the orchestrator asks for no more sessions.\n`
+  out += `# TYPE claude_code_self_hosted_orchestrator_spawn_hook_slots_busy gauge\n`
+  out += `claude_code_self_hosted_orchestrator_spawn_hook_slots_busy ${state.spawnHookSlotsBusy ?? 0}\n`
   out += `# HELP claude_code_self_hosted_orchestrator_spawn_hook_duration_seconds Wall-clock seconds per spawn-runner hook run (all outcomes; seat + warm).\n`
   out += `# TYPE claude_code_self_hosted_orchestrator_spawn_hook_duration_seconds histogram\n`
   {
@@ -1578,6 +1590,14 @@ export function renderOrchestratorMetrics(
   out += `# TYPE claude_code_self_hosted_orchestrator_poll_errors_total counter\n`
   for (const kind of ORCH_POLL_ERROR_KINDS) {
     out += `claude_code_self_hosted_orchestrator_poll_errors_total{error_kind="${kind}"} ${state.pollErrors[kind]}\n`
+  }
+  out += `# HELP claude_code_self_hosted_orchestrator_nack_errors_total Reports to Anthropic that a session got no runner here (NackSpawnHint) which still failed after the orchestrator's own retries, by error kind as in claude_code_self_hosted_orchestrator_poll_errors_total. Such a session is requested again only after --expected-spawn-seconds, and its failure's cause is in the orchestrator's log alone.\n`
+  out += `# TYPE claude_code_self_hosted_orchestrator_nack_errors_total counter\n`
+  {
+    const nackErrors = state.nackErrors ?? emptyRunnerErrorCounts()
+    for (const kind of ORCH_POLL_ERROR_KINDS) {
+      out += `claude_code_self_hosted_orchestrator_nack_errors_total{error_kind="${kind}"} ${nackErrors[kind]}\n`
+    }
   }
   out += `# HELP claude_code_self_hosted_orchestrator_sessions_given_up_total Times since process start that Anthropic gave up starting a runner for a session, as its answers to this orchestrator said. lease_expiry: at least ten tries in a row gave no runner, the last because none registered in time. retries_exhausted: at least ten in a row gave none, the last by a retryable failure that this orchestrator reported. Tries that never reached an orchestrator count among the ten. hook_declined: this orchestrator reported a non-retryable failure (the hook exited 2 or more, could not be executed, or was not run because a session label has a value that --hook-label does not allow). Each give-up is counted by at most one instance; SUM across instances.\n`
   out += `# TYPE claude_code_self_hosted_orchestrator_sessions_given_up_total counter\n`
@@ -1679,6 +1699,8 @@ export function startOrchestratorHealthServer(
       pool_pending_session_count: state.pool_pending_session_count,
       pool_active_session_count: state.pool_active_session_count,
       warm_hints_dispatched: state.warm_hints_dispatched,
+      spawn_hook_slots: state.spawnHookSlots ?? ORCH_DEFAULT_HOOK_CONCURRENCY,
+      spawn_hook_slots_busy: state.spawnHookSlotsBusy ?? 0,
       scm_connector_connected: scm?.connected ?? null,
       scm_connector: scm
         ? {
@@ -1788,18 +1810,28 @@ export async function runOrchestratorLoop(
   const sessionQueueWaitsByReason =
     healthState.sessionQueueWaitsByReason ??
     (healthState.sessionQueueWaitsByReason = emptySessionQueueWaitsByReason())
+  const nackErrors =
+    healthState.nackErrors ??
+    (healthState.nackErrors = emptyRunnerErrorCounts())
+  healthState.spawnHookSlots = args.hookConcurrency
+  healthState.spawnHookSlotsBusy = healthState.spawnHookSlotsBusy ?? 0
 
   const nackHint = async (
     body: Parameters<SelfHostedRunnerApi['nackSpawnHint']>[0],
     sig: AbortSignal,
   ): Promise<void> => {
-    const res = await apiClient.nackSpawnHint(body, sig)
-    if (res?.gave_up) {
-      const cause = body.retryable ? 'retries_exhausted' : 'hook_declined'
-      sessionsGivenUp[cause]++
-      onStatus(
-        `[runner:warn] Anthropic stopped trying to start a runner for session=${body.session_uuid} (cause=${cause}, attempt=${body.attempt})`,
-      )
+    try {
+      const res = await apiClient.nackSpawnHint(body, sig)
+      if (res?.gave_up) {
+        const cause = body.retryable ? 'retries_exhausted' : 'hook_declined'
+        sessionsGivenUp[cause]++
+        onStatus(
+          `[runner:warn] Anthropic stopped trying to start a runner for session=${body.session_uuid} (cause=${cause}, attempt=${body.attempt})`,
+        )
+      }
+    } catch (err) {
+      nackErrors[classifyRunnerError(err)]++
+      throw err
     }
   }
 
@@ -2104,9 +2136,25 @@ export async function runOrchestratorLoop(
     }
 
     if (dispatchHints.length + warm.length > 0) {
+      const trackedDispatch = async (
+        hint: SpawnHint,
+        serverDate: string | null,
+        isWarm: boolean,
+      ): Promise<void> => {
+        healthState.spawnHookSlotsBusy =
+          (healthState.spawnHookSlotsBusy ?? 0) + 1
+        try {
+          await dispatch(hint, serverDate, isWarm)
+        } finally {
+          healthState.spawnHookSlotsBusy = Math.max(
+            0,
+            (healthState.spawnHookSlotsBusy ?? 1) - 1,
+          )
+        }
+      }
       await Promise.all([
-        ...dispatchHints.map(h => dispatch(h, poll.server_date, false)),
-        ...warm.map(h => dispatch(h, poll.server_date, true)),
+        ...dispatchHints.map(h => trackedDispatch(h, poll.server_date, false)),
+        ...warm.map(h => trackedDispatch(h, poll.server_date, true)),
       ])
     }
     await sleepMs(getJitteredPollIntervalMs(pollIntervalMs), stopSignal)

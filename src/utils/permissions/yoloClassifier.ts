@@ -692,6 +692,106 @@ function toCompact(entry: TranscriptEntry, lookup: ToolLookup): string {
   return entry.content.map(b => toCompactBlock(b, entry.role, lookup)).join('')
 }
 
+const READ_ONLY_SUBAGENT_TOOL_SET = new Set(['Read', 'Grep', 'Glob'])
+const MAX_SUBAGENT_PARENT_USER_MESSAGES = 6
+const MAX_SUBAGENT_PARENT_USER_CHARS = 8000
+
+/**
+ * Official 2.1.352 (#337) & 2.1.354 regression fix: Extract recent real user
+ * messages from the parent conversation so auto mode's safety check of a
+ * subagent's actions reads the user's recent intent (on Bedrock, Vertex,
+ * Foundry, gateways, and first-party). Returns `[]` for read-only subagents
+ * restricted solely to Read, Grep, and Glob.
+ */
+export function extractRecentUserMessagesForSubagentClassifier(
+  parentMessages: readonly Message[] | undefined,
+  subagentToolNames?: readonly string[],
+): Message[] {
+  if (!parentMessages || parentMessages.length === 0) {
+    return []
+  }
+  if (
+    subagentToolNames &&
+    subagentToolNames.length > 0 &&
+    subagentToolNames.every(name => READ_ONLY_SUBAGENT_TOOL_SET.has(name))
+  ) {
+    return []
+  }
+  const picked: Message[] = []
+  let totalChars = 0
+  for (let i = parentMessages.length - 1; i >= 0; i--) {
+    const msg = parentMessages[i]
+    if (!msg || msg.type !== 'user') continue
+    if (msg.isMeta) continue
+    const content = msg.message?.content
+    let text = ''
+    if (typeof content === 'string') {
+      text = content.trim()
+    } else if (Array.isArray(content)) {
+      const hasOnlyToolResults =
+        content.length > 0 &&
+        content.every(
+          b =>
+            typeof b === 'object' &&
+            b !== null &&
+            (b as { type?: unknown }).type === 'tool_result',
+        )
+      if (hasOnlyToolResults) continue
+      text = content
+        .filter(
+          (b): b is { type: 'text'; text: string } =>
+            typeof b === 'object' &&
+            b !== null &&
+            (b as { type?: unknown }).type === 'text' &&
+            typeof (b as { text?: unknown }).text === 'string',
+        )
+        .map(b => b.text)
+        .join('\n')
+        .trim()
+    }
+    if (!text) continue
+    if (
+      picked.length > 0 &&
+      totalChars + text.length > MAX_SUBAGENT_PARENT_USER_CHARS
+    ) {
+      break
+    }
+    picked.push(msg)
+    totalChars += text.length
+    if (picked.length >= MAX_SUBAGENT_PARENT_USER_MESSAGES) {
+      break
+    }
+  }
+  return picked.reverse()
+}
+
+/**
+ * Official 2.1.352 (#337): Prepend recent parent user messages ahead of a
+ * subagent's own messages before feeding them to `classifyYoloAction`, avoiding
+ * duplicates by `uuid`.
+ */
+export function mergeSubagentParentMessagesForClassifier(
+  subagentMessages: readonly Message[],
+  parentRecentUserMessages: readonly Message[] | undefined,
+): Message[] {
+  if (!parentRecentUserMessages || parentRecentUserMessages.length === 0) {
+    return [...subagentMessages]
+  }
+  const existingUuids = new Set<string>()
+  for (const msg of subagentMessages) {
+    if ('uuid' in msg && typeof msg.uuid === 'string') {
+      existingUuids.add(msg.uuid)
+    }
+  }
+  const dedupedParent = parentRecentUserMessages.filter(msg => {
+    if ('uuid' in msg && typeof msg.uuid === 'string') {
+      return !existingUuids.has(msg.uuid)
+    }
+    return true
+  })
+  return [...dedupedParent, ...subagentMessages]
+}
+
 /**
  * Build a compact transcript string including user messages and assistant tool_use blocks.
  * Used by AgentTool for handoff classification.

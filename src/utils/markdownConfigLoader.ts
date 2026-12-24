@@ -7,6 +7,7 @@ import {
   logEvent,
 } from 'src/services/analytics/index.js'
 import { getProjectRoot } from '../bootstrap/state.js'
+import { checkHasTrustDialogAccepted } from './config/trust.js'
 import { logForDebugging } from './debug.js'
 import { getClaudeConfigHomeDir, isEnvTruthy } from './envUtils.js'
 import { isFsInaccessible } from './errors.js'
@@ -16,6 +17,7 @@ import type { FrontmatterData } from './frontmatterParser.js'
 import { parseFrontmatter } from './frontmatterParser.js'
 import { findCanonicalGitRoot, findGitRoot } from './git.js'
 import { parseToolListFromCLI } from './permissions/permissionSetup.js'
+import { evaluateWindowsProjectUncLink } from './permissions/trustedNetworkDirectories.js'
 import { ripGrep } from './ripgrep.js'
 import { getBootstrapSessionHost, HostSlot } from './sessionHost.js'
 import {
@@ -247,6 +249,14 @@ function sameCanonicalDir(
   if (normalizePathForComparison(a) === normalizePathForComparison(b)) {
     return true
   }
+  // Official 2.1.347 (#573): On Windows, paths on different drive letters
+  // (e.g. mapped network drive `Z:\repo` vs local home `C:\Users\alice`)
+  // cannot be the same directory — avoid synchronous SMB realpathSync/statSync.
+  const driveA = /^[A-Za-z]:[\\/]/.exec(a)?.[0]?.[0]?.toLowerCase()
+  const driveB = /^[A-Za-z]:[\\/]/.exec(b)?.[0]?.[0]?.toLowerCase()
+  if (driveA !== undefined && driveB !== undefined && driveA !== driveB) {
+    return false
+  }
   try {
     return (
       normalizePathForComparison(realpathSyncCanonical(a)) ===
@@ -428,15 +438,38 @@ export const loadMarkdownFilesForSubdir = memoizePerHost(
       isSettingSourceEnabled('projectSettings') &&
       !(subdir === 'agents' && isRestrictedToPluginOnly('agents'))
         ? Promise.all(
-            projectDirs.map(projectDir =>
-              loadMarkdownFiles(projectDir).then(_ =>
+            projectDirs.map(projectDir => {
+              const uncKind =
+                subdir === 'agents'
+                  ? 'agent'
+                  : subdir === 'commands'
+                    ? 'command'
+                    : null
+              const isFolderTrusted =
+                uncKind !== null ? checkHasTrustDialogAccepted() : true
+              if (uncKind !== null) {
+                const dirVerdict = evaluateWindowsProjectUncLink(projectDir, {
+                  kind: uncKind,
+                  isFolderTrusted,
+                })
+                if (!dirVerdict.allowed) {
+                  logForDebugging(
+                    `[markdownConfigLoader] Skipping untrusted Windows UNC link for project ${subdir}: ${projectDir}`,
+                  )
+                  return Promise.resolve([])
+                }
+              }
+              return loadMarkdownFiles(projectDir, {
+                uncKind: uncKind ?? undefined,
+                isFolderTrusted,
+              }).then(_ =>
                 _.map(file => ({
                   ...file,
                   baseDir: projectDir,
                   source: 'projectSettings' as const,
                 })),
-              ),
-            ),
+              )
+            }),
           )
         : Promise.resolve([]),
     ])
@@ -613,7 +646,13 @@ async function findMarkdownFilesNative(
  * @param dir Directory (eg. "~/.claude/commands")
  * @returns Array of parsed markdown files with metadata
  */
-async function loadMarkdownFiles(dir: string): Promise<
+async function loadMarkdownFiles(
+  dir: string,
+  uncPolicy?: {
+    uncKind?: 'agent' | 'command'
+    isFolderTrusted?: boolean
+  },
+): Promise<
   {
     filePath: string
     frontmatter: FrontmatterData
@@ -650,6 +689,18 @@ async function loadMarkdownFiles(dir: string): Promise<
   const results = await Promise.all(
     files.map(async filePath => {
       try {
+        if (uncPolicy?.uncKind !== undefined) {
+          const fileVerdict = evaluateWindowsProjectUncLink(filePath, {
+            kind: uncPolicy.uncKind,
+            isFolderTrusted: uncPolicy.isFolderTrusted === true,
+          })
+          if (!fileVerdict.allowed) {
+            logForDebugging(
+              `[markdownConfigLoader] Skipping untrusted Windows UNC link for project ${uncPolicy.uncKind}: ${filePath}`,
+            )
+            return null
+          }
+        }
         const rawContent = await readFile(filePath, { encoding: 'utf-8' })
         const { frontmatter, content, frontmatterTooLarge, asWrittenProblem } =
           parseFrontmatter(rawContent, filePath)

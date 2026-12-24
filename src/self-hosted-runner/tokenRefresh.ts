@@ -362,7 +362,7 @@ export function sweepPendingTokenAcks(opts: {
   for (const [id, ack] of opts.pendingAcks) {
     if (now - ack.sentAtMs < grace) continue
     opts.onStatus(
-      `[runner:session] WARNING: ${ack.label} update ${id} for ${opts.sessionId} was never acked by the child — the stdin control channel may be severed (wrapper backgrounding without <&0?). Token rotation is NOT reaching the child; it will 401 at token TTL. See docs/self-hosted-runners-guide.md § "The child must keep the runner's stdin".`,
+      `[runner:session] WARNING: ${ack.label} update ${id} for ${opts.sessionId} was never acked by the child. If the child does not get the runner's stdin (an --exec-path script, command hook or container that does not pass it through), its API calls will fail with 401 once its current token expires. If instead its stdout is redirected and its file descriptor 3 closed or reused, or its Claude Code is an older one, renewals may be arriving but the runner cannot see the acknowledgements.`,
     )
     opts.pendingAcks.delete(id)
   }
@@ -393,7 +393,7 @@ export function pushTokenToChild(opts: {
       : ''
   if (!opts.write) {
     opts.onStatus(
-      `[runner:session] ${opts.label} refreshed for ${opts.sessionId} but child stdin is not wired yet — token NOT delivered; next interval will retry${exp}`,
+      `[runner:session] WARNING: ${opts.label} refreshed for ${opts.sessionId} but child stdin is not wired yet — token NOT delivered; next interval will retry${exp}`,
     )
     return undefined
   }

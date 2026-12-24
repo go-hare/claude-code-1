@@ -652,6 +652,47 @@ export function recordPowerShellCommandLaunch(
   headStartState.lastPowerShellLaunch = launch
 }
 
+/**
+ * Official 2.1.346 (#650): Seed an initial Windows PowerShell launch template
+ * before the first PowerShell command runs so head-start pre-warming accelerates
+ * command #1 on Bedrock, Vertex, Foundry, and with telemetry disabled.
+ */
+export function seedInitialPowerShellHeadStartLaunch(
+  launch: WaitingPowerShellLaunch,
+): void {
+  const headStartState = getHeadStartState()
+  if (headStartState.lastPowerShellLaunch === undefined) {
+    headStartState.lastPowerShellLaunch = launch
+  }
+}
+
+/**
+ * Official 2.1.346 (#650): Determine whether PowerShell head-start pre-warming
+ * is enabled on Windows. Enabled unconditionally across ALL API providers
+ * (including Bedrock, Vertex, Foundry, Anthropic 1P, Gateway) and when
+ * telemetry / GrowthBook is disabled (`DISABLE_TELEMETRY=1`,
+ * `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`). Turned off only when
+ * `CLAUDE_CODE_DISABLE_SHELL_HEAD_START=1`, sandbox is active, or non-Windows.
+ */
+export function isPowerShellHeadStartEnabled(opts?: {
+  platform?: ReturnType<typeof getPlatform> | NodeJS.Platform
+  env?: NodeJS.ProcessEnv
+  sandboxEnabled?: boolean
+  provider?: string
+}): boolean {
+  const platform = opts?.platform ?? getPlatform()
+  if (platform !== 'windows' && platform !== 'win32') return false
+  const env = opts?.env ?? process.env
+  if (isEnvTruthy(env.CLAUDE_CODE_DISABLE_SHELL_HEAD_START)) {
+    return false
+  }
+  if (opts?.sandboxEnabled) return false
+  // Explicitly enabled across all providers (firstParty, bedrock, vertex, foundry, etc.)
+  // and independent of DISABLE_TELEMETRY / GrowthBook flags.
+  void opts?.provider
+  return true
+}
+
 export function markPowerShellCommandEnded(): void {
   getHeadStartState().commandsEnded++
 }
@@ -660,24 +701,39 @@ export type StartWaitingPowerShellOptions = {
   taskId: string
   outputPath: string
   sandboxEnabled: boolean
-  platform?: ReturnType<typeof getPlatform>
+  platform?: ReturnType<typeof getPlatform> | NodeJS.Platform
+  env?: NodeJS.ProcessEnv
+  provider?: string
+  initialLaunch?: WaitingPowerShellLaunch
 }
 
 /**
- * Official 2.1.327 #487 (`WEa`): spawn a pre-warmed waiting PowerShell process
- * on Windows when head-start is enabled and sandbox is off.
+ * Official 2.1.327 #487 (`WEa`) + 2.1.346 #650: spawn a pre-warmed waiting
+ * PowerShell process on Windows across all providers (including Bedrock,
+ * Vertex, Foundry, and with telemetry off) when head-start is enabled and
+ * sandbox is off.
  */
 export async function startWaitingPowerShell(
   opts: StartWaitingPowerShellOptions,
 ): Promise<boolean> {
   const headStartState = getHeadStartState()
   headStartState.isPowerShellHeadStartAsked = true
-  const platform = opts.platform ?? getPlatform()
-  if (platform !== 'windows') return false
-  if (isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_SHELL_HEAD_START)) {
+  if (
+    !isPowerShellHeadStartEnabled({
+      platform: opts.platform,
+      env: opts.env,
+      sandboxEnabled: opts.sandboxEnabled,
+      provider: opts.provider,
+    })
+  ) {
     return false
   }
-  if (opts.sandboxEnabled) return false
+  if (
+    opts.initialLaunch !== undefined &&
+    headStartState.lastPowerShellLaunch === undefined
+  ) {
+    headStartState.lastPowerShellLaunch = opts.initialLaunch
+  }
   const launch = headStartState.lastPowerShellLaunch
   if (
     launch === undefined ||

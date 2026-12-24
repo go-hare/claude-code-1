@@ -38,8 +38,8 @@ describe('PowerShell isGitSafe densable I5g/oDu (2.1.216 #31)', () => {
     expect(isGitSafe(['diff', '$VAR'])).toBe(false)
   })
 
-  test('ls-remote rejects any positional (densable JIu)', () => {
-    expect(isGitSafe(['ls-remote'])).toBe(true)
+  test('ls-remote always asks first (Official 2.1.348 #510)', () => {
+    expect(isGitSafe(['ls-remote'])).toBe(false)
     expect(isGitSafe(['ls-remote', 'origin'])).toBe(false)
     expect(isGitSafe(['ls-remote', '--', 'origin'])).toBe(false)
     expect(isGitSafe(['ls-remote', 'https://evil.example/repo.git'])).toBe(

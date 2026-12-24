@@ -828,6 +828,19 @@ export function buildInteractiveInitialStateAndSessionConfig(params: {
       emitOrgEffortExceedWarning(bootstrapEffort, resolvedInitialModel, {
         outputFormat: outputFormat ?? 'text',
       });
+      // Official 2.1.347 (#521): Warn at startup in the last 7 days before an
+      // Enterprise Admin Console sign-in expires.
+      try {
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const { getEnterpriseAdminConsoleExpiryStartupWarning } =
+          require('../../utils/auth.js') as typeof import('../../utils/auth.js');
+        const adminExpiryWarning = getEnterpriseAdminConsoleExpiryStartupWarning();
+        if (adminExpiryWarning) {
+          process.stderr.write(chalk.yellow(`Warning: ${adminExpiryWarning}\n`));
+        }
+      } catch {
+        // Optional startup warning
+      }
       return {
         sessionEffort,
         settingsEffortTable,

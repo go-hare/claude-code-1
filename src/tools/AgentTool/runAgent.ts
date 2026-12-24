@@ -2233,6 +2233,31 @@ async function* runAgentInner({
     agentToolUseContext.preserveToolUseResults = true
   }
 
+  // Official 2.1.352 (#337): Propagate recent real user messages from the
+  // parent conversation to the subagent context so auto mode's safety
+  // classifier reads recent user intent on Bedrock, Vertex, Foundry, gateways,
+  // and first-party (excluding read-only subagents limited to Read/Grep/Glob).
+  try {
+    /* eslint-disable @typescript-eslint/no-require-imports */
+    const { extractRecentUserMessagesForSubagentClassifier } =
+      require('src/utils/permissions/yoloClassifier.js') as typeof import('src/utils/permissions/yoloClassifier.js')
+    /* eslint-enable @typescript-eslint/no-require-imports */
+    const parentSourceMessages =
+      toolUseContext.parentRecentUserMessages &&
+      toolUseContext.parentRecentUserMessages.length > 0
+        ? toolUseContext.parentRecentUserMessages
+        : toolUseContext.messages
+    const recentParentUsers = extractRecentUserMessagesForSubagentClassifier(
+      parentSourceMessages,
+      agentOptions.tools.map(t => t.name),
+    )
+    if (recentParentUsers.length > 0) {
+      agentToolUseContext.parentRecentUserMessages = recentParentUsers
+    }
+  } catch {
+    // Best-effort parent user message propagation for subagent safety checks
+  }
+
   // Expose cache-safe params for background summarization (prompt cache sharing)
   // and Official 2.1.345 (#8): record latest per-agentId cache-safe params so
   // function-hook `$.model.complete({ from: { agentId } })` works in live runs.
@@ -2665,6 +2690,16 @@ async function* runAgentInner({
               (!queryCompleted && queryError === undefined),
             hasFailed: queryError !== undefined,
           })
+        },
+      },
+      {
+        name: 'flushSubagentBlockedAutoModeOffers',
+        run: () => {
+          /* eslint-disable @typescript-eslint/no-require-imports */
+          const { flushSubagentBlockedAutoModeOffers } =
+            require('src/utils/permissions/blockedActionOffer.js') as typeof import('src/utils/permissions/blockedActionOffer.js')
+          /* eslint-enable @typescript-eslint/no-require-imports */
+          flushSubagentBlockedAutoModeOffers(agentId)
         },
       },
       {

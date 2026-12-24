@@ -16,7 +16,7 @@ describe('v2.1.311–314 CustomSelect alignment', () => {
       "srInputOption.onChange(srInputOption.initialValue ?? '')",
     )
     expect(SELECT_SRC).toContain('setSrInputOptionValue(null)')
-    expect(SELECT_SRC).toContain('Enter text for option ${srInputIndex}')
+    expect(SELECT_SRC).toContain('Enter note for option ${srInputIndex}')
   })
 
   test('#1297 scrollbar arrows and track bar act on mouse release within tolerance', () => {

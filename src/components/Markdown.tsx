@@ -694,10 +694,22 @@ function MarkdownBlockquote({
   const parts = effectiveToken.tokens.map(child => ({
     code: child.type === 'code',
     fullWidth: maxWidth !== undefined && tokenContainsFullWidthBlock(child),
-    text: formatToken(child, theme, 0, null, null, highlight),
+    text: formatToken(child, theme, 0, null, null, highlight, { screenReader: isScreenReader }),
   }));
 
-  if (maxWidth === undefined || isScreenReader || !parts.some(p => p.fullWidth)) {
+  // Official 2.1.347 (#572): in screen reader mode, quotes say what they are
+  // and omit the visual box-drawing gutter bar.
+  if (isScreenReader) {
+    const joined = parts.map(p => p.text).join('');
+    const body = (normalized ? joined : joined.replace(/^\n+/, '')).trimEnd();
+    return (
+      <Box flexDirection="column">
+        <Ansi dimColor={dimColor}>{body ? `Quote: ${body}` : ''}</Ansi>
+      </Box>
+    );
+  }
+
+  if (maxWidth === undefined || !parts.some(p => p.fullWidth)) {
     const joined = parts.map(p => p.text).join('');
     const body = chalk.italic((normalized ? joined : joined.replace(/^\n+/, '')).trimEnd());
     return (
@@ -970,7 +982,10 @@ function MarkdownBody({
           'code',
         );
       } else {
-        nonTableContent += formatToken(token, theme, 0, null, null, highlight, promptMode);
+        nonTableContent += formatToken(token, theme, 0, null, null, highlight, {
+          promptMode,
+          screenReader: isScreenReader,
+        });
       }
     }
 

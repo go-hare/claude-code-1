@@ -1,4 +1,10 @@
 import type { DOMElement } from './dom.js'
+import {
+  computeLinkTooltipPosition,
+  formatLinkTooltipText,
+  isLinkHoverTooltipEnabled,
+} from './fullscreenUx.js'
+import { getInkHostAdapter } from './hostAdapter.js'
 import type { FollowScroll } from './render-node-to-output.js'
 import {
   leftoverGsFollowCapture,
@@ -8,8 +14,9 @@ import {
   applyPositionedHighlight,
   type MatchPosition,
 } from './render-to-screen.js'
-import type { Screen, StylePool } from './screen.js'
+import { CellWidth, type Screen, setCellAt, type StylePool } from './screen.js'
 import { applySearchHighlight } from './searchHighlight.js'
+import { stringWidth } from './stringWidth.js'
 import {
   applySelectionOverlay,
   captureScrolledRows,
@@ -37,8 +44,60 @@ export type OverlayControllerHost = {
 }
 
 /**
- * Official 2.1.328 `Fm` — manages selection, search highlights, and hovered
- * hyperlink underlines as post-render screen overlays.
+ * Official 2.1.353 (#151): paint a floating tooltip showing a hovered link's
+ * address directly onto the fullscreen `Screen` buffer.
+ */
+export function paintLinkTooltip(
+  screen: Screen,
+  url: string,
+  anchorCol: number,
+  anchorRow: number,
+  stylePool: StylePool,
+): { col: number; row: number; text: string } | null {
+  if (!url || screen.width <= 0 || screen.height <= 1) return null
+  const text = formatLinkTooltipText(url, Math.min(screen.width, 80))
+  if (text.length === 0) return null
+  const tooltipWidth = stringWidth(text)
+  const pos = computeLinkTooltipPosition({
+    anchorCol,
+    anchorRow,
+    tooltipWidth,
+    screenWidth: screen.width,
+    screenHeight: screen.height,
+  })
+  if (!pos) return null
+  const tooltipStyleId = stylePool.intern([
+    { type: 'ansi', code: '\x1b[7m', endCode: '\x1b[27m' },
+    { type: 'ansi', code: '\x1b[2m', endCode: '\x1b[22m' },
+  ])
+  let col = pos.col
+  for (const ch of text) {
+    const w = stringWidth(ch)
+    if (col >= screen.width) break
+    if (w <= 0) continue
+    setCellAt(screen, col, pos.row, {
+      char: ch,
+      styleId: tooltipStyleId,
+      width: w === 2 ? CellWidth.Wide : CellWidth.Narrow,
+      hyperlink: undefined,
+    })
+    if (w === 2 && col + 1 < screen.width) {
+      setCellAt(screen, col + 1, pos.row, {
+        char: '',
+        styleId: tooltipStyleId,
+        width: CellWidth.SpacerTail,
+        hyperlink: undefined,
+      })
+    }
+    col += w
+  }
+  return { col: pos.col, row: pos.row, text }
+}
+
+/**
+ * Official 2.1.328 `Fm` — manages selection, search highlights, hovered
+ * hyperlink underlines, and Official 2.1.353 (#151) hover link tooltips
+ * as post-render screen overlays.
  */
 export class OverlayController {
   readonly rootNode: DOMElement
@@ -49,6 +108,7 @@ export class OverlayController {
   searchPositions: SearchPositionsState | null = null
   hoveredLink: string | undefined = undefined
   hoveredLinkSpans: ReturnType<typeof underlineHoveredLink> = []
+  lastTooltip: { col: number; row: number; text: string } | null = null
   private readonly selectionListeners = new Set<() => void>()
   private readonly selectionTakeDownListeners = new Set<() => void>()
   private prevOverlaySig = ''
@@ -66,9 +126,11 @@ export class OverlayController {
   changedSinceLastFrame(): boolean {
     const { anchor, focus } = this.selection
     const pos = this.searchPositions
-    const sig = `${anchor?.row},${anchor?.col},${focus?.row},${focus?.col}|${this.searchHighlightQuery}|${pos?.currentIdx},${pos?.rowOffset},${pos?.positions.length}`
+    const sig = `${anchor?.row},${anchor?.col},${focus?.row},${focus?.col}|${this.searchHighlightQuery}|${pos?.currentIdx},${pos?.rowOffset},${pos?.positions.length}|${this.hoveredLink ?? ''}`
     const changed =
-      sig !== this.prevOverlaySig || this.hoveredLinkSpans.length > 0
+      sig !== this.prevOverlaySig ||
+      this.hoveredLinkSpans.length > 0 ||
+      this.lastTooltip !== null
     this.prevOverlaySig = sig
     return changed
   }
@@ -159,6 +221,8 @@ export class OverlayController {
 
   paint(screen: Screen, hoverCol: number, hoverRow: number): boolean {
     let hoveredLinkPainted = false
+    const hadTooltip = this.lastTooltip !== null
+    this.lastTooltip = null
     if (this.hoveredLink !== undefined || this.hoveredLinkSpans.length > 0) {
       const hadSpans = this.hoveredLinkSpans.length > 0
       this.hoveredLinkSpans = underlineHoveredLink(
@@ -171,7 +235,28 @@ export class OverlayController {
       if (this.hoveredLinkSpans.length === 0) {
         this.hoveredLink = undefined
       }
-      hoveredLinkPainted = hadSpans || this.hoveredLinkSpans.length > 0
+      if (
+        this.hoveredLink !== undefined &&
+        isLinkHoverTooltipEnabled({
+          isFullscreen: this.host.isAltScreenActive(),
+          isFirstParty: getInkHostAdapter().isFirstPartyProvider?.() ?? true,
+        })
+      ) {
+        this.lastTooltip = paintLinkTooltip(
+          screen,
+          this.hoveredLink,
+          hoverCol,
+          hoverRow,
+          this.stylePool,
+        )
+      }
+      hoveredLinkPainted =
+        hadSpans ||
+        this.hoveredLinkSpans.length > 0 ||
+        hadTooltip ||
+        this.lastTooltip !== null
+    } else if (hadTooltip) {
+      hoveredLinkPainted = true
     }
     const selActive =
       hasSelection(this.selection) &&

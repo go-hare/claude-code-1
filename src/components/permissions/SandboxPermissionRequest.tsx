@@ -64,33 +64,49 @@ export function SandboxPermissionRequest({
 
   const managedDomainsOnly = shouldAllowManagedSandboxDomainsOnly();
 
-  const options = [
-    { label: 'Yes', value: 'yes' },
-    ...(!managedDomainsOnly
-      ? [
-          {
-            label: (
-              <Text>
-                Yes, and don&apos;t ask again for <Text bold>{host}</Text>
-              </Text>
-            ),
-            value: 'yes-dont-ask-again',
-          },
-        ]
-      : []),
-    {
-      label: (
-        <Text>
-          No, and tell Claude what to do differently <Text bold>(esc)</Text>
-        </Text>
-      ),
-      value: 'no',
-    },
-  ];
+  // Official 2.1.354 (#116): memoize options and expose full-width clickable
+  // choices in fullscreen mode alongside keyboard shortcuts (1/2/3, Enter, Esc).
+  const options = React.useMemo(
+    () => [
+      { label: 'Yes', value: 'yes' },
+      ...(!managedDomainsOnly
+        ? [
+            {
+              label: (
+                <Text>
+                  Yes, and don&apos;t ask again for <Text bold>{host}</Text>
+                </Text>
+              ),
+              value: 'yes-dont-ask-again',
+            },
+          ]
+        : []),
+      {
+        label: (
+          <Text>
+            No, and tell Claude what to do differently <Text bold>(esc)</Text>
+          </Text>
+        ),
+        value: 'no',
+      },
+    ],
+    [managedDomainsOnly, host],
+  );
+
+  const handleCancel = React.useCallback(() => {
+    if (process.env.USER_TYPE === 'ant') {
+      logEvent('tengu_sandbox_network_dialog_result', {
+        host: host as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+        result: 'cancel' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+      });
+    }
+    // densable FRr Esc → "cancelled" so K8c can take the bridge-race branch
+    respondOnce('cancelled');
+  }, [host, respondOnce]);
 
   return (
     <PermissionDialog title="Network request outside of sandbox">
-      <Box flexDirection="column" flexShrink={0} paddingX={2} paddingY={1}>
+      <Box flexDirection="column" flexShrink={0} paddingX={2} paddingY={1} width="100%">
         <Box>
           <Text dimColor>Host:</Text>
           <Text wrap="truncate-end"> {host}</Text>
@@ -98,20 +114,14 @@ export function SandboxPermissionRequest({
         <Box marginTop={1}>
           <Text>Do you want to allow this connection?</Text>
         </Box>
-        <Box>
+        <Box width="100%">
           <Select
             options={options}
+            declineValue="no"
+            stopsAtLastRow
+            hoverStyle="tint"
             onChange={onSelect}
-            onCancel={() => {
-              if (process.env.USER_TYPE === 'ant') {
-                logEvent('tengu_sandbox_network_dialog_result', {
-                  host: host as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-                  result: 'cancel' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-                });
-              }
-              // densable FRr Esc → "cancelled" so K8c can take the bridge-race branch
-              respondOnce('cancelled');
-            }}
+            onCancel={handleCancel}
           />
         </Box>
       </Box>

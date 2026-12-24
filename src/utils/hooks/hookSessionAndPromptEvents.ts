@@ -107,6 +107,35 @@ export type StopHookPass =
   | 'turn_end_reactions'
   | 'blockable_turn_end'
 
+/**
+ * Official 2.1.354 (#112): Extract plain assistant text from the last assistant
+ * message in the current turn for `Stop` / `SubagentStop` hooks. Never exposes
+ * `StructuredOutput` tool_use payloads in `last_assistant_message` (users
+ * inspecting structured output should use a `PreToolUse` hook on
+ * `StructuredOutput` instead).
+ */
+export function extractLastAssistantTextForStopHook(
+  messages: Message[] | undefined,
+): { text: string | undefined; messageId: string | undefined } {
+  const lastAssistantMessage = messages
+    ? getLastAssistantMessageInCurrentTurn(messages)
+    : undefined
+  const messageId =
+    lastAssistantMessage?.uuid ?? lastAssistantMessage?.message?.id
+  const lastAssistantContent = lastAssistantMessage?.message?.content
+  const text = lastAssistantMessage
+    ? (Array.isArray(lastAssistantContent)
+        ? extractTextContent(
+            lastAssistantContent as readonly { readonly type: string }[],
+            '\n',
+          ).trim()
+        : typeof lastAssistantContent === 'string'
+          ? lastAssistantContent.trim()
+          : '') || undefined
+    : undefined
+  return { text, messageId }
+}
+
 export async function* executeStopHooks(
   permissionMode?: string,
   signal?: AbortSignal,
@@ -140,23 +169,9 @@ export async function* executeStopHooks(
 
   // Extract text content from the last assistant message in the CURRENT turn
   // only (#34) so Stop/SubagentStop hooks never receive an earlier turn's
-  // reply when the current turn ends with no assistant text.
-  const lastAssistantMessage = messages
-    ? getLastAssistantMessageInCurrentTurn(messages)
-    : undefined
-  const lastAssistantMessageId =
-    lastAssistantMessage?.uuid ?? lastAssistantMessage?.message?.id
-  const lastAssistantContent = lastAssistantMessage?.message?.content
-  const lastAssistantText = lastAssistantMessage
-    ? (Array.isArray(lastAssistantContent)
-        ? extractTextContent(
-            lastAssistantContent as readonly { readonly type: string }[],
-            '\n',
-          ).trim()
-        : typeof lastAssistantContent === 'string'
-          ? lastAssistantContent.trim()
-          : '') || undefined
-    : undefined
+  // reply or StructuredOutput tool payloads (#112).
+  const { text: lastAssistantText, messageId: lastAssistantMessageId } =
+    extractLastAssistantTextForStopHook(messages)
 
   const stopExtras = {
     background_tasks: snapshotStopBackgroundTasks(appState?.tasks),

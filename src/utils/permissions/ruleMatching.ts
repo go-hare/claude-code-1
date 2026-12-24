@@ -144,6 +144,10 @@ function getParsedRuleBucket(
     cached.ruleBehavior === ruleBehavior &&
     cached.ruleStrings.length === rawRules.length
   ) {
+    // Official 2.1.353 (#240): O(1) cache hit when the rule array is frozen.
+    if (Object.isFrozen(rawRules)) {
+      return cached.parsed
+    }
     let same = true
     for (let i = 0; i < rawRules.length; i++) {
       if (cached.ruleStrings[i] !== rawRules[i]) {
@@ -489,33 +493,50 @@ export function getAskRules(context: ToolPermissionContext): PermissionRule[] {
 
 const MCP_PREFIX = 'mcp__'
 
+// Official 2.1.353 (#240): Memoize compiled tool-name wildcard matchers so
+// turns with many permission rules avoid splitting & recreating closures per check.
+const MAX_TOOL_WILDCARD_CACHE_SIZE = 4096
+const compiledToolWildcardCache = new Map<string, (value: string) => boolean>()
+
 function compileWildcardMatcher(pattern: string): (value: string) => boolean {
+  const cached = compiledToolWildcardCache.get(pattern)
+  if (cached !== undefined) {
+    return cached
+  }
   const parts = pattern.split('*')
   const head = parts[0] ?? ''
+  let matcher: (value: string) => boolean
   if (parts.length === 1) {
-    return value => head === value
-  }
-  const tail = parts.at(-1) ?? ''
-  const middle = parts.slice(1, -1).filter(p => p !== '')
-  return value => {
-    const endLimit = value.length - tail.length
-    if (
-      endLimit < head.length ||
-      !value.startsWith(head) ||
-      !value.endsWith(tail)
-    ) {
-      return false
-    }
-    let cursor = head.length
-    for (const part of middle) {
-      const idx = value.indexOf(part, cursor)
-      if (idx === -1 || idx + part.length > endLimit) {
+    matcher = value => head === value
+  } else {
+    const tail = parts.at(-1) ?? ''
+    const middle = parts.slice(1, -1).filter(p => p !== '')
+    matcher = value => {
+      const endLimit = value.length - tail.length
+      if (
+        endLimit < head.length ||
+        !value.startsWith(head) ||
+        !value.endsWith(tail)
+      ) {
         return false
       }
-      cursor = idx + part.length
+      let cursor = head.length
+      for (const part of middle) {
+        const idx = value.indexOf(part, cursor)
+        if (idx === -1 || idx + part.length > endLimit) {
+          return false
+        }
+        cursor = idx + part.length
+      }
+      return true
     }
-    return true
   }
+  if (compiledToolWildcardCache.size >= MAX_TOOL_WILDCARD_CACHE_SIZE) {
+    const oldest = compiledToolWildcardCache.keys().next().value
+    if (oldest !== undefined) compiledToolWildcardCache.delete(oldest)
+  }
+  compiledToolWildcardCache.set(pattern, matcher)
+  return matcher
 }
 
 /**

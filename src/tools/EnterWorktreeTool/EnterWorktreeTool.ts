@@ -28,6 +28,7 @@ import {
   enterExistingWorktreeSession,
   getCurrentWorktreeSession,
   validateEnterExistingWorktreeCwd,
+  validateSelfHostedRunnerWorktreeScope,
   validateWorktreeSlug,
 } from 'src/utils/worktree.js'
 import { ENTER_WORKTREE_TOOL_NAME } from './constants.js'
@@ -109,13 +110,32 @@ export const EnterWorktreeTool = buildTool({
             errorCode: 2,
           }
         }
+        // Official 2.1.352 (#356): in self-hosted runner sessions with
+        // workspace trust, refuse submodules or repositories the session didn't
+        // start with (advise `cd` or `--add-dir <path>`).
+        const currentCwd = deps.cwd?.() ?? getCwd()
+        const targetForScopeCheck = input.path
+          ? resolve(currentCwd, input.path)
+          : currentCwd
+        const runnerScopeCheck = await validateSelfHostedRunnerWorktreeScope({
+          targetPath: targetForScopeCheck,
+          launchRoot: getOriginalCwd(),
+        })
+        if (!runnerScopeCheck.ok) {
+          return {
+            result: false,
+            message: runnerScopeCheck.message,
+            errorCode: 4,
+          }
+        }
         // Official 2.1.354 (#80): fail before checkPermissions prompts the
         // user when the session started outside a git repository and the target
         // path is not a worktree of a nested repo inside cwd.
         if (input.path) {
-          const cwd = deps.cwd?.() ?? getCwd()
-          const target = resolve(cwd, input.path)
-          const cwdCheck = await validateEnterExistingWorktreeCwd(target, cwd)
+          const cwdCheck = await validateEnterExistingWorktreeCwd(
+            targetForScopeCheck,
+            currentCwd,
+          )
           if (!cwdCheck.ok) {
             return {
               result: false,
@@ -160,6 +180,16 @@ export const EnterWorktreeTool = buildTool({
       async call(input) {
         const preEnterCwd = deps.cwd?.() ?? getCwd()
         const launchProjectRoot = getOriginalCwd()
+        const scopeTarget = input.path
+          ? resolve(preEnterCwd, input.path)
+          : preEnterCwd
+        const runnerScope = await validateSelfHostedRunnerWorktreeScope({
+          targetPath: scopeTarget,
+          launchRoot: launchProjectRoot,
+        })
+        if (!runnerScope.ok) {
+          throw new Error(runnerScope.message)
+        }
         const priorWorktree = getCurrentWorktreeSession() as
           | (ReturnType<typeof getCurrentWorktreeSession> & {
               extensionRoot?: string

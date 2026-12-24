@@ -74,6 +74,8 @@ export type Props = BaseStylesWithoutColors &
     wait?: DOMElement['wait'];
     /** Official 2.1.328 (`InputGate`): no-option metadata for early-key handling. */
     no?: DOMElement['no'];
+    /** Official 2.1.347 (#571): expanded mouse click/hover hit area without affecting visual layout. */
+    hitSlop?: DOMElement['hitSlop'];
   };
 
 /**

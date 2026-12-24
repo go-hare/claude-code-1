@@ -58,6 +58,7 @@ import type { ToolPermissionContext, Tools } from '../../Tool.js';
 import type { Message as MessageType, UserMessage } from '../../types/message.js';
 import type { PromptInputMode } from '../../types/textInputTypes.js';
 import { createAbortController } from '../../utils/abortController.js';
+import { announceFinishedReplyForVoiceOver } from '../../utils/screenReaderAnnouncements.js';
 import { createAttachmentMessage, getQueuedCommandAttachments } from '../../utils/attachments.js';
 import { type AutoRunIssueReason, getAutoRunCommand } from '../../utils/autoRunIssue.js';
 import { clearHeldClearedDraft } from '../../utils/clearedDraftHold.js';
@@ -641,6 +642,8 @@ export function useReplTurnOrchestration(params: {
           // Never throw into turn completion
         }
       }
+      const turnSliceForSr = turnMessages.slice(turnStartMessageIndexRef.current);
+      announceFinishedReplyForVoiceOver(turnSliceForSr);
       await onTurnComplete?.(turnMessages, terminalReason);
     },
     [onTurnComplete, store],

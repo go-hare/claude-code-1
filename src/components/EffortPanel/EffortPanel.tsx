@@ -514,10 +514,34 @@ function VisualEffortPanel({ appStateEffort, onDone, promptCacheMayBeWarm }: Pro
         <Box flexDirection="column" alignItems="center" width="100%">
           <Box flexDirection="row" alignItems="flex-start" justifyContent={fitsFullSlider ? undefined : 'center'}>
             {!fitsFullSlider && (
-              <Box>
-                <Text dimColor>{selectedIdx === 0 ? ' ' : CAROUSEL_LEFT_CHEVRON} </Text>
+              <Box flexDirection="row">
+                <Box
+                  hitSlop={{ left: 1, right: 1 }}
+                  onClick={
+                    selectedIdx > 0
+                      ? e => {
+                          e.stopImmediatePropagation();
+                          decrease();
+                        }
+                      : undefined
+                  }
+                >
+                  <Text dimColor>{selectedIdx === 0 ? ' ' : CAROUSEL_LEFT_CHEVRON} </Text>
+                </Box>
                 <EffortLevelLabel level={geometry.levels[selectedIdx]!} selected={true} />
-                <Text dimColor> {selectedIdx === geometry.levels.length - 1 ? ' ' : CAROUSEL_RIGHT_CHEVRON}</Text>
+                <Box
+                  hitSlop={{ left: 1, right: 1 }}
+                  onClick={
+                    selectedIdx < geometry.levels.length - 1
+                      ? e => {
+                          e.stopImmediatePropagation();
+                          increase();
+                        }
+                      : undefined
+                  }
+                >
+                  <Text dimColor> {selectedIdx === geometry.levels.length - 1 ? ' ' : CAROUSEL_RIGHT_CHEVRON}</Text>
+                </Box>
               </Box>
             )}
             <Box flexDirection="column" width={geometry.width} display={fitsFullSlider ? 'flex' : 'none'}>
@@ -526,8 +550,9 @@ function VisualEffortPanel({ appStateEffort, onDone, promptCacheMayBeWarm }: Pro
                 <Text>{' '.repeat(headerGap)}</Text>
                 <Text>Smarter</Text>
               </Box>
-              {/* Official 2.1.326 #221: handle mouse clicks on track & labels in fullscreen mode. */}
+              {/* Official 2.1.326 #221 + 2.1.347 #571: handle mouse clicks with expanded vertical hit target. */}
               <Box
+                hitSlop={{ top: 1, bottom: 1 }}
                 onClick={e => {
                   e.stopImmediatePropagation();
                   setCursorIdx(findNearestSliderStopIndex(e.localCol, geometry.trianglePositions));

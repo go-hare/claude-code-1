@@ -497,6 +497,13 @@ export type ToolUseContext = {
    * extracted PDF page image `outputDir`).
    */
   untilHooksEnd?: UntilHooksEndStack
+  /**
+   * Official 2.1.352 (#337): Recent real user messages from the parent
+   * conversation so auto mode's safety classifier can read user intent when
+   * evaluating a subagent's actions (including on Bedrock, Vertex, Foundry,
+   * and gateways). Omitted for read-only subagents limited to Read/Grep/Glob.
+   */
+  parentRecentUserMessages?: readonly Message[]
   activeTaskExecutionContext?: ActiveTaskExecutionContext
   readFileState: FileStateCache
   getAppState(): AppState

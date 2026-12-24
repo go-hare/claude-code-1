@@ -10,7 +10,11 @@ import {
 import { getFeatureValue_CACHED_MAY_BE_STALE } from 'src/services/analytics/growthbook.js'
 import { shouldIncludeFirstPartyOnlyBetas } from 'src/utils/betas.js'
 import { logForDebugging } from 'src/utils/debug.js'
-import { type EffortValue, modelSupportsEffort } from 'src/utils/effort.js'
+import {
+  type EffortValue,
+  modelSupportsEffort,
+  supportsCachePreservingEffortSwitch,
+} from 'src/utils/effort.js'
 import { getOauthAccountInfo } from '../../../utils/auth.js'
 import { getOrCreateUserID } from '../../../utils/config.js'
 import {
@@ -195,14 +199,24 @@ export function configureEffortParams(
     return
   }
 
+  // Official 2.1.347 (#568): On newer models (4.6+/5.x+) across first-party,
+  // Bedrock, Google Cloud (Vertex), and Claude apps gateway, effort is GA so
+  // we keep `betas` stable (do not push/toggle `effort-2025-11-24`) when
+  // changing `/effort` to preserve the prompt cache.
+  const keepCacheStable = supportsCachePreservingEffortSwitch(model)
+
   if (effortValue === undefined) {
-    betas.push(EFFORT_BETA_HEADER)
+    if (!keepCacheStable && !betas.includes(EFFORT_BETA_HEADER)) {
+      betas.push(EFFORT_BETA_HEADER)
+    }
   } else if (typeof effortValue === 'string') {
     // densable: string effort levels including xhigh pass through as-is.
     // resolveAppliedEffort already clamped unsupported max/xhigh → high.
     // SDK BetaOutputConfig.effort types lag wire (no xhigh yet) — cast.
     ;(outputConfig as { effort?: EffortValue }).effort = effortValue
-    betas.push(EFFORT_BETA_HEADER)
+    if (!keepCacheStable && !betas.includes(EFFORT_BETA_HEADER)) {
+      betas.push(EFFORT_BETA_HEADER)
+    }
   } else if (process.env.USER_TYPE === 'ant') {
     // Numeric effort override - ant-only (uses anthropic_internal)
     const existingInternal =

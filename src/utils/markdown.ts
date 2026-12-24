@@ -918,6 +918,16 @@ export function formatToken(
 
   switch (token.type) {
     case 'blockquote': {
+      if (screenReader) {
+        const inner = (token.tokens ?? [])
+          .map(child =>
+            formatToken(child, theme, 0, null, null, highlight, childOpts()),
+          )
+          .join('')
+          .replace(/^\n+/, '')
+          .trimEnd()
+        return inner ? `Quote: ${inner}${EOL}` : ''
+      }
       return renderBlockquoteTokens(
         token.tokens ?? [],
         quotesAround,
@@ -997,45 +1007,23 @@ export function formatToken(
           )
           .join(''),
       )
-    case 'heading':
+    case 'heading': {
+      const headingInner = (token.tokens ?? [])
+        .map(_ => formatToken(_, theme, 0, null, null, highlight, childOpts()))
+        .join('')
+      // Official 2.1.347 (#572): in screen reader mode, headings say what they are.
+      if (screenReader) {
+        return `Heading ${token.depth}: ${headingInner}${EOL}${EOL}`
+      }
       switch (token.depth) {
         case 1: // h1
-          return (
-            chalk.bold.italic.underline(
-              (token.tokens ?? [])
-                .map(_ =>
-                  formatToken(_, theme, 0, null, null, highlight, childOpts()),
-                )
-                .join(''),
-            ) +
-            EOL +
-            EOL
-          )
+          return chalk.bold.italic.underline(headingInner) + EOL + EOL
         case 2: // h2
-          return (
-            chalk.bold(
-              (token.tokens ?? [])
-                .map(_ =>
-                  formatToken(_, theme, 0, null, null, highlight, childOpts()),
-                )
-                .join(''),
-            ) +
-            EOL +
-            EOL
-          )
+          return chalk.bold(headingInner) + EOL + EOL
         default: // h3+
-          return (
-            chalk.bold(
-              (token.tokens ?? [])
-                .map(_ =>
-                  formatToken(_, theme, 0, null, null, highlight, childOpts()),
-                )
-                .join(''),
-            ) +
-            EOL +
-            EOL
-          )
+          return chalk.bold(headingInner) + EOL + EOL
       }
+    }
     case 'hr':
       // densable 2.1.234 #16 / SEA `jG` case"hr": `"---"+AY` (AY=`\n`) so the
       // rule does not run into the next line. Heading already appends AY+AY.

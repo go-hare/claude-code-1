@@ -77,11 +77,16 @@ function AddedRemoved({ added, removed }: { added: number; removed: number }): R
   );
 }
 
-/** densable `Nbe` — close control (`D1t` ✕). */
+/** densable `Nbe` — close control (`D1t` ✕). Official 2.1.347 (#571): expanded hit target. */
 function ReplDiffCloseButton({ onClose }: { onClose: () => void }): ReactNode {
   const [hover, setHover] = useState(false);
   return (
-    <Box onClick={onClose} onMouseEnter={() => setHover(true)} onMouseLeave={() => setHover(false)}>
+    <Box
+      hitSlop={{ left: 1, right: 1, bottom: 1 }}
+      onClick={onClose}
+      onMouseEnter={() => setHover(true)}
+      onMouseLeave={() => setHover(false)}
+    >
       <Text bold={hover} dimColor={!hover}>
         {'✕'}
       </Text>

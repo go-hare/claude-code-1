@@ -15,6 +15,7 @@ import {
   shouldMapBsAsCtrlBackspace,
 } from './keyboardEnv.js'
 import { getPlatform, type Platform } from './platform.js'
+import { getAPIProvider } from './model/providers.js'
 import { isBenchLiveCountsEnabled } from './residualFinalEnvGates.js'
 import { isScreenReaderModeEnabled } from './screenReaderGate.js'
 import { isNativeCursorEnabled as isNativeCursorFeatureGateEnabled } from './terminalFeatureGates.js'
@@ -40,6 +41,7 @@ export function registerDefaultInkHostAdapter(): void {
     isTmuxControlMode,
     resolveAltGrAsTextMode: wtSession => resolveAltGrAsTextMode({ wtSession }),
     shouldMapBsAsCtrlBackspace: () => shouldMapBsAsCtrlBackspace(),
+    isFirstPartyProvider: () => getAPIProvider() === 'firstParty',
   })
 }
 

@@ -79,6 +79,769 @@ export function isRmGuardSupportedPlatform(
 }
 
 /**
+ * Official 2.1.358 (#358): On Windows, Git Bash runs a POSIX shell that can
+ * execute the `rm` stand-in guard (with POSIX-converted paths), while
+ * PowerShell cannot.
+ */
+export function isRmGuardSupportedForShell(opts?: {
+  platform?: string
+  shell?: 'bash' | 'powershell'
+}): boolean {
+  const platform = opts?.platform ?? process.platform
+  if (platform !== 'win32' && platform !== 'windows') {
+    return true
+  }
+  return (opts?.shell ?? 'bash') === 'bash'
+}
+
+/**
+ * Convert a Windows drive path (`C:\Users\alice\repo`) or UNC path
+ * (`\\server\share`) to Git Bash POSIX syntax (`/c/Users/alice/repo`,
+ * `//server/share`) for interpolating into `rm-stand-in.sh`.
+ */
+export function normalizePathForGitBashRmGuard(
+  filePath: string,
+  platform: string = process.platform,
+): string {
+  const trimmed = filePath.trim()
+  if (platform !== 'win32' && platform !== 'windows') {
+    return trimmed
+  }
+  if (trimmed.startsWith('\\\\')) {
+    return trimmed.replace(/\\/g, '/')
+  }
+  const driveMatch = /^([A-Za-z]):([\\/].*)?$/.exec(trimmed)
+  if (driveMatch) {
+    const drive = driveMatch[1]!.toLowerCase()
+    const rest = (driveMatch[2] ?? '').replace(/\\/g, '/')
+    return `/${drive}${rest}`
+  }
+  return trimmed.replace(/\\/g, '/')
+}
+
+/**
+ * Render `rm-stand-in.sh` with Git Bash POSIX-normalized paths for Windows
+ * auto-mode `rm` checking (official 2.1.358 #358).
+ */
+export function renderWindowsGitBashRmStandInScript(
+  opts: RenderRmStandInOptions,
+): string {
+  return renderRmStandInScript({
+    wordsPath: normalizePathForGitBashRmGuard(opts.wordsPath, 'win32'),
+    outcome: opts.outcome,
+    refuse: opts.refuse,
+    keepPaths: opts.keepPaths.map(p =>
+      normalizePathForGitBashRmGuard(p, 'win32'),
+    ),
+    ownDir: normalizePathForGitBashRmGuard(opts.ownDir, 'win32'),
+  })
+}
+
+const DIRECT_RM_LEAD_KEYWORDS = new Set([
+  '!',
+  'do',
+  'then',
+  'else',
+  'elif',
+  'if',
+  'while',
+  'until',
+  '{',
+  'command',
+  'exec',
+])
+
+const INLINE_SHELL_BINARIES = new Set([
+  'bash',
+  'sh',
+  'zsh',
+  'dash',
+  'ksh',
+  'mksh',
+  'ash',
+  'rbash',
+  'bash.exe',
+  'sh.exe',
+])
+
+function isWindowsPlatform(platform: string): boolean {
+  return platform === 'win32' || platform === 'windows'
+}
+
+/**
+ * Quote-aware split of a Git Bash command line into top-level subcommands on
+ * `;`, `&&`, `||`, `|`, and newlines. Content inside single/double quotes
+ * (such as `bash -c "rm -rf ~"`) is kept intact inside the outer command so
+ * inline `-c` scripts are NOT mistaken for direct top-level `rm` invocations.
+ */
+function splitTopLevelGitBashSegments(command: string): string[] {
+  const segments: string[] = []
+  let current = ''
+  let quote: "'" | '"' | null = null
+  let parenDepth = 0
+
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!
+    if (quote === "'") {
+      current += ch
+      if (ch === "'") quote = null
+      continue
+    }
+    if (quote === '"') {
+      current += ch
+      if (ch === '\\' && i + 1 < command.length) {
+        current += command[++i]!
+      } else if (ch === '"') {
+        quote = null
+      }
+      continue
+    }
+    if (ch === '\\' && i + 1 < command.length) {
+      current += ch + command[++i]!
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch
+      current += ch
+      continue
+    }
+    if (ch === '(') {
+      parenDepth++
+      current += ch
+      continue
+    }
+    if (ch === ')' && parenDepth > 0) {
+      parenDepth--
+      current += ch
+      continue
+    }
+    if (parenDepth === 0) {
+      if (ch === ';' || ch === '\n' || ch === '\r') {
+        if (current.trim()) segments.push(current.trim())
+        current = ''
+        continue
+      }
+      if (ch === '&' && command[i + 1] === '&') {
+        if (current.trim()) segments.push(current.trim())
+        current = ''
+        i++
+        continue
+      }
+      if (ch === '|') {
+        if (current.trim()) segments.push(current.trim())
+        current = ''
+        if (command[i + 1] === '|' || command[i + 1] === '&') i++
+        continue
+      }
+    }
+    current += ch
+  }
+  if (current.trim()) segments.push(current.trim())
+  return segments
+}
+
+type GitBashToken = {
+  raw: string
+  value: string
+  singleQuoted: boolean
+}
+
+function tokenizeGitBashSegment(segment: string): GitBashToken[] {
+  const tokens: GitBashToken[] = []
+  let raw = ''
+  let value = ''
+  let quote: "'" | '"' | null = null
+  let hasToken = false
+  let hadSingleQuoteOnly = true
+
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i]!
+    if (quote === "'") {
+      raw += ch
+      if (ch === "'") {
+        quote = null
+      } else {
+        value += ch
+      }
+      continue
+    }
+    if (quote === '"') {
+      raw += ch
+      hadSingleQuoteOnly = false
+      if (ch === '\\' && i + 1 < segment.length) {
+        const next = segment[++i]!
+        raw += next
+        value += next
+      } else if (ch === '"') {
+        quote = null
+      } else {
+        value += ch
+      }
+      continue
+    }
+    if (ch === '\\' && i + 1 < segment.length) {
+      // Preserve literal Windows path separators (`C:\Users\alice`, `\\server\share`)
+      if (
+        /^[A-Za-z]:/.test(value) ||
+        value.startsWith('\\') ||
+        segment[i + 1] === '\\'
+      ) {
+        raw += ch
+        value += ch
+        hasToken = true
+        hadSingleQuoteOnly = false
+        continue
+      }
+      const next = segment[++i]!
+      raw += ch + next
+      value += next
+      hasToken = true
+      hadSingleQuoteOnly = false
+      continue
+    }
+    if (ch === "'") {
+      quote = "'"
+      raw += ch
+      hasToken = true
+      continue
+    }
+    if (ch === '"') {
+      quote = '"'
+      raw += ch
+      hasToken = true
+      hadSingleQuoteOnly = false
+      continue
+    }
+    if (ch === ' ' || ch === '\t') {
+      if (hasToken) {
+        tokens.push({
+          raw,
+          value,
+          singleQuoted: hadSingleQuoteOnly && raw.startsWith("'"),
+        })
+        raw = ''
+        value = ''
+        hasToken = false
+        hadSingleQuoteOnly = true
+      }
+      continue
+    }
+    raw += ch
+    value += ch
+    hasToken = true
+    hadSingleQuoteOnly = false
+  }
+  if (hasToken) {
+    tokens.push({
+      raw,
+      value,
+      singleQuoted: hadSingleQuoteOnly && raw.startsWith("'"),
+    })
+  }
+  return tokens
+}
+
+function normalizeGitBashPosixPath(p: string): string {
+  let s = p.replace(/\\/g, '/')
+  // /cygdrive/c/Users/alice -> /c/Users/alice
+  const cygMatch = /^\/cygdrive\/([A-Za-z])(\/.*)?$/i.exec(s)
+  if (cygMatch) {
+    s = `/${cygMatch[1]!.toLowerCase()}${cygMatch[2] ?? ''}`
+  }
+  // C:/Users/alice -> /c/Users/alice
+  const drvMatch = /^([A-Za-z]):(\/.*)?$/.exec(s)
+  if (drvMatch) {
+    s = `/${drvMatch[1]!.toLowerCase()}${drvMatch[2] ?? ''}`
+  }
+  // Collapse redundant slashes and resolve . / ..
+  const isAbs = s.startsWith('/')
+  const parts = s.split('/')
+  const stack: string[] = []
+  for (const part of parts) {
+    if (!part || part === '.') continue
+    if (part === '..') {
+      if (stack.length > 0 && stack[stack.length - 1] !== '..') {
+        stack.pop()
+      } else if (!isAbs) {
+        stack.push('..')
+      }
+    } else {
+      stack.push(part)
+    }
+  }
+  return (isAbs ? '/' : '') + stack.join('/')
+}
+
+function resolveGitBashPath(baseDir: string, target: string): string {
+  const normalizedTarget = normalizeGitBashPosixPath(target)
+  if (normalizedTarget.startsWith('/')) {
+    return normalizedTarget
+  }
+  const normalizedBase = normalizeGitBashPosixPath(baseDir)
+  if (!normalizedBase) {
+    return normalizedTarget
+  }
+  return normalizeGitBashPosixPath(`${normalizedBase}/${normalizedTarget}`)
+}
+
+function peelLeadingEnvAndKeywords(tokens: GitBashToken[]): GitBashToken[] {
+  let idx = 0
+  while (idx < tokens.length) {
+    const t = tokens[idx]!
+    if (!t.singleQuoted && /^[A-Za-z_][A-Za-z0-9_]*\+?=/.test(t.value)) {
+      idx++
+      continue
+    }
+    const lower = t.value.toLowerCase()
+    if (DIRECT_RM_LEAD_KEYWORDS.has(lower)) {
+      idx++
+      if (lower === 'command') {
+        while (idx < tokens.length && /^-[pvV]+$/.test(tokens[idx]!.value)) {
+          idx++
+        }
+      }
+      continue
+    }
+    break
+  }
+  return tokens.slice(idx)
+}
+
+function getCommandBasenameLower(tokenValue: string): string {
+  const normalized = tokenValue.replace(/\\/g, '/')
+  const lastSlash = normalized.lastIndexOf('/')
+  return (lastSlash >= 0 ? normalized.slice(lastSlash + 1) : normalized)
+    .toLowerCase()
+    .replace(/\.exe$/, '')
+}
+
+function expandDirectHomeExpressions(
+  token: GitBashToken,
+  normalizedHome: string,
+): string {
+  if (token.singleQuoted) {
+    return token.value
+  }
+  let v = token.value
+  if (v === '~') return normalizedHome
+  if (v.startsWith('~/') || v.startsWith('~\\')) {
+    return `${normalizedHome}/${v.slice(2)}`
+  }
+  v = v.replace(
+    /\$\{(?:HOME|USERPROFILE)\}|\$(?:HOME|USERPROFILE)(?![A-Za-z0-9_])/g,
+    normalizedHome,
+  )
+  return v
+}
+
+function isDirectHomePathOrWildcard(
+  candidate: string,
+  normalizedHome: string,
+  trackedCwd: string | undefined,
+): boolean {
+  if (!normalizedHome || normalizedHome === '/') return false
+  const homeLower = normalizedHome.toLowerCase()
+  const trimmed = candidate.trim().replace(/\\/g, '/')
+  if (!trimmed) return false
+
+  // Direct wildcard wipe inside home (e.g. `~/*`, `$HOME/*`, `/c/Users/alice/*`, `~/**`, `~/.*`)
+  const withoutTrailingGlob = trimmed.replace(
+    /\/+(?:\*+|\.\*|\.\?|\[\^?\.\]\*)$/,
+    '',
+  )
+  const hadTopLevelGlob = withoutTrailingGlob !== trimmed
+  const resolvedCandidate = resolveGitBashPath(
+    trackedCwd ?? '',
+    hadTopLevelGlob ? withoutTrailingGlob || '/' : trimmed,
+  ).toLowerCase()
+
+  if (resolvedCandidate === homeLower) {
+    return true
+  }
+  // Wildcard operand like `*`, `./*`, `.*`, `.` while trackedCwd is home
+  if (
+    trackedCwd !== undefined &&
+    normalizeGitBashPosixPath(trackedCwd).toLowerCase() === homeLower &&
+    /^(?:\.?\/)?(?:\*+|\.\*|\.)$/.test(trimmed)
+  ) {
+    return true
+  }
+  return false
+}
+
+export type WindowsDirectHomeRmResult = {
+  refused: true
+  command: 'rm' | 'rmdir'
+  operand: string
+  resolvedHome: string
+  message: string
+}
+
+/**
+ * Official 2.1.348 (#431):
+ * On Windows Git Bash, refuse an `rm` of the user's home folder typed directly
+ * in a Git Bash command (e.g. `rm -rf ~`, `rm -rf $HOME`,
+ * `rm -rf /c/Users/<user>`, `rm -rf C:\Users\<user>`), though NOT one inside a
+ * script, `bash -c`, or PowerShell.
+ */
+export function checkWindowsGitBashDirectHomeRm(
+  command: string,
+  opts?: {
+    platform?: string
+    shell?: 'bash' | 'powershell'
+    homeDir?: string
+    cwd?: string
+    env?: NodeJS.ProcessEnv
+  },
+): WindowsDirectHomeRmResult | null {
+  const platform = opts?.platform ?? process.platform
+  if (!isWindowsPlatform(platform)) return null
+  if ((opts?.shell ?? 'bash') !== 'bash') return null
+
+  const env = opts?.env ?? process.env
+  const rawHome = opts?.homeDir ?? env.USERPROFILE ?? env.HOME ?? homedir()
+  const normalizedHome = normalizeGitBashPosixPath(rawHome)
+  if (!normalizedHome || normalizedHome === '/') return null
+
+  const segments = splitTopLevelGitBashSegments(command)
+  let trackedCwd: string | undefined = opts?.cwd
+    ? normalizeGitBashPosixPath(opts.cwd)
+    : undefined
+
+  for (const segment of segments) {
+    const rawTokens = tokenizeGitBashSegment(segment)
+    const tokens = peelLeadingEnvAndKeywords(rawTokens)
+    if (tokens.length === 0) continue
+
+    const exeRaw = tokens[0]!.value
+    const exeName = getCommandBasenameLower(exeRaw)
+
+    // Explicitly do NOT inspect inside `bash -c` / `sh -c` or script executions
+    if (
+      INLINE_SHELL_BINARIES.has(exeName) ||
+      INLINE_SHELL_BINARIES.has(exeRaw.toLowerCase())
+    ) {
+      continue
+    }
+
+    if (exeName === 'cd' || exeName === 'chdir' || exeName === 'pushd') {
+      const positionals = tokens
+        .slice(1)
+        .filter(t => t.value !== '--' && !t.value.startsWith('-'))
+      const cdTarget =
+        positionals.length === 0
+          ? normalizedHome
+          : positionals.length === 1
+            ? expandDirectHomeExpressions(positionals[0]!, normalizedHome)
+            : undefined
+      if (cdTarget !== undefined && !/[$`*?[]/.test(cdTarget)) {
+        trackedCwd = resolveGitBashPath(trackedCwd ?? '', cdTarget)
+      } else {
+        trackedCwd = undefined
+      }
+      continue
+    }
+
+    if (exeName !== 'rm' && exeName !== 'rmdir') {
+      continue
+    }
+    const rmCmd: 'rm' | 'rmdir' = exeName === 'rmdir' ? 'rmdir' : 'rm'
+
+    let afterDoubleDash = false
+    for (let i = 1; i < tokens.length; i++) {
+      const tok = tokens[i]!
+      if (!afterDoubleDash && tok.value === '--') {
+        afterDoubleDash = true
+        continue
+      }
+      if (
+        !afterDoubleDash &&
+        tok.value.startsWith('-') &&
+        tok.value.length > 1
+      ) {
+        continue
+      }
+      // Skip redirection tokens like `2>/dev/null`
+      if (/^[\d&]*[<>]/.test(tok.value)) {
+        continue
+      }
+      const expanded = expandDirectHomeExpressions(tok, normalizedHome)
+      if (isDirectHomePathOrWildcard(expanded, normalizedHome, trackedCwd)) {
+        return {
+          refused: true,
+          command: rmCmd,
+          operand: tok.raw,
+          resolvedHome: rawHome,
+          message: `Refused direct Git Bash ${rmCmd} of your home folder (${tok.raw}). Removing your home folder is blocked in Git Bash commands.`,
+        }
+      }
+    }
+  }
+
+  return null
+}
+
+export type WindowsAutoModeImplicitRmResult =
+  | {
+      eligibleForAutoModeCheck: true
+      effectiveDir: string
+      operands: string[]
+      keepPaths: string[]
+      reason: 'checked_implicit_rm_in_subdir'
+    }
+  | {
+      eligibleForAutoModeCheck: false
+      reason:
+        | 'not_windows_git_bash'
+        | 'not_auto_mode'
+        | 'no_implicit_rm'
+        | 'unresolvable_cd_target'
+        | 'unsafe_target_dir'
+        | 'outside_working_root'
+        | 'explicit_dangerous_operand'
+    }
+
+const WINDOWS_PROTECTED_ROOT_CHILDREN = new Set([
+  'windows',
+  'program files',
+  'program files (x86)',
+  'programdata',
+  'users',
+  'system32',
+  'bin',
+  'boot',
+  'dev',
+  'etc',
+  'home',
+  'lib',
+  'mnt',
+  'opt',
+  'proc',
+  'root',
+  'run',
+  'sbin',
+  'sys',
+  'tmp',
+  'usr',
+  'var',
+])
+
+function isImplicitGlobOrDotOperand(value: string): boolean {
+  return /^(?:\.?\/)?(?:\*+|\.\*|\*\.[^/\\]+|\.|)$/.test(value.trim())
+}
+
+function isProtectedGitBashDir(
+  normalizedDir: string,
+  normalizedHome: string,
+): boolean {
+  const lower = normalizedDir.toLowerCase()
+  if (!lower || lower === '/') return true
+  if (normalizedHome && lower === normalizedHome.toLowerCase()) return true
+  // Drive root like `/c`
+  if (/^\/[a-z]$/.test(lower)) return true
+  // Direct child of root (`/usr`, `/etc`) or direct child of drive root (`/c/Windows`, `/c/Users`)
+  const parts = lower.split('/').filter(Boolean)
+  if (parts.length === 1) return true
+  if (
+    parts.length === 2 &&
+    /^[a-z]$/.test(parts[0]!) &&
+    WINDOWS_PROTECTED_ROOT_CHILDREN.has(parts[1]!)
+  ) {
+    return true
+  }
+  // Windows user home folder `/c/users/<username>`
+  if (parts.length === 3 && /^[a-z]$/.test(parts[0]!) && parts[1] === 'users') {
+    return true
+  }
+  return false
+}
+
+function isStrictSubdirectoryOf(childDir: string, parentDir: string): boolean {
+  const c = childDir.toLowerCase().replace(/\/+$/, '')
+  const p = parentDir.toLowerCase().replace(/\/+$/, '')
+  if (!c || !p || c === p) return false
+  return c.startsWith(`${p}/`)
+}
+
+/**
+ * Official 2.1.358 (#358 — LATEST OFFICIAL RELEASE):
+ * On Windows in auto mode, check an `rm` in Git Bash whose target isn't written
+ * out — such as `cd out && rm -rf *` — instead of unconditionally asking or
+ * refusing. Resolves the `cd` chain relative to `cwd`, verifies the effective
+ * target folder is a concrete non-critical subdirectory inside a working root
+ * (never `/`, drive root, system folder, home folder, or the working root
+ * itself), and returns the resolved directory + `keepPaths` for Git Bash `rm`
+ * guard / auto-mode checking.
+ */
+export function evaluateWindowsGitBashAutoModeImplicitRm(
+  command: string,
+  opts: {
+    cwd: string
+    mode?: string
+    platform?: string
+    shell?: 'bash' | 'powershell'
+    homeDir?: string
+    workingDirs?: readonly string[]
+    env?: NodeJS.ProcessEnv
+  },
+): WindowsAutoModeImplicitRmResult {
+  const platform = opts.platform ?? process.platform
+  if (!isWindowsPlatform(platform) || (opts.shell ?? 'bash') !== 'bash') {
+    return { eligibleForAutoModeCheck: false, reason: 'not_windows_git_bash' }
+  }
+  if (opts.mode !== 'auto') {
+    return { eligibleForAutoModeCheck: false, reason: 'not_auto_mode' }
+  }
+
+  const env = opts.env ?? process.env
+  const rawHome = opts.homeDir ?? env.USERPROFILE ?? env.HOME ?? homedir()
+  const normalizedHome = normalizeGitBashPosixPath(rawHome)
+  const initialCwd = normalizeGitBashPosixPath(opts.cwd)
+  const workingRoots = [
+    initialCwd,
+    ...(opts.workingDirs ?? []).map(d => normalizeGitBashPosixPath(d)),
+  ].filter(Boolean)
+
+  const segments = splitTopLevelGitBashSegments(command)
+  let currentDir: string | undefined = initialCwd
+  let sawCd = false
+  let matchedEffectiveDir: string | undefined
+  const matchedOperands: string[] = []
+
+  for (const segment of segments) {
+    const tokens = peelLeadingEnvAndKeywords(tokenizeGitBashSegment(segment))
+    if (tokens.length === 0) continue
+    const exeName = getCommandBasenameLower(tokens[0]!.value)
+
+    if (exeName === 'cd' || exeName === 'chdir' || exeName === 'pushd') {
+      sawCd = true
+      const positionals = tokens
+        .slice(1)
+        .filter(t => t.value !== '--' && !t.value.startsWith('-'))
+      if (positionals.length === 0) {
+        currentDir = normalizedHome
+        continue
+      }
+      if (positionals.length !== 1) {
+        currentDir = undefined
+        continue
+      }
+      const rawTarget = positionals[0]!.value
+      if (
+        rawTarget === '-' ||
+        /[$`*?[]/.test(rawTarget) ||
+        (rawTarget.startsWith('~') &&
+          rawTarget !== '~' &&
+          !rawTarget.startsWith('~/'))
+      ) {
+        currentDir = undefined
+        continue
+      }
+      const expanded = expandDirectHomeExpressions(
+        positionals[0]!,
+        normalizedHome,
+      )
+      currentDir =
+        currentDir !== undefined
+          ? resolveGitBashPath(currentDir, expanded)
+          : undefined
+      continue
+    }
+
+    if (exeName !== 'rm' && exeName !== 'rmdir') {
+      continue
+    }
+
+    let afterDoubleDash = false
+    const operands: GitBashToken[] = []
+    for (let i = 1; i < tokens.length; i++) {
+      const tok = tokens[i]!
+      if (!afterDoubleDash && tok.value === '--') {
+        afterDoubleDash = true
+        continue
+      }
+      if (
+        !afterDoubleDash &&
+        tok.value.startsWith('-') &&
+        tok.value.length > 1
+      ) {
+        continue
+      }
+      if (/^[\d&]*[<>]/.test(tok.value)) continue
+      operands.push(tok)
+    }
+
+    const implicitOps = operands.filter(t =>
+      isImplicitGlobOrDotOperand(t.value),
+    )
+    if (implicitOps.length === 0) {
+      continue
+    }
+
+    if (!sawCd || currentDir === undefined) {
+      return {
+        eligibleForAutoModeCheck: false,
+        reason: sawCd ? 'unresolvable_cd_target' : 'unsafe_target_dir',
+      }
+    }
+
+    // Any explicit non-implicit operand on the same rm must not target a dangerous path
+    for (const op of operands) {
+      if (isImplicitGlobOrDotOperand(op.value)) continue
+      if (/[$`]/.test(op.value)) {
+        return {
+          eligibleForAutoModeCheck: false,
+          reason: 'explicit_dangerous_operand',
+        }
+      }
+      const expanded = expandDirectHomeExpressions(op, normalizedHome)
+      const resolvedOp = resolveGitBashPath(currentDir, expanded)
+      if (isProtectedGitBashDir(resolvedOp, normalizedHome)) {
+        return {
+          eligibleForAutoModeCheck: false,
+          reason: 'explicit_dangerous_operand',
+        }
+      }
+    }
+
+    if (isProtectedGitBashDir(currentDir, normalizedHome)) {
+      return { eligibleForAutoModeCheck: false, reason: 'unsafe_target_dir' }
+    }
+
+    const insideWorkingRoot = workingRoots.some(root =>
+      isStrictSubdirectoryOf(currentDir!, root),
+    )
+    if (!insideWorkingRoot) {
+      return {
+        eligibleForAutoModeCheck: false,
+        reason: 'outside_working_root',
+      }
+    }
+
+    matchedEffectiveDir = currentDir
+    for (const op of implicitOps) {
+      matchedOperands.push(op.value)
+    }
+  }
+
+  if (!matchedEffectiveDir || matchedOperands.length === 0) {
+    return { eligibleForAutoModeCheck: false, reason: 'no_implicit_rm' }
+  }
+
+  const keepPaths = Array.from(
+    new Set([initialCwd, normalizedHome, ...workingRoots].filter(Boolean)),
+  )
+
+  return {
+    eligibleForAutoModeCheck: true,
+    effectiveDir: matchedEffectiveDir,
+    operands: matchedOperands,
+    keepPaths,
+    reason: 'checked_implicit_rm_in_subdir',
+  }
+}
+
+/**
  * Render the official `rm-stand-in.sh` template with properly shell-quoted
  * placeholders.
  */

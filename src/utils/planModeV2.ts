@@ -55,9 +55,12 @@ export function isPlanModeInterviewPhaseEnabled(): boolean {
   if (isEnvTruthy(env)) return true
   if (isEnvDefinedFalsy(env)) return false
 
+  // Official 2.1.347 (#578): Plan mode asks clarifying questions more often
+  // before planning whenever what the user wants is unclear (default ON, with
+  // CLAUDE_CODE_PLAN_MODE_INTERVIEW_PHASE=0 still available to opt out).
   return getFeatureValue_CACHED_MAY_BE_STALE(
     'tengu_plan_mode_interview_phase',
-    false,
+    true,
   )
 }
 

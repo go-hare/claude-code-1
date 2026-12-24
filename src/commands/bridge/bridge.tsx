@@ -19,12 +19,30 @@ import type { ToolUseContext } from '../../Tool.js';
 import type { LocalJSXCommandContext, LocalJSXCommandOnDone } from '../../types/command.js';
 import { logForDebugging } from '../../utils/debug.js';
 
+export type ParsedRemoteControlArgs = { action: 'toggle' } | { action: 'off' } | { action: 'message'; message: string };
+
+/**
+ * Official 2.1.347 (#579): `/remote-control off` turns Remote Control off;
+ * `/remote-control <message>` turns Remote Control on and sends `<message>` to
+ * Claude (use `/rename` to name the session); bare `/remote-control` toggles.
+ */
+export function parseRemoteControlArgs(args: string): ParsedRemoteControlArgs {
+  const trimmed = args.trim();
+  if (!trimmed) {
+    return { action: 'toggle' };
+  }
+  if (trimmed.toLowerCase() === 'off') {
+    return { action: 'off' };
+  }
+  return { action: 'message', message: trimmed };
+}
+
 type Props = {
   onDone: LocalJSXCommandOnDone;
-  name?: string;
+  parsedArgs?: ParsedRemoteControlArgs;
 };
 
-function BridgeToggle({ onDone, name }: Props): React.ReactNode {
+function BridgeToggle({ onDone, parsedArgs = { action: 'toggle' } }: Props): React.ReactNode {
   const setAppState = useSetAppState();
   const replBridgeConnected = useAppState(s => s.replBridgeConnected);
   const replBridgeEnabled = useAppState(s => s.replBridgeEnabled);
@@ -32,7 +50,38 @@ function BridgeToggle({ onDone, name }: Props): React.ReactNode {
   const [showDisconnectDialog, setShowDisconnectDialog] = useState(false);
 
   useEffect(() => {
-    if ((replBridgeConnected || replBridgeEnabled) && !replBridgeOutboundOnly) {
+    const isBridgeOn = (replBridgeConnected || replBridgeEnabled) && !replBridgeOutboundOnly;
+
+    if (parsedArgs.action === 'off') {
+      if (!isBridgeOn) {
+        onDone('Remote Control is already off.', { display: 'system' });
+        return;
+      }
+      setAppState(prev => {
+        if (!prev.replBridgeEnabled && !prev.replBridgeConnected) return prev;
+        return {
+          ...prev,
+          replBridgeEnabled: false,
+          replBridgeExplicit: false,
+          replBridgeOutboundOnly: false,
+        };
+      });
+      logEvent('tengu_bridge_command', {
+        action: 'disconnect' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+      });
+      onDone(REMOTE_CONTROL_DISCONNECTED_MSG, { display: 'system' });
+      return;
+    }
+
+    if (isBridgeOn) {
+      if (parsedArgs.action === 'message') {
+        onDone(undefined, {
+          display: 'skip',
+          nextInput: parsedArgs.message,
+          submitNextInput: true,
+        });
+        return;
+      }
       setShowDisconnectDialog(true);
       return;
     }
@@ -55,10 +104,12 @@ function BridgeToggle({ onDone, name }: Props): React.ReactNode {
           return {
             ...prev,
             showRemoteCallout: true,
-            replBridgeInitialName: name,
           };
         });
-        onDone('', { display: 'system' });
+        onDone('', {
+          display: 'system',
+          ...(parsedArgs.action === 'message' ? { nextInput: parsedArgs.message, submitNextInput: true } : {}),
+        });
         return;
       }
 
@@ -72,11 +123,11 @@ function BridgeToggle({ onDone, name }: Props): React.ReactNode {
           replBridgeEnabled: true,
           replBridgeExplicit: true,
           replBridgeOutboundOnly: false,
-          replBridgeInitialName: name,
         };
       });
       onDone('Remote Control connecting…', {
         display: 'system',
+        ...(parsedArgs.action === 'message' ? { nextInput: parsedArgs.message, submitNextInput: true } : {}),
       });
     })();
 
@@ -251,6 +302,6 @@ export async function call(
   _context: ToolUseContext & LocalJSXCommandContext,
   args: string,
 ): Promise<React.ReactNode> {
-  const name = args.trim() || undefined;
-  return <BridgeToggle onDone={onDone} name={name} />;
+  const parsedArgs = parseRemoteControlArgs(args);
+  return <BridgeToggle onDone={onDone} parsedArgs={parsedArgs} />;
 }

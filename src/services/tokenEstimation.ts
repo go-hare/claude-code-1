@@ -319,11 +319,60 @@ export async function countMessagesTokensWithAPI(
   })
 }
 
+const CODE_SYNTAX_CHAR_RE = /[{}[\]();:,=<>+\-*/&|!?.\\"'`\n]/g
+
+/**
+ * Official 2.1.353 (#238): Estimate token count for arbitrary text so
+ * auto-compact on Bedrock, Vertex, Foundry, and with telemetry off does not
+ * start too late on dense code or non-English (CJK / Cyrillic / Arabic / etc.)
+ * text.
+ *
+ * - Explicit `bytesPerToken` (e.g. `2` for JSON) preserves `Math.round(len / bytesPerToken)`.
+ * - Plain ASCII English prose preserves `Math.round(len / 4)`.
+ * - Non-ASCII text weights CJK/Kana/Hangul/supplementary code points (~1.5 tokens/char)
+ *   and other non-ASCII scripts (~0.75 tokens/char).
+ * - Code-dense ASCII (high syntax/punctuation ratio >= 12%) tightens the ASCII
+ *   divisor from 4 toward ~2.75 chars/token.
+ */
 export function roughTokenCountEstimation(
   content: string,
-  bytesPerToken: number = 4,
+  bytesPerToken?: number,
 ): number {
-  return Math.round(content.length / bytesPerToken)
+  if (!content) return 0
+  if (bytesPerToken !== undefined) {
+    return Math.round(content.length / bytesPerToken)
+  }
+
+  let asciiCount = 0
+  let nonAsciiTokens = 0
+  for (let i = 0; i < content.length; i++) {
+    const code = content.charCodeAt(i)
+    if (code <= 0x7f) {
+      asciiCount++
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < content.length) {
+      // Surrogate pair (emoji / supplementary ideographs)
+      nonAsciiTokens += 1.5
+      i++
+    } else if (code >= 0x3000) {
+      // CJK / Kana / Hangul / fullwidth forms
+      nonAsciiTokens += 1.5
+    } else {
+      // Cyrillic, Arabic, Hebrew, Greek, Devanagari, accented Latin, etc.
+      nonAsciiTokens += 0.75
+    }
+  }
+
+  let asciiTokens = asciiCount / 4
+  if (asciiCount >= 24) {
+    const syntaxMatches = content.match(CODE_SYNTAX_CHAR_RE)
+    const syntaxRatio = (syntaxMatches?.length ?? 0) / asciiCount
+    if (syntaxRatio >= 0.12) {
+      // Code / structured markup tokenizes closer to ~2.75 chars per token
+      asciiTokens = asciiCount / 2.75
+    }
+  }
+
+  return Math.round(asciiTokens + nonAsciiTokens)
 }
 
 /**

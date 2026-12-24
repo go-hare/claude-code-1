@@ -9,6 +9,11 @@ import {
 } from 'src/utils/permissions/pathValidation.js'
 import type { PermissionResult } from 'src/utils/permissions/PermissionResult.js'
 import { isEnvTruthy } from 'src/utils/envUtils.js'
+import { getPlatform } from 'src/utils/platform.js'
+import {
+  checkWindowsGitBashDirectHomeRm,
+  evaluateWindowsGitBashAutoModeImplicitRm,
+} from 'src/utils/shell/rmGuard.js'
 import { detectDangerousVariableRm } from '../dangerousRmGuard.js'
 import {
   ENV_VAR_ASSIGN_RE,
@@ -823,7 +828,24 @@ function advanceTrackedDirsForUnit(
 export function checkDangerousRmAfterEutPeel(
   command: string,
   initialCwd: string = getCwd(),
+  opts?: {
+    mode?: string
+    platform?: string
+    homeDir?: string
+    workingDirs?: readonly string[]
+  },
 ): PermissionResult | null {
+  const autoModeImplicitCheck =
+    opts?.mode === 'auto'
+      ? evaluateWindowsGitBashAutoModeImplicitRm(command, {
+          cwd: initialCwd,
+          mode: opts.mode,
+          platform: opts.platform ?? getPlatform(),
+          shell: 'bash',
+          homeDir: opts.homeDir,
+          workingDirs: opts.workingDirs,
+        })
+      : null
   const parts = (() => {
     const split = splitCommand(command)
     return split.length > 0 ? split : [command]
@@ -878,6 +900,19 @@ export function checkDangerousRmAfterEutPeel(
         candidateCwd,
       )
       if (literal) {
+        if (autoModeImplicitCheck?.eligibleForAutoModeCheck) {
+          return {
+            behavior: 'ask',
+            message: `Auto mode checking Git Bash ${literal.command} in '${autoModeImplicitCheck.effectiveDir}'`,
+            decisionReason: {
+              type: 'safetyCheck',
+              reason: `Git Bash implicit ${literal.command} in subdirectory '${autoModeImplicitCheck.effectiveDir}' (checked by auto mode)`,
+              classifierApprovable: true,
+              circuitBreaker: 'dangerousRemoval',
+            },
+            suggestions: [],
+          }
+        }
         return dangerousRemovalAsk(
           literal.command,
           `Dangerous ${literal.command} operation detected: '${literal.path}'\n\nThis command would remove a critical system directory. This requires explicit approval and cannot be auto-allowed by permission rules.`,
@@ -1238,4 +1273,83 @@ export function checkDangerousRmInShellDashC(
     }
   }
   return null
+}
+
+/**
+ * Official 2.1.348 (#431): Refuse an `rm` of the user's home folder typed
+ * directly in a Windows Git Bash command (`rm -rf ~`, `rm -rf $HOME`,
+ * `rm -rf /c/Users/<user>`), but NOT inside a script, `bash -c`, or PowerShell.
+ */
+export function checkWindowsDirectHomeRmInCommand(
+  command: string,
+  opts?: {
+    platform?: string
+    shell?: 'bash' | 'powershell'
+    homeDir?: string
+    cwd?: string
+    env?: NodeJS.ProcessEnv
+  },
+): PermissionResult | null {
+  const hit = checkWindowsGitBashDirectHomeRm(command, {
+    platform: opts?.platform ?? getPlatform(),
+    shell: opts?.shell ?? 'bash',
+    homeDir: opts?.homeDir,
+    cwd: opts?.cwd ?? getCwd(),
+    env: opts?.env,
+  })
+  if (!hit) return null
+  return {
+    behavior: 'deny',
+    message: hit.message,
+    decisionReason: {
+      type: 'safetyCheck',
+      reason: hit.message,
+      classifierApprovable: false,
+      circuitBreaker: 'dangerousRemoval',
+    },
+  }
+}
+
+/**
+ * Official 2.1.358 (#358): On Windows in auto mode, allow auto mode to check an
+ * `rm` in Git Bash whose target isn't written out (such as `cd out && rm -rf *`)
+ * instead of blocking with `classifierApprovable: false`.
+ */
+export function maybeAllowAutoModeCheckForWindowsImplicitRm(
+  command: string,
+  result: PermissionResult,
+  opts: {
+    mode?: string
+    cwd?: string
+    platform?: string
+    homeDir?: string
+    workingDirs?: readonly string[]
+  },
+): PermissionResult {
+  if (
+    result.behavior !== 'ask' ||
+    result.decisionReason?.type !== 'safetyCheck' ||
+    result.decisionReason.circuitBreaker !== 'dangerousRemoval' ||
+    result.decisionReason.classifierApprovable === true
+  ) {
+    return result
+  }
+  const check = evaluateWindowsGitBashAutoModeImplicitRm(command, {
+    cwd: opts.cwd ?? getCwd(),
+    mode: opts.mode,
+    platform: opts.platform ?? getPlatform(),
+    shell: 'bash',
+    homeDir: opts.homeDir,
+    workingDirs: opts.workingDirs,
+  })
+  if (!check.eligibleForAutoModeCheck) {
+    return result
+  }
+  return {
+    ...result,
+    decisionReason: {
+      ...result.decisionReason,
+      classifierApprovable: true,
+    },
+  }
 }

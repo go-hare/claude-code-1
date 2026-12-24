@@ -573,7 +573,11 @@ Read the team config to discover your teammates' names. Check the task list peri
       ])
     }
     case 'invoked_skills': {
-      if (attachment.skills.length === 0) {
+      // Official 2.1.328 & 2.1.347 (#570): skillsToReload footer tells Claude
+      // which skills were cut short or left out during compaction, even when
+      // all invoked skills exceeded the post-compact budget.
+      const reloadNames = asStringArray(attachment.skillsToReload)
+      if (attachment.skills.length === 0 && reloadNames.length === 0) {
         return []
       }
 
@@ -583,11 +587,9 @@ Read the team config to discover your teammates' names. Check the task list peri
             `### Skill: ${skill.name}\nPath: ${skill.path}\n\n${skill.content}`,
         )
         .join('\n\n---\n\n')
-      // Official 2.1.328 (`chunk@294254613.js:6023658`): skillsToReload footer.
-      const reloadNames = asStringArray(attachment.skillsToReload)
       const reloadFooter =
         reloadNames.length > 0
-          ? `\n\n---\n\nThe text of these skills was cut short or left out to save room, and the missing rules still apply: ${reloadNames.join(', ')}. Before your next step on work that one of them covers, call the ${SKILL_TOOL_NAME} tool with its name. Treat that as a reload, not a new run: do not repeat work that is already done.`
+          ? `${skillsContent ? '\n\n---\n\n' : ''}The text of these skills was cut short or left out to save room, and the missing rules still apply: ${reloadNames.join(', ')}. Before your next step on work that one of them covers, call the ${SKILL_TOOL_NAME} tool with its name. Treat that as a reload, not a new run: do not repeat work that is already done.`
           : ''
 
       return wrapMessagesInSystemReminder([

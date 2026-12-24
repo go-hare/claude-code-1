@@ -45,7 +45,10 @@ import type {
   Tools,
 } from '../../Tool.js'
 import { isAdvisorEnabled } from '../../utils/advisor.js'
-import { validateForceLoginOrg } from '../../utils/auth.js'
+import {
+  getEnterpriseAdminConsoleExpiryStartupWarning,
+  validateForceLoginOrg,
+} from '../../utils/auth.js'
 import { filterAllowedSdkBetas } from '../../utils/betas.js'
 import { CLAUDE_IN_CHROME_MCP_SERVER_NAME } from '../../utils/claudeInChrome/common.js'
 import { COMPUTER_USE_MCP_SERVER_NAME } from '../../utils/computerUse/common.js'
@@ -440,6 +443,12 @@ export async function runHeadlessLaunch(params: {
       emitOrgEffortExceedWarning(bootstrapEffort, bootstrapModel, {
         outputFormat: outputFormat ?? 'text',
       })
+      // Official 2.1.347 (#521): Warn on stderr in `claude -p` in the last 7
+      // days before an Enterprise Admin Console sign-in expires.
+      const adminExpiryWarning = getEnterpriseAdminConsoleExpiryStartupWarning()
+      if (adminExpiryWarning) {
+        process.stderr.write(`Warning: ${adminExpiryWarning}\n`)
+      }
       return {
         sessionEffort,
         settingsEffortTable,

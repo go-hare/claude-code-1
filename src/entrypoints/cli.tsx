@@ -763,6 +763,14 @@ async function main(): Promise<void> {
     return;
   }
 
+  // Official 2.1.353 (#260): `claude self-hosted-agent-proxy` (Linux) — Claude Tag support.
+  if (args[0] === 'self-hosted-agent-proxy') {
+    const { selfHostedAgentProxyCliMain } = await import('../self-hosted-runner/agentProxy.js');
+    const code = await selfHostedAgentProxyCliMain(args.slice(1));
+    if (code !== 0) process.exitCode = code;
+    return;
+  }
+
   // Fast-path for --worktree --tmux: exec into tmux before loading full CLI.
   // Official 2.1.334 (#527): stop at `--` and skip option values via
   // eagerFindCliArg so `--tmux` / `--worktree` after `--` or as another flag's

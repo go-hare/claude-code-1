@@ -33,6 +33,7 @@ import { logForDebugging } from '../../../utils/debug.js';
 import { errorMessage } from '../../../utils/errors.js';
 import { getExternalEditor } from '../../../utils/editor.js';
 import { isFastModeAvailable, isFastModeEnabled } from '../../../utils/fastMode.js';
+import { announcePermissionModeChange } from '../../../utils/screenReaderAnnouncements.js';
 import {
   applyLeftArrowGestureDecision,
   checkLeftArrowOAuthOrgConflict,
@@ -549,6 +550,7 @@ export function usePromptActionsAndKeybindings({
       logEvent('tengu_mode_cycle', {
         to: nextMode as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
       });
+      announcePermissionModeChange(viewedTeammate.permissionMode, nextMode);
 
       const teammateTaskId = viewingAgentTaskId;
       setAppState(prev => {
@@ -612,6 +614,7 @@ export function usePromptActionsAndKeybindings({
       ...preparedContext,
       mode: nextMode,
     });
+    announcePermissionModeChange(toolPermissionContext.mode, nextMode);
 
     // If this is a teammate, update config.json so team lead sees the change
     syncTeammateMode(nextMode, teamContext?.teamName);

@@ -182,6 +182,26 @@ export function formatTypeaheadSuggestionAnnouncement(
 }
 
 /**
+ * Official 2.1.347 (#572): format screen-reader count announcement when `/` or
+ * `@` autocomplete suggestions appear or change count.
+ */
+export function formatTypeaheadSuggestionCountAnnouncement(
+  count: number,
+  suggestionType: SuggestionType,
+): string | null {
+  if (
+    suggestionType !== 'command' &&
+    suggestionType !== 'file' &&
+    suggestionType !== 'directory' &&
+    suggestionType !== 'agent'
+  ) {
+    return null;
+  }
+  if (count <= 0) return 'No suggestions';
+  return count === 1 ? '1 suggestion' : `${count} suggestions`;
+}
+
+/**
  * Official 2.1.345 (#343): compute the next suggestion index when stepping
  * with Up/Down arrows (including stepping from unselected `-1` into `0` or `total - 1`).
  */
@@ -2155,6 +2175,25 @@ export function useTypeahead({
       arrowedSuggestionIdRef.current = null;
     }
   }, [suggestions, selectedSuggestion]);
+
+  // Official 2.1.347 (#572): announce how many `/` or `@` suggestions are
+  // available whenever the suggestion list opens or changes count in SR mode.
+  const prevSrSuggestionCountRef = useRef<{ type: SuggestionType; count: number }>({
+    type: 'none',
+    count: 0,
+  });
+  useEffect(() => {
+    const prev = prevSrSuggestionCountRef.current;
+    const nextCount = suggestions.length;
+    prevSrSuggestionCountRef.current = { type: suggestionType, count: nextCount };
+    if (!isScreenReader) return;
+    if (prev.type === suggestionType && prev.count === nextCount) return;
+    if (nextCount === 0 && prev.count === 0) return;
+    const msg = formatTypeaheadSuggestionCountAnnouncement(nextCount, suggestionType);
+    if (msg) {
+      announceForScreenReader(msg);
+    }
+  }, [isScreenReader, suggestionType, suggestions.length]);
 
   // Handler for autocomplete:previous - selects previous suggestion
   const handleAutocompletePrevious = useCallback(() => {

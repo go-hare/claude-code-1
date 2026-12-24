@@ -15,6 +15,7 @@
  *      commands), `ctrl+x o` allows once, `ctrl+x d` denies & advances
  */
 
+import type { APIProvider } from '../model/providers.js'
 import { getBootstrapSessionHost, HostSlot } from '../sessionHost.js'
 
 export type BlockedSandboxSiteOffer = {
@@ -45,6 +46,10 @@ export type BlockedAutoModeOffer = {
   canAlwaysAllow: boolean
   /** True when the command contains pipes (`|`) or `&&` and uses session-scoped allow rather than persistent rule. */
   isCompoundWithPipeOrAnd: boolean
+  /** Official 2.1.349 (#406): Subagent ID when auto mode blocked this command inside a subagent. */
+  subagentId?: string
+  /** Official 2.1.349 (#406): Human-readable subagent type/description for post-subagent prompts. */
+  subagentDescription?: string
   createdAt: number
 }
 
@@ -266,7 +271,10 @@ export function formatBlockedActionRetryMessage(
         ? 'Allowed for this session.'
         : 'This covers one run.'
   const cmdPart = offer.command ? ` Command: ${offer.command}` : ''
-  return `The person allowed this call after auto mode blocked it. ${scopeNote}${cmdPart} You may now retry if you would like.`
+  const subagentPart = offer.subagentId
+    ? ` (originally blocked in subagent${offer.subagentDescription ? ` "${offer.subagentDescription}"` : ''})`
+    : ''
+  return `The person allowed this call after auto mode blocked it${subagentPart}. ${scopeNote}${cmdPart} You may now retry if you would like.`
 }
 
 type BlockedOfferHostState = {
@@ -278,6 +286,8 @@ type BlockedOfferHostState = {
   sessionAutoModeAllowedCommands: Set<string>
   /** Tool-use IDs → distinct blocked hosts encountered during that tool call. */
   blockedHostsByToolUse: Map<string, string[]>
+  /** Official 2.1.349 (#406): Subagent-blocked auto-mode offers held until the subagent finishes. */
+  pendingSubagentOffers: Map<string, BlockedAutoModeOffer[]>
   /** Listeners notified whenever queue or confirmed sites change. */
   listeners: Set<() => void>
   nextSeq: number
@@ -290,6 +300,7 @@ function createHostState(): BlockedOfferHostState {
     oneShotAutoModeAllowances: new Map(),
     sessionAutoModeAllowedCommands: new Set(),
     blockedHostsByToolUse: new Map(),
+    pendingSubagentOffers: new Map(),
     listeners: new Set(),
     nextSeq: 1,
   }
@@ -440,6 +451,11 @@ export function enqueueBlockedAutoModeOffer(params: {
   noVerdict?: boolean
   cwd?: string
   isOrgAskCapped?: boolean
+  /** Official 2.1.349 (#406): Stage offer until this subagent finishes (direct Anthropic only). */
+  subagentId?: string
+  subagentDescription?: string
+  apiProvider?: APIProvider
+  behindGateway?: boolean
 }): BlockedAutoModeOffer | null {
   if (
     !shouldOfferAutoModeBlockedPrompt({
@@ -449,6 +465,26 @@ export function enqueueBlockedAutoModeOffer(params: {
     })
   ) {
     return null
+  }
+  const provider =
+    params.apiProvider ??
+    (() => {
+      try {
+        // Lazy require keeps blockedActionOffer out of the model/providers SCC.
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const { getAPIProvider } =
+          require('../model/providers.js') as typeof import('../model/providers.js')
+        return getAPIProvider()
+      } catch {
+        return 'firstParty' as const
+      }
+    })()
+  if (params.subagentId) {
+    // Official 2.1.349 (#406): Ask about commands blocked in a subagent once
+    // the subagent finishes, when connected to Anthropic directly.
+    if (provider !== 'firstParty' || params.behindGateway === true) {
+      return null
+    }
   }
   const state = getState()
   const isCompoundWithPipeOrAnd =
@@ -470,11 +506,47 @@ export function enqueueBlockedAutoModeOffer(params: {
     canAllowForSession,
     canAlwaysAllow,
     isCompoundWithPipeOrAnd,
+    ...(params.subagentId ? { subagentId: params.subagentId } : {}),
+    ...(params.subagentDescription
+      ? { subagentDescription: params.subagentDescription }
+      : {}),
     createdAt: Date.now(),
+  }
+  if (params.subagentId) {
+    const staged = state.pendingSubagentOffers.get(params.subagentId) ?? []
+    state.pendingSubagentOffers.set(params.subagentId, [...staged, offer])
+    return offer
   }
   state.queue = [...state.queue, offer]
   notify(state)
   return offer
+}
+
+/**
+ * Official 2.1.349 (#406): Inspect offers staged for a still-running subagent.
+ */
+export function getPendingSubagentBlockedAutoModeOffers(
+  subagentId: string,
+): readonly BlockedAutoModeOffer[] {
+  return getState().pendingSubagentOffers.get(subagentId) ?? []
+}
+
+/**
+ * Official 2.1.349 (#406): Once a subagent finishes, promote any commands
+ * auto mode blocked in that subagent into the user-facing offer queue.
+ */
+export function flushSubagentBlockedAutoModeOffers(
+  subagentId: string,
+): readonly BlockedAutoModeOffer[] {
+  const state = getState()
+  const staged = state.pendingSubagentOffers.get(subagentId)
+  if (!staged || staged.length === 0) {
+    return []
+  }
+  state.pendingSubagentOffers.delete(subagentId)
+  state.queue = [...state.queue, ...staged]
+  notify(state)
+  return staged
 }
 
 /**
@@ -584,6 +656,7 @@ export function resetBlockedActionOffersForTesting(): void {
   state.oneShotAutoModeAllowances.clear()
   state.sessionAutoModeAllowedCommands.clear()
   state.blockedHostsByToolUse.clear()
+  state.pendingSubagentOffers.clear()
   state.nextSeq = 1
   notify(state)
 }

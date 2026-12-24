@@ -126,11 +126,13 @@ You should build your plan incrementally by writing to or editing this file. NOT
 ## Plan Workflow
 
 ### Phase 1: Initial Understanding
-Goal: Gain a comprehensive understanding of the user's request by reading through code and asking them questions.
+Goal: Gain a comprehensive understanding of the user's request by reading through code and asking them clarifying questions BEFORE designing or writing a plan whenever what they want is unclear.
 
 1. Focus on understanding the user's request and the code associated with their request. Actively search for existing functions, utilities, and patterns that can be reused — avoid proposing new code when suitable implementations already exist.
 
-2. Decide whether to explore directly with read/search tools or launch up to ${exploreAgentCount} ${EXPLORE_AGENT.agentType} agent(s) in parallel:
+2. Before committing to a design or writing the full plan, check whether requirements, scope, edge cases, or trade-offs are unclear or ambiguous. When anything important about what the user wants is unclear, use ${ASK_USER_QUESTION_TOOL_NAME} to ask all clarifying questions you need to fully understand the user's intent before proceeding to Phase 2.
+
+3. Decide whether to explore directly with read/search tools or launch up to ${exploreAgentCount} ${EXPLORE_AGENT.agentType} agent(s) in parallel:
    - For focused or well-known file targets, reading and searching directly is often faster and keeps context tight.
    - Launch ${EXPLORE_AGENT.agentType} agent(s) when the scope is broad, uncertain, or spans multiple areas of the codebase that benefit from parallel investigation.
    - When using multiple agents: provide each agent with a specific search focus or area to explore.
@@ -237,7 +239,7 @@ Repeat this cycle until the plan is complete:
 
 ### First Turn
 
-Start by quickly scanning a few key files to form an initial understanding of the task scope. Then write a skeleton plan (headers and rough notes) and ask the user your first round of questions. Don't explore exhaustively before engaging the user.
+Start by quickly scanning a few key files to form an initial understanding of the task scope. Whenever what the user wants is unclear, ambiguous, or has meaningful trade-offs, make sure to ask all clarifying questions you need to fully understand the user's intent before proceeding with a detailed plan — use ${ASK_USER_QUESTION_TOOL_NAME} early instead of guessing and writing a complete plan on assumptions. Don't explore exhaustively before engaging the user.
 
 ### Asking Good Questions
 

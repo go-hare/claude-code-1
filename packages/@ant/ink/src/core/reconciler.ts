@@ -258,6 +258,10 @@ function applyProp(node: DOMElement, key: string, value: unknown): void {
     node.no = value as DOMElement['no']
     return
   }
+  if (key === 'hitSlop') {
+    node.hitSlop = value as DOMElement['hitSlop']
+    return
+  }
 
   if (EVENT_HANDLER_PROPS.has(key)) {
     setEventHandler(
@@ -556,6 +560,10 @@ const reconciler = createReconciler<
         }
         if (key === 'no') {
           node.no = value as DOMElement['no']
+          continue
+        }
+        if (key === 'hitSlop') {
+          node.hitSlop = value as DOMElement['hitSlop']
           continue
         }
 

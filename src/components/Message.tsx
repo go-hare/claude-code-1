@@ -464,6 +464,7 @@ function UserMessage({
           imageId={imageIndex}
           addMargin={addMargin && !isUserContinuation}
           startsUserTurn={hasMetadataHeader ? !isSplitUserContinuation : undefined}
+          imageParam={param}
         />
       );
     case 'tool_result':

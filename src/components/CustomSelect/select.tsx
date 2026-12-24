@@ -194,6 +194,28 @@ function withinPointerTolerance(start: { col: number; row: number }, end: { col:
   );
 }
 
+/**
+ * Official 2.1.348 (#430): resolve which option should open its note field when
+ * the user presses Tab in screen reader mode. Prefers a valid typed option
+ * number (`1..N`); otherwise falls back to the currently focused option.
+ */
+export function resolveScreenReaderTabNoteTarget<T>(
+  options: readonly OptionWithDescription<T>[],
+  typed: string,
+  focusedValue: T | undefined,
+): OptionWithDescription<T> | undefined {
+  const items = options.filter(opt => opt.heading !== true);
+  if (items.length === 0) return undefined;
+  const parsedIdx = leftoverG5ParseIndex(typed, items.length);
+  if (parsedIdx !== null) {
+    return items[parsedIdx];
+  }
+  if (focusedValue !== undefined) {
+    return items.find(opt => opt.value === focusedValue);
+  }
+  return items[0];
+}
+
 export function hasPastePayload(event: PasteEvent, canPaste?: () => boolean): boolean {
   if (event.defaultPrevented) return false;
   const text = event.rawEndedWithFocusTail ? event.text.replace(/\[[IO]$/, '') : event.text;
@@ -277,13 +299,18 @@ export function LeftoverScrollbar({
   return (
     <Box flexDirection="column" flexShrink={0}>
       {showArrows ? (
-        <FePress repeat onPress={onScrollBy && leftoverArrowUpOn(offset) ? () => onScrollBy(-1) : undefined}>
+        <FePress
+          repeat
+          hitSlop={{ left: 1, right: 1 }}
+          onPress={onScrollBy && leftoverArrowUpOn(offset) ? () => onScrollBy(-1) : undefined}
+        >
           {figures.arrowUp}
         </FePress>
       ) : null}
       <Box
         flexDirection="column"
         flexShrink={0}
+        hitSlop={{ left: 1, right: 1 }}
         onMouseEnter={onScrollTo ? () => setThumbHover(true) : undefined}
         onMouseLeave={onScrollTo ? () => setThumbHover(false) : undefined}
         onPointer={
@@ -347,6 +374,7 @@ export function LeftoverScrollbar({
       {showArrows ? (
         <FePress
           repeat
+          hitSlop={{ left: 1, right: 1 }}
           onPress={onScrollBy && leftoverArrowDownOn(offset, visible, total) ? () => onScrollBy(1) : undefined}
         >
           {figures.arrowDown}
@@ -363,11 +391,13 @@ export function LeftoverScrollbar({
 export function FePress({
   children,
   paddingX = 0,
+  hitSlop,
   onPress,
   repeat = false,
 }: {
   children: string;
   paddingX?: number;
+  hitSlop?: import('@anthropic/ink').HitSlop;
   onPress?: () => void;
   repeat?: boolean;
 }): React.ReactNode {
@@ -442,6 +472,7 @@ export function FePress({
       flexShrink={1}
       alignSelf="flex-start"
       paddingX={paddingX}
+      hitSlop={hitSlop}
       backgroundColor={backgroundColor}
       onClick={armed && !repeat ? onClick : undefined}
       onPointer={armed && repeat ? onPointer : undefined}
@@ -1578,6 +1609,8 @@ export function Select<T>({
   const inputClock = useInputNow();
   const srEarlyRefusedRef = useRef<'digit' | 'text' | null>(null);
   const [srInputOptionValue, setSrInputOptionValue] = useState<T | null>(null);
+  // Official 2.1.348 (#430): pending Tab-toggled note target in screen reader mode.
+  const [srPendingNoteValue, setSrPendingNoteValue] = useState<T | null>(null);
   const srInputOption =
     srInputOptionValue !== null
       ? options.find(
@@ -1585,6 +1618,26 @@ export function Select<T>({
             opt.type === 'input' && opt.value === srInputOptionValue,
         )
       : undefined;
+  useEffect(() => {
+    if (srPendingNoteValue === null) return;
+    const promoted = options.find(
+      (opt): opt is Extract<OptionWithDescription<T>, { type: 'input' }> =>
+        opt.type === 'input' && opt.value === srPendingNoteValue,
+    );
+    setSrPendingNoteValue(null);
+    if (promoted) {
+      const initial = promoted.initialValue ?? '';
+      setSrInputOptionValue(promoted.value);
+      setLeftoverG5Typed(initial);
+      promoted.onChange(initial);
+      state.focusOption(promoted.value);
+      setLeftoverG5Error(null);
+      const navIdx = options.filter(opt => opt.heading !== true).findIndex(opt => opt.value === promoted.value) + 1;
+      announceForScreenReader(
+        `Note field for option ${navIdx} (${getTextContent(promoted.label)}). Type a note and press Enter to submit, or Escape to return to the list.`,
+      );
+    }
+  }, [srPendingNoteValue, options, state]);
   const srInputIndex = srInputOption
     ? options.filter(opt => opt.heading !== true).findIndex(opt => opt.value === srInputOption.value) + 1
     : undefined;
@@ -1609,8 +1662,8 @@ export function Select<T>({
   const leftoverShowPrompt = leftoverG5ShowPrompt(disableSelection === true, isDisabled, hidePromptWhileDisabled);
   const leftoverG5Text = leftoverSrRadio
     ? srInputOption
-      ? `Enter text for option ${srInputIndex} (${getTextContent(srInputOption.label)}), or Escape for the list: ${leftoverG5Typed}`
-      : `${leftoverG5Prompt(leftoverG5Nav, onCancel !== undefined, leftoverArrowNav)}${leftoverG5Typed ? `: ${leftoverG5Typed}` : ''}${leftoverG5Error ? `\n${leftoverG5Error}` : ''}`
+      ? `Enter note for option ${srInputIndex} (${getTextContent(srInputOption.label)}), or Escape for the list: ${leftoverG5Typed}`
+      : `${leftoverG5Prompt(leftoverG5Nav, onCancel !== undefined, leftoverArrowNav)}${onInputModeToggle ? ' (select an option, then press Tab to add a note)' : ''}${leftoverG5Typed ? `: ${leftoverG5Typed}` : ''}${leftoverG5Error ? `\n${leftoverG5Error}` : ''}`
     : undefined;
   const leftoverClip = (option: OptionWithDescription<T>, node: React.ReactNode) => {
     // Gold `Oo` = `lines??1`. Resume `je` is option count — do not clip
@@ -1805,7 +1858,11 @@ export function Select<T>({
         srEarlyRefusedRef.current = null;
         if (srInputOption) {
           srInputOption.onChange(srInputOption.initialValue ?? '');
+          if (onInputModeToggle) {
+            onInputModeToggle(srInputOption.value);
+          }
           setSrInputOptionValue(null);
+          setSrPendingNoteValue(null);
           setLeftoverG5Typed('');
           setLeftoverG5Error(null);
           const firstNav = options.find(opt => opt.heading !== true && !opt.disabled) ?? options[0];
@@ -1813,6 +1870,42 @@ export function Select<T>({
           return;
         }
         onCancel?.();
+        return;
+      }
+      // Official 2.1.348 (#430): select an option (by typing its number or arrowing)
+      // then press Tab to open or close the permission prompt note field in SR mode.
+      if (event.key === 'tab' && !event.shift && onInputModeToggle) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        if (srInputOption) {
+          srInputOption.onChange(srInputOption.initialValue ?? '');
+          onInputModeToggle(srInputOption.value);
+          setSrInputOptionValue(null);
+          setSrPendingNoteValue(null);
+          setLeftoverG5Typed('');
+          setLeftoverG5Error(null);
+          announceForScreenReader('Note field closed');
+          return;
+        }
+        const targetOption = resolveScreenReaderTabNoteTarget(options, leftoverG5Typed, state.focusedValue);
+        if (targetOption && targetOption.disabled !== true) {
+          state.focusOption(targetOption.value);
+          setLeftoverG5Error(null);
+          if (targetOption.type === 'input') {
+            const initial = targetOption.initialValue ?? '';
+            setSrInputOptionValue(targetOption.value);
+            setLeftoverG5Typed(initial);
+            targetOption.onChange(initial);
+            const navIdx =
+              options.filter(opt => opt.heading !== true).findIndex(opt => opt.value === targetOption.value) + 1;
+            announceForScreenReader(
+              `Note field for option ${navIdx} (${getTextContent(targetOption.label)}). Type a note and press Enter to submit, or Escape to return to the list.`,
+            );
+          } else {
+            setSrPendingNoteValue(targetOption.value);
+            onInputModeToggle(targetOption.value);
+          }
+        }
         return;
       }
       // Official 2.1.327 (#520): ignore non-Esc answers briefly after SIGCONT.

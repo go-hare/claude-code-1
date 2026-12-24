@@ -9,6 +9,7 @@ import {
   ENTERPRISE_ADMIN_CONSOLE_SIGN_IN_NOTICE,
   getAccountInformation,
   getClaudeAIOAuthTokens,
+  getEnterpriseAdminConsoleExpiryInfo,
   getOauthAccountInfo,
   getSubscriptionType,
   isAnthropicAuthEnabled,
@@ -1091,6 +1092,15 @@ export function buildHybridOrgStatusProperties(opts?: {
       label: 'Organization sign-in',
       value: ENTERPRISE_ADMIN_CONSOLE_SIGN_IN_NOTICE,
     });
+    const adminExpiry = getEnterpriseAdminConsoleExpiryInfo();
+    if (adminExpiry) {
+      properties.push({
+        label: 'Sign-in expires',
+        value: adminExpiry.isWithinWarningWindow
+          ? `${adminExpiry.expiresDate} (${adminExpiry.daysRemaining === 1 ? '1 day' : `${adminExpiry.daysRemaining} days`} remaining)`
+          : adminExpiry.expiresDate,
+      });
+    }
   }
 
   const managedAwsProfile =

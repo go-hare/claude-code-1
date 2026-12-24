@@ -248,6 +248,8 @@ type ActivityHandlers = {
   onTurnApiError?: (errorKind: string) => void
   /** Official 2.1.345 (#361): called when a tool call was unchecked by a failing PreToolUse hook */
   onPreToolUseUnchecked?: () => void
+  /** Official 2.1.352 (#354): host MCP server names configured on the runner, for init warnings. */
+  hostMcpServerNames?: ReadonlySet<string>
 }
 
 function logSession(handlers: ActivityHandlers, msg: string): void {
@@ -611,6 +613,40 @@ function handleActivityLineInner(
       handlers.startupSilenceWatchdog?.end()
       handlers.onInitObserved?.()
     }
+    // Official 2.1.352 (#354): warn when a host MCP server failed or needs a sign-in.
+    if (Array.isArray(msg.mcp_servers)) {
+      for (const entry of msg.mcp_servers) {
+        if (!entry || typeof entry !== 'object') continue
+        const rec = entry as {
+          name?: unknown
+          status?: unknown
+          error?: unknown
+        }
+        if (typeof rec.name !== 'string' || typeof rec.status !== 'string') {
+          continue
+        }
+        const isHost =
+          handlers.hostMcpServerNames === undefined ||
+          handlers.hostMcpServerNames.size === 0 ||
+          handlers.hostMcpServerNames.has(rec.name)
+        if (!isHost) continue
+        if (rec.status === 'needs-auth') {
+          logSession(
+            handlers,
+            `[runner:warn] host MCP server "${rec.name}" needs a sign-in (status=needs-auth) and is unavailable in this unattended session`,
+          )
+        } else if (rec.status === 'failed' || rec.status === 'error') {
+          const errDetail =
+            typeof rec.error === 'string' && rec.error.trim()
+              ? `: ${rec.error.trim()}`
+              : ''
+          logSession(
+            handlers,
+            `[runner:warn] host MCP server "${rec.name}" failed to connect (status=${rec.status}${errDetail})`,
+          )
+        }
+      }
+    }
     emit?.('activity')
     return
   }
@@ -645,6 +681,28 @@ function handleActivityLineInner(
     } else {
       clearFollowUpHold(state, handlers, 'non-follow-up turn starting', true)
       clearFollowUpHoldTimer(state)
+    }
+    return
+  }
+  // Official 2.1.349 (#425): a nested subagent parked at a permission prompt
+  // must also arm `--release-idle-session-min` via `awaiting-action`.
+  if (
+    msg.type === 'system' &&
+    msg.subtype === 'subagent_permission_prompt' &&
+    !process.env.CLAUDE_RUNNER_DISABLE_AWAITING_ACTION_OVERRIDE
+  ) {
+    const waiting = msg.waiting !== false
+    state.waitingOnUser = waiting
+    if (waiting) {
+      emit?.('awaiting-action', snapshotBgTasks(state))
+      clearFollowUpHold(
+        state,
+        handlers,
+        'nested subagent parked at a permission prompt',
+        true,
+      )
+    } else {
+      emit?.('activity')
     }
     return
   }
@@ -697,7 +755,10 @@ function handleActivityLineInner(
       }
     }
     if (typeof msg.waiting_on_user === 'boolean') {
-      emit?.(msg.waiting_on_user ? 'awaiting-action' : 'activity')
+      emit?.(
+        msg.waiting_on_user ? 'awaiting-action' : 'activity',
+        msg.waiting_on_user ? snapshotBgTasks(state) : undefined,
+      )
       clearFollowUpHold(
         state,
         handlers,
@@ -705,7 +766,7 @@ function handleActivityLineInner(
         true,
       )
     } else if (msg.state === 'requires_action') {
-      emit?.('awaiting-action')
+      emit?.('awaiting-action', snapshotBgTasks(state))
       clearFollowUpHold(state, handlers, 'child parked at a prompt', true)
     } else if (msg.state === 'running') {
       emit?.('activity')

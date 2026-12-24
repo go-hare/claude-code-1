@@ -165,6 +165,36 @@ export function formatAutoCompactGaveUpMessage(params: {
 }
 
 /**
+ * Official 2.1.353 (#238): Drain any user messages queued while auto-compact
+ * was running (on Bedrock, Vertex, Foundry, first-party, and with telemetry off)
+ * so Claude reads them immediately on the very next turn right after compaction.
+ */
+export async function drainQueuedMessagesSentDuringAutoCompact(
+  agentId?: string,
+): Promise<Message[]> {
+  const [{ dequeueAllMatching }, { getMainThreadAgentId }] = await Promise.all([
+    import('../utils/messageQueueManager.js'),
+    import('../bootstrap/state.js'),
+  ])
+  const mainId = getMainThreadAgentId()
+  const drained = dequeueAllMatching(
+    cmd =>
+      cmd.mode === 'prompt' &&
+      (agentId === undefined
+        ? cmd.agentId === undefined || cmd.agentId === mainId
+        : cmd.agentId === agentId),
+  )
+  if (drained.length === 0) {
+    return []
+  }
+  const { getQueuedCommandAttachments } = await import(
+    '../utils/attachments/tasksTeamsHooks.js'
+  )
+  const attachments = await getQueuedCommandAttachments(drained)
+  return attachments.map(att => createAttachmentMessage(att))
+}
+
+/**
  * Runs per-iteration message preprocessing before autocompact:
  * PostModelSwitch pending drain, shallow-copy `toolUseResult` strip,
  * `applyToolResultBudget`, `HISTORY_SNIP`, `microcompact`, `CONTEXT_COLLAPSE`,
@@ -669,6 +699,14 @@ export async function* runProactiveCompactionPhase(deps: {
     )
     for (const att of mcpReminders) {
       postCompactMessages.push(createAttachmentMessage(att))
+    }
+    // Official 2.1.353 (#238): Immediately attach any user messages sent while
+    // auto-compact was running so Claude reads them right after compaction.
+    const queuedDuringCompact = await drainQueuedMessagesSentDuringAutoCompact(
+      toolUseContext.agentId,
+    )
+    for (const queuedMsg of queuedDuringCompact) {
+      postCompactMessages.push(queuedMsg)
     }
     for (const message of postCompactMessages) {
       yield message

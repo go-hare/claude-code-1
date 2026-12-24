@@ -52,6 +52,15 @@ export type FrameStamp = {
   writtenAt: number
 }
 
+export type HitSlop =
+  | number
+  | {
+      top?: number
+      right?: number
+      bottom?: number
+      left?: number
+    }
+
 export type InputGateWait = {
   isMenu?: boolean
   owner?: unknown
@@ -80,6 +89,8 @@ export type DOMElement = {
   lastFrame?: FrameStamp
   wait?: InputGateWait
   no?: InputGateNoOption
+  /** Official 2.1.347 (#571): expanded mouse click/hover hit target around this node without shifting layout. */
+  hitSlop?: HitSlop
   wantEveryKey?: unknown[]
   /** Official 2.1.328 `popovers` — registered popover element refs on ink-root when newRenderer is active. */
   popovers?: Set<{ current: DOMElement | null }>

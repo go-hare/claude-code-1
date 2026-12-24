@@ -226,6 +226,9 @@ export {
   wrapForMultiplexer,
   printsUnknownSequences,
   spawnDetachedClipboardCopy,
+  setPointerShapeSeq,
+  supportsPointerShapes,
+  type PointerShape,
 } from './core/termio/osc.js'
 export { flushNonBlockingStdout } from './core/nonBlockingStdout.js'
 export {
@@ -274,9 +277,18 @@ export {
 export {
   PROGRAM_STATUS_KEEP_ALL,
   ProgramStatusController,
+  getImageProtocol,
+  subscribeImageProtocol,
+  isIterm2VersionAtLeast35,
+  isIterm2VersionAtLeast379,
+  type ImageProtocol,
   type ProgramStatusPolicy,
   type ProgramStatusEntry,
 } from './core/terminalCapabilities.js'
+export {
+  encodeIterm2InlineImage,
+  iterm2PlaceholderGrid,
+} from './core/iterm2Image.js'
 export {
   Jk,
   tD,
@@ -554,8 +566,26 @@ export {
   type TerminalRenderCapabilities,
 } from './core/new-renderer.js'
 export { LayoutController } from './core/layout-controller.js'
-export { OverlayController } from './core/overlay-controller.js'
+export {
+  OverlayController,
+  paintLinkTooltip,
+} from './core/overlay-controller.js'
 export { PointerController } from './core/pointer-controller.js'
+export {
+  hasInteractiveClickTarget,
+  resolveHitSlop,
+} from './core/hit-test.js'
+export type { HitSlop } from './core/dom.js'
+export {
+  isImageThumbnailsEnvEnabled,
+  resolveTranscriptImageThumbnailProtocol,
+  computeThumbnailDimensions,
+  isLinkHoverTooltipEnabled,
+  formatLinkTooltipText,
+  computeLinkTooltipPosition,
+  shouldEnableHandPointer,
+  type TranscriptThumbnailEligibilityInput,
+} from './core/fullscreenUx.js'
 export { FrameScheduler } from './core/frame-scheduler.js'
 export {
   ModalContext,

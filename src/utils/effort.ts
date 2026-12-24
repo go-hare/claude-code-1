@@ -2067,6 +2067,35 @@ export function getOpusDefaultEffortConfig(): OpusDefaultEffortConfig {
  * densable LQe + ant/ChatGPT extensions.
  * Returns catalog default when model supports effort; undefined when it does not.
  */
+/**
+ * Official 2.1.347 (#568): Newer models (4.6+, 5.x+) on first-party, Bedrock,
+ * Google Cloud (Vertex), and the Claude apps gateway support GA effort without
+ * toggling the legacy `effort-2025-11-24` beta header, so changing `/effort`
+ * keeps the prompt cache intact.
+ */
+export function supportsCachePreservingEffortSwitch(
+  model: string,
+  provider = getAPIProvider(),
+): boolean {
+  if (!modelSupportsEffort(model)) {
+    return false
+  }
+  if (
+    provider !== 'firstParty' &&
+    provider !== 'bedrock' &&
+    provider !== 'vertex' &&
+    provider !== 'gateway' &&
+    provider !== 'anthropicAws'
+  ) {
+    return false
+  }
+  const lower = model.toLowerCase()
+  return (
+    /claude-(?:opus|sonnet)-4-[6-9]/.test(lower) ||
+    /claude-(?:opus|sonnet|haiku|fable|mythos)-[5-9]/.test(lower)
+  )
+}
+
 export function getDefaultEffortForModel(
   model: string,
   carriedEffort?: EffortLevel | null,

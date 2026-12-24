@@ -77,10 +77,20 @@ import {
   getSessionEnvironmentVariables,
   invalidateSessionEnvCache,
 } from './sessionEnvironment.js'
-import { createBashShellProvider } from './shell/bashProvider.js'
+import {
+  createBashShellProvider,
+  isWindowsBashHeadStartEnabled,
+  markBashCommandEnded,
+  recordBashCommandLaunch,
+  recordWindowsGitBashStartupDuration,
+  startWaitingBash,
+  takeWaitingBash,
+  type WaitingBashLaunch,
+} from './shell/bashProvider.js'
 import { getCachedPowerShellPath } from './shell/powershellDetection.js'
 import {
   createPowerShellProvider,
+  isPowerShellHeadStartEnabled,
   markPowerShellCommandEnded,
   recordPowerShellCommandLaunch,
   startWaitingPowerShell,
@@ -1292,15 +1302,25 @@ export async function exec(
   })
   const canUseWaitingPowerShell =
     shellType === 'powershell' &&
-    !shouldUseSandbox &&
     !usePipeMode &&
-    getPlatform() === 'windows'
+    isPowerShellHeadStartEnabled({
+      sandboxEnabled: Boolean(shouldUseSandbox),
+    })
+  const canUseWaitingBash =
+    shellType === 'bash' &&
+    !usePipeMode &&
+    isWindowsBashHeadStartEnabled({
+      sandboxEnabled: Boolean(shouldUseSandbox),
+    })
   const psLaunch: WaitingPowerShellLaunch | undefined = canUseWaitingPowerShell
     ? { powershellPath: spawnBinary, cwd, env: spawnEnv }
     : undefined
+  const bashLaunch: WaitingBashLaunch | undefined = canUseWaitingBash
+    ? { bashPath: spawnBinary, cwd, env: spawnEnv }
+    : undefined
 
-  // Official 2.1.327 #487: reuse a pre-warmed waiting PowerShell process on
-  // Windows when cwd, executable, and environment match.
+  // Official 2.1.327 #487 + 2.1.346 #650: reuse a pre-warmed waiting PowerShell
+  // process on Windows across all providers when cwd, executable, and env match.
   let reusedWaitingPowerShell = canUseWaitingPowerShell
     ? await takeWaitingPowerShell(cwd, abortSignal)
     : undefined
@@ -1315,16 +1335,38 @@ export async function exec(
     recordPowerShellCommandLaunch(psLaunch)
   }
 
-  const taskId = reusedWaitingPowerShell?.taskId ?? generateTaskId('local_bash')
+  // Official 2.1.348 #494: reuse a pre-warmed waiting Git Bash process on
+  // Windows (especially on slow PCs where Git Bash takes >10s to start).
+  let reusedWaitingBash = canUseWaitingBash
+    ? await takeWaitingBash(cwd, abortSignal)
+    : undefined
+  if (
+    reusedWaitingBash !== undefined &&
+    bashLaunch !== undefined &&
+    !reusedWaitingBash.fits(bashLaunch, commandString)
+  ) {
+    reusedWaitingBash = undefined
+  }
+  if (bashLaunch !== undefined) {
+    recordBashCommandLaunch(bashLaunch)
+  }
+
+  const taskId =
+    reusedWaitingPowerShell?.taskId ??
+    reusedWaitingBash?.taskId ??
+    generateTaskId('local_bash')
   const taskOutput = new TaskOutput(taskId, onProgress ?? null, !usePipeMode)
   let outputHandle: FileHandle | undefined
   let childProcess: ChildProcess | undefined
+  const bashSpawnStartedAt = canUseWaitingBash ? Date.now() : 0
 
   try {
     await mkdir(getTaskOutputDir(), { recursive: true })
 
     if (reusedWaitingPowerShell !== undefined) {
       childProcess = reusedWaitingPowerShell.handOver(spawnEnv, commandString)
+    } else if (reusedWaitingBash !== undefined) {
+      childProcess = reusedWaitingBash.handOver(spawnEnv, commandString)
     } else {
       // In file mode, both stdout and stderr go to the same file fd.
       // On POSIX, O_APPEND makes each write atomic (seek-to-end + write), so
@@ -1443,6 +1485,24 @@ export async function exec(
         const nextTaskId = generateTaskId('local_bash')
         const nextOutputPath = new TaskOutput(nextTaskId, null, true).path
         void startWaitingPowerShell({
+          taskId: nextTaskId,
+          outputPath: nextOutputPath,
+          sandboxEnabled:
+            SandboxManager.isSandboxingEnabled() ||
+            SandboxManager.isSandboxEnabledInSettings(),
+        })
+      })
+    }
+
+    if (canUseWaitingBash) {
+      childProcess.once('exit', () => {
+        if (reusedWaitingBash === undefined && bashSpawnStartedAt > 0) {
+          recordWindowsGitBashStartupDuration(Date.now() - bashSpawnStartedAt)
+        }
+        markBashCommandEnded()
+        const nextTaskId = generateTaskId('local_bash')
+        const nextOutputPath = new TaskOutput(nextTaskId, null, true).path
+        void startWaitingBash({
           taskId: nextTaskId,
           outputPath: nextOutputPath,
           sandboxEnabled:

@@ -62,14 +62,15 @@ export type ConfineEntry = {
 }
 
 /**
- * densable `tre` — refuse-to-spawn error with entry metadata.
+ * densable `tre` + Official 2.1.354 (#143) — refuse-to-spawn error naming the
+ * file and the entry, prefixed with `[runner:session] repo-committed`.
  */
 export class ConfineRepoSettingsError extends Error {
   entry: ConfineEntry
   detail: string
   constructor(entry: ConfineEntry, detail: string) {
     super(
-      `[runner:session] repo-committed ${entry.kind} entry '${entry.raw}' in ${entry.sourceFile} ${detail} — refusing to spawn. Host-specific write-scope entries belong in the operator's user-level settings.json (userSettings source, not trust-gated — see --trust-workspace docs).`,
+      `[runner:session] repo-committed ${entry.sourceFile} ${entry.kind} entry '${entry.raw}' ${detail}. The runner is refusing to spawn. Host-specific write-scope entries belong in the operator's user-level settings.json (userSettings source, not trust-gated — see --trust-workspace docs).`,
     )
     this.name = 'ConfineRepoSettingsError'
     this.entry = entry
@@ -821,8 +822,29 @@ export async function applyRepoSettingsConfine(
     throw err
   }
 
-  const expandedAddDirs = [...addDirs, ...entries.map(e => e.path)]
   const recheck = (): void => {
+    const withSep = (s: string): string => (s.endsWith(sep) ? s : s + sep)
+    const runnerDirs: Array<[string, string]> = [
+      [configDir, 'config dir'],
+      [stageFileRoot, 'stage-file root'],
+    ]
+    for (const entry of entries) {
+      const entryLower = entry.path.toLowerCase()
+      for (const [rDir, label] of runnerDirs) {
+        const dirLower = rDir.toLowerCase()
+        if (
+          entryLower === dirLower ||
+          entryLower.startsWith(withSep(dirLower)) ||
+          dirLower.startsWith(withSep(entryLower))
+        ) {
+          throw new ConfineRepoSettingsError(
+            entry,
+            `resolves to a path that overlaps a directory the runner keeps for itself (${label}: ${rDir})`,
+          )
+        }
+      }
+    }
+    const expandedAddDirs = [...addDirs, ...entries.map(e => e.path)]
     assertNoSessionDirOverlap(
       configDir,
       'config dir',

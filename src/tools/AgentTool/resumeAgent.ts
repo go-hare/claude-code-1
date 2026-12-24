@@ -76,6 +76,7 @@ import {
   applyObserverExactToolPool,
   clearAgentsThatKnowTheirFilesForTests,
   getAgentsThatKnowTheirFilesSet,
+  isAgentUsageLimitStop,
   markSubagentCreatedInCurrentProcess,
   resolveAgentTools,
   runAsyncAgentLifecycle,
@@ -329,6 +330,28 @@ function wrapResumePromptContent(
     { type: 'text', text: wrapResumePromptOrigin(textPart, origin) },
     ...nonTextBlocks,
   ]
+}
+
+/**
+ * Official 2.1.354 (#115): Notice injected when a subagent is resumed after
+ * being paused by the plan's usage limit, warning that workspace files may
+ * have changed during the wait so it re-reads before overwriting edits.
+ */
+export const USAGE_LIMIT_RESUME_FILES_CHANGED_NOTICE =
+  '<system-reminder>This agent was paused after hitting a plan usage limit and is now resuming after a wait. Files in the workspace may have changed during the wait (for example, edits made by the user or other agents). Before editing or writing any file you previously read, re-read it first so you do not overwrite changes made during the wait.</system-reminder>'
+
+/**
+ * Official 2.1.354 (#115): Detect whether a resumed subagent previously stopped
+ * due to a usage/rate limit and return the files-may-have-changed reminder.
+ */
+export function buildUsageLimitResumeNoticeIfNeeded(
+  messages: readonly import('src/types/message.js').Message[],
+  taskError?: string,
+): string | null {
+  if (!isAgentUsageLimitStop(messages, taskError)) {
+    return null
+  }
+  return USAGE_LIMIT_RESUME_FILES_CHANGED_NOTICE
 }
 
 /**
@@ -1301,6 +1324,26 @@ async function resumeAgentBackgroundAfterClaim({
         ]
       })()
     : []
+
+  // Official 2.1.354 (#115): When resuming a subagent that stopped due to a
+  // plan usage limit, warn it that files may have changed during the wait so
+  // it re-reads before overwriting user edits.
+  const liveTaskForUsageLimit = toolUseContext.getAppState().tasks?.[agentId] as
+    | { error?: string }
+    | undefined
+  const usageLimitResumeNotice =
+    buildUsageLimitResumeNoticeIfNeeded(
+      transcript.messages as unknown as readonly import('src/types/message.js').Message[],
+      liveTaskForUsageLimit?.error,
+    ) ?? buildUsageLimitResumeNoticeIfNeeded(resumedMessages)
+  if (usageLimitResumeNotice) {
+    resumedNoticeMessages.push(
+      createUserMessage({
+        content: usageLimitResumeNotice,
+        isMeta: true,
+      }),
+    )
+  }
 
   // Official 2.1.334 `AQd` (#469): report unsettled async REPL evals for a
   // resumed subagent unless the live session still tracks them.

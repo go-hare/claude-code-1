@@ -537,10 +537,39 @@ export function addToTotalSessionCost(
         }
       : {}
 
+  // Official 2.1.348 (#498): Include plugin/skill/agent OTel attribution on
+  // cost and token counters (naming third-party plugins & skills when signed
+  // in to Claude, unless OTEL_LOG_TOOL_DETAILS=0).
+  let otelPluginAttrs: Record<string, string> = {}
+  try {
+    // Lazy require avoids pulling pluginTelemetry into the cost-tracker SCC.
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { buildOTelAttributionAttributes, deriveAttributionFromQuerySource } =
+      require('./utils/telemetry/pluginTelemetry.js') as typeof import('./utils/telemetry/pluginTelemetry.js')
+    const derivedAttribution = deriveAttributionFromQuerySource(
+      attribution?.querySource,
+    )
+    otelPluginAttrs = buildOTelAttributionAttributes(attribution?.querySource, {
+      ...derivedAttribution,
+      ...(attribution?.activeMcpServer !== undefined
+        ? {
+            attributionMcpServer: redactMcpServerNameForOtel(
+              attribution.activeMcpServer,
+            ),
+            ...(attribution.activeMcpTool !== undefined
+              ? { attributionMcpTool: attribution.activeMcpTool }
+              : {}),
+          }
+        : {}),
+    })
+  } catch {
+    // Optional OTel attribution
+  }
+
   const attrs =
     isFastModeEnabled() && usage.speed === 'fast'
-      ? { model, speed: 'fast', ...mcpAttrs }
-      : { model, ...mcpAttrs }
+      ? { model, speed: 'fast', ...otelPluginAttrs, ...mcpAttrs }
+      : { model, ...otelPluginAttrs, ...mcpAttrs }
 
   getCostCounter()?.add(effectiveCost, attrs)
   getTokenCounter()?.add(effectiveUsage.input_tokens, {

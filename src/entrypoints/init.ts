@@ -74,7 +74,12 @@ import {
 } from '../utils/telemetry/vcsRepositoryAttributes.js'
 import { getTelemetryAttributes } from '../utils/telemetryAttributes.js'
 import { isSpareParked } from '../cli/spareClaim.js'
-import { setShellIfWindows } from '../utils/windowsPaths.js'
+import { getCwd } from '../utils/cwd.js'
+import {
+  buildWindowsStartupProbePlan,
+  setShellIfWindows,
+  setShellIfWindowsFastPath,
+} from '../utils/windowsPaths.js'
 import { initSentry } from '../utils/sentry.js'
 import { getBootstrapSessionHost, HostSlot } from '../utils/sessionHost.js'
 import { initUser } from '../utils/user.js'
@@ -561,8 +566,20 @@ export const init = memoizePerHost(async (): Promise<void> => {
     void initJetBrainsDetection()
     profileCheckpoint('init_after_jetbrains_detection')
 
+    // Official 2.1.347 (#573) & 2.1.349 (#409): compute Windows startup probe
+    // deferral plan for x64 cold starts and mapped network drive projects.
+    const windowsStartupPlan = buildWindowsStartupProbePlan({
+      cwd: getCwd(),
+    })
+
     // Detect GitHub repository asynchronously (populates cache for gitDiff PR linking)
-    void detectCurrentRepository()
+    if (windowsStartupPlan.skipSyncNetworkDriveStats) {
+      queueMicrotask(() => {
+        void detectCurrentRepository()
+      })
+    } else {
+      void detectCurrentRepository()
+    }
 
     if (isPolicyLimitsEligible()) {
       initializePolicyLimitsLoadingPromise()
@@ -650,9 +667,27 @@ export const init = memoizePerHost(async (): Promise<void> => {
     }
 
     // Set up git-bash if relevant (Gold 334 #80/#264: never let a locked-down
-    // Windows shell probe abort init silently with no output)
+    // Windows shell probe abort init silently with no output; Official 2.1.349
+    // #409 / 2.1.347 #573: on Windows x64 cold starts or mapped network drives,
+    // use the zero-subprocess fast path synchronously and defer slow PATH/where
+    // fallback off the critical startup path).
     try {
-      setShellIfWindows()
+      if (windowsStartupPlan.deferSlowGitBashDiscovery) {
+        if (!setShellIfWindowsFastPath()) {
+          queueMicrotask(() => {
+            try {
+              setShellIfWindows()
+            } catch (err) {
+              logForDebugging(
+                `[init] deferred setShellIfWindows failed: ${err instanceof Error ? err.message : String(err)}`,
+                { level: 'warn' },
+              )
+            }
+          })
+        }
+      } else {
+        setShellIfWindows()
+      }
     } catch (err) {
       logForDebugging(
         `[init] setShellIfWindows failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -705,15 +740,25 @@ export const init = memoizePerHost(async (): Promise<void> => {
 
     // Surface ripgrep fallback (e.g. Android/Termux) once per session.
     // Goes to stderr so it doesn't corrupt pipe-mode (`-p`) stdout.
-    try {
-      const { getRipgrepStatus } = await import('../utils/ripgrep.js')
-      const status = getRipgrepStatus()
-      if (status.note) {
-        process.stderr.write(`[ripgrep] ${status.note}\n`)
+    // Official 2.1.349 (#409) & 2.1.347 (#573): defer synchronous ripgrep probe
+    // on Windows x64 cold starts and mapped network drives so startup does not
+    // block on cold-cache executable/AV scans.
+    const reportRipgrepStatus = async () => {
+      try {
+        const { getRipgrepStatus } = await import('../utils/ripgrep.js')
+        const status = getRipgrepStatus()
+        if (status.note) {
+          process.stderr.write(`[ripgrep] ${status.note}\n`)
+        }
+      } catch {
+        // Ripgrep status is best-effort; never block init.
+        logForDebugging('[init] ripgrep status check skipped')
       }
-    } catch {
-      // Ripgrep status is best-effort; never block init.
-      logForDebugging('[init] ripgrep status check skipped')
+    }
+    if (windowsStartupPlan.deferRipgrepStatusProbe) {
+      void Promise.resolve().then(reportRipgrepStatus)
+    } else {
+      await reportRipgrepStatus()
     }
 
     // leftover 239 L1h — fire-and-forget first zXl (TaT analog)

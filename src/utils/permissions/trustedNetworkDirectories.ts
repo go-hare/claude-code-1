@@ -479,3 +479,109 @@ export function rewriteFlagSettingsTrustedNetworkDirectories(
   if (!changed) return undefined
   return { trustedNetworkDirectories: nextTrusted }
 }
+
+export type WindowsProjectUncLinkKind = 'agent' | 'command' | 'mcp.json'
+
+export type WindowsProjectUncLinkVerdict =
+  | { allowed: true; isUncLink: false }
+  | {
+      allowed: true
+      isUncLink: true
+      target: string
+      reason: 'trusted_folder_unc_allowed'
+    }
+  | {
+      allowed: false
+      isUncLink: true
+      target: string
+      reason: 'untrusted_folder_unc_blocked' | 'nt_namespace'
+    }
+
+const WINDOWS_UNC_SHARE_LINK_RE =
+  /^(?:\\\\|\/\/)(?!\?[\\/][A-Za-z]:)(?:(?:\?[\\/]UNC[\\/])?[^\\/]+[\\/][^\\/]+)/i
+
+/**
+ * Official 2.1.354 (#139):
+ * On Windows, project agents (`.claude/agents`), commands (`.claude/commands`),
+ * and `.mcp.json` files that link to a UNC network share (`\\server\share`)
+ * are blocked before folder trust (to prevent untrusted SMB/NTLM probes), and
+ * allowed to load once the folder is trusted. Raw NT device-namespace paths
+ * (`\??\...`) remain unconditionally blocked.
+ */
+export function evaluateWindowsProjectUncLink(
+  filePath: string,
+  opts: {
+    kind: WindowsProjectUncLinkKind
+    isFolderTrusted: boolean
+    platform?: string
+    lstatSyncFn?: (p: string) => { isSymbolicLink: () => boolean }
+    readlinkSyncFn?: (p: string) => string
+  },
+): WindowsProjectUncLinkVerdict {
+  const platform = opts.platform ?? getPlatform()
+  if (platform !== 'windows' && platform !== 'win32') {
+    return { allowed: true, isUncLink: false }
+  }
+
+  let candidateTarget: string | undefined
+  if (isNtDeviceNamespacePath(filePath)) {
+    return {
+      allowed: false,
+      isUncLink: true,
+      target: filePath,
+      reason: 'nt_namespace',
+    }
+  }
+  if (
+    WINDOWS_UNC_SHARE_LINK_RE.test(filePath) &&
+    !isWslUncPath(filePath) &&
+    !isWindowsLocalVolumePath(filePath)
+  ) {
+    candidateTarget = filePath
+  } else {
+    try {
+      const fs = getFsImplementation()
+      const lstatFn = opts.lstatSyncFn ?? (p => fs.lstatSync(p))
+      const readlinkFn = opts.readlinkSyncFn ?? (p => fs.readlinkSync(p))
+      const st = lstatFn(filePath)
+      if (st.isSymbolicLink()) {
+        const linkTarget = readlinkFn(filePath)
+        if (isNtDeviceNamespacePath(linkTarget)) {
+          return {
+            allowed: false,
+            isUncLink: true,
+            target: linkTarget,
+            reason: 'nt_namespace',
+          }
+        }
+        if (
+          WINDOWS_UNC_SHARE_LINK_RE.test(linkTarget) &&
+          !isWslUncPath(linkTarget) &&
+          !isWindowsLocalVolumePath(linkTarget)
+        ) {
+          candidateTarget = linkTarget
+        }
+      }
+    } catch {
+      // Missing or inaccessible file — not a detectable UNC symlink.
+    }
+  }
+
+  if (candidateTarget === undefined) {
+    return { allowed: true, isUncLink: false }
+  }
+  if (opts.isFolderTrusted) {
+    return {
+      allowed: true,
+      isUncLink: true,
+      target: candidateTarget,
+      reason: 'trusted_folder_unc_allowed',
+    }
+  }
+  return {
+    allowed: false,
+    isUncLink: true,
+    target: candidateTarget,
+    reason: 'untrusted_folder_unc_blocked',
+  }
+}

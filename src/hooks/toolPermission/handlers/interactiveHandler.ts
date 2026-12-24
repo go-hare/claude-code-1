@@ -48,7 +48,7 @@ import {
   notifyPipePermissionCancel,
   tryRelayPipePermissionRequest,
 } from '../../../utils/pipePermissionRelay.js'
-import { SUBAGENT_REJECT_MESSAGE } from '../../../utils/messages.js'
+import { SUBAGENT_USER_DECLINED_REJECT_MESSAGE } from '../../../utils/messages.js'
 import type {
   PermissionDecision,
   PermissionDecisionReason,
@@ -693,7 +693,7 @@ function handleInteractivePermission(
               if (shouldQueuePermissionBehind(toolUseConfirm)) {
                 resolveOnce({
                   behavior: 'ask',
-                  message: SUBAGENT_REJECT_MESSAGE,
+                  message: SUBAGENT_USER_DECLINED_REJECT_MESSAGE,
                 })
                 return
               }

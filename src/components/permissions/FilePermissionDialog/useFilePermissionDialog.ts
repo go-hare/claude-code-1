@@ -7,6 +7,7 @@ import {
 } from '../../../services/analytics/index.js'
 import { sanitizeToolNameForAnalytics } from '../../../services/analytics/metadata.js'
 import type { PermissionUpdate } from '../../../utils/permissions/PermissionUpdateSchema.js'
+import { announcePermissionModeChange } from '../../../utils/screenReaderAnnouncements.js'
 import type { CompletionType } from '../../../utils/unaryLogging.js'
 import type { ToolUseConfirm } from '../types.js'
 import {
@@ -146,6 +147,9 @@ export function useFilePermissionDialog<T extends ToolInput>({
             : noFeedbackModeEntered,
         scope: option.type === 'accept-session' ? option.scope : undefined,
       })
+      if (option.type === 'accept-session') {
+        announcePermissionModeChange(toolPermissionContext.mode, 'acceptEdits')
+      }
     },
     [
       filePath,

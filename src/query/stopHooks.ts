@@ -191,6 +191,27 @@ export async function* runTurnEndReactions(
   }
 }
 
+/**
+ * Official 2.1.354 (#112): `SubagentStop` hooks cannot block `StructuredOutput`
+ * or read structured output in `last_assistant_message`; direct users to a
+ * `PreToolUse` hook on `StructuredOutput`.
+ */
+export const SUBAGENT_STOP_STRUCTURED_OUTPUT_REDIRECT_NOTE =
+  'SubagentStop hooks cannot block StructuredOutput or read it in last_assistant_message. Use a PreToolUse hook on StructuredOutput instead.'
+
+export function formatEndTurnStopHookDiscardLog(params: {
+  endTurnSource: ToolEndTurnSource
+  isSubagent: boolean
+  detail: string
+}): string {
+  if (params.isSubagent && params.endTurnSource === 'tool') {
+    return `[end-turn] SubagentStop hook block discarded: ${SUBAGENT_STOP_STRUCTURED_OUTPUT_REDIRECT_NOTE} (${params.detail})`
+  }
+  const why = params.endTurnSource === 'tool' ? 'tool result' : 'MCP end-turn'
+  const label = params.isSubagent ? 'SubagentStop' : 'Stop'
+  return `[end-turn] ${label} hook block discarded (turn ended by ${why}, no model re-invoke): ${params.detail}`
+}
+
 export async function* handleStopHooks(
   messagesForQuery: Message[],
   assistantMessages: AssistantMessage[],
@@ -718,11 +739,19 @@ export async function* handleStopHooks(
       }
       if (result.blockingError || result.preventContinuation) {
         if (endTurnSource) {
-          // densable Br @ 190672336: discard Stop-hook block when the turn
-          // already ended (tool result / MCP end-turn) — no model re-invoke.
-          const why = endTurnSource === 'tool' ? 'tool result' : 'MCP end-turn'
+          // densable Br @ 190672336 + Official 2.1.354 (#112): discard Stop /
+          // SubagentStop hook block when the turn already ended (StructuredOutput
+          // / MCP end-turn) — no model re-invoke; direct SubagentStop users to a
+          // PreToolUse hook on StructuredOutput.
           logForDebugging(
-            `[end-turn] Stop hook block discarded (turn ended by ${why}, no model re-invoke): ${result.blockingError?.blockingError ?? result.stopReason ?? 'preventContinuation'}`,
+            formatEndTurnStopHookDiscardLog({
+              endTurnSource,
+              isSubagent: Boolean(toolUseContext.agentId),
+              detail:
+                result.blockingError?.blockingError ??
+                result.stopReason ??
+                'preventContinuation',
+            }),
           )
         } else {
           if (result.blockingError) {

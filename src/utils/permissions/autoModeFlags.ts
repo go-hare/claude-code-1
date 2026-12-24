@@ -56,6 +56,8 @@ export type AutoModeFlagConfig = {
   jsonlTranscript?: boolean
   tagConnectorWrites?: boolean
   envOnboarding?: boolean
+  /** Official 2.1.352 (#337): Include recent parent user messages in subagent safety checks (default ON on 3P / gateways). */
+  subagentRecentUserMessages?: boolean
   /** densable qTa.severityByModel — SEA keys only when baked. */
   severityByModel?: Record<string, { t1?: number; t2?: number }>
 }
@@ -80,6 +82,7 @@ export const BAKED_AUTO_MODE_CONFIG: Readonly<AutoModeFlagConfig> =
     gitStatusUploads: false,
     tagConnectorWrites: false,
     envOnboarding: true,
+    subagentRecentUserMessages: true,
     severityByModel: Object.freeze({
       'claude-sonnet-5[1m]': Object.freeze({ t1: 25, t2: 35 }),
       'claude-opus-4-8[1m]': Object.freeze({ t1: 45, t2: 35 }),

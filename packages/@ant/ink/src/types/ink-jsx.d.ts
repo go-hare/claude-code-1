@@ -42,6 +42,7 @@ declare module 'react' {
         hotkey?: string
         wait?: DOMElement['wait']
         no?: DOMElement['no']
+        hitSlop?: DOMElement['hitSlop']
         style?: Styles
         stickyScroll?: boolean
         followGrowth?: boolean

@@ -104,4 +104,5 @@ export {
   keepWorktree,
   shouldKeepWorktreeBeforeRemoval,
   validateEnterExistingWorktreeCwd,
+  validateSelfHostedRunnerWorktreeScope,
 } from './worktree/sessionLifecycle.js'

@@ -23,6 +23,8 @@ export type InkHostAdapter = {
   isTmuxControlMode?: () => boolean
   resolveAltGrAsTextMode?: (wtSession?: boolean) => 'force' | 'off' | 'auto'
   shouldMapBsAsCtrlBackspace?: () => boolean
+  /** Official 2.1.353/2.1.354: false on third-party providers (gates fullscreen tooltips, hand pointer, thumbnails). */
+  isFirstPartyProvider?: () => boolean
 }
 
 let registeredAdapter: InkHostAdapter = {}

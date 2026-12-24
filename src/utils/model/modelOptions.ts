@@ -946,6 +946,85 @@ function applyCuratedModelPickerOptions(options: ModelOption[]): ModelOption[] {
   return next
 }
 
+function gatewayModelFamilySortKey(value: string | null): number {
+  if (value === null) return 0
+  const lower = value.toLowerCase()
+  if (lower.includes('opus')) return 1
+  if (lower.includes('sonnet')) return 2
+  if (lower.includes('haiku')) return 3
+  if (lower.includes('fable')) return 4
+  return 5
+}
+
+/**
+ * Official 2.1.352 (#335): When running behind a Claude apps gateway, show
+ * the Opus, Sonnet, and Haiku versions that the gateway actually offers
+ * (from gateway catalog cache and/or `availableModels`), preserving the
+ * Default row and known model labels/descriptions.
+ */
+export function resolveGatewayOfferedModelOptions(params: {
+  baseOptions: readonly ModelOption[]
+  gatewayCachedOptions: readonly ModelOption[]
+  availableModels?: readonly string[]
+}): ModelOption[] {
+  const defaultRow = params.baseOptions.find(opt => opt.value === null)
+  const offered: ModelOption[] = []
+  const seenValues = new Set<string>()
+
+  const pushOffered = (opt: ModelOption): void => {
+    if (opt.value === null) return
+    const key = opt.value.trim().toLowerCase()
+    if (!key || seenValues.has(key)) return
+    seenValues.add(key)
+    const known = getKnownModelOption(opt.value)
+    offered.push({
+      ...opt,
+      label: opt.label || known?.label || opt.value,
+      description:
+        opt.description || known?.description || `Gateway model (${opt.value})`,
+    })
+  }
+
+  for (const cached of params.gatewayCachedOptions) {
+    pushOffered(applyFableCreditsLabel(cached))
+  }
+
+  if (Array.isArray(params.availableModels)) {
+    for (const rawModel of params.availableModels) {
+      const trimmed = rawModel.trim()
+      if (!trimmed) continue
+      const lower = trimmed.toLowerCase()
+      const isClaudeFamily =
+        lower.includes('opus') ||
+        lower.includes('sonnet') ||
+        lower.includes('haiku') ||
+        isFablePickerInsertValue(trimmed)
+      if (!isClaudeFamily) continue
+      const builtIn =
+        getKnownModelOption(trimmed) ??
+        (isFablePickerInsertValue(trimmed)
+          ? getFable5Option('gateway')
+          : {
+              value: trimmed,
+              label: trimmed,
+              description: `Gateway model (${trimmed})`,
+            })
+      pushOffered(builtIn)
+    }
+  }
+
+  if (offered.length === 0) {
+    return [...params.baseOptions]
+  }
+
+  offered.sort(
+    (a, b) =>
+      gatewayModelFamilySortKey(a.value) - gatewayModelFamilySortKey(b.value),
+  )
+
+  return defaultRow ? [defaultRow, ...offered] : offered
+}
+
 export function getModelOptions(fastMode = false): ModelOption[] {
   const options = getModelOptionsBase(fastMode)
 
@@ -988,29 +1067,30 @@ export function getModelOptions(fastMode = false): ModelOption[] {
     }
   }
 
-  for (const opt of readGatewayModelOptionsFromCache()) {
-    const refreshed = applyFableCreditsLabel(opt)
-    if (!options.some(existing => isSameFablePickerRow(existing, refreshed))) {
-      insertFablePickerOption(options, refreshed)
-    }
-  }
-
-  // Official pw (2.1.295 #374): Fable models listed in availableModels appear in
-  // the /model picker for gateway sessions using their built-in row.
+  const gatewayCachedOptions = readGatewayModelOptionsFromCache()
   const provider = getAPIProvider()
   const availableModels = getInitialSettings().availableModels
-  if (provider === 'gateway' && Array.isArray(availableModels)) {
-    for (const rawModel of availableModels) {
-      const trimmed = rawModel.trim()
-      if (!trimmed || options.some(existing => existing.value === trimmed)) {
-        continue
-      }
-      if (!isFablePickerInsertValue(trimmed)) {
-        continue
-      }
-      const builtIn = getKnownModelOption(trimmed) ?? getFable5Option(provider)
-      if (!options.some(existing => isSameFablePickerRow(existing, builtIn))) {
-        insertFablePickerOption(options, builtIn)
+  if (
+    provider === 'gateway' &&
+    (gatewayCachedOptions.length > 0 ||
+      (Array.isArray(availableModels) && availableModels.length > 0))
+  ) {
+    // Official 2.1.352 (#335): behind a Claude apps gateway, show the Opus,
+    // Sonnet, and Haiku versions that the gateway actually offers.
+    const gatewayResolved = resolveGatewayOfferedModelOptions({
+      baseOptions: options,
+      gatewayCachedOptions,
+      availableModels,
+    })
+    options.length = 0
+    options.push(...gatewayResolved)
+  } else {
+    for (const opt of gatewayCachedOptions) {
+      const refreshed = applyFableCreditsLabel(opt)
+      if (
+        !options.some(existing => isSameFablePickerRow(existing, refreshed))
+      ) {
+        insertFablePickerOption(options, refreshed)
       }
     }
   }

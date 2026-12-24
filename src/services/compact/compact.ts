@@ -3494,33 +3494,45 @@ export function createSkillAttachmentIfNeeded(
   // Sorted most-recent-first so budget pressure drops the least-relevant skills.
   // Per-skill truncation keeps the head of each file (where setup/usage
   // instructions typically live) rather than dropping whole skills.
+  // Official 2.1.347 (#570): Always track skills whose text was cut short or
+  // left out (including on Bedrock, Vertex, Foundry, and with telemetry off)
+  // so Claude knows which skills to reload via the Skill tool.
   let usedTokens = 0
-  const skills = Array.from(invokedSkills.values())
-    .sort((a, b) => b.invokedAt - a.invokedAt)
-    .map(skill => ({
+  const skillsToReload: string[] = []
+  const skills: Array<{ name: string; path: string; content: string }> = []
+  const sorted = Array.from(invokedSkills.values()).sort(
+    (a, b) => b.invokedAt - a.invokedAt,
+  )
+  for (const skill of sorted) {
+    const truncated = truncateToTokens(
+      skill.content,
+      POST_COMPACT_MAX_TOKENS_PER_SKILL,
+    )
+    const wasTruncated = truncated !== skill.content
+    const tokens = roughTokenCountEstimation(truncated)
+    if (usedTokens + tokens > POST_COMPACT_SKILLS_TOKEN_BUDGET) {
+      skillsToReload.push(skill.skillName)
+      continue
+    }
+    usedTokens += tokens
+    if (wasTruncated) {
+      skillsToReload.push(skill.skillName)
+    }
+    skills.push({
       name: skill.skillName,
       path: skill.skillPath,
-      content: truncateToTokens(
-        skill.content,
-        POST_COMPACT_MAX_TOKENS_PER_SKILL,
-      ),
-    }))
-    .filter(skill => {
-      const tokens = roughTokenCountEstimation(skill.content)
-      if (usedTokens + tokens > POST_COMPACT_SKILLS_TOKEN_BUDGET) {
-        return false
-      }
-      usedTokens += tokens
-      return true
+      content: truncated,
     })
+  }
 
-  if (skills.length === 0) {
+  if (skills.length === 0 && skillsToReload.length === 0) {
     return null
   }
 
   return createAttachmentMessage({
     type: 'invoked_skills',
     skills,
+    ...(skillsToReload.length > 0 ? { skillsToReload } : {}),
   })
 }
 

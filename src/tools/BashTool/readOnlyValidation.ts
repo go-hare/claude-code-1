@@ -1517,26 +1517,10 @@ export function isCommandSafeViaFlagParsing(command: string): boolean {
     return false // Command not in allowlist
   }
 
-  // Special handling for git ls-remote to reject URLs that could lead to data exfiltration
+  // Official 2.1.348 (#510): `git ls-remote` always asks first (never auto-allowed
+  // as read-only, including after prefixes like `timeout` and on Windows).
   if (tokens[0] === 'git' && tokens[1] === 'ls-remote') {
-    // Check if any argument looks like a URL or remote specification
-    for (let i = 2; i < tokens.length; i++) {
-      const token = tokens[i]
-      if (token && !token.startsWith('-')) {
-        // Reject HTTP/HTTPS URLs
-        if (token.includes('://')) {
-          return false
-        }
-        // Reject SSH URLs like git@github.com:user/repo.git
-        if (token.includes('@') || token.includes(':')) {
-          return false
-        }
-        // Reject variable references
-        if (token.includes('$')) {
-          return false
-        }
-      }
-    }
+    return false
   }
 
   // SECURITY: Reject ANY token containing `$` (variable expansion). The

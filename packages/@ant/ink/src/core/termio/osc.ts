@@ -862,6 +862,7 @@ export const OSC = {
   SET_FG_COLOR: 10,
   SET_BG_COLOR: 11,
   SET_CURSOR_COLOR: 12,
+  POINTER_SHAPE: 22, // XTerm/kitty/Ghostty/foot OSC 22 mouse pointer shape
   CLIPBOARD: 52,
   KITTY: 99, // Kitty notification protocol
   RESET_COLOR: 104,
@@ -1181,4 +1182,61 @@ export const CLEAR_PROGRAM_STATUS = osc(OSC.PROGRAM_STATUS, 'state=clear')
 
 export function clearProgramStatusForId(id: string): string {
   return osc(OSC.PROGRAM_STATUS, `state=clear:id=${id}`)
+}
+
+// ============================================================================
+// Mouse Pointer Shape (OSC 22) — Official 2.1.353 (#152)
+// ============================================================================
+
+export type PointerShape = 'default' | 'pointer'
+
+/**
+ * Official 2.1.353 (#152): OSC 22 pointer shape escape sequence.
+ * Uses ST terminator (`ESC \`) supported by Ghostty, kitty, and foot.
+ */
+export function setPointerShapeSeq(shape: PointerShape): string {
+  if (printsUnknownSequences()) return ''
+  return `${OSC_PREFIX}${OSC.POINTER_SHAPE};${shape}${ST}`
+}
+
+/**
+ * Official 2.1.353 (#152): Ghostty, kitty, and foot support OSC 22 hand pointer
+ * shapes over buttons and links in fullscreen mode.
+ */
+export function supportsPointerShapes(opts?: {
+  xtversion?: string | null
+  env?: NodeJS.ProcessEnv
+}): boolean {
+  const env = opts?.env ?? process.env
+  const xtv = (opts?.xtversion ?? '').trim().toLowerCase()
+  if (
+    xtv === 'ghostty' ||
+    xtv.startsWith('ghostty ') ||
+    xtv === 'kitty' ||
+    xtv.startsWith('kitty ') ||
+    xtv.startsWith('kitty(') ||
+    xtv === 'foot' ||
+    xtv.startsWith('foot ') ||
+    xtv.startsWith('foot(')
+  ) {
+    return true
+  }
+  if (env.TMUX || env.STY) {
+    return false
+  }
+  const termProgram = (env.TERM_PROGRAM ?? '').trim().toLowerCase()
+  if (termProgram === 'ghostty' || termProgram === 'kitty') {
+    return true
+  }
+  const term = (env.TERM ?? '').trim().toLowerCase()
+  if (
+    term === 'xterm-ghostty' ||
+    term.includes('kitty') ||
+    term === 'foot' ||
+    term.startsWith('foot-') ||
+    Boolean(env.KITTY_WINDOW_ID)
+  ) {
+    return true
+  }
+  return false
 }

@@ -7,6 +7,7 @@ import { hasActiveSessionAls } from '../sessionRoot.js'
 import { errorMessage } from '../errors.js'
 import { execFileNoThrowWithCwd } from '../execFileNoThrow.js'
 import { readWorktreeHeadSha, resolveGitDir } from '../git/gitFilesystem.js'
+import { isSubmoduleCheckoutDir } from '../git/untrustedGitRead.js'
 import {
   DEFAULT_GIT_SUBPROCESS_TIMEOUT_MS,
   findCanonicalGitRoot,
@@ -68,6 +69,89 @@ import { removeWorktreeDirectoryNonBlocking } from './cleanupAndReaping.js'
 
 export const CANNOT_ENTER_EXISTING_WORKTREE_NOT_GIT_REPO =
   'Cannot enter an existing worktree: the current directory is not in a git repository.'
+
+export type SelfHostedWorktreeScopeResult =
+  | { ok: true }
+  | {
+      ok: false
+      reason: 'submodule' | 'foreign_repository'
+      message: string
+    }
+
+function isSelfHostedRunnerSessionEnv(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  return (
+    env.CLAUDE_CODE_SELF_HOSTED_RUNNER === '1' ||
+    env.CLAUDE_CODE_REMOTE_ENVIRONMENT_TYPE === 'self_hosted'
+  )
+}
+
+/**
+ * Official 2.1.352 (#356): in a self-hosted runner session with workspace
+ * trust, `EnterWorktree` refuses a submodule or a repository the session did
+ * not start with (advising `cd` or `--add-dir <path>`).
+ */
+export async function validateSelfHostedRunnerWorktreeScope(opts: {
+  targetPath: string
+  launchRoot: string
+  addedDirs?: readonly string[]
+  env?: NodeJS.ProcessEnv
+  trustWorkspace?: boolean
+}): Promise<SelfHostedWorktreeScopeResult> {
+  const env = opts.env ?? process.env
+  if (!isSelfHostedRunnerSessionEnv(env)) {
+    return { ok: true }
+  }
+  const hasTrust =
+    opts.trustWorkspace ??
+    (env.CLAUDE_CODE_IGNORE_PERSISTED_TRUST !== '1' &&
+      env.CLAUDE_CODE_IGNORE_PERSISTED_TRUST !== 'true')
+  if (!hasTrust) {
+    return { ok: true }
+  }
+
+  const targetResolved = resolve(opts.targetPath)
+  const targetGitRoot = findGitRoot(targetResolved)
+  if (
+    isSubmoduleCheckoutDir(targetResolved) ||
+    (targetGitRoot !== null && isSubmoduleCheckoutDir(targetGitRoot))
+  ) {
+    return {
+      ok: false,
+      reason: 'submodule',
+      message: `No worktree was made: ${targetResolved} is a git submodule. In a self-hosted runner session, EnterWorktree refuses submodules — use \`cd\` or restart with \`--add-dir <path>\` instead.`,
+    }
+  }
+
+  const targetCanonical = findCanonicalGitRoot(targetResolved) ?? targetGitRoot
+  if (targetCanonical === null) {
+    return { ok: true }
+  }
+  const targetCanonReal = await realpath(targetCanonical).catch(() =>
+    resolve(targetCanonical),
+  )
+
+  const allowedRoots = new Set<string>()
+  for (const dir of [opts.launchRoot, ...(opts.addedDirs ?? [])]) {
+    if (!dir) continue
+    const canon = findCanonicalGitRoot(dir) ?? findGitRoot(dir)
+    if (canon) {
+      const r = await realpath(canon).catch(() => resolve(canon))
+      allowedRoots.add(r)
+    }
+  }
+
+  if (!allowedRoots.has(targetCanonReal)) {
+    return {
+      ok: false,
+      reason: 'foreign_repository',
+      message: `No worktree was made: the repository at ${targetCanonReal} is not one this session started with. Use \`cd\` to work there or start the session with \`--add-dir <path>\`.`,
+    }
+  }
+
+  return { ok: true }
+}
 
 /**
  * Official 2.1.354 (#80): validate BEFORE permission approval whether entering

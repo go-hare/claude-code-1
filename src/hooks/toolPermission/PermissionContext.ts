@@ -48,6 +48,7 @@ import {
   REJECT_MESSAGE_WITH_REASON_PREFIX,
   SUBAGENT_REJECT_MESSAGE,
   SUBAGENT_REJECT_MESSAGE_WITH_REASON_PREFIX,
+  SUBAGENT_USER_DECLINED_REJECT_MESSAGE,
   withMemoryCorrectionHint,
 } from '../../utils/messages.js'
 import type {
@@ -241,7 +242,9 @@ function createPermissionContext(
       const baseMessage = feedback
         ? `${sub ? SUBAGENT_REJECT_MESSAGE_WITH_REASON_PREFIX : REJECT_MESSAGE_WITH_REASON_PREFIX}${feedback}`
         : sub
-          ? SUBAGENT_REJECT_MESSAGE
+          ? isAbort
+            ? SUBAGENT_REJECT_MESSAGE
+            : SUBAGENT_USER_DECLINED_REJECT_MESSAGE
           : REJECT_MESSAGE
       const message = sub ? baseMessage : withMemoryCorrectionHint(baseMessage)
       if (isAbort || (!feedback && !contentBlocks?.length && !sub)) {

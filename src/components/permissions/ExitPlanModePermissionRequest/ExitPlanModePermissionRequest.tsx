@@ -89,6 +89,7 @@ import type { PastedContent } from '../../../utils/config.js';
 import type { ImageDimensions } from '../../../utils/imageResizer.js';
 import { maybeResizeAndDownsampleImageBlock } from '../../../utils/imageResizer.js';
 import { cacheImagePath, storeImage } from '../../../utils/imageStore.js';
+import { announcePermissionModeChange } from '../../../utils/screenReaderAnnouncements.js';
 import {
   buildExitPlanKeepContext,
   type ExitPlanKeepContext,
@@ -507,6 +508,7 @@ export function ExitPlanModePermissionRequest({
         hasFeedback: !!acceptFeedback,
       });
       logPermissionModeChanged('plan', mode, EXIT_PLAN_MODE_TRIGGER);
+      announcePermissionModeChange('plan', mode);
 
       // Capture the transcript path before context is cleared (session ID will be regenerated)
       const transcriptPath = getTranscriptPath();
@@ -575,6 +577,7 @@ export function ExitPlanModePermissionRequest({
         hasFeedback: !!acceptFeedback,
       });
       logPermissionModeChanged('plan', 'auto', EXIT_PLAN_MODE_TRIGGER);
+      announcePermissionModeChange('plan', 'auto');
       setHasExitedPlanMode(true);
       setNeedsPlanModeExitAttachment(true);
       autoModeStateModule?.setAutoModeActive(true);
@@ -617,6 +620,7 @@ export function ExitPlanModePermissionRequest({
         return;
       }
       logPermissionModeChanged('plan', defaultMode, EXIT_PLAN_MODE_TRIGGER);
+      announcePermissionModeChange('plan', defaultMode);
       setHasExitedPlanMode(true);
       setNeedsPlanModeExitAttachment(true);
       const approvalImageBlocks = await buildApprovalImageBlocks();
@@ -649,6 +653,7 @@ export function ExitPlanModePermissionRequest({
         return;
       }
       logPermissionModeChanged('plan', keepContextMode, EXIT_PLAN_MODE_TRIGGER);
+      announcePermissionModeChange('plan', keepContextMode);
       setHasExitedPlanMode(true);
       setNeedsPlanModeExitAttachment(true);
       const approvalImageBlocks = await buildApprovalImageBlocks();
@@ -673,6 +678,7 @@ export function ExitPlanModePermissionRequest({
       });
       setHasExitedPlanMode(true);
       setNeedsPlanModeExitAttachment(true);
+      announcePermissionModeChange('plan', standardMode);
       const approvalImageBlocks = await buildApprovalImageBlocks();
       onDone();
       toolUseConfirm.onAllow(

@@ -99,6 +99,8 @@ import {
   checkDangerousRmAfterEutPeel,
   checkDangerousRmInShellDashC,
   checkFindPruneWithDelete,
+  checkWindowsDirectHomeRmInCommand,
+  maybeAllowAutoModeCheckForWindowsImplicitRm,
 } from './dangerousCommandChecks.js'
 import {
   applyAssignedVariableGate,
@@ -188,6 +190,19 @@ export async function bashToolHasPermission(
     return askRes
   }
 
+  // Official 2.1.348 (#431): on Windows Git Bash, refuse an `rm` of the user's
+  // home folder typed directly in a Bash command (not inside scripts, `bash -c`,
+  // or PowerShell).
+  const winDirectHomeRmDeny = checkWindowsDirectHomeRmInCommand(input.command)
+  if (winDirectHomeRmDeny) {
+    return (
+      checkPreGateDenyRules(
+        input,
+        context.getAppState().toolPermissionContext,
+      ) ?? winDirectHomeRmDeny
+    )
+  }
+
   // densable 2.1.289 — unwrap bash/sh -c before allow/bypass can skip rm checks.
   const shellDashCDanger = checkDangerousRmInShellDashC(input.command)
   if (shellDashCDanger) {
@@ -195,7 +210,19 @@ export async function bashToolHasPermission(
   }
 
   // densable eut→RH — bare rm/rmdir after A6o/P6o/M6o peel (flock/script/env -S).
-  const eutPeeledDanger = checkDangerousRmAfterEutPeel(input.command)
+  // Official 2.1.358 (#358): pass permission mode & working dirs so auto mode on
+  // Windows Git Bash can check implicit-target `rm` (e.g. `cd out && rm -rf *`).
+  const permCtxForPeel = context.getAppState().toolPermissionContext
+  const eutPeeledDanger = checkDangerousRmAfterEutPeel(
+    input.command,
+    getCwd(),
+    {
+      mode: permCtxForPeel.mode,
+      workingDirs: Array.from(
+        permCtxForPeel.additionalWorkingDirectories.keys(),
+      ),
+    },
+  )
   if (eutPeeledDanger) {
     return preGateAskOrDeny(eutPeeledDanger)
   }
@@ -265,13 +292,22 @@ export async function bashToolHasPermission(
     input,
     context,
   )
-  return enforceUnsandboxedVarAssignWithStartupFileAsk(
-    input,
-    enforceDangerouslyDisableSandboxAsk(
+  const finalPermCtx = context.getAppState().toolPermissionContext
+  return maybeAllowAutoModeCheckForWindowsImplicitRm(
+    input.command,
+    enforceUnsandboxedVarAssignWithStartupFileAsk(
       input,
-      await applyBackgroundOperatorCircuitBreaker(input, result),
+      enforceDangerouslyDisableSandboxAsk(
+        input,
+        await applyBackgroundOperatorCircuitBreaker(input, result),
+      ),
+      astCapture.astResult,
     ),
-    astCapture.astResult,
+    {
+      mode: finalPermCtx.mode,
+      cwd: getCwd(),
+      workingDirs: Array.from(finalPermCtx.additionalWorkingDirectories.keys()),
+    },
   )
 }
 

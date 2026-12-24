@@ -76,6 +76,7 @@ import {
   formatGitSslNoVerifyWarning,
   GIT_PROXY_CRED_HELPER_CONTENT,
   GitConfigureCheckError,
+  GitVersionFailedError,
   GitVersionTimeoutError,
   gitProxyCredHelperPath,
   wipeHomeGitConfigForProxy,
@@ -108,9 +109,14 @@ import {
   buildRunnerHostPosture,
   formatIgnoredHostDefaultModeWarning,
   snapshotHostConfig,
+  validateManagedConfigForRunner,
   type HostConfigSnapshot,
   type RunnerHostPosture,
 } from './hostConfig.js'
+import {
+  parseNestedModelAllowList,
+  validateNestedModelAccessConfig,
+} from './nestedModelAccess.js'
 import { readWarmupCompleteOs } from './prefetchWarmup.js'
 import {
   createSelfHostedRunnerApi,
@@ -278,6 +284,9 @@ export type RootRunnerArgs = {
    * densable 2.1.238 — `--proxy-authorization-file` value (pre-resolve).
    */
   proxyAuthorizationFile: string | undefined
+  /** Official 2.1.348 (#508): `--nested-model-access` & `--nested-model-allow`. */
+  nestedModelAccess?: boolean
+  nestedModelAllow?: string[]
   /** env keys set via CLI flags (not ambient env) */
   envSetByFlag: Set<string>
 }
@@ -844,6 +853,12 @@ export function parseRootArgs(
     ),
     proxyAuthorizationCommand: undefined,
     proxyAuthorizationFile: undefined,
+    nestedModelAccess: isEnvTruthy(
+      process.env.SELF_HOSTED_RUNNER_NESTED_MODEL_ACCESS,
+    ),
+    nestedModelAllow: parseNestedModelAllowList(
+      process.env.SELF_HOSTED_RUNNER_NESTED_MODEL_ALLOW,
+    ),
     envSetByFlag: new Set(),
   }
 
@@ -1002,6 +1017,26 @@ export function parseRootArgs(
             '--hide-token-from-sandbox is not supported on Windows',
           )
         }
+        break
+      case '--nested-model-access':
+        if (isFalsyFlagValue(i)) {
+          t.nestedModelAccess = false
+          n++
+        } else if (isTruthyFlagValue(i)) {
+          t.nestedModelAccess = true
+          n++
+        } else {
+          t.nestedModelAccess = true
+        }
+        break
+      case '--nested-model-allow':
+        if (!i) {
+          throw new Error(
+            '--nested-model-allow requires a comma-separated list of model ids',
+          )
+        }
+        t.nestedModelAllow = parseNestedModelAllowList(i)
+        n++
         break
       case '--confine-repo-settings':
         if (i === 'enforce' || i === 'warn' || i === 'off') {
@@ -1642,6 +1677,14 @@ Runtime:
                               Give commands in the Bash sandbox a stand-in for the session token
                               instead of exposing the raw token (not supported on Windows).
                               [env: SELF_HOSTED_RUNNER_HIDE_TOKEN_FROM_SANDBOX]
+  --nested-model-access [bool]
+                              Let a command that a session runs start a Claude Code of its own
+                              ('claude -p') that can use the model (disallowed under server-managed
+                              settings or Anthropic-managed git). Requires --nested-model-allow.
+                              [env: SELF_HOSTED_RUNNER_NESTED_MODEL_ACCESS]
+  --nested-model-allow <models>
+                              Comma-separated model ids allowed for --nested-model-access.
+                              [env: SELF_HOSTED_RUNNER_NESTED_MODEL_ALLOW]
   --session-stop-grace-sec <n>
                               How long to wait for the Claude process to exit cleanly after a
                               session ends, before force-killing it. The post-session hook runs
@@ -2649,10 +2692,7 @@ export async function runPollSkeleton(
           clearIdleTimer()
           holdLookToken = undefined
           if (!finished && health) {
-            if (
-              kind === 'turn-end' ||
-              (kind === 'awaiting-action' && !deferredHold)
-            ) {
+            if (kind === 'turn-end' || kind === 'awaiting-action') {
               if (health.sessionIdle.get(metricsSid) === null) {
                 health.sessionIdle.set(metricsSid, Date.now())
               }
@@ -2692,7 +2732,15 @@ export async function runPollSkeleton(
             if (initObserved) maybeReleaseAfterRetireWithBg()
             return
           }
-          if (kind === 'awaiting-action' && deferredHold) {
+          // Official 2.1.349 (#425): a session parked at a permission prompt
+          // (including a nested subagent's permission prompt while deferredHold
+          // is active) MUST still arm `--release-idle-session-min` unless
+          // `CLAUDE_RUNNER_DISABLE_AWAITING_ACTION_OVERRIDE` is set.
+          if (
+            kind === 'awaiting-action' &&
+            deferredHold &&
+            process.env.CLAUDE_RUNNER_DISABLE_AWAITING_ACTION_OVERRIDE
+          ) {
             lastIdleKind = undefined
             return
           }
@@ -4240,7 +4288,8 @@ export async function selfHostedRunnerMain(
       } catch (err) {
         if (
           err instanceof GitConfigureCheckError ||
-          err instanceof GitVersionTimeoutError
+          err instanceof GitVersionTimeoutError ||
+          err instanceof GitVersionFailedError
         ) {
           throw new StartupFatalError(
             'configure_git_failed',
@@ -4277,7 +4326,16 @@ export async function selfHostedRunnerMain(
       }
     }
 
+    validateNestedModelAccessConfig({
+      nestedModelAccess: Boolean(args.nestedModelAccess),
+      nestedModelAllow: args.nestedModelAllow,
+      useAnthropicGitProxy: args.useAnthropicGitProxy,
+      proxyAuthorizationCommand: args.proxyAuthorizationCommand,
+      proxyAuthorizationFile: args.proxyAuthorizationFile,
+    })
+
     hostConfigSnapshot = await snapshotHostConfig(onStatus)
+    await validateManagedConfigForRunner(onStatus)
     // Official 2.1.328 (#549): warn once if host settings.json sets an ignored defaultMode.
     const ignoredDefaultModeWarning =
       formatIgnoredHostDefaultModeWarning(hostConfigSnapshot)

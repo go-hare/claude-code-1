@@ -406,35 +406,10 @@ export const GIT_READ_ONLY_COMMANDS: Record<string, ExternalCommandConfig> = {
       ...GIT_COUNT_FLAGS,
     },
   },
-  'git ls-remote': {
-    safeFlags: {
-      // Branch/tag filtering flags
-      '--branches': 'none',
-      '-b': 'none',
-      '--tags': 'none',
-      '-t': 'none',
-      '--heads': 'none',
-      '-h': 'none',
-      '--refs': 'none',
-      // Output control flags
-      '--quiet': 'none',
-      '-q': 'none',
-      '--exit-code': 'none',
-      '--get-url': 'none',
-      '--symref': 'none',
-      // Sorting flags
-      '--sort': 'string',
-      // Protocol flags
-      // SECURITY: --server-option and -o are INTENTIONALLY EXCLUDED. They
-      // transmit an arbitrary attacker-controlled string to the remote git
-      // server in the protocol v2 capability advertisement. This is a network
-      // WRITE primitive (sending data to remote) on what is supposed to be a
-      // read-only command. Even without command substitution (which is caught
-      // elsewhere), `--server-option="sensitive-data"` exfiltrates the value
-      // to whatever `origin` points to. The read-only path should never enable
-      // network writes.
-    },
-  },
+  // Official 2.1.348 (#510): `git ls-remote` is intentionally NOT in the
+  // read-only auto-allow list — it must always ask first (including after a
+  // prefix like `timeout` and on Windows) because it triggers network/helper
+  // execution against a remote.
   'git status': {
     safeFlags: {
       // Output format flags

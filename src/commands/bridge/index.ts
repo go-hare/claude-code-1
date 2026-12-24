@@ -25,8 +25,9 @@ const bridge = {
   type: 'local-jsx',
   name: 'remote-control',
   aliases: ['rc'],
-  description: 'Connect this terminal for remote-control sessions',
-  argumentHint: '[name]',
+  description:
+    'Connect this terminal for remote-control sessions (pass a message to start and send it, or "off" to disconnect; use /rename to name the session)',
+  argumentHint: '[off|<message>]',
   isEnabled,
   get isHidden() {
     return !isBridgeEnabled()

@@ -99,6 +99,27 @@ export class GitVersionTimeoutError extends Error {
 }
 
 /**
+ * Official 2.1.354 (#142): thrown when `git` is present on PATH but
+ * `git --version` exits non-zero (e.g., malformed git config file), so startup
+ * reports the real failure instead of `found <none>` as if git were missing.
+ */
+export class GitVersionFailedError extends Error {
+  readonly exitCode: number | null
+  readonly stderr: string
+
+  constructor(exitCode: number | null, stderr: string) {
+    const trimmed = stderr.trim()
+    const detail = trimmed
+      ? `${trimmed}, exitCode ${exitCode ?? 'unknown'}`
+      : `exitCode ${exitCode ?? 'unknown'}`
+    super(`git is there, but \`git --version\` failed (${detail})`)
+    this.name = 'GitVersionFailedError'
+    this.exitCode = exitCode
+    this.stderr = stderr
+  }
+}
+
+/**
  * Official 2.1.332 (#56): thrown by `configureGitSigning` when `checkGitForSigning`
  * detects a hung `git --version` or unsupported git version, so startup reports
  * that reason directly instead of claiming git isn't on PATH.
@@ -306,6 +327,12 @@ export async function readGitVersion(
     if (res.timedOut) {
       throw new GitVersionTimeoutError('git --version', timeoutMs)
     }
+    // Official 2.1.354 (#142): non-zero exit (e.g. malformed git config file)
+    // must report the real failure rather than falling through to empty stdout
+    // and reporting `found <none>` as if git were missing.
+    if (res.code !== null && res.code !== 0) {
+      throw new GitVersionFailedError(res.code, res.stderr)
+    }
     return res.stdout
   } finally {
     if (timer !== undefined) clearTimeout(timer)
@@ -313,8 +340,10 @@ export async function readGitVersion(
 }
 
 /**
- * Official 2.1.332 (#56) `uYd` — pre-check `git --version` for `--configure-git`.
- * Returns an actionable error string on timeout or git < 2.34, or `undefined` if ok.
+ * Official 2.1.332 (#56) `uYd` + Official 2.1.354 (#142) — pre-check
+ * `git --version` for `--configure-git` and runner start-up.
+ * Returns an actionable error string on timeout, non-zero exit, or git < min,
+ * or `undefined` if ok. Never reports `found <none>` on failure/hang.
  */
 export async function checkGitForSigning(
   onStatus: (msg: string) => void,
@@ -325,19 +354,100 @@ export async function checkGitForSigning(
   try {
     versionStdout = await readVersionFn(timeoutMs)
   } catch (err) {
-    if (!(err instanceof GitVersionTimeoutError)) throw err
-    return `\`git --version\` did not answer within ${timeoutMs / 1000} s. Check for a git wrapper that waits, or a mount that hangs`
+    if (err instanceof GitVersionTimeoutError) {
+      return `\`git --version\` did not answer within ${timeoutMs / 1000} s. Check for a git wrapper that waits, or a mount that hangs`
+    }
+    if (err instanceof GitVersionFailedError) {
+      return `${err.message}. Check for a malformed git config file or broken git wrapper`
+    }
+    throw err
   }
-  const ok = gitSupportsSshSign(versionStdout)
+  const trimmed = versionStdout.trim()
+  if (trimmed === '') {
+    return 'git is there, but `git --version` printed nothing. Check for a git wrapper or malformed git config file'
+  }
+  const ok = gitSupportsSshSign(trimmed)
   if (ok === null) {
     onStatus(
-      `[runner:git] --configure-git: could not parse git version from "${versionStdout.trim()}"; proceeding without version check`,
+      `[runner:git] --configure-git: could not parse git version from "${trimmed}"; proceeding without version check`,
     )
   } else if (!ok) {
     const [c, u] = MIN_GIT_VERSION_FOR_SSH_SIGN
-    return `--configure-git requires git >= ${c}.${u} for SSH commit signing (found: ${versionStdout.trim()}). Upgrade git in your runner image, or omit --configure-git and manage git identity yourself`
+    return `--configure-git requires git >= ${c}.${u} for SSH commit signing (found: ${trimmed}). Upgrade git in your runner image, or omit --configure-git and manage git identity yourself`
   }
   return undefined
+}
+
+/**
+ * Official 2.1.354 (#142): startup `git --version` probe for self-hosted runner.
+ * Distinguishes ENOENT (git missing) from non-zero exit (malformed git config)
+ * and hang/timeout so startup never prints `found <none>` as if git were missing.
+ */
+export async function checkGitForStartup(opts?: {
+  minVersion?: readonly [number, number]
+  timeoutMs?: number
+  execGit?: (
+    args: string[],
+    execOpts?: { env?: NodeJS.ProcessEnv; timeoutMs?: number },
+  ) => Promise<{
+    stdout: string
+    stderr: string
+    code: number | null
+    timedOut?: boolean
+  }>
+}): Promise<{ ok: true; version: string } | { ok: false; reason: string }> {
+  const timeoutMs = opts?.timeoutMs ?? DEFAULT_GIT_VERSION_TIMEOUT_MS
+  const execGit = opts?.execGit ?? runGit
+  let versionStdout: string
+  try {
+    versionStdout = await readGitVersion(timeoutMs, execGit)
+  } catch (err) {
+    if (err instanceof GitVersionTimeoutError) {
+      return {
+        ok: false,
+        reason: `\`git --version\` did not answer within ${timeoutMs / 1000} s. Check for a git wrapper that waits, or a mount that hangs`,
+      }
+    }
+    if (err instanceof GitVersionFailedError) {
+      return {
+        ok: false,
+        reason: `${err.message}. Check for a malformed git config file or broken git wrapper`,
+      }
+    }
+    const errno = (err as NodeJS.ErrnoException | undefined)?.code
+    if (errno === 'ENOENT') {
+      return {
+        ok: false,
+        reason: 'git was not found on PATH',
+      }
+    }
+    return {
+      ok: false,
+      reason: `git could not be started (${err instanceof Error ? err.message : String(err)})`,
+    }
+  }
+  const trimmed = versionStdout.trim()
+  if (trimmed === '') {
+    return {
+      ok: false,
+      reason:
+        'git is there, but `git --version` printed nothing. Check for a malformed git config file or broken git wrapper',
+    }
+  }
+  if (opts?.minVersion) {
+    const parsed = parseGitVersion(trimmed)
+    if (parsed !== null) {
+      const [maj, min] = parsed
+      const [reqMaj, reqMin] = opts.minVersion
+      if (maj < reqMaj || (maj === reqMaj && min < reqMin)) {
+        return {
+          ok: false,
+          reason: `requires git >= ${reqMaj}.${reqMin} (found: ${trimmed})`,
+        }
+      }
+    }
+  }
+  return { ok: true, version: trimmed }
 }
 
 const WIPABLE_DIR_ERROR_CODES = new Set([

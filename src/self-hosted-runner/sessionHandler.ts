@@ -447,6 +447,8 @@ export type SpawnSessionChildOpts = {
   /** Official 2.1.345 (#263): track child pids for fatal teardown */
   onChildSpawned?: (pid: number) => void
   onChildExited?: (pid: number) => void
+  /** Official 2.1.352 (#354): host MCP server names for init status warnings */
+  hostMcpServerNames?: ReadonlySet<string>
 }
 
 function errMsg(err: unknown): string {
@@ -867,6 +869,7 @@ export async function spawnSessionChild(
         childSilent: true,
       }),
   )
+  const hostMcpServerNames = opts.hostMcpServerNames
   const activityHandlers = {
     onSessionActivity: opts.onSessionActivity,
     onBgTaskLedger: opts.onBgTaskLedger,
@@ -884,6 +887,7 @@ export async function spawnSessionChild(
     startupSilenceWatchdog,
     startupTimeoutMs,
     onNoteTurnStart: () => supervisor.noteTurnStart(),
+    ...(hostMcpServerNames ? { hostMcpServerNames } : {}),
   }
   const onActivityLine = (line: string): void => {
     handleActivityLine(line, activityState, activityHandlers)
@@ -2737,6 +2741,9 @@ export async function handleSession(
         onPreToolUseUnchecked: opts.onPreToolUseUnchecked,
         onChildSpawned: opts.onChildSpawned,
         onChildExited: opts.onChildExited,
+        hostMcpServerNames: opts.hostConfigSnapshot?.mcpServers
+          ? new Set(Object.keys(opts.hostConfigSnapshot.mcpServers))
+          : undefined,
         baseDir,
         managedSettings: opts.managedSettings,
         onMaxLifetimeDeadline: opts.onMaxLifetimeDeadline,

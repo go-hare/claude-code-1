@@ -189,6 +189,7 @@ export function PluginPaneCloseMark({
       position="absolute"
       top={0}
       right={inset}
+      hitSlop={{ left: 1, right: 1, bottom: 1 }}
       onClick={event => {
         event.stopImmediatePropagation();
         if (event.isWindowActivation) return;

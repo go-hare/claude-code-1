@@ -104,6 +104,8 @@ export type Props = Except<Styles, 'textWrap'> & {
   wait?: DOMElement['wait'];
   /** Official 2.1.328 (`InputGate`): keys exempted from early-key dropping on this Box. */
   no?: DOMElement['no'];
+  /** Official 2.1.347 (#571): expanded mouse click/hover hit area without affecting visual layout. */
+  hitSlop?: DOMElement['hitSlop'];
 };
 
 /**
@@ -147,6 +149,7 @@ function Box({
   hotkey,
   wait,
   no,
+  hitSlop,
   ...style
 }: PropsWithChildren<Props>): React.ReactNode {
   // Warn if spacing values are not integers to prevent fractional layout dimensions
@@ -219,6 +222,7 @@ function Box({
       {...(hotkey !== undefined && { hotkey })}
       {...(wait !== undefined && { wait })}
       {...(no !== undefined && { no })}
+      {...(hitSlop !== undefined && { hitSlop })}
       style={{
         flexWrap,
         flexDirection,

@@ -48,6 +48,8 @@ import {
   consumeAutoModePostTurnAllowance,
   enqueueBlockedAutoModeOffer,
 } from './blockedActionOffer.js'
+import { findXargsDirectAllowHint } from './shellRuleMatching.js'
+import { getRuleByContentsForToolName } from './ruleMatching.js'
 import {
   applyHookRewritesToMessages,
   didAnyHookRewriteInAssistantTurn,
@@ -72,6 +74,7 @@ import { getToolNameForPermissionCheck } from '../../services/mcp/mcpStringUtils
 import { shouldHoldConnectorApprovalWhilePluginsLoading } from '../../services/mcp/config.js'
 import { workflowNeedsUsageConsentPrompt } from './workflowUsageConsent.js'
 import { ASK_USER_QUESTION_TOOL_NAME } from 'src/tools/AskUserQuestionTool/prompt.js'
+import { BASH_TOOL_NAME } from 'src/tools/BashTool/toolName.js'
 import { POWERSHELL_TOOL_NAME } from 'src/tools/PowerShellTool/toolName.js'
 import { logForDebugging } from '../debug.js'
 import { REPL_TOOL_NAME } from 'src/tools/REPLTool/constants.js'
@@ -103,6 +106,7 @@ import {
   formatActionForClassifier,
   classifyYoloAction,
   leavesAutoModeUnchecked,
+  mergeSubagentParentMessagesForClassifier,
 } from './yoloClassifier.js'
 import {
   setClassifierChecking,
@@ -453,13 +457,26 @@ export const evaluateToolPermission: CanUseToolFn = async (
           toolAlwaysAllowedRule(layeredPermissionContext, tool) !== null)
       : false
     if (effectiveModeForAuto === 'dontAsk' && !chromeAlwaysAllowAuto) {
+      const baseDenyMsg = DONT_ASK_REJECT_MESSAGE(tool.name)
+      const xargsHint =
+        tool.name === BASH_TOOL_NAME &&
+        typeof (input as { command?: unknown })?.command === 'string'
+          ? findXargsDirectAllowHint(
+              (input as { command: string }).command,
+              getRuleByContentsForToolName(
+                layeredPermissionContext,
+                BASH_TOOL_NAME,
+                'allow',
+              ).keys(),
+            )
+          : null
       return {
         behavior: 'deny',
         decisionReason: {
           type: 'mode',
           mode: 'dontAsk',
         },
-        message: DONT_ASK_REJECT_MESSAGE(tool.name),
+        message: xargsHint ? `${baseDenyMsg}\n${xargsHint}` : baseDenyMsg,
       }
     }
     // Apply auto mode: use AI classifier instead of prompting user
@@ -1334,10 +1351,22 @@ export const evaluateToolPermission: CanUseToolFn = async (
       const baseClassifierMessages = applyHookRewritesToMessages(
         context.messages,
       )
+      // Official 2.1.352 (#337): Include recent parent user messages in a
+      // subagent's classifier transcript (on Bedrock, Vertex, Foundry,
+      // gateways, and first-party) so auto mode reads user intent.
+      const subagentAwareMessages =
+        context.agentId !== undefined &&
+        context.parentRecentUserMessages &&
+        context.parentRecentUserMessages.length > 0
+          ? mergeSubagentParentMessagesForClassifier(
+              baseClassifierMessages,
+              context.parentRecentUserMessages,
+            )
+          : baseClassifierMessages
       const classifierMessages =
         sameTurnSiblings.length > 0
-          ? [...baseClassifierMessages, ...sameTurnSiblings]
-          : baseClassifierMessages
+          ? [...subagentAwareMessages, ...sameTurnSiblings]
+          : subagentAwareMessages
       const effectiveRequestHookChanged =
         context.requestHookChanged === true ||
         didAnyHookRewriteInAssistantTurn(assistantMessage.message.id)
@@ -2027,6 +2056,10 @@ export const evaluateToolPermission: CanUseToolFn = async (
             isOrgAskCapped:
               (tool.mcpInfo as { effectiveMaxPermission?: string } | undefined)
                 ?.effectiveMaxPermission === 'ask',
+            subagentId: context.agentId,
+            subagentDescription: context.agentType,
+            apiProvider: getAPIProvider(),
+            behindGateway: isFirstPartyBehindLlmGateway(),
           })
         }
 
@@ -2133,15 +2166,33 @@ export const evaluateToolPermission: CanUseToolFn = async (
         (result.decisionReason.type === 'safetyCheck' ||
           (result.decisionReason.type === 'other' &&
             result.decisionReason.reason.length > 0))
+      const baseHeadlessMsg = hasExplicitCause
+        ? formatNonInteractiveAskCauseMessage(result)
+        : AUTO_REJECT_MESSAGE(tool.name)
+      // Official 2.1.348 (#491): In `claude -p` (non-interactive), when an
+      // allow rule covers a program directly but not through `xargs`, give
+      // Claude a clear hint to run the program directly instead of giving up.
+      const xargsHint =
+        tool.name === BASH_TOOL_NAME &&
+        typeof (input as { command?: unknown })?.command === 'string'
+          ? findXargsDirectAllowHint(
+              (input as { command: string }).command,
+              getRuleByContentsForToolName(
+                layeredPermissionContext,
+                BASH_TOOL_NAME,
+                'allow',
+              ).keys(),
+            )
+          : null
       return {
         behavior: 'deny',
         decisionReason: {
           type: 'asyncAgent',
           reason: 'Permission prompts are not available in this context',
         },
-        message: hasExplicitCause
-          ? formatNonInteractiveAskCauseMessage(result)
-          : AUTO_REJECT_MESSAGE(tool.name),
+        message: xargsHint
+          ? `${baseHeadlessMsg}\n${xargsHint}`
+          : baseHeadlessMsg,
       }
     }
   }

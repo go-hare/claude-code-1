@@ -36,6 +36,7 @@ import {
   resolveRepoVisibility,
   truncateGitStatusLines,
 } from '../../utils/permissions/autoModeFlags.js'
+import { detectCygwinOrMsys2Git } from '../../utils/permissions/autoModeGitStatus.js'
 import { isClassifyAllShellEnabled } from '../../utils/permissions/broadRuleFilter.js'
 import {
   patternWithRoot,
@@ -978,6 +979,47 @@ export async function probeClassifierGitState(
     if (root === null) return failed('not_a_repo')
     const wantType = resolveGitStatusType().value
     const wantUploads = resolveGitStatusUploads().value
+    // Official 2.1.349 (#422): On Windows, when git comes from Cygwin or MSYS2,
+    // assume uncommitted work instead of checking status with a non-Windows git.
+    if (getPlatform() === 'windows') {
+      const cygwinGit = await detectCygwinOrMsys2Git({
+        platform: 'windows',
+        gitPath: gitExe(),
+        cwd,
+        signal,
+      })
+      if (cygwinGit.isCygwinOrMsys2) {
+        logForDebugging(
+          `[auto-mode] ${cygwinGit.warning ?? 'Cygwin/MSYS2 git detected; assuming uncommitted work'}`,
+        )
+        return {
+          cwd,
+          root,
+          branch: null,
+          default_branch: null,
+          visibility: null,
+          error: 'cygwin_or_msys2_git',
+          status:
+            wantType || wantUploads
+              ? {
+                  clean: false,
+                  counts: wantType
+                    ? {
+                        staged: 0,
+                        modified: 1,
+                        untracked: 0,
+                        untracked_normal: 0,
+                      }
+                    : null,
+                  porcelain: wantUploads
+                    ? ' M (assumed uncommitted work: Cygwin/MSYS2 git — put Git for Windows first on PATH)'
+                    : null,
+                  truncated: false,
+                }
+              : null,
+        }
+      }
+    }
     const [status, branch, defaultBranch, remotesConfig] = await Promise.all([
       wantType || wantUploads
         ? porcelainStatus(cwd, wantUploads, signal)

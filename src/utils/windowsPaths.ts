@@ -296,6 +296,19 @@ export function shouldSkipWhereCandidateAsCwdShadow(
   // #1596: compare directory identity via statSync(..., { bigint: true }) `${dev}:${ino}`
   // to catch cwd-shadowed executables reached through a junction, subst drive,
   // symlink, or 8.3 short path alias whose lexical spelling differs from cwd.
+  // Official 2.1.347 (#573): when cwd sits on a mapped network drive (e.g. Z:\)
+  // and the candidate is on a different drive letter (e.g. C:\Program Files\Git),
+  // skip synchronous SMB statSync round-trips during startup PATH lookup.
+  const candidateDrive = extractWindowsDriveLetter(candidatePath)
+  const cwdDrive = extractWindowsDriveLetter(cwd)
+  if (
+    candidateDrive !== null &&
+    cwdDrive !== null &&
+    candidateDrive !== cwdDrive &&
+    isWindowsMappedNetworkDrivePath(cwd)
+  ) {
+    return false
+  }
   const rawCandidateDir = pathWin32.dirname(candidatePath)
   if (
     isSameWindowsFolderIdentity(rawCandidateDir, cwd) ||
@@ -1071,4 +1084,217 @@ export function isSameWindowsFolderIdentity(a: string, b: string): boolean {
   } catch {
     return false
   }
+}
+
+// ============================================================================
+// Official 2.1.347 (#573) mapped network drive detection +
+// Official 2.1.349 (#409) Windows x64 cold-start startup probe deferral
+// ============================================================================
+
+export type WindowsDriveKind = 'remote' | 'local' | 'unknown'
+
+const WINDOWS_WSL_UNC_RE = /^[\\/]{2}wsl(?:\$|\.localhost)[\\/]/i
+const WINDOWS_REMOTE_UNC_RE =
+  /^(?:\\\\|\/\/)(?!\?[\\/][A-Za-z]:)(?:(?:\?[\\/]UNC[\\/])?[^\\/]+[\\/][^\\/]+)/i
+
+const windowsDriveKindCacheSlot = new HostSlot<Map<string, WindowsDriveKind>>(
+  () => new Map(),
+)
+
+/**
+ * Extract an uppercase Windows drive letter (`A`..`Z`) from native
+ * (`Z:\repo`), extended (`\\?\Z:\repo`), or Git Bash (`/z/repo`) paths.
+ */
+export function extractWindowsDriveLetter(filePath: string): string | null {
+  const trimmed = filePath.trim()
+  if (!trimmed) return null
+  const extMatch = /^[\\/]{2}\?[\\/]([A-Za-z]):(?:[\\/]|$)/.exec(trimmed)
+  if (extMatch) return extMatch[1]!.toUpperCase()
+  const winMatch = /^([A-Za-z]):(?:[\\/]|$)/.exec(trimmed)
+  if (winMatch) return winMatch[1]!.toUpperCase()
+  const posixMatch = /^\/(?:cygdrive\/)?([A-Za-z])(?:\/|$)/.exec(trimmed)
+  if (posixMatch) return posixMatch[1]!.toUpperCase()
+  return null
+}
+
+/**
+ * Official 2.1.347 (#573): Detect whether a path is on a Windows UNC share or
+ * mapped network drive (e.g. `Z:\project` resolving to `\\fileserver\share`)
+ * so startup can avoid expensive recursive/synchronous SMB `statSync` probes.
+ * Results per drive letter are cached per `SessionHost`.
+ */
+export function isWindowsMappedNetworkDrivePath(
+  filePath: string,
+  opts?: {
+    platform?: string
+    realpathSyncFn?: (p: string) => string
+    probeDriveTypeFn?: (driveRoot: string) => WindowsDriveKind
+  },
+): boolean {
+  const platform = opts?.platform ?? getPlatform()
+  if (platform !== 'windows' && platform !== 'win32') {
+    return false
+  }
+  const trimmed = filePath.trim()
+  if (!trimmed) return false
+  if (WINDOWS_WSL_UNC_RE.test(trimmed)) {
+    return false
+  }
+  if (WINDOWS_REMOTE_UNC_RE.test(trimmed)) {
+    return true
+  }
+  const driveLetter = extractWindowsDriveLetter(trimmed)
+  if (!driveLetter) return false
+
+  const useCache =
+    opts?.realpathSyncFn === undefined && opts?.probeDriveTypeFn === undefined
+  const cache = windowsDriveKindCacheSlot.of(getBootstrapSessionHost())
+  if (useCache) {
+    const cached = cache.get(driveLetter)
+    if (cached !== undefined) {
+      return cached === 'remote'
+    }
+  }
+
+  const driveRoot = `${driveLetter}:\\`
+  let kind: WindowsDriveKind = 'unknown'
+
+  if (opts?.probeDriveTypeFn) {
+    kind = opts.probeDriveTypeFn(driveRoot)
+  } else {
+    try {
+      const resolveReal = opts?.realpathSyncFn ?? realpathSync
+      const resolved = resolveReal(driveRoot)
+      if (
+        WINDOWS_REMOTE_UNC_RE.test(resolved) &&
+        !WINDOWS_WSL_UNC_RE.test(resolved)
+      ) {
+        kind = 'remote'
+      } else {
+        kind = 'local'
+      }
+    } catch {
+      kind = 'unknown'
+    }
+  }
+
+  if (useCache) {
+    cache.set(driveLetter, kind)
+  }
+  return kind === 'remote'
+}
+
+export function clearWindowsMappedDriveCacheForTesting(): void {
+  windowsDriveKindCacheSlot.of(getBootstrapSessionHost()).clear()
+}
+
+/**
+ * Official 2.1.349 (#409): Windows x64 cold-start optimization (after computer
+ * restart) is enabled on `win32` + `x64` unless `CLAUDE_CODE_DISABLE_STARTUP_WORK_GATE=1`.
+ */
+export function isWindowsX64ColdStartOptimizationEnabled(opts?: {
+  platform?: NodeJS.Platform | 'windows'
+  arch?: string
+  env?: NodeJS.ProcessEnv
+}): boolean {
+  const platform = opts?.platform ?? process.platform
+  if (platform !== 'win32' && platform !== 'windows') return false
+  const arch = opts?.arch ?? process.arch
+  if (arch !== 'x64') return false
+  const env = opts?.env ?? process.env
+  return !isEnvTruthy(env.CLAUDE_CODE_DISABLE_STARTUP_WORK_GATE)
+}
+
+export type WindowsStartupProbePlan = {
+  isWindowsX64: boolean
+  isMappedNetworkDrive: boolean
+  deferRipgrepStatusProbe: boolean
+  deferSlowGitBashDiscovery: boolean
+  skipSyncNetworkDriveStats: boolean
+  prewarmShellHeadStart: boolean
+}
+
+/**
+ * Official 2.1.347 (#573) & 2.1.349 (#409): Compute which synchronous startup
+ * probes should be deferred off the critical path on Windows x64 cold starts
+ * and mapped network drive projects.
+ */
+export function buildWindowsStartupProbePlan(opts?: {
+  platform?: NodeJS.Platform | 'windows'
+  arch?: string
+  cwd?: string
+  env?: NodeJS.ProcessEnv
+  isMappedNetworkDrive?: boolean
+  probeDriveTypeFn?: (driveRoot: string) => WindowsDriveKind
+  realpathSyncFn?: (p: string) => string
+}): WindowsStartupProbePlan {
+  const platform = opts?.platform ?? process.platform
+  const isWin = platform === 'win32' || platform === 'windows'
+  const env = opts?.env ?? process.env
+  const isWindowsX64 = isWindowsX64ColdStartOptimizationEnabled({
+    platform,
+    arch: opts?.arch,
+    env,
+  })
+  const isMappedNetworkDrive =
+    opts?.isMappedNetworkDrive ??
+    (isWin && opts?.cwd !== undefined
+      ? isWindowsMappedNetworkDrivePath(opts.cwd, {
+          platform,
+          probeDriveTypeFn: opts?.probeDriveTypeFn,
+          realpathSyncFn: opts?.realpathSyncFn,
+        })
+      : false)
+
+  return {
+    isWindowsX64,
+    isMappedNetworkDrive,
+    deferRipgrepStatusProbe: isWindowsX64 || isMappedNetworkDrive,
+    deferSlowGitBashDiscovery: isWindowsX64 || isMappedNetworkDrive,
+    skipSyncNetworkDriveStats: isMappedNetworkDrive,
+    prewarmShellHeadStart:
+      isWin &&
+      !isEnvTruthy(env.CLAUDE_CODE_DISABLE_SHELL_HEAD_START) &&
+      !isEnvTruthy(env.CLAUDE_CODE_SIMPLE),
+  }
+}
+
+/**
+ * Official 2.1.349 (#409): Zero-subprocess fast path for Windows Git Bash
+ * setup during cold startup. Sets `SHELL` and `CLAUDE_CODE_GIT_BASH_PATH`
+ * immediately when the env override or standard `Program Files\Git\bin\bash.exe`
+ * exists on disk, returning `true` if resolved synchronously without spawning
+ * `where.exe` or `git.exe`.
+ */
+export function setShellIfWindowsFastPath(opts?: {
+  platform?: ReturnType<typeof getPlatform> | NodeJS.Platform
+  env?: NodeJS.ProcessEnv
+  checkExists?: (p: string) => boolean
+}): boolean {
+  const platform = opts?.platform ?? getPlatform()
+  if (platform !== 'windows' && platform !== 'win32') return false
+  const env = opts?.env ?? process.env
+  const checkExists = opts?.checkExists ?? existsSync
+  const envOverride = env.CLAUDE_CODE_GIT_BASH_PATH?.trim()
+  if (envOverride) {
+    const base = pathWin32.basename(envOverride).toLowerCase()
+    if (
+      ['bash.exe', 'sh.exe', 'bash', 'sh'].includes(base) &&
+      checkExists(envOverride)
+    ) {
+      env.SHELL = envOverride
+      return true
+    }
+  }
+  for (const candidate of [
+    'C:\\Program Files\\Git\\bin\\bash.exe',
+    'C:\\Program Files (x86)\\Git\\bin\\bash.exe',
+  ]) {
+    if (checkExists(candidate)) {
+      env.SHELL = candidate
+      env.CLAUDE_CODE_GIT_BASH_PATH = candidate
+      return true
+    }
+  }
+  return false
 }

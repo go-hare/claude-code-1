@@ -80,6 +80,15 @@ export const REJECT_MESSAGE_WITH_REASON_PREFIX =
 export const SUBAGENT_REJECT_MESSAGE =
   'Permission for this tool use was denied. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). Try a different approach or report the limitation to complete your task.'
 
+/**
+ * Official 2.1.354 (#114): When the user declines a subagent's tool call at an
+ * interactive permission prompt, tell the subagent explicitly that the user
+ * declined it and to carry on with the rest of its task instead of trying
+ * another way to do the declined action.
+ */
+export const SUBAGENT_USER_DECLINED_REJECT_MESSAGE =
+  'Permission for this tool use was denied. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). The user declined it. Carry on with the rest of your task, and say in your report that the user declined this.'
+
 export const SUBAGENT_REJECT_MESSAGE_WITH_REASON_PREFIX =
   'Permission for this tool use was denied. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). The user said:\n'
 
