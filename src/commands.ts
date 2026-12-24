@@ -36,9 +36,8 @@ import keybindings from './commands/keybindings/index.js'
 import lang from './commands/lang/index.js'
 import login from './commands/login/index.js'
 import logout from './commands/logout/index.js'
-import designConsent from './commands/design-consent/index.js'
-import designRevoke from './commands/design-revoke/index.js'
-import designLogin from './commands/design-login/index.js'
+// Official 2.1.349: /design-login, /design-consent, /design-revoke retired
+// (standalone Claude Design closed).
 import installGitHubApp from './commands/install-github-app/index.js'
 import installSlackApp from './commands/install-slack-app/index.js'
 import breakCache, {
@@ -594,9 +593,6 @@ const COMMANDS = memoizePerHost<[], Command[], undefined>((): Command[] => [
       },
     }
   })(),
-  designConsent,
-  designRevoke,
-  designLogin,
   passes,
   ...(listAgentsCmd ? [listAgentsCmd] : []),
   ...(attachCmd ? [attachCmd] : []),

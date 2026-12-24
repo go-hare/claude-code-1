@@ -8,7 +8,30 @@ export type Clock = {
   now: () => number;
   setTickInterval: (ms: number) => void;
   setTimeout: (callback: () => void, ms: number) => () => void;
+  /** Official #315: ensure the clock interval resumes cleanly after pause/scroll/edits. */
+  resume?: () => void;
+  isRunning?: () => boolean;
 };
+
+const scrollActivityListeners = new Set<() => void>();
+
+/**
+ * Official #315: notify paused viewport animations (e.g. fullscreen spinners
+ * and elapsed timers) when ScrollBox scrolls or layout reflows so timers
+ * scrolled away and back resume immediately.
+ */
+export function notifyScrollActivity(): void {
+  for (const listener of scrollActivityListeners) {
+    listener();
+  }
+}
+
+export function subscribeScrollActivity(listener: () => void): () => void {
+  scrollActivityListeners.add(listener);
+  return () => {
+    scrollActivityListeners.delete(listener);
+  };
+}
 
 /** densable `Lo` — floor for `KTt` when alt-screen full-repaint is on. */
 const ALT_SCREEN_MIN_ANIM_MS = 480;
@@ -101,6 +124,16 @@ export function createClock(tickIntervalMs: number): Clock {
     setTimeout(callback, ms) {
       const timer = setTimeout(callback, ms);
       return () => clearTimeout(timer);
+    },
+    resume() {
+      tickTime = performance.now() - origin;
+      updateInterval();
+      if (keepAliveCount > 0) {
+        tick();
+      }
+    },
+    isRunning() {
+      return interval !== null;
     },
   };
 }

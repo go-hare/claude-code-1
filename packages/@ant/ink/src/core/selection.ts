@@ -135,6 +135,13 @@ export type SelectionState = {
   virtualRangeStartRow?: number
   /** Viewport row bounds captured while scrolling `rangeStart` so `selectRangeTo` never selects chrome. */
   rangeStartViewport?: { minRow: number; maxRow: number }
+  /**
+   * Official 2.1.348: fullscreen keyboard selection cursor (`Shift+Left` at an
+   * empty prompt enters cursor selection mode; `Ctrl+]` opens link under it).
+   */
+  keyboardCursor?: Point | null
+  /** True while extending a keyboard selection with Shift+Arrow keys. */
+  keyboardSelecting?: boolean
 }
 
 export function createSelectionState(): SelectionState {
@@ -152,7 +159,87 @@ export function createSelectionState(): SelectionState {
     rangeStartScope: undefined,
     virtualRangeStartRow: undefined,
     rangeStartViewport: undefined,
+    keyboardCursor: null,
+    keyboardSelecting: false,
   }
+}
+
+/**
+ * Official 2.1.348: enter fullscreen keyboard cursor selection mode (e.g. via
+ * `Shift+Left` at an empty prompt).
+ */
+export function enterKeyboardSelectionMode(
+  s: SelectionState,
+  col: number,
+  row: number,
+  scope?: SelectionScope,
+): void {
+  const clampedCol = scope
+    ? clamp(col, scope.x1, scope.x2 - 1)
+    : Math.max(0, col)
+  const clampedRow = Math.max(0, row)
+  s.keyboardCursor = { col: clampedCol, row: clampedRow }
+  s.keyboardSelecting = false
+  s.scope = scope
+}
+
+export function isKeyboardSelectionModeActive(s: SelectionState): boolean {
+  return s.keyboardCursor !== null && s.keyboardCursor !== undefined
+}
+
+/**
+ * Official 2.1.348: move the fullscreen keyboard selection cursor, optionally
+ * anchoring/extending a text selection when `extendSelection` is true.
+ */
+export function moveKeyboardSelectionCursor(
+  s: SelectionState,
+  dCol: number,
+  dRow: number,
+  maxCol: number,
+  maxRow: number,
+  extendSelection = false,
+): Point | null {
+  if (!s.keyboardCursor) return null
+  const minCol = s.scope ? s.scope.x1 : 0
+  const boundMaxCol = s.scope ? Math.min(maxCol, s.scope.x2 - 1) : maxCol
+  const prev = s.keyboardCursor
+  const next: Point = {
+    col: clamp(prev.col + dCol, minCol, Math.max(minCol, boundMaxCol)),
+    row: clamp(prev.row + dRow, 0, Math.max(0, maxRow)),
+  }
+  s.keyboardCursor = next
+  if (extendSelection) {
+    if (!s.keyboardSelecting || !s.anchor) {
+      s.anchor = { col: prev.col, row: prev.row }
+      s.keyboardSelecting = true
+    }
+    s.focus = { col: next.col, row: next.row }
+  } else {
+    s.keyboardSelecting = false
+  }
+  return next
+}
+
+/**
+ * Official 2.1.348: exit fullscreen keyboard cursor selection mode.
+ */
+export function exitKeyboardSelectionMode(s: SelectionState): void {
+  s.keyboardCursor = null
+  s.keyboardSelecting = false
+}
+
+/**
+ * Official 2.1.348: read the OSC-8 hyperlink URL under the fullscreen keyboard
+ * selection cursor (used when pressing `Ctrl+]`).
+ */
+export function getLinkUrlUnderKeyboardCursor(
+  s: SelectionState,
+  screen: Screen,
+): string | undefined {
+  const cursor = s.keyboardCursor
+  if (!cursor) return undefined
+  const cell = cellAt(screen, cursor.col, cursor.row)
+  return cell?.hyperlink || undefined
 }
 
 /**

@@ -18,10 +18,12 @@ import (
     "github.com/anthropics/anthropic-sdk-go/v2/option"
 )
 
-// Default (uses ANTHROPIC_API_KEY env var)
+// Default - resolves credentials from the environment:
+// ANTHROPIC_API_KEY, or ANTHROPIC_AUTH_TOKEN, or an `ant auth login` profile.
+// Prefer this for local dev; don't hardcode a key.
 client := anthropic.NewClient()
 
-// Explicit API key
+// Explicit API key (only when you must inject a specific key)
 client := anthropic.NewClient(
     option.WithAPIKey("your-api-key"),
 )
@@ -74,7 +76,7 @@ Derived from `anthropic-sdk-go/message.go` (`ThinkingConfigParamUnion`, `Thinkin
 ```go
 // There is no ThinkingConfigParamOfAdaptive helper - construct the union
 // struct-literal directly and take the address of the variant.
-// display opt-in: default is omitted (empty thinking text) on Fable 5/5.1/5.2, Mythos 5/5.1/5.2, {{OPUS_NAME}}, {{PREV_OPUS_NAME}}, Opus 4.8/4.7, {{SONNET_NAME}}, and {{PREV_SONNET_NAME}}
+// display opt-in: default is omitted (empty thinking text) on Fable 5/5.1/5.2, Mythos 5/5.1/5.2, Opus 4.7+, and Sonnet 5+
 adaptive := anthropic.ThinkingConfigAdaptiveParam{Display: anthropic.ThinkingConfigAdaptiveDisplaySummarized}
 params := anthropic.MessageNewParams{
     Model:     "{{OPUS_ID}}",
@@ -101,12 +103,12 @@ for _, block := range resp.Content {
 }
 ```
 
-> **Fable / Mythos 5/5.1/5.2, {{OPUS_NAME}}, {{PREV_OPUS_NAME}}, Opus 4.8, Opus 4.7, Opus 4.6, and Sonnet 4.6:** Use adaptive thinking (above). `ThinkingConfigParamOfEnabled(budgetTokens)` is removed on Fable / Mythos 5/5.1/5.2, {{OPUS_NAME}}, {{PREV_OPUS_NAME}}, Opus 4.8, and 4.7 (400 if sent); deprecated on Opus 4.6 and Sonnet 4.6.
-> **{{OPUS_NAME}}:** thinking is always on - leave `Thinking` unset (or send the adaptive union, which is equivalent); `OfDisabled` returns a 400 at every effort, as does `ThinkingConfigParamOfEnabled`. Control depth with `Effort` under `OutputConfig` instead - the default is `medium` on this model, where {{PREV_OPUS_NAME}} defaults to `high`.
-> **{{PREV_OPUS_NAME}}:** thinking is on by default - leaving `Thinking` unset runs adaptive (the adaptive union is equivalent), unlike Opus 4.8/4.7 where leaving it unset meant no thinking.
+> **Fable / Mythos 5/5.1/5.2, Opus 4.6+, and Sonnet 4.6+:** Use adaptive thinking (above). `ThinkingConfigParamOfEnabled(budgetTokens)` is removed on Fable / Mythos 5/5.1/5.2, Opus 4.7+, and Sonnet 5+ (400 if sent); deprecated on Opus 4.6 and Sonnet 4.6.
+> **{{OPUS_NAME}}, {{SONNET_NAME}}, {{PREV_OPUS_NAME}}:** thinking is always on - leave `Thinking` unset (or send the adaptive union, which is equivalent); `OfDisabled` returns a 400 at every effort, as does `ThinkingConfigParamOfEnabled`. Control depth with `Effort` under `OutputConfig` instead - the default is `medium` on these, where Claude Opus 5 defaults to `high`.
+> **Claude Opus 5:** thinking is on by default - leaving `Thinking` unset runs adaptive (the adaptive union is equivalent), unlike Opus 4.8/4.7 where leaving it unset meant no thinking.
 > **Older models:** Use `anthropic.ThinkingConfigParamOfEnabled(N)` (budget must be < `MaxTokens`, min 1024).
 
-To disable: `anthropic.ThinkingConfigParamUnion{OfDisabled: &anthropic.ThinkingConfigDisabledParam{}}`. On {{PREV_OPUS_NAME}} that is accepted only at effort `high` or lower - pairing it with `xhigh`/`max` returns a 400; on {{OPUS_NAME}} it returns a 400 at every effort (lower `Effort` instead).
+To disable: `anthropic.ThinkingConfigParamUnion{OfDisabled: &anthropic.ThinkingConfigDisabledParam{}}`. On Claude Opus 5 that is accepted only at effort `high` or lower - pairing it with `xhigh`/`max` returns a 400; on {{OPUS_NAME}}, {{SONNET_NAME}}, and {{PREV_OPUS_NAME}} it returns a 400 at every effort (lower `Effort` instead).
 
 ---
 
@@ -146,6 +148,8 @@ if resp.StopReason == anthropic.StopReasonRefusal {
 ```
 
 **Refusal fallbacks ({{FABLE_NAME}}) - opt in by default.** Fallbacks are opt-in: without them a refused request simply stops. In `{{FABLE_ID}}` code, include `Fallbacks: anthropic.BetaFallbacksParamUnion{OfBetaFallbackArray: []anthropic.BetaFallbackParam{{Model: anthropic.ModelClaudeOpus4_8}}}` plus the `anthropic.AnthropicBetaServerSideFallback2026_07_01` beta on `client.Beta.Messages.New` by default - a policy decline is re-served by the fallback model inside the same call. Documented only for the Claude API and Claude Models on Google Cloud (Anthropic managed). Elsewhere, register the client-side middleware: `option.WithMiddleware(betafallback.BetaRefusalFallbackMiddleware(...))` from `lib/betafallback`, with per-conversation state via `betafallback.WithBetaFallbackState(&betafallback.BetaFallbackState{})`. Full semantics (billing, sticky routing, streaming) and a runnable example: `shared/model-migration.md` -> Migrating to {{PREV_FABLE_NAME}} -> `refusal` stop reason, and the Go SDK repo's `examples/` (fetch it from `shared/live-sources.md`).
+
+With a `bedrock.With...` or `vertex.With...` option, pass the middleware to `anthropic.NewClient` **before** that option. After it, or on a single call, the middleware silently does nothing.
 
 ---
 
@@ -191,10 +195,10 @@ if err != nil {
 // Round-trip: append response to history via .ToParam()
 params.Messages = append(params.Messages, resp.ToParam())
 
-// Read compaction blocks from the response
+// Don't show or log the summary: it can hold secrets
 for _, block := range resp.Content {
-    if c, ok := block.AsAny().(anthropic.BetaCompactionBlock); ok {
-        fmt.Println("compaction summary:", c.Content)
+    if _, ok := block.AsAny().(anthropic.BetaCompactionBlock); ok {
+        fmt.Println("compaction block")
     }
 }
 ```

@@ -4,8 +4,10 @@ import type { DOMElement } from '../core/dom.js';
 import { markDirty, scheduleRenderFrom } from '../core/dom.js';
 import { markCommitStart } from '../core/reconciler.js';
 import { clampScrollTopToContentMax } from '../core/scrollHeightHwm.js';
+import { isHorizontalScrollEnabled } from '../core/fullscreenUx.js';
 import type { Styles } from '../core/styles.js';
 import Box from './Box.js';
+import { notifyScrollActivity } from './ClockContext.js';
 
 export type ScrollBoxHandle = {
   /**
@@ -69,6 +71,11 @@ export type ScrollBoxHandle = {
   setClampBounds: (min: number | undefined, max: number | undefined) => void;
   /** Official 2.1.207: expose the DOM node for virtual-scroll HWM reanchor. */
   getDomElement: () => DOMElement | null;
+  /** Official 2.1.354: horizontal scrolling for wide tables/code blocks in fullscreen. */
+  scrollLeftTo: (x: number) => void;
+  scrollLeftBy: (dx: number) => void;
+  getScrollLeft: () => number;
+  getMaxScrollLeft: () => number;
 };
 
 export type ScrollBoxProps = Except<Styles, 'textWrap' | 'overflow' | 'overflowX' | 'overflowY'> & {
@@ -128,6 +135,7 @@ function ScrollBox({
     markDirty(el);
     markCommitStart(el);
     notify();
+    notifyScrollActivity();
     if (renderQueuedRef.current) return;
     renderQueuedRef.current = true;
     queueMicrotask(() => {
@@ -251,6 +259,30 @@ function ScrollBox({
       },
       getDomElement() {
         return domRef.current;
+      },
+      scrollLeftTo(x: number) {
+        const el = domRef.current;
+        if (!el || !isHorizontalScrollEnabled()) return;
+        const maxLeft = Math.max(0, (el.scrollWidth ?? 0) - (el.scrollViewportWidth ?? 0));
+        const next = Math.max(0, Math.floor(x));
+        el.scrollLeft = maxLeft > 0 ? Math.min(maxLeft, next) : next;
+        scrollMutated(el);
+      },
+      scrollLeftBy(dx: number) {
+        const el = domRef.current;
+        if (!el || !isHorizontalScrollEnabled()) return;
+        const maxLeft = Math.max(0, (el.scrollWidth ?? 0) - (el.scrollViewportWidth ?? 0));
+        const next = Math.max(0, (el.scrollLeft ?? 0) + Math.floor(dx));
+        el.scrollLeft = maxLeft > 0 ? Math.min(maxLeft, next) : next;
+        scrollMutated(el);
+      },
+      getScrollLeft() {
+        return domRef.current?.scrollLeft ?? 0;
+      },
+      getMaxScrollLeft() {
+        const el = domRef.current;
+        if (!el) return 0;
+        return Math.max(0, (el.scrollWidth ?? 0) - (el.scrollViewportWidth ?? 0));
       },
     }),
     // stickyScroll is closed over by scrollToBottom's one-shot path.

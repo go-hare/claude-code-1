@@ -23,13 +23,13 @@ for await (const event of stream) {
 
 ## Handling Different Content Types
 
-> **Fable / Mythos 5/5.1/5.2 / {{OPUS_NAME}} / {{PREV_OPUS_NAME}} / Opus 4.8 / Opus 4.7 / Opus 4.6:** Use `thinking: {type: "adaptive"}`. On {{OPUS_NAME}} and {{PREV_OPUS_NAME}} adaptive is also what you get by omitting `thinking` entirely ({{OPUS_NAME}} accepts no other setting - `disabled` and `budget_tokens` both 400). On older models, use `thinking: {type: "enabled", budget_tokens: N}` instead.
+> **Fable / Mythos 5/5.1/5.2 / Opus 4.6+ / Sonnet 4.6+:** Use `thinking: {type: "adaptive"}`. On Opus 5+ and Sonnet 5+ adaptive is also what you get by omitting `thinking` entirely ({{OPUS_NAME}}, {{SONNET_NAME}}, and {{PREV_OPUS_NAME}} accept no other setting - `disabled` and `budget_tokens` both 400). On older models, use `thinking: {type: "enabled", budget_tokens: N}` instead. On {{OPUS_NAME}} and {{SONNET_NAME}} a summary arrives only when its thinking block finishes.
 
 ```typescript
 const stream = client.messages.stream({
   model: "{{OPUS_ID}}",
   max_tokens: 64000,
-  thinking: { type: "adaptive", display: "summarized" }, // display opt-in: default is omitted (empty thinking text) on Fable 5/5.1/5.2, Mythos 5/5.1/5.2, {{OPUS_NAME}}, {{PREV_OPUS_NAME}}, Opus 4.8/4.7, {{SONNET_NAME}}, and {{PREV_SONNET_NAME}}
+  thinking: { type: "adaptive", display: "summarized" }, // display opt-in: default is omitted (empty thinking text) on Fable 5/5.1/5.2, Mythos 5/5.1/5.2, Opus 4.7+, and Sonnet 5+
   messages: [{ role: "user", content: "Analyze this problem" }],
 });
 
@@ -102,8 +102,8 @@ let runner = client.beta.messages.toolRunner({
 // conversation so far (the failed turn was never appended), so completed
 // tool calls are not re-run.
 //
-// Check stop_reason after each turn (max_tokens with a tool_use, refusal);
-// releases before 0.121.0 run that turn's tools anyway.
+// Check stop_reason after each turn (max_tokens with a tool_use, refusal,
+// schema_enforcement_failed); releases before 0.121.0 run that turn's tools anyway.
 class TruncatedToolInput extends Error {}
 
 for (let attempt = 0; ; attempt++) {
@@ -133,10 +133,15 @@ for (let attempt = 0; ; attempt++) {
       // mid-input, so never run that turn's tools. From 0.121.0 the runner
       // resumes pause_turn itself: see tool-use.md -> Server tools.
       const hasToolUse = message.content.some((b) => b.type === "tool_use");
-      if (message.stop_reason === "max_tokens" && hasToolUse) {
-        throw new TruncatedToolInput("tool input truncated; retry with a higher max_tokens");
-      }
       if (message.stop_reason === "refusal") break;
+      // After a fallback, an end_turn can still hold the refused model's call.
+      if (hasToolUse && message.stop_reason === "end_turn") break;
+      if (hasToolUse && message.stop_reason !== "tool_use" && message.stop_reason !== "pause_turn") {
+        throw new TruncatedToolInput(`tool input cut off by ${message.stop_reason}`);
+      }
+      if ((message.stop_reason as string) === "schema_enforcement_failed") {
+        throw new TruncatedToolInput("output never matched the schema");
+      }
       // max_tokens on a plain text answer just ends the loop with the
       // truncated text; the runner returns it as the final message.
     }
@@ -151,7 +156,7 @@ for (let attempt = 0; ; attempt++) {
 }
 ```
 
-With `betaZodTool` the runner validates each tool input against the Zod schema before calling `run` (a `betaTool()` JSON-Schema tool is not validated at runtime - validate inside `run`), which catches malformed input (missing or mistyped fields) the tolerant parser let through; JSON it cannot parse at all rejects the `for await` loop, so wrap it, rethrow API errors, and re-issue with a new runner built from `runner.params` and a cap on consecutive failures - the `tool_use` block never completed, so there is no `tool_use_id` to answer with an `is_error` result. Check each turn's `stop_reason` after `finalMessage()`: stop on `max_tokens` when the turn carries a `tool_use` (a truncated input can pass schema validation, and releases before 0.121.0 run that turn's tools anyway; a truncated text answer is just returned), and stop on `refusal` (`shared/tool-use-concepts.md` -> Eager input streaming). From 0.121.0 the runner resumes `pause_turn` itself (`tool-use.md` -> Server tools with the tool runner).
+With `betaZodTool` the runner validates each tool input against the Zod schema before calling `run` (a `betaTool()` JSON-Schema tool is not validated at runtime - validate inside `run`), which catches malformed input (missing or mistyped fields) the tolerant parser let through; JSON it cannot parse at all rejects the `for await` loop, so wrap it, rethrow API errors, and re-issue with a new runner built from `runner.params` and a cap on consecutive failures - the `tool_use` block never completed, so there is no `tool_use_id` to answer with an `is_error` result. Check each turn's `stop_reason` after `finalMessage()`: stop on anything but `tool_use` or `pause_turn` when the turn carries a tool call (a truncated input can pass schema validation, and releases before 0.121.0 run that turn's tools anyway; a truncated text answer is just returned), and stop on `refusal` or `schema_enforcement_failed` (`shared/tool-use-concepts.md` -> Eager input streaming). From 0.121.0 the runner resumes `pause_turn` itself (`tool-use.md` -> Server tools with the tool runner).
 
 ---
 
@@ -171,6 +176,12 @@ for await (const event of stream) {
 const finalMessage = await stream.finalMessage();
 console.log(`Tokens used: ${finalMessage.usage.output_tokens}`);
 ```
+
+---
+
+## Streaming to a Browser
+
+The SDK can relay a stream, so you don't need your own wire format. On the server, return `new Response(stream.toReadableStream())`. In the browser, `MessageStream.fromReadableStream(res.body!)` (from `@anthropic-ai/sdk/lib/MessageStream`) gives back `.on("text")` and `finalMessage()`, with no API key. This forwards every event, thinking and tool calls included; if users shouldn't see those, send only the text.
 
 ---
 

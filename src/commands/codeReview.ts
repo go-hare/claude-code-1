@@ -116,16 +116,52 @@ confirmed finding to the working tree. For each fix:
 3. If a fix introduces new issues, revert it and note why
 Summarize what was fixed and what was skipped.`
 
+/** Official 2.1.349 (#395) + 2.1.352: valid flags accepted by `/code-review`. */
+export const CODE_REVIEW_VALID_FLAGS = [
+  '--fix',
+  '--comment',
+  '--stack',
+  '--max-findings',
+  '--include-nits',
+  '--include-pre-existing',
+  '--post',
+  '--no-post',
+] as const
+
+const CODE_REVIEW_BOOLEAN_FLAG_NAMES = [
+  'comment',
+  'fix',
+  'stack',
+  'include-nits',
+  'include-pre-existing',
+  'post',
+  'no-post',
+] as const
+
 /**
- * densable AJf — strip `--comment`/`--fix` tokens anywhere; keep raw first token
- * (pre-strip) for ultra detection and return the residual scope string.
+ * Official 2.1.349 (#395): format a clear error naming any mistyped flag
+ * (e.g. `--fixx`) alongside the list of valid `/code-review` flags.
+ */
+export function formatUnknownCodeReviewFlagsError(
+  unknownFlags: readonly string[],
+): string {
+  const unique = Array.from(new Set(unknownFlags))
+  const label = unique.length === 1 ? 'flag' : 'flags'
+  return `Unknown /code-review ${label}: ${unique.join(', ')}. Valid flags: ${CODE_REVIEW_VALID_FLAGS.join(', ')}`
+}
+
+/**
+ * densable AJf — strip known boolean flags anywhere; keep raw first token
+ * (pre-strip) for ultra detection, collect any unknown `--*` flags (#395),
+ * and return the residual scope string.
  */
 export function parseCodeReviewFlagArgs(
   args: string,
-  flagNames: readonly string[] = ['comment', 'fix', 'post', 'no-post'],
+  flagNames: readonly string[] = CODE_REVIEW_BOOLEAN_FLAG_NAMES,
 ): {
   rawFirstToken: string
   flags: Set<string>
+  unknownFlags: string[]
   rest: string
 } {
   const trimmed = args.trim()
@@ -140,7 +176,21 @@ export function parseCodeReviewFlagArgs(
       rest = next.trim()
     }
   }
-  return { rawFirstToken, flags, rest }
+  const unknownFlags: string[] = []
+  const keptTokens: string[] = []
+  for (const token of rest.split(/\s+/).filter(Boolean)) {
+    if (/^--[a-zA-Z0-9]/.test(token)) {
+      unknownFlags.push(token)
+    } else {
+      keptTokens.push(token)
+    }
+  }
+  return {
+    rawFirstToken,
+    flags,
+    unknownFlags,
+    rest: keptTokens.join(' '),
+  }
 }
 
 /** densable DBT — effort-like token that is not a known level. */
@@ -193,13 +243,32 @@ export function parseCodeReviewArgs(
   post: boolean
   /** densable He — `--no-post` stripped so it is not a review target. */
   noPost: boolean
+  /** Official 2.1.352: `--stack` reviews the full branch stack instead of only the current branch. */
+  stack: boolean
+  /** Official 2.1.348 / 2.1.352: `--include-nits` includes minor findings. */
+  includeNits: boolean
+  /** Official 2.1.348 / 2.1.352: `--include-pre-existing` includes pre-existing bugs. */
+  includePreExisting: boolean
+  /** Official 2.1.349 (#395): unrecognized `--*` flags (e.g. `--fixx`). */
+  unknownFlags: string[]
+  /** Official 2.1.349 (#395): formatted error naming mistyped flags and valid flags. */
+  unknownFlagsError?: string
 } {
   const maxFlag = parseCodeReviewMaxFindingsFlag(args)
-  const { rawFirstToken, flags, rest } = parseCodeReviewFlagArgs(maxFlag.rest)
+  const { rawFirstToken, flags, unknownFlags, rest } = parseCodeReviewFlagArgs(
+    maxFlag.rest,
+  )
   const comment = flags.has('comment')
   const fix = flags.has('fix')
   const post = flags.has('post')
   const noPost = flags.has('no-post')
+  const stack = flags.has('stack')
+  const includeNits = flags.has('include-nits')
+  const includePreExisting = flags.has('include-pre-existing')
+  const unknownFlagsError =
+    unknownFlags.length > 0
+      ? formatUnknownCodeReviewFlagsError(unknownFlags)
+      : undefined
   const tokens = rest.split(/\s+/).filter(Boolean)
   const first = tokens[0] ?? ''
   const maxFields = {
@@ -207,6 +276,11 @@ export function parseCodeReviewArgs(
     maxFindingsIgnored: maxFlag.maxFindingsIgnored,
     post,
     noPost,
+    stack,
+    includeNits,
+    includePreExisting,
+    unknownFlags,
+    ...(unknownFlagsError ? { unknownFlagsError } : {}),
   }
 
   // densable: ultra is detected on raw first token (before flag strip)
@@ -561,13 +635,36 @@ export function buildPrompt(
   cell?: string,
   usesReportFindings = false,
   reviewMdText = '',
+  extraFlags?: {
+    stack?: boolean
+    includeNits?: boolean
+    includePreExisting?: boolean
+  },
 ): string {
   const isBugsOnlyCell = (cell ?? '').startsWith('bugs-')
   const header = `You are performing a thorough code review at **${level}** effort level.`
 
+  const stackInstr = extraFlags?.stack
+    ? '\n\n## Branch Stack Review (--stack)\nThe `--stack` flag was passed. Review the entire branch stack from the base branch (e.g. `origin/main...HEAD`) plus any uncommitted changes, rather than only the current branch in a Graphite or git-town stack.'
+    : ''
+
+  const severityFilterNotes: string[] = []
+  if (extraFlags?.includeNits) {
+    severityFilterNotes.push(
+      'The `--include-nits` flag was passed: include minor/nit findings in your report.',
+    )
+  }
+  if (extraFlags?.includePreExisting) {
+    severityFilterNotes.push(
+      'The `--include-pre-existing` flag was passed: include pre-existing bugs found in touched/surrounding code.',
+    )
+  }
+  const severityFilterInstr =
+    severityFilterNotes.length > 0 ? severityFilterNotes.join('\n') : ''
+
   const targetInstr = target
-    ? `Review target: \`${target}\`\n\nIf this is a PR number, run \`gh pr diff ${target}\` to get the diff. If it's a file path, read the file. If empty, review the current git diff (\`git diff HEAD\`).`
-    : 'Review the current changes: run `git diff HEAD` (or `git diff --cached` if staged).'
+    ? `Review target: \`${target}\`\n\nIf this is a PR number, run \`gh pr diff ${target}\` to get the diff. If it's a file path, read the file. If empty, review the current git diff (\`git diff HEAD\`).${stackInstr}`
+    : `Review the current changes: run \`git diff HEAD\` (or \`git diff --cached\` if staged).${stackInstr}`
 
   const cap =
     maxFindingsCap === 'all'
@@ -671,6 +768,7 @@ If no issues found, ${isBugsOnlyCell && !usesReportFindings ? 'return `[]` (form
     maxFindingsNote,
     header,
     targetInstr,
+    severityFilterInstr,
     phases,
     reviewMdText,
     comment ? buildCommentInstructions(isBugsOnlyCell) : '',
@@ -812,7 +910,7 @@ function codeReviewArgumentHint(): string {
   const levels = isUltrareviewEnabled()
     ? `${EFFORT_LEVELS.join('|')}|ultra`
     : EFFORT_LEVELS.join('|')
-  return `[${levels}] [--fix] [--comment] [<pr#>|<branch>|<path>] [--max-findings <n>|all]`
+  return `[${levels}] [--fix] [--comment] [<pr#>|<branch>|<path>] [--stack] [--max-findings <n>|all] [--include-nits] [--include-pre-existing]`
 }
 
 const codeReview = {
@@ -861,7 +959,14 @@ const codeReview = {
       maxFindings,
       maxFindingsIgnored,
       post,
+      stack,
+      includeNits,
+      includePreExisting,
+      unknownFlagsError,
     } = parseCodeReviewArgs(args, lastEffort)
+    if (unknownFlagsError) {
+      throw new Error(unknownFlagsError)
+    }
     // densable onUserTypedArgs / uYT — only persist when user named a valid level
     if (explicit !== undefined) {
       rememberCodeReviewEffort(explicit)
@@ -975,6 +1080,7 @@ const codeReview = {
       cell,
       usesReportFindings,
       reviewMdText,
+      { stack, includeNits, includePreExisting },
     )
     return [{ type: 'text', text: prompt }]
   },

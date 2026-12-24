@@ -52,6 +52,8 @@ import {
 import { getSandboxHostState } from './hostState.js'
 import {
   maskCredentialInjectionWarning,
+  resolveEffectiveSandboxBwrapPath,
+  resolveEffectiveSandboxSocatPath,
   resolveSandboxFilesystemDisabled,
 } from './pathPolicy.js'
 
@@ -129,20 +131,24 @@ export function diagnoseLinuxSandboxStartupFailure(opts?: {
       return res.status === 0 && res.stdout.trim() ? res.stdout.trim() : null
     })
 
-  const bwrapBin = whichOpt(defaultResolveBubblewrap() ?? 'bwrap')
+  const bwrapBin = opts?.whichBin
+    ? opts.whichBin(defaultResolveBubblewrap() ?? 'bwrap')
+    : (resolveEffectiveSandboxBwrapPath() ?? null)
   if (!bwrapBin) {
     return {
       cause: 'missing_bwrap',
       reason:
-        'Linux/WSL sandbox cannot start because `bwrap` (bubblewrap) is not installed or not on PATH.',
+        'Linux/WSL sandbox cannot start because `bwrap` (bubblewrap) is not installed in a system directory (or configured via managed sandbox.bwrapPath).',
     }
   }
-  const socatBin = whichOpt('socat')
+  const socatBin = opts?.whichBin
+    ? opts.whichBin('socat')
+    : (resolveEffectiveSandboxSocatPath() ?? null)
   if (!socatBin) {
     return {
       cause: 'missing_socat',
       reason:
-        'Linux/WSL sandbox cannot start because `socat` is not installed or not on PATH.',
+        'Linux/WSL sandbox cannot start because `socat` is not installed in a system directory (or configured via managed sandbox.socatPath).',
     }
   }
   const maxUserNs = readOpt('/proc/sys/user/max_user_namespaces')
@@ -238,12 +244,12 @@ export function resolveSandboxRuntimeOnPath(opts?: {
 
 function defaultResolveBubblewrap(): string | null {
   try {
-    const custom = getSettings_DEPRECATED()?.sandbox?.bwrapPath
-    if (custom) return expandPath(custom)
+    const resolved = resolveEffectiveSandboxBwrapPath()
+    if (resolved) return expandPath(resolved)
   } catch {
     // ignore settings read error
   }
-  return 'bwrap'
+  return null
 }
 
 function defaultTryBubblewrap(bwrapPath: string): {

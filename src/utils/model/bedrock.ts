@@ -317,6 +317,8 @@ const BEDROCK_REGION_PREFIXES = [
   'us',
   'eu',
   'apac',
+  'jp',
+  'au',
   'global',
   'us-gov',
 ] as const

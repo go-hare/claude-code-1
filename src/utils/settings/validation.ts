@@ -902,7 +902,7 @@ export function filterAndWithholdSandboxRestrictions(
     },
     {
       blockName: 'filesystem',
-      restrictions: ['denyWrite', 'denyRead'],
+      restrictions: ['denyWrite', 'denyRead', 'ask'],
       grants: ['allowWrite', 'allowRead'],
     },
   ]
@@ -1115,6 +1115,7 @@ export function validateSandboxSettingValues(
     'autoAllowBashIfSandboxed',
     'allowUnsandboxedCommands',
     'allowManagedExcludedCommandsOnly',
+    'allowNewRepositories',
   ] as const
   for (const key of boolKeys) {
     if (sb[key] !== undefined && typeof sb[key] !== 'boolean') {
@@ -1124,6 +1125,67 @@ export function validateSandboxSettingValues(
         message: `Invalid sandbox.${key}: expected boolean, got ${typeof sb[key]}.`,
         invalidValue: sb[key],
         expected: 'boolean',
+        severity: 'fatal',
+      })
+    }
+  }
+  for (const binKey of ['bwrapPath', 'socatPath'] as const) {
+    if (
+      sb[binKey] !== undefined &&
+      (typeof sb[binKey] !== 'string' || sb[binKey].trim().length === 0)
+    ) {
+      errors.push({
+        file: filePath,
+        path: `sandbox.${binKey}`,
+        message: `Invalid sandbox.${binKey}: expected non-empty string path.`,
+        invalidValue: sb[binKey],
+        expected: 'string',
+        severity: 'fatal',
+      })
+    }
+  }
+  if (
+    sb.network &&
+    typeof sb.network === 'object' &&
+    !Array.isArray(sb.network)
+  ) {
+    const allowLocalPorts = (sb.network as Record<string, unknown>)
+      .allowLocalPorts
+    if (
+      allowLocalPorts !== undefined &&
+      (!Array.isArray(allowLocalPorts) ||
+        allowLocalPorts.some(
+          p =>
+            typeof p !== 'number' || !Number.isInteger(p) || p < 1 || p > 65535,
+        ))
+    ) {
+      errors.push({
+        file: filePath,
+        path: 'sandbox.network.allowLocalPorts',
+        message:
+          'Invalid sandbox.network.allowLocalPorts: expected array of integer ports (1-65535).',
+        invalidValue: allowLocalPorts,
+        expected: 'number[] (1-65535)',
+        severity: 'fatal',
+      })
+    }
+  }
+  if (
+    sb.filesystem &&
+    typeof sb.filesystem === 'object' &&
+    !Array.isArray(sb.filesystem)
+  ) {
+    const fsAsk = (sb.filesystem as Record<string, unknown>).ask
+    if (
+      fsAsk !== undefined &&
+      (!Array.isArray(fsAsk) || fsAsk.some(v => typeof v !== 'string'))
+    ) {
+      errors.push({
+        file: filePath,
+        path: 'sandbox.filesystem.ask',
+        message: 'Invalid sandbox.filesystem.ask: expected array of strings.',
+        invalidValue: fsAsk,
+        expected: 'string[]',
         severity: 'fatal',
       })
     }

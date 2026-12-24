@@ -45,6 +45,8 @@ const HELPER_FAILURE_REASONS: Record<string, string> = {
 const OTEL_LOG_CONTENT_LABELS: ReadonlyArray<readonly [string, string]> = [
   ['OTEL_LOG_USER_PROMPTS', 'your prompts'],
   ['OTEL_LOG_ASSISTANT_RESPONSES', "Claude's responses"],
+  ['OTEL_LOG_SYSTEM_PROMPTS', 'system prompts'],
+  ['OTEL_LOG_TOOL_NAMES', 'tool names'],
   ['OTEL_LOG_TOOL_DETAILS', 'tool details'],
   ['OTEL_LOG_TOOL_CONTENT', 'tool content'],
   ['OTEL_LOG_RAW_API_BODIES', 'full API requests and responses'],

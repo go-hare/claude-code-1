@@ -269,7 +269,7 @@ A plugin whose skills call MCP tools (Jira, GitHub, Slack, ...) can be evaluated
 
 | Option | Default | Effect |
 |---|---|---|
-| `[target]` | current directory | Path (anything containing `/`), installed plugin `name` or `name@marketplace`, or `name@skills-dir`. A bare name that matches several installed plugins is an error asking for the full id. Naming a plugin sets `--ablation with-without` by default and writes results under the *current* directory. Use `./name` to force path mode. |
+| `[target]` | current directory | Path (anything containing `/`), installed plugin `name` or `name@marketplace`, or `name@skills-dir`. A bare name that matches several installed plugins is an error asking for the full id. Naming a plugin sets `--ablation with-without` by default and writes results under the *current* directory. Use `./name` to force path mode. With `claude --plugin-dir <folder> plugin eval`, that plugin's `name@inline` is the same as typing its folder's path, and so is its bare `name` when no installed or `@skills-dir` plugin has it. A file or folder of that name in the current directory comes first. Type the path itself when the name isn't found, such as next to a `--plugin-url` or when two plugins share the name. |
 | `--case <glob>` | all cases | Filter by case **name** (`*`, `?`). Recorded as `suite.caseFilter`. |
 | `--tag <tag...>` | all cases | Keep cases having any of the tags. Repeatable / variadic. Recorded as `suite.tagFilters`. |
 | `--runs <n>` | each case's `runs` (3) | Runs per case per arm; positive integer. |

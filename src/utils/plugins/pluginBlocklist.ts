@@ -21,6 +21,11 @@ import {
   getFlaggedPlugins,
   loadFlaggedPlugins,
 } from './pluginFlagging.js'
+import {
+  getManagedPluginRedirects,
+  isPluginCoveredByRedirect,
+  type PluginRedirectsMap,
+} from './pluginRedirects.js'
 import type { InstalledPluginsFileV2, PluginMarketplace } from './schemas.js'
 
 /**
@@ -35,6 +40,7 @@ export function detectDelistedPlugins(
   installedPlugins: InstalledPluginsFileV2,
   marketplace: PluginMarketplace,
   marketplaceName: string,
+  redirects: PluginRedirectsMap = getManagedPluginRedirects(),
 ): string[] {
   const marketplacePluginNames = new Set(marketplace.plugins.map(p => p.name))
   const suffix = `@${marketplaceName}`
@@ -42,6 +48,9 @@ export function detectDelistedPlugins(
   const delisted: string[] = []
   for (const pluginId of Object.keys(installedPlugins.plugins)) {
     if (!pluginId.endsWith(suffix)) continue
+    // Official 2.1.353: never delete a plugin covered by managed `pluginRedirects`
+    // before redirect migration can preserve its settings and options.
+    if (isPluginCoveredByRedirect(pluginId, redirects)) continue
 
     const pluginName = pluginId.slice(0, -suffix.length)
     if (!marketplacePluginNames.has(pluginName)) {

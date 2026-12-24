@@ -198,6 +198,41 @@ function findLastUnescapedChar(str: string, char: string): number {
   return -1
 }
 
+export type McpParamRuleContent = {
+  paramName: string
+  valuePattern: string
+}
+
+/**
+ * Official 2.1.352: parse single-parameter MCP rule content of the form
+ * `paramName:valuePattern` (e.g. `repo:acme*`).
+ * Returns null if there is no `:` separator or the parameter name is empty or
+ * contains whitespace.
+ */
+export function parseMcpParamRuleContent(
+  ruleContent: string,
+): McpParamRuleContent | null {
+  const colonIdx = ruleContent.indexOf(':')
+  if (colonIdx <= 0) return null
+  const paramName = ruleContent.slice(0, colonIdx)
+  if (!/^[A-Za-z_][A-Za-z0-9_.-]*$/.test(paramName)) {
+    return null
+  }
+  const valuePattern = ruleContent.slice(colonIdx + 1)
+  return { paramName, valuePattern }
+}
+
+/**
+ * Official 2.1.354 (#73): detect when an MCP deny/ask rule contains a Windows
+ * drive path like `C:/foo` or `C:\foo` without a parameter name — splitting on
+ * `:` would mistakenly treat `C` as a parameter name instead of a drive letter.
+ */
+export function isWindowsDrivePathWithoutParamName(
+  ruleContent: string,
+): boolean {
+  return /^[A-Za-z]:[\\/]/.test(ruleContent)
+}
+
 /**
  * Official 2.1.327 (#384, SEA `TM`): classify a permission rule string into
  * bare tool name, valid `Tool(content)` call, or malformed.

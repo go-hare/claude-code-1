@@ -21,7 +21,11 @@ import {
 import { getAPIProvider } from 'src/utils/model/providers.js'
 import { createUserMessage, getContentText } from 'src/utils/messages.js'
 import { TelemetrySafeError_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS } from 'src/utils/errors.js'
-import { getMainLoopModel, getSmallFastModel } from 'src/utils/model/model.js'
+import {
+  getMainLoopModel,
+  getSmallFastModel,
+  parseUserSpecifiedModel,
+} from 'src/utils/model/model.js'
 import { jsonParse } from 'src/utils/slowOperations.js'
 import { asSystemPrompt } from 'src/utils/systemPromptType.js'
 import type { SearchResult, SearchOptions, WebSearchAdapter } from './types.js'
@@ -49,6 +53,33 @@ export function makeToolSchema(input: {
   }
 }
 
+/**
+ * Official 2.1.349: Resolve the model used for web searches and summarizing
+ * results. `CLAUDE_CODE_WEB_SEARCH_MODEL` takes precedence over the default
+ * `tengu_plum_vx3` / main-loop model selection and supports aliases (e.g.
+ * `sonnet`, `haiku`, `opus`) as well as explicit model IDs.
+ */
+export function resolveWebSearchModel(env: NodeJS.ProcessEnv = process.env): {
+  model: string
+  useHaiku: boolean
+  fromEnvOverride: boolean
+} {
+  const override = env.CLAUDE_CODE_WEB_SEARCH_MODEL?.trim()
+  if (override) {
+    return {
+      model: parseUserSpecifiedModel(override),
+      useHaiku: false,
+      fromEnvOverride: true,
+    }
+  }
+  const useHaiku = getFeatureValue_CACHED_MAY_BE_STALE('tengu_plum_vx3', false)
+  return {
+    model: useHaiku ? getSmallFastModel() : getMainLoopModel(),
+    useHaiku,
+    fromEnvOverride: false,
+  }
+}
+
 export class ApiSearchAdapter implements WebSearchAdapter {
   async search(query: string, options: SearchOptions): Promise<SearchResult[]> {
     const { signal, onProgress, allowedDomains, blockedDomains } = options
@@ -58,11 +89,7 @@ export class ApiSearchAdapter implements WebSearchAdapter {
     })
     const toolSchema = makeToolSchema({ allowedDomains, blockedDomains })
 
-    const useHaiku = getFeatureValue_CACHED_MAY_BE_STALE(
-      'tengu_plum_vx3',
-      false,
-    )
-    const model = useHaiku ? getSmallFastModel() : getMainLoopModel()
+    const { model, useHaiku } = resolveWebSearchModel()
     const langfuseTrace = isLangfuseEnabled()
       ? createTrace({
           sessionId: getSessionId(),

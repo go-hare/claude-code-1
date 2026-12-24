@@ -79,6 +79,7 @@ import { ensureInitializedForWrap } from './lifecycle.js'
 import {
   ensureUpdaterStagingDir,
   precreateMissingLinuxAddDirs,
+  resolveEffectiveSandboxBwrapPath,
   resolveSandboxFilesystemDisabled,
 } from './pathPolicy.js'
 
@@ -118,6 +119,114 @@ export function hardenMacOsSeatbeltProcessInfo(wrappedCommand: string): string {
     '(allow process-info* (target same-sandbox))',
     `${denyLine}\n(allow process-info* (target same-sandbox))\n${listPidsLine}`,
   )
+}
+
+/**
+ * Official 2.1.352: inject macOS Seatbelt `(allow network-outbound (remote ip "localhost:<port>"))`
+ * rules for each valid port configured in `sandbox.network.allowLocalPorts`.
+ */
+export function applyMacOsSeatbeltAllowLocalPorts(
+  wrappedCommand: string,
+  allowLocalPorts: readonly number[] | undefined,
+): string {
+  if (!allowLocalPorts || allowLocalPorts.length === 0) {
+    return wrappedCommand
+  }
+  const validPorts = Array.from(
+    new Set(
+      allowLocalPorts.filter(
+        p =>
+          typeof p === 'number' && Number.isInteger(p) && p >= 1 && p <= 65535,
+      ),
+    ),
+  )
+  if (validPorts.length === 0 || !wrappedCommand.includes('sandbox-exec')) {
+    return wrappedCommand
+  }
+  const isSingleQuoted = /sandbox-exec\s+-p\s+'/.test(wrappedCommand)
+  const isDoubleQuoted =
+    /sandbox-exec\s+-p\s+"/.test(wrappedCommand) ||
+    (!isSingleQuoted && wrappedCommand.includes('\\"'))
+  const q = isDoubleQuoted ? '\\"' : '"'
+  const portRules = validPorts
+    .map(
+      port => `(allow network-outbound (remote ip ${q}localhost:${port}${q}))`,
+    )
+    .filter(rule => !wrappedCommand.includes(rule))
+  if (portRules.length === 0) {
+    return wrappedCommand
+  }
+  const block = portRules.join('\n')
+  const anchorRe =
+    /\(allow network-outbound \(remote ip \\?"localhost:[^"]+\\?"\)\)/
+  const anchorMatch = anchorRe.exec(wrappedCommand)
+  if (anchorMatch) {
+    return wrappedCommand.replace(anchorMatch[0], `${anchorMatch[0]}\n${block}`)
+  }
+  if (wrappedCommand.includes('(deny network*)')) {
+    return wrappedCommand.replace(
+      '(deny network*)',
+      `(deny network*)\n${block}`,
+    )
+  }
+  if (wrappedCommand.includes('(allow process-info* (target same-sandbox))')) {
+    return wrappedCommand.replace(
+      '(allow process-info* (target same-sandbox))',
+      `(allow process-info* (target same-sandbox))\n${block}`,
+    )
+  }
+  if (wrappedCommand.includes('(deny default)')) {
+    return wrappedCommand.replace('(deny default)', `(deny default)\n${block}`)
+  }
+  return wrappedCommand
+}
+
+/**
+ * Official 2.1.346: when `sandbox.allowNewRepositories` is enabled on macOS,
+ * relax wildcard `**\/.git/hooks/**` and `**\/.git/config` Seatbelt regex deny
+ * rules so `git init` / `git clone` can create new repositories inside the
+ * project, while preserving explicit subpath protection for the existing
+ * repository's `.git/hooks` and `.git/config`.
+ */
+export function applyMacOsSeatbeltAllowNewRepositories(
+  wrappedCommand: string,
+  allowNewRepositories: boolean | undefined,
+  cwd?: string,
+): string {
+  if (!allowNewRepositories || !wrappedCommand.includes('sandbox-exec')) {
+    return wrappedCommand
+  }
+  const lines = wrappedCommand.split('\n')
+  const filtered = lines.filter(line => {
+    const trimmed = line.trim()
+    if (!trimmed.startsWith('(deny file-write')) return true
+    if (!trimmed.includes('(regex ')) return true
+    const isWildcardGitHooksOrConfig =
+      /\\?\.git\/(?:hooks|config)\b/.test(trimmed) &&
+      (trimmed.includes('.*') || trimmed.includes('[^/]*'))
+    if (!isWildcardGitHooksOrConfig) return true
+    // Never remove a rule that is anchored specifically to the existing project's cwd
+    if (cwd && trimmed.includes(cwd)) return true
+    return false
+  })
+  return filtered.join('\n')
+}
+
+/**
+ * Official 2.1.346: ensure Linux/WSL wrapped commands invoke the pinned system
+ * or managed `bwrap` path rather than a bare `bwrap` resolved via untrusted PATH.
+ */
+export function applyLinuxPinnedSandboxBwrapPath(
+  wrappedCommand: string,
+  bwrapPath: string | undefined,
+): string {
+  if (!bwrapPath || !bwrapPath.startsWith('/')) {
+    return wrappedCommand
+  }
+  const quotedBwrap = /[\s'"\\$`]/.test(bwrapPath)
+    ? `'${bwrapPath.replace(/'/g, "'\\''")}'`
+    : bwrapPath
+  return wrappedCommand.replace(/(^|\s)bwrap(?=\s)/, `$1${quotedBwrap}`)
 }
 
 /**
@@ -1253,16 +1362,39 @@ export async function wrapWithSandbox(
   )
   // 2.1.323 #2207: Harden macOS Seatbelt profile so `lsof` and similar tools
   // cannot inspect processes outside the sandbox.
+  // 2.1.346: Honor sandbox.allowNewRepositories on macOS Seatbelt profile.
+  // 2.1.352: Honor sandbox.network.allowLocalPorts on macOS Seatbelt profile.
   if (plat === 'macos') {
-    return hardenMacOsSeatbeltProcessInfo(wrapped)
+    const trusted = resolveTrustedSandboxSettings(getSettings_DEPRECATED())
+    const customLocalPorts = (
+      customConfig?.network as { allowLocalPorts?: number[] } | undefined
+    )?.allowLocalPorts
+    const customAllowNewRepos = (
+      customConfig as { allowNewRepositories?: boolean } | undefined
+    )?.allowNewRepositories
+    const hardened = hardenMacOsSeatbeltProcessInfo(wrapped)
+    const withLocalPorts = applyMacOsSeatbeltAllowLocalPorts(
+      hardened,
+      customLocalPorts ?? trusted.network.allowLocalPorts,
+    )
+    return applyMacOsSeatbeltAllowNewRepositories(
+      withLocalPorts,
+      customAllowNewRepos ?? trusted.allowNewRepositories,
+      getOriginalCwd(),
+    )
   }
   // 2.1.325 #2340: Ensure `--ro-bind` allowRead mounts precede `--bind`
   // writePath mounts after `--tmpfs <denyRead>` so bwrap does not fail with
   // `Can't create file` when cwd is below an `allowRead` inside a `denyRead`.
   // 2.1.328 (`chunk@290312616.js@740798, 757066`): propagate default-deny
   // `SRT_ALLOW_NESTED_USERNS=0|1` so Linux/WSL seccomp filters enforce userns policy.
+  // 2.1.346: Pin Linux bwrap binary path so untrusted PATH overrides are ignored.
   if (plat === 'linux' || plat === 'wsl') {
     const fixed = fixLinuxBwrapAllowReadMountOrder(wrapped)
+    const pinnedBwrap = applyLinuxPinnedSandboxBwrapPath(
+      fixed,
+      customConfig?.bwrapPath ?? resolveEffectiveSandboxBwrapPath(),
+    )
     const customAllowNested = (
       customConfig as { allowNestedUserNamespaces?: boolean } | undefined
     )?.allowNestedUserNamespaces
@@ -1271,7 +1403,7 @@ export async function wrapWithSandbox(
         ? false
         : resolveTrustedSandboxSettings(getSettings_DEPRECATED())
             .allowNestedUserNamespaces === true
-    return applyLinuxNestedUsernsEnv(fixed, allowNested)
+    return applyLinuxNestedUsernsEnv(pinnedBwrap, allowNested)
   }
   return wrapped
 }

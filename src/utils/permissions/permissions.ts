@@ -35,6 +35,8 @@ export {
   getMcpServerRuleNames,
   standsInForBuiltInArtifactTool,
   stripCommandAllowedToolsForBackgroundAgent,
+  matchMcpParamRuleValue,
+  toolMatchesMcpParamRule,
   toolMatchesRule,
   toolAlwaysAllowedRule,
   isMcpServerPolicyAskReason,

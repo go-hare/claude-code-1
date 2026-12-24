@@ -3819,8 +3819,9 @@ export const PLUGIN_BIN_FOLDER_WARNING_MESSAGE =
   'claude.ai refuses a plugin with files in its bin/ folder, though Claude Code loads it. To publish there, move the files to another folder and run them by path.'
 
 /**
- * #134 (gold chunk-zw4j2vvw.js): emit a warning if the plugin directory has
- * non-empty `bin/` folder contents. Under `--strict`, this warning causes exit 1.
+ * Official 2.1.346 (superseding 2.1.336 #134): report non-empty `bin/` folder
+ * contents as an informational note (`notes`) rather than a warning so
+ * `claude plugin validate --strict` does not fail on them.
  */
 export async function validatePluginBinFolderWarning(
   pluginDir: string,
@@ -3846,12 +3847,8 @@ export async function validatePluginBinFolderWarning(
   return {
     success: true,
     errors: [],
-    warnings: [
-      {
-        path: 'bin',
-        message: PLUGIN_BIN_FOLDER_WARNING_MESSAGE,
-      },
-    ],
+    warnings: [],
+    notes: [PLUGIN_BIN_FOLDER_WARNING_MESSAGE],
     filePath: binDir,
     fileType: 'plugin',
   }

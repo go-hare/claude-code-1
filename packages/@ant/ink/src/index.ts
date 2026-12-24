@@ -357,9 +357,36 @@ export type { Props as LinkProps } from './components/Link.js'
 export {
   ClockContext,
   ClockProvider,
+  notifyScrollActivity,
+  subscribeScrollActivity,
   useClock,
   type Clock,
 } from './components/ClockContext.js'
+export {
+  computeMaxHorizontalScroll,
+  detectOsReduceMotion,
+  formatHiddenCharacters,
+  isDimBehindDialogsEnabled,
+  isHorizontalScrollEnabled,
+  isKeyboardSelectionStartKey,
+  isOpenLinkUnderCursorKey,
+  isReduceMotionActive,
+  isShowHiddenCharactersEnabled,
+  matchEffortAdjustKey,
+  resolveWheelScrollAccelerationEnabled,
+  sliceHorizontalViewport,
+  stepEffortLevel,
+  type EffortAdjustDirection,
+  type KeyLike,
+  type OsReduceMotionProbeOpts,
+} from './core/fullscreenUx.js'
+export {
+  enterKeyboardSelectionMode,
+  exitKeyboardSelectionMode,
+  getLinkUrlUnderKeyboardCursor,
+  isKeyboardSelectionModeActive,
+  moveKeyboardSelectionCursor,
+} from './core/selection.js'
 export { default as Newline } from './components/Newline.js'
 export type { Props as NewlineProps } from './components/Newline.js'
 export { default as Spacer } from './components/Spacer.js'

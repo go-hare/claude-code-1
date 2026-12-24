@@ -264,6 +264,12 @@ export type Options = {
   refusalFallbackPreferencePending?: boolean
   outputFormat?: BetaJSONOutputFormat
   fastMode?: boolean
+  /**
+   * Official 2.1.354 (#60): optional live fast-mode getter so toggling fast
+   * mode off mid-turn immediately clears `speed: 'fast'` for subsequent
+   * retries, turns, and subagents instead of keeping a stale snapshot.
+   */
+  getFastMode?: () => boolean | undefined
   advisorModel?: string
   /**
    * Official 2.1.327 (#481): true when continuing a reply that hit the output

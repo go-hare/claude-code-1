@@ -331,6 +331,10 @@ export function detectCloudModelConfigWarnings(opts?: {
       mlRegion &&
       mlRegion !== 'global' &&
       /claude-(?:opus-4-[678]|opus-5|sonnet-5|haiku-5)/i.test(activeModel) &&
+      !env.VERTEX_REGION_CLAUDE_5_6_OPUS &&
+      !env.VERTEX_REGION_CLAUDE_5_6_SONNET &&
+      !env.VERTEX_REGION_CLAUDE_5_5_OPUS &&
+      !env.VERTEX_REGION_CLAUDE_5_5_SONNET &&
       !env.VERTEX_REGION_CLAUDE_HAIKU_5_5 &&
       !env.VERTEX_REGION_CLAUDE_4_5_SONNET &&
       !env.VERTEX_REGION_CLAUDE_4_1_OPUS &&

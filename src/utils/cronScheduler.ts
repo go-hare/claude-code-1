@@ -7,7 +7,9 @@
 // tears everything down.
 
 import type { FSWatcher } from 'chokidar'
-import { lstat } from 'fs/promises'
+import { randomUUID } from 'crypto'
+import { readFileSync } from 'fs'
+import { lstat, mkdir, rename, writeFile } from 'fs/promises'
 import { join } from 'path'
 import {
   getProjectRoot,
@@ -55,6 +57,109 @@ const FILE_STABILITY_MS = 300
 // because takeover only matters when the owning session has crashed.
 const LOCK_PROBE_INTERVAL_MS = 5000
 const PID_TOKEN_CACHE_TTL_MS = 60_000
+
+/**
+ * Official 2.1.354 (#48): Cross-window last-writer-wins owner record so
+ * reminders and `/loop` run once in the window the user last wrote in when a
+ * session is open in two windows simultaneously.
+ */
+export type CronWindowOwnerRecord = {
+  windowId: string
+  pid: number
+  updatedAt: number
+}
+
+function sanitizeWindowClaimSessionId(sessionId: string): string {
+  return sessionId.replace(/[^a-zA-Z0-9._-]/g, '_')
+}
+
+export function getSessionCronWindowClaimPath(
+  sessionId: string,
+  dir?: string,
+): string {
+  const baseDir = dir ?? getProjectDir(getProjectRoot())
+  return join(
+    baseDir,
+    `.cron-window-owner-${sanitizeWindowClaimSessionId(sessionId)}.json`,
+  )
+}
+
+/**
+ * Claim active cron/loop firing ownership for `(sessionId, windowId)`.
+ * Last-writer-wins: call whenever the user writes a message in this window.
+ */
+export async function claimSessionCronWindow(
+  sessionId: string,
+  windowId: string,
+  opts?: { dir?: string; pid?: number; now?: number },
+): Promise<CronWindowOwnerRecord> {
+  const baseDir = opts?.dir ?? getProjectDir(getProjectRoot())
+  await mkdir(baseDir, { recursive: true })
+  const record: CronWindowOwnerRecord = {
+    windowId,
+    pid: opts?.pid ?? process.pid,
+    updatedAt: opts?.now ?? Date.now(),
+  }
+  const claimPath = getSessionCronWindowClaimPath(sessionId, baseDir)
+  const tmpPath = `${claimPath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
+  await writeFile(tmpPath, JSON.stringify(record), 'utf8')
+  await rename(tmpPath, claimPath)
+  return record
+}
+
+export function readSessionCronWindowOwnerSync(
+  sessionId: string,
+  opts?: { dir?: string },
+): CronWindowOwnerRecord | null {
+  try {
+    const raw = readFileSync(
+      getSessionCronWindowClaimPath(sessionId, opts?.dir),
+      'utf8',
+    )
+    const parsed = JSON.parse(raw) as Partial<CronWindowOwnerRecord>
+    if (
+      typeof parsed.windowId === 'string' &&
+      parsed.windowId.length > 0 &&
+      typeof parsed.pid === 'number' &&
+      Number.isInteger(parsed.pid) &&
+      typeof parsed.updatedAt === 'number' &&
+      Number.isFinite(parsed.updatedAt)
+    ) {
+      return {
+        windowId: parsed.windowId,
+        pid: parsed.pid,
+        updatedAt: parsed.updatedAt,
+      }
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Returns true if `windowId` is allowed to fire reminders and `/loop` tasks
+ * for `sessionId`:
+ * - No claim marker exists -> true (single-window default)
+ * - Claim marker matches `windowId` -> true (this window was last written in)
+ * - Claim marker points to a dead PID -> true (stale window takeover)
+ * - Claim marker points to a different live window -> false (suppress duplicate fire)
+ */
+export function isActiveSessionCronWindow(
+  sessionId: string,
+  windowId: string,
+  opts?: {
+    dir?: string
+    isPidAlive?: (pid: number) => boolean
+  },
+): boolean {
+  if (!sessionId) return true
+  const owner = readSessionCronWindowOwnerSync(sessionId, { dir: opts?.dir })
+  if (!owner) return true
+  if (owner.windowId === windowId) return true
+  const checkAlive = opts?.isPidAlive ?? isProcessRunning
+  return !checkAlive(owner.pid)
+}
 
 type ScheduledTaskLeaseApi = Pick<
   typeof import('../daemon/bgWorker.js'),
@@ -252,6 +357,10 @@ type CronSchedulerOptions = {
    * non-permanent tasks in the same scheduled_tasks.json are untouched.
    */
   filter?: (t: CronTask) => boolean
+  /** Official 2.1.354 (#48): unique window identifier for cross-window dedup. */
+  windowId?: string
+  /** Optional directory for cross-window claim markers (defaults to project session dir). */
+  windowClaimDir?: string
 }
 
 export type CronScheduler = {
@@ -271,6 +380,10 @@ export type CronScheduler = {
   getNextFireTime: () => number | null
   /** True when any eligible task is currently due to fire. */
   isFireDue: () => boolean
+  /** Official 2.1.354 (#48): this window's unique cron ownership identifier. */
+  readonly windowId: string
+  /** Official 2.1.354 (#48): claim last-writer-wins firing ownership for this window. */
+  claimWindow: () => Promise<void>
 }
 
 export function createCronScheduler(
@@ -287,7 +400,10 @@ export function createCronScheduler(
     getJitterConfig,
     isKilled,
     filter,
+    windowId: providedWindowId,
+    windowClaimDir,
   } = options
+  const activeWindowId = providedWindowId ?? `${process.pid}-${randomUUID()}`
   const lockOpts = dir || lockIdentity ? { dir, lockIdentity } : undefined
 
   // File-backed tasks only. Session tasks (durable: false) are NOT loaded
@@ -557,6 +673,21 @@ export function createCronScheduler(
       }
 
       if (now < next) return
+
+      // Official 2.1.354 (#48): when the same session is open in two windows,
+      // only the window the user last wrote in fires reminders and `/loop`.
+      const claimSessionId = lockSessionId ?? getSessionId()
+      if (
+        claimSessionId &&
+        !isActiveSessionCronWindow(claimSessionId, activeWindowId, {
+          dir: windowClaimDir,
+        })
+      ) {
+        logForDebugging(
+          `[ScheduledTasks] skipping ${t.id} (another live window owns session ${claimSessionId})`,
+        )
+        return
+      }
 
       // Official 2.1.345 (#205): acquire per-task/fire-bucket lease before
       // firing durable tasks so concurrent sessions never double-fire.
@@ -952,6 +1083,14 @@ export function createCronScheduler(
         tasks.some(t => due(t, false) && canRunTask(t)) ||
         (dir === undefined && getSessionCronTasks().some(t => due(t, true)))
       )
+    },
+    windowId: activeWindowId,
+    async claimWindow() {
+      const claimSessionId = lockSessionId ?? getSessionId()
+      if (!claimSessionId) return
+      await claimSessionCronWindow(claimSessionId, activeWindowId, {
+        dir: windowClaimDir,
+      })
     },
   }
 }

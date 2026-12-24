@@ -481,6 +481,8 @@ export type PollWorkResult = {
 }
 
 export type SelfHostedRunnerApi = {
+  /** Official 2.1.347: rotate the environment secret in place without restarting the runner. */
+  setPoolSecret?: (nextSecret: string) => void
   registerRunner: (
     clientLabel?: string,
     lockToAccountId?: string,
@@ -618,6 +620,7 @@ export function createSelfHostedRunnerApi(
   opts: CreateSelfHostedRunnerApiOpts,
 ): SelfHostedRunnerApi {
   const baseUrl = opts.baseUrl.replace(/\/+$/, '')
+  let currentPoolSecret = opts.poolSecret
   const runnerVersion = opts.runnerVersion ?? resolveRunnerVersion()
   const rawHttp = opts.http ?? axios
   const defaultCallLimitMs =
@@ -699,6 +702,9 @@ export function createSelfHostedRunnerApi(
   const emptyPollLogEvery = 30
 
   return {
+    setPoolSecret(nextSecret: string) {
+      currentPoolSecret = nextSecret
+    },
     async registerRunner(clientLabel, lockToAccountId) {
       debug('[runner:api] POST /v1/code/runners/self-hosted/runners/register')
       const body: Record<string, unknown> = {
@@ -710,7 +716,7 @@ export function createSelfHostedRunnerApi(
         `${baseUrl}/v1/code/runners/self-hosted/runners/register`,
         body,
         {
-          headers: runnerAuthHeaders(opts.poolSecret, runnerVersion),
+          headers: runnerAuthHeaders(currentPoolSecret, runnerVersion),
           timeout: 15_000,
           validateStatus: s => s < 500,
         },
@@ -729,7 +735,7 @@ export function createSelfHostedRunnerApi(
         `${baseUrl}/v1/code/runners/self-hosted/spawn-hints/poll`,
         body,
         {
-          headers: runnerAuthHeaders(opts.poolSecret, runnerVersion),
+          headers: runnerAuthHeaders(currentPoolSecret, runnerVersion),
           timeout: 30_000,
           signal,
           validateStatus: s => s < 500,
@@ -778,7 +784,7 @@ export function createSelfHostedRunnerApi(
         `${baseUrl}/v1/code/runners/self-hosted/spawn-hints/nack`,
         { ...body, error },
         {
-          headers: runnerAuthHeaders(opts.poolSecret, runnerVersion),
+          headers: runnerAuthHeaders(currentPoolSecret, runnerVersion),
           timeout: 15_000,
           signal,
           validateStatus: s => s < 500,

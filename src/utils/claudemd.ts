@@ -367,6 +367,23 @@ function pathInOriginalCwd(path: string): boolean {
 }
 
 /**
+ * Official 2.1.354 (#96, anthropics/claude-code#113267): returns true when a
+ * CLAUDE.md `@import` path lies outside the project either directly OR after
+ * resolving through a symlink, so symlinked external imports are surfaced for
+ * external-include approval rather than silently dropped.
+ */
+export function isExternalIncludePath(filePath: string): boolean {
+  if (!pathInOriginalCwd(filePath)) {
+    return true
+  }
+  const resolved = safeResolvePath(getFsImplementation(), filePath)
+  if (resolved.isSymlink && !isUnresolvedSymlink(resolved)) {
+    return !pathInOriginalCwd(resolved.resolvedPath)
+  }
+  return false
+}
+
+/**
  * Parses raw content to extract both content and glob patterns from frontmatter
  * @param rawContent Raw file content with frontmatter
  * @returns Object with content and globs (undefined if no paths or match-all pattern)
@@ -1335,7 +1352,7 @@ export async function processMemoryFile(
   result.push(memoryFile)
 
   for (const resolvedIncludePath of resolvedIncludePaths) {
-    const isExternal = !pathInOriginalCwd(resolvedIncludePath)
+    const isExternal = isExternalIncludePath(resolvedIncludePath)
     if (isExternal && !includeExternal) {
       continue
     }
@@ -2386,7 +2403,11 @@ export function getExternalClaudeMdIncludes(
 ): ExternalClaudeMdInclude[] {
   const externals: ExternalClaudeMdInclude[] = []
   for (const file of files) {
-    if (file.type !== 'User' && file.parent && !pathInOriginalCwd(file.path)) {
+    if (
+      file.type !== 'User' &&
+      file.parent &&
+      isExternalIncludePath(file.path)
+    ) {
       externals.push({ path: file.path, parent: file.parent })
     }
   }

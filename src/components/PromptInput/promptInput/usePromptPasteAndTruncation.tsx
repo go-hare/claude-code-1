@@ -250,7 +250,10 @@ export function usePromptPasteAndTruncation({
       // and prior pill text, not the render-time closure snapshot.
       const currentInput = liveInputRef.current;
       const currentOffset = cursorOffsetRef.current;
-      pushToBuffer(currentInput, currentOffset, pastedContentsRef.current);
+      // Official 2.1.348 (#452): record an immediate discrete undo boundary
+      // before inserting pasted/yanked text so Ctrl+_ undoes only the paste
+      // and never erases preceding typed text.
+      pushToBuffer(currentInput, currentOffset, pastedContentsRef.current, { immediate: true });
 
       const { newInput, newOffset } = computeNfcInsertResult(currentInput, currentOffset, text);
       // Official 2.1.328 (`OX.insertText` @583150..583550): mark keepsFullText
@@ -336,7 +339,7 @@ export function usePromptPasteAndTruncation({
         const insertion = prefix + refText + suffix;
         const nextValue = anchor.before + insertion + typedDuringRead + anchor.after;
         const nextCursor = cursorOffsetRef.current + insertion.length;
-        pushToBuffer(liveVal, cursorOffsetRef.current, pastedContentsRef.current);
+        pushToBuffer(liveVal, cursorOffsetRef.current, pastedContentsRef.current, { immediate: true });
         trackAndSetInput(nextValue, undefined, { kind: 'composer' });
         liveInputRef.current = nextValue;
         cursorOffsetRef.current = nextCursor;

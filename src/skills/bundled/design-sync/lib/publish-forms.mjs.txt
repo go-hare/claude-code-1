@@ -48,7 +48,7 @@ function readTextListing(text, list, slug) {
   const head = HEAD.exec(text)?.groups;
   if (!head) throw new Need('notAListing');
   if (slugIn(head.url) !== slug) throw new Need('otherArtifact', { listedSlug: [head.url] });
-  // Checked before access: a single page's line names no type and no access.
+  // Checked before access: a single page's line names no type.
   if (!head.typed) throw new Told('NOT_A_DESIGN_SYSTEM', { which: 'type' });
   const access = (head.access ?? '').split('; ');
   const shared = access.map((part) => /^it is (?:(private)\b|shared with (.+)$)/.exec(part)).find(Boolean);
@@ -84,7 +84,8 @@ function readTextListing(text, list, slug) {
   return listing;
 }
 
-// A listing in the given form as { form, version, read, files, typeFiles, unnameable, content, owned, stateTitle, canWrite, url }.
+// A listing in the given form as { form, version, read, alsoOpenTo, files, typeFiles, unnameable, content, owned, stateTitle, canWrite, url }.
+// alsoOpenTo: 'json' form alone.
 // canWrite: whether the person can publish to the artifact, or null where the listing does not say. owned: whether they
 // own it, or null likewise. url: null in the 'json' form. unnameable: files a sync can't reach but must report, 'text' form
 // alone. list: for the 'text' form alone.

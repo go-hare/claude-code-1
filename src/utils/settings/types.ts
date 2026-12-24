@@ -1,7 +1,11 @@
 import { feature } from 'bun:bundle'
 import { posix as posixPath, win32 as win32Path } from 'path'
 import { z } from 'zod/v4'
-import { SandboxSettingsSchema } from '../../entrypoints/sandboxTypes.js'
+import {
+  SandboxFilesystemConfigSchema,
+  SandboxNetworkConfigSchema,
+  SandboxSettingsSchema,
+} from '../../entrypoints/sandboxTypes.js'
 import { EDITOR_MODES, NOTIFICATION_CHANNELS } from '../configConstants.js'
 import { isEnvTruthy } from '../envUtils.js'
 import { lazySchema } from '../lazySchema.js'
@@ -2221,6 +2225,34 @@ export const SettingsSchema = lazySchema(() =>
         ),
       sandbox: SandboxSettingsSchema()
         .extend({
+          allowNewRepositories: z
+            .boolean()
+            .optional()
+            .describe(
+              'macOS/sandbox: Allow cloning or creating new git repositories inside the project while still protecting existing repository metadata. Only honored from user, managed/policy, or CLI (--settings) settings.',
+            ),
+          network: SandboxNetworkConfigSchema()
+            .unwrap()
+            .extend({
+              allowLocalPorts: z
+                .array(z.number().int().min(1).max(65535))
+                .optional()
+                .describe(
+                  'macOS only: Specific localhost TCP/UDP ports (1-65535) that sandboxed commands may connect to.',
+                ),
+            })
+            .optional(),
+          filesystem: SandboxFilesystemConfigSchema()
+            .unwrap()
+            .extend({
+              ask: z
+                .array(z.string())
+                .optional()
+                .describe(
+                  'Paths that sandboxed commands cannot open until the user allows them on a prompt.',
+                ),
+            })
+            .optional(),
           allowManagedExcludedCommandsOnly: z
             .boolean()
             .optional()

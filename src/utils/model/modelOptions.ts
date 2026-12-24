@@ -44,9 +44,11 @@ import {
   getUserSpecifiedModelSetting,
   isOpus1mMergeEnabled,
   getOpusPricingSuffix,
+  parseUserSpecifiedModel,
   renderDefaultModelSetting,
   type ModelSetting,
 } from './model.js'
+import { isModelAlias } from './aliases.js'
 import { applyFableCreditsLabel } from './fableCreditsLabel.js'
 import {
   applyPinnedFablePickerValue,
@@ -188,21 +190,30 @@ function getCustomSonnetOption(): ModelOption | undefined {
 
 // @[MODEL LAUNCH]: Update or add model option functions (getSonnetXXOption, getOpusXXOption, etc.)
 // with the new model's label and description. These appear in the /model picker.
-function getSonnet55Option(): ModelOption {
+function getSonnet56Option(): ModelOption {
   const is3P = getAPIProvider() !== 'firstParty'
-  // When the default sonnet alias already resolves to Sonnet 5.5, use the alias.
-  const defaultIsSonnet55 =
-    !is3P && getCanonicalName(getDefaultSonnetModel()) === 'claude-sonnet-5-5'
+  // When the default sonnet alias already resolves to Sonnet 5.6, use the alias.
+  const defaultIsSonnet56 =
+    !is3P && getCanonicalName(getDefaultSonnetModel()) === 'claude-sonnet-5-6'
   return {
     value: is3P
-      ? getModelStrings().sonnet55
-      : defaultIsSonnet55
+      ? getModelStrings().sonnet56
+      : defaultIsSonnet56
         ? 'sonnet'
-        : getModelStrings().sonnet55,
+        : getModelStrings().sonnet56,
     label: 'Sonnet',
-    description: `Sonnet 5.5 · Most efficient for simpler tasks${is3P ? '' : ` · ${formatModelPricing(COST_TIER_2_10)}`}`,
+    description: `Sonnet 5.6 · Most efficient for simpler tasks${is3P ? '' : ` · ${formatModelPricing(COST_TIER_2_10)}`}`,
     descriptionForModel:
-      'Sonnet 5.5 - most efficient for simpler tasks. Generally recommended for most coding tasks',
+      'Sonnet 5.6 - most efficient for simpler tasks. Generally recommended for most coding tasks',
+  }
+}
+
+function getSonnet55Option(): ModelOption {
+  return {
+    value: getModelStrings().sonnet55,
+    label: 'Sonnet 5.5',
+    description: 'Sonnet 5.5 · Previous Sonnet version',
+    descriptionForModel: 'Sonnet 5.5 - previous Sonnet version',
   }
 }
 
@@ -261,15 +272,25 @@ function getCustomOpusOption(): ModelOption | undefined {
   }
 }
 
-/** densable 2.1.283 jUc — default Opus row (Opus 5.5). */
+/** Official 2.1.354: default Opus row (Opus 5.6). */
 function getOpus5Option(fastMode = false): ModelOption {
   const is3P = getAPIProvider() !== 'firstParty'
-  const model = getModelStrings().opus55
+  const model = getModelStrings().opus56
   return {
     value: is3P ? model : 'opus',
     label: 'Opus',
-    description: `Opus 5.5 · Best for everyday, complex tasks${getOpusPricingSuffix(fastMode, model)}`,
-    descriptionForModel: 'Opus 5.5 - best for everyday, complex tasks',
+    description: `Opus 5.6 · Best for everyday, complex tasks${getOpusPricingSuffix(fastMode, model)}`,
+    descriptionForModel: 'Opus 5.6 - best for everyday, complex tasks',
+  }
+}
+
+function getOpus55Option(fastMode = false): ModelOption {
+  const model = getModelStrings().opus55
+  return {
+    value: model,
+    label: 'Opus 5.5',
+    description: `Opus 5.5 · Previous Opus version${getOpusPricingSuffix(fastMode, model)}`,
+    descriptionForModel: 'Opus 5.5 - previous Opus version',
   }
 }
 
@@ -309,10 +330,21 @@ export function getOpus46Option(fastMode = false): ModelOption {
   }
 }
 
+export function getSonnet56_1MOption(): ModelOption {
+  const is3P = getAPIProvider() !== 'firstParty'
+  return {
+    value: is3P ? getModelStrings().sonnet56 + '[1m]' : 'sonnet[1m]',
+    label: 'Sonnet 5.6 (1M context)',
+    description: `Sonnet 5.6 for long sessions${is3P ? '' : ` · ${formatModelPricing(COST_TIER_2_10)}`}`,
+    descriptionForModel:
+      'Sonnet 5.6 with 1M context window - for long sessions with large codebases',
+  }
+}
+
 export function getSonnet55_1MOption(): ModelOption {
   const is3P = getAPIProvider() !== 'firstParty'
   return {
-    value: is3P ? getModelStrings().sonnet55 + '[1m]' : 'sonnet[1m]',
+    value: getModelStrings().sonnet55 + '[1m]',
     label: 'Sonnet 5.5 (1M context)',
     description: `Sonnet 5.5 for long sessions${is3P ? '' : ` · ${formatModelPricing(COST_TIER_2_10)}`}`,
     descriptionForModel:
@@ -348,14 +380,14 @@ export function getSonnet46_1MOption(): ModelOption {
 
 export function getOpus47_1MOption(fastMode = false): ModelOption {
   const is3P = getAPIProvider() !== 'firstParty'
-  const model = getModelStrings().opus55
+  const model = getModelStrings().opus56
   return {
     value: is3P ? model + '[1m]' : 'opus[1m]',
-    // densable 2.1.219 #10 / 2.1.283 live Opus 5.5
+    // Official 2.1.354 live Opus 5.6
     label: 'Opus (1M context)',
-    description: `Opus 5.5 for long sessions${getOpusPricingSuffix(fastMode, model)}`,
+    description: `Opus 5.6 for long sessions${getOpusPricingSuffix(fastMode, model)}`,
     descriptionForModel:
-      'Opus 5.5 with 1M context window - for long sessions with large codebases',
+      'Opus 5.6 with 1M context window - for long sessions with large codebases',
   }
 }
 
@@ -447,12 +479,12 @@ function getHaikuOption(): ModelOption {
 }
 
 function getMaxOpusOption(fastMode = false): ModelOption {
-  // densable 2.1.283: alias "opus" → Opus 5.5
-  const model = getModelStrings().opus55
+  // Official 2.1.354: alias "opus" → Opus 5.6
+  const model = getModelStrings().opus56
   return {
     value: 'opus',
     label: 'Opus',
-    description: `Opus 5.5 · Best for everyday, complex tasks${fastMode ? getOpusPricingSuffix(true, model) : ''}`,
+    description: `Opus 5.6 · Best for everyday, complex tasks${fastMode ? getOpusPricingSuffix(true, model) : ''}`,
   }
 }
 
@@ -463,8 +495,8 @@ export function getMaxSonnet5_1MOption(): ModelOption {
     : ''
   return {
     value: 'sonnet[1m]',
-    label: 'Sonnet 5.5 (1M context)',
-    description: `Sonnet 5.5 with 1M context${billingInfo}${is3P ? '' : ` · ${formatModelPricing(COST_TIER_2_10)}`}`,
+    label: 'Sonnet 5.6 (1M context)',
+    description: `Sonnet 5.6 with 1M context${billingInfo}${is3P ? '' : ` · ${formatModelPricing(COST_TIER_2_10)}`}`,
   }
 }
 
@@ -477,32 +509,32 @@ export function getMaxOpus47_1MOption(fastMode = false): ModelOption {
   const billingInfo = isClaudeAISubscriber()
     ? DRAWS_FROM_USAGE_CREDITS_SUFFIX
     : ''
-  const model = getModelStrings().opus55
+  const model = getModelStrings().opus56
   return {
     value: 'opus[1m]',
-    // densable 2.1.219 #10 / 2.1.283 live Opus 5.5
+    // Official 2.1.354 live Opus 5.6
     label: 'Opus (1M context)',
-    description: `Opus 5.5 with 1M context${billingInfo}${getOpusPricingSuffix(fastMode, model)}`,
+    description: `Opus 5.6 with 1M context${billingInfo}${getOpusPricingSuffix(fastMode, model)}`,
   }
 }
 
 function getMergedOpus1MOption(fastMode = false): ModelOption {
   const is3P = getAPIProvider() !== 'firstParty'
-  const model = getModelStrings().opus55
+  const model = getModelStrings().opus56
   return {
-    // densable 2.1.283: merged default Opus 1M = opus55[1m] / opus[1m]
+    // Official 2.1.354: merged default Opus 1M = opus56[1m] / opus[1m]
     value: is3P ? model + '[1m]' : 'opus[1m]',
     label: 'Opus (1M context)',
-    description: `Opus 5.5 for long sessions${!is3P && fastMode ? getOpusPricingSuffix(fastMode, model) : ''}`,
+    description: `Opus 5.6 for long sessions${!is3P && fastMode ? getOpusPricingSuffix(fastMode, model) : ''}`,
     descriptionForModel:
-      'Opus 5.5 with 1M context window - for long sessions with large codebases',
+      'Opus 5.6 with 1M context window - for long sessions with large codebases',
   }
 }
 
-const MaxSonnet55Option: ModelOption = {
+const MaxSonnet56Option: ModelOption = {
   value: 'sonnet',
   label: 'Sonnet',
-  description: 'Sonnet 5.5 · Most efficient for simpler tasks',
+  description: 'Sonnet 5.6 · Most efficient for simpler tasks',
 }
 
 const MaxHaiku45Option: ModelOption = {
@@ -604,8 +636,10 @@ function getModelOptionsBase(fastMode = false): ModelOption[] {
       getDefaultOptionForUser(),
       ...antModelOptions,
       getMergedOpus1MOption(fastMode),
+      getOpus55Option(fastMode),
+      getSonnet56Option(),
+      getSonnet56_1MOption(),
       getSonnet55Option(),
-      getSonnet55_1MOption(),
       getSonnet5Option(),
       getSonnet46Option(),
       getHaiku45Option(),
@@ -634,7 +668,7 @@ function getModelOptionsBase(fastMode = false): ModelOption[] {
       const premiumOptions = [getDefaultOptionForUser(fastMode)]
       premiumOptions.push(getOpus46_1MOption(fastMode))
 
-      premiumOptions.push(MaxSonnet55Option)
+      premiumOptions.push(MaxSonnet56Option)
       if (checkSonnet1mAccess()) {
         premiumOptions.push(getMaxSonnet5_1MOption())
       }
@@ -678,12 +712,14 @@ function getModelOptionsBase(fastMode = false): ModelOption[] {
         payg1POptions.push(getOpus47_1MOption(fastMode))
       }
     }
+    payg1POptions.push(getOpus55Option(fastMode))
     payg1POptions.push(getOpus48Option(fastMode))
     payg1POptions.push(getOpus46_1MOption(fastMode))
     if (checkSonnet1mAccess()) {
-      payg1POptions.push(getSonnet55_1MOption())
+      payg1POptions.push(getSonnet56_1MOption())
     }
-    // Keep previous Sonnet as a pin-able concrete version.
+    // Keep previous Sonnet versions as pin-able concrete versions.
+    payg1POptions.push(getSonnet55Option())
     payg1POptions.push(getSonnet5Option())
     payg1POptions.push(getHaiku45Option())
     // Official C0v R_() arm: wyp, else URa only when BZ (anthropicAws).
@@ -713,10 +749,11 @@ function getModelOptionsBase(fastMode = false): ModelOption[] {
   // family versions listed alongside a pinned ANTHROPIC_DEFAULT_*_MODEL setting
   // (admins who want a custom-only list use `modelPicker.replaceBuiltInOptions`).
   if (customSonnet === undefined || isBedrockOrVertex) {
-    pushUnique3p(getSonnet55Option())
+    pushUnique3p(getSonnet56Option())
     if (checkSonnet1mAccess()) {
-      pushUnique3p(getSonnet55_1MOption())
+      pushUnique3p(getSonnet56_1MOption())
     }
+    pushUnique3p(getSonnet55Option())
     pushUnique3p(getSonnet5Option())
   }
 
@@ -725,8 +762,9 @@ function getModelOptionsBase(fastMode = false): ModelOption[] {
     pushUnique3p(customOpus)
   }
   if (customOpus === undefined || isBedrockOrVertex) {
-    // Add Opus 4.7 1M + Opus 4.6 1M (no redundant non-1M entries)
+    // Add Opus 5.6 1M + Opus 5.5 + Opus 4.6 1M
     pushUnique3p(getOpus47_1MOption(fastMode))
+    pushUnique3p(getOpus55Option(fastMode))
     pushUnique3p(getOpus46_1MOption(fastMode))
   }
 
@@ -1004,6 +1042,20 @@ export function getModelOptions(fastMode = false): ModelOption[] {
   } else if (initialMainLoopModel !== null) {
     customModel = initialMainLoopModel
   }
+
+  // Official 2.1.354 (#55): on third-party providers, preserve a saved alias
+  // (e.g. `sonnet`, `opus[1m]`) on its matching built-in row instead of
+  // replacing it with a fixed model ID when Enter is pressed on that row.
+  const preservedOptions = preserveSavedModelAliasOn3P(
+    options,
+    customModel,
+    currentProvider,
+  )
+  if (preservedOptions !== options) {
+    options.length = 0
+    options.push(...preservedOptions)
+  }
+
   if (customModel == null || options.some(opt => opt.value === customModel)) {
     return filterModelOptionsByAllowlist(options)
   } else if (customModel === 'opusplan') {
@@ -1048,6 +1100,50 @@ function isOpusPlanAllowedByPolicy(): boolean {
     isModelAllowed(getDefaultOpusModel()) &&
     isModelAllowed(getDefaultSonnetModel())
   )
+}
+
+/**
+ * Official 2.1.354 (#55): On third-party providers, when the user's saved
+ * model setting is an alias (such as `sonnet`, `sonnet[1m]`, `opus`,
+ * `opus[1m]`, or `haiku`), keep that alias as the `value` of its matching
+ * built-in picker row so confirming the row does not overwrite the alias with
+ * a fixed model ID.
+ */
+export function preserveSavedModelAliasOn3P(
+  options: readonly ModelOption[],
+  savedModel: ModelSetting | undefined,
+  provider = getAPIProvider(),
+): ModelOption[] {
+  if (provider === 'firstParty' || typeof savedModel !== 'string') {
+    return options as ModelOption[]
+  }
+  const trimmed = savedModel.trim()
+  if (!trimmed) return options as ModelOption[]
+  const baseAlias = trimmed.toLowerCase().replace(/(\[1m\])+$/i, '')
+  if (!isModelAlias(baseAlias)) {
+    return options as ModelOption[]
+  }
+  if (options.some(opt => opt.value === trimmed)) {
+    return options as ModelOption[]
+  }
+  const savedHas1m = /\[1m\]$/i.test(trimmed)
+  const resolvedTarget = parseUserSpecifiedModel(trimmed)
+  const targetCanonical = getCanonicalName(
+    resolvedTarget.replace(/(\[1m\])+$/i, ''),
+  )
+  let replaced = false
+  const next = options.map(opt => {
+    if (replaced || typeof opt.value !== 'string') return opt
+    const optHas1m = /\[1m\]$/i.test(opt.value)
+    if (optHas1m !== savedHas1m) return opt
+    const optCanonical = getCanonicalName(opt.value.replace(/(\[1m\])+$/i, ''))
+    if (optCanonical === targetCanonical) {
+      replaced = true
+      return { ...opt, value: trimmed }
+    }
+    return opt
+  })
+  return replaced ? next : (options as ModelOption[])
 }
 
 /**

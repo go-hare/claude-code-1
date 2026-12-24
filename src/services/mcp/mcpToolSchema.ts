@@ -475,16 +475,153 @@ function stringBranchAcceptsValue(propSchema: unknown, value: string): boolean {
  * branch (e.g. via merged `anyOf`/`oneOf`) and no constrained string branch
  * claims the value.
  */
+export const MAX_TOOL_INPUT_NESTING_DEPTH = 64
+export const TOOL_INPUT_DEPTH_CLAMP_MARKER = '[Max nesting depth exceeded]'
+
+/**
+ * Official 2.1.353 (#172): iteratively clamp extreme JSON nesting depth in
+ * tool inputs before serialization/API replay so one deeply nested tool call
+ * cannot cause stack overflows or break every subsequent API turn.
+ */
+export function clampToolInputNestingDepth<T>(
+  value: T,
+  maxDepth: number = MAX_TOOL_INPUT_NESTING_DEPTH,
+): { value: T; clamped: boolean } {
+  if (value === null || typeof value !== 'object') {
+    return { value, clamped: false }
+  }
+  const effectiveMaxDepth = Math.max(1, Math.floor(maxDepth))
+
+  // Fast pass (iterative) to check if anything exceeds maxDepth or has cycles
+  let needsClamp = false
+  const checkStack: Array<{ node: unknown; depth: number }> = [
+    { node: value, depth: 0 },
+  ]
+  const seen = new Set<object>()
+  while (checkStack.length > 0) {
+    const cur = checkStack.pop()!
+    if (cur.node === null || typeof cur.node !== 'object') continue
+    if (seen.has(cur.node) || cur.depth >= effectiveMaxDepth) {
+      needsClamp = true
+      break
+    }
+    seen.add(cur.node)
+    if (Array.isArray(cur.node)) {
+      for (let i = cur.node.length - 1; i >= 0; i--) {
+        const item = cur.node[i]
+        if (item !== null && typeof item === 'object') {
+          checkStack.push({ node: item, depth: cur.depth + 1 })
+        }
+      }
+    } else {
+      for (const v of Object.values(cur.node)) {
+        if (v !== null && typeof v === 'object') {
+          checkStack.push({ node: v, depth: cur.depth + 1 })
+        }
+      }
+    }
+  }
+  if (!needsClamp) {
+    return { value, clamped: false }
+  }
+
+  // Iterative clone with depth clamping and cycle protection
+  const rootClone: unknown = Array.isArray(value) ? [] : {}
+  const activeAncestors = new WeakSet<object>()
+  type Frame = {
+    src: object
+    dst: object
+    depth: number
+    keys: string[] | null
+    idx: number
+  }
+  const frames: Frame[] = [
+    {
+      src: value as object,
+      dst: rootClone as object,
+      depth: 0,
+      keys: Array.isArray(value) ? null : Object.keys(value as object),
+      idx: 0,
+    },
+  ]
+  activeAncestors.add(value as object)
+
+  while (frames.length > 0) {
+    const frame = frames[frames.length - 1]!
+    if (frame.keys === null) {
+      const srcArr = frame.src as unknown[]
+      const dstArr = frame.dst as unknown[]
+      if (frame.idx >= srcArr.length) {
+        activeAncestors.delete(frame.src)
+        frames.pop()
+        continue
+      }
+      const child = srcArr[frame.idx++]
+      if (child === null || typeof child !== 'object') {
+        dstArr.push(child)
+      } else if (
+        frame.depth + 1 >= effectiveMaxDepth ||
+        activeAncestors.has(child)
+      ) {
+        dstArr.push(TOOL_INPUT_DEPTH_CLAMP_MARKER)
+      } else {
+        const childClone: unknown = Array.isArray(child) ? [] : {}
+        dstArr.push(childClone)
+        activeAncestors.add(child)
+        frames.push({
+          src: child,
+          dst: childClone as object,
+          depth: frame.depth + 1,
+          keys: Array.isArray(child) ? null : Object.keys(child),
+          idx: 0,
+        })
+      }
+    } else {
+      const srcObj = frame.src as Record<string, unknown>
+      const dstObj = frame.dst as Record<string, unknown>
+      if (frame.idx >= frame.keys.length) {
+        activeAncestors.delete(frame.src)
+        frames.pop()
+        continue
+      }
+      const key = frame.keys[frame.idx++]!
+      const child = srcObj[key]
+      if (child === null || typeof child !== 'object') {
+        dstObj[key] = child
+      } else if (
+        frame.depth + 1 >= effectiveMaxDepth ||
+        activeAncestors.has(child)
+      ) {
+        dstObj[key] = TOOL_INPUT_DEPTH_CLAMP_MARKER
+      } else {
+        const childClone: unknown = Array.isArray(child) ? [] : {}
+        dstObj[key] = childClone
+        activeAncestors.add(child)
+        frames.push({
+          src: child,
+          dst: childClone as object,
+          depth: frame.depth + 1,
+          keys: Array.isArray(child) ? null : Object.keys(child),
+          idx: 0,
+        })
+      }
+    }
+  }
+
+  return { value: rootClone as T, clamped: true }
+}
+
 export function coerceMcpToolInputForSchema(
   args: Record<string, unknown>,
   schema: unknown,
 ): Record<string, unknown> {
+  const { value: safeArgs } = clampToolInputNestingDepth(args)
   if (!isPlainObject(schema) || !isPlainObject(schema.properties)) {
-    return args
+    return safeArgs
   }
   let changed = false
-  const next: Record<string, unknown> = { ...args }
-  for (const [key, value] of Object.entries(args)) {
+  const next: Record<string, unknown> = { ...safeArgs }
+  for (const [key, value] of Object.entries(safeArgs)) {
     if (typeof value !== 'string') continue
     const propSchema = schema.properties[key]
     if (!isPlainObject(propSchema)) continue
@@ -499,7 +636,7 @@ export function coerceMcpToolInputForSchema(
     next[key] = parsed
     changed = true
   }
-  return changed ? next : args
+  return changed ? next : safeArgs
 }
 
 type HostMcpToolSchemaState = {

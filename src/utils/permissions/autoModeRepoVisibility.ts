@@ -55,16 +55,48 @@ export type RepoOriginSnapshot = {
   visibility?: RepoVisibility
 }
 
+/** Official 2.1.354 (#77): upper bounds for auto-mode git/branch caches so memory stays bounded across tool calls. */
+export const MAX_REPO_VISIBILITY_CACHE_ENTRIES = 256
+export const MAX_ORIGIN_SNAPSHOT_CACHE_ENTRIES = 128
+export const MAX_TRACKED_BRANCHES_PER_REPO = 64
+
 type RepoVisibilityHostState = {
-  /** Official Ceo cache — host/owner/name → visibility. */
+  /** Official Ceo cache — host/owner/name → visibility (LRU-bounded). */
   visibilityCache: Map<string, RepoVisibility>
+  /** Official lXt cache — normalized cwd → origin snapshot (LRU-bounded). */
   originSnapshotCache: Map<string, RepoOriginSnapshot>
+  /** Official 2.1.354 (#77): deduplicated & bounded tracked branches per repo cwd. */
+  trackedBranchesByRepo: Map<string, Set<string>>
 }
 
-// Official 2.1.331 [W-214/215/216]: per-host repo visibility & origin snapshot caches.
+function normalizeCacheCwd(cwd: string): string {
+  const trimmed = cwd.trim()
+  if (trimmed === '/' || trimmed === '') return trimmed
+  return trimmed.replace(/\/+$/, '')
+}
+
+function setBoundedMapEntry<K, V>(
+  map: Map<K, V>,
+  key: K,
+  value: V,
+  maxEntries: number,
+): void {
+  if (map.has(key)) {
+    map.delete(key)
+  }
+  map.set(key, value)
+  while (map.size > maxEntries) {
+    const oldest = map.keys().next().value
+    if (oldest === undefined) break
+    map.delete(oldest)
+  }
+}
+
+// Official 2.1.331 [W-214/215/216] + 2.1.354 (#77): per-host bounded repo visibility & branch caches.
 const repoVisibilityStateByHost = new HostSlot<RepoVisibilityHostState>(() => ({
   visibilityCache: new Map<string, RepoVisibility>(),
   originSnapshotCache: new Map<string, RepoOriginSnapshot>(),
+  trackedBranchesByRepo: new Map<string, Set<string>>(),
 }))
 
 function getRepoVisibilityHostState(): RepoVisibilityHostState {
@@ -184,18 +216,33 @@ export async function lookupGithubRepoVisibility(
   signal?: AbortSignal,
 ): Promise<RepoVisibility> {
   const { visibilityCache } = getRepoVisibilityHostState()
-  const cacheKey = `${host}/${owner}/${name}`
+  const cacheKey = `${host.toLowerCase()}/${owner}/${name}`
   const cached = visibilityCache.get(cacheKey)
-  if (cached !== undefined) return cached
+  if (cached !== undefined) {
+    // Refresh LRU position
+    visibilityCache.delete(cacheKey)
+    visibilityCache.set(cacheKey, cached)
+    return cached
+  }
 
   if (!isGithubDotComHost(host) && !host.includes('.')) {
     logVisibilityLookupFailed('non_github_host')
-    visibilityCache.set(cacheKey, 'unknown')
+    setBoundedMapEntry(
+      visibilityCache,
+      cacheKey,
+      'unknown',
+      MAX_REPO_VISIBILITY_CACHE_ENTRIES,
+    )
     return 'unknown'
   }
   if (isEssentialTrafficOnly()) {
     logVisibilityLookupFailed('essential_traffic_only')
-    visibilityCache.set(cacheKey, 'unknown')
+    setBoundedMapEntry(
+      visibilityCache,
+      cacheKey,
+      'unknown',
+      MAX_REPO_VISIBILITY_CACHE_ENTRIES,
+    )
     return 'unknown'
   }
 
@@ -228,20 +275,94 @@ export async function lookupGithubRepoVisibility(
       logVisibilityLookupFailed('missing_fields')
       vis = 'unknown'
     }
-    visibilityCache.set(cacheKey, vis)
+    setBoundedMapEntry(
+      visibilityCache,
+      cacheKey,
+      vis,
+      MAX_REPO_VISIBILITY_CACHE_ENTRIES,
+    )
     return vis
   } catch {
     logVisibilityLookupFailed('http_error')
-    visibilityCache.set(cacheKey, 'unknown')
+    setBoundedMapEntry(
+      visibilityCache,
+      cacheKey,
+      'unknown',
+      MAX_REPO_VISIBILITY_CACHE_ENTRIES,
+    )
     return 'unknown'
   }
 }
 
-/** Test helper — clear Ceo + lXt caches. */
+/**
+ * Official 2.1.354 (#77): record a tracked branch for a repository in a
+ * deduplicated, bounded per-host cache so repeated tool calls in repos with
+ * many tracked branches cannot grow memory monotonically.
+ */
+export function recordTrackedBranch(cwd: string, branch: string): void {
+  const normCwd = normalizeCacheCwd(cwd)
+  const trimmedBranch = branch.trim()
+  if (!normCwd || !trimmedBranch || trimmedBranch === 'HEAD') return
+  const { trackedBranchesByRepo } = getRepoVisibilityHostState()
+  let branches = trackedBranchesByRepo.get(normCwd)
+  if (!branches) {
+    branches = new Set<string>()
+  } else {
+    // Refresh repo LRU order
+    trackedBranchesByRepo.delete(normCwd)
+  }
+  if (branches.has(trimmedBranch)) {
+    branches.delete(trimmedBranch)
+  }
+  branches.add(trimmedBranch)
+  while (branches.size > MAX_TRACKED_BRANCHES_PER_REPO) {
+    const oldest = branches.values().next().value
+    if (oldest === undefined) break
+    branches.delete(oldest)
+  }
+  setBoundedMapEntry(
+    trackedBranchesByRepo,
+    normCwd,
+    branches,
+    MAX_ORIGIN_SNAPSHOT_CACHE_ENTRIES,
+  )
+}
+
+export function getTrackedBranches(cwd: string): string[] {
+  const normCwd = normalizeCacheCwd(cwd)
+  const branches = repoVisibilityStateByHost
+    .peek(getBootstrapSessionHost())
+    ?.trackedBranchesByRepo.get(normCwd)
+  return branches ? [...branches] : []
+}
+
+export function getRepoVisibilityCacheStats(): {
+  visibilityEntries: number
+  originSnapshotEntries: number
+  trackedRepoEntries: number
+  totalTrackedBranches: number
+} {
+  const hostState = repoVisibilityStateByHost.peek(getBootstrapSessionHost())
+  let totalTrackedBranches = 0
+  if (hostState) {
+    for (const set of hostState.trackedBranchesByRepo.values()) {
+      totalTrackedBranches += set.size
+    }
+  }
+  return {
+    visibilityEntries: hostState?.visibilityCache.size ?? 0,
+    originSnapshotEntries: hostState?.originSnapshotCache.size ?? 0,
+    trackedRepoEntries: hostState?.trackedBranchesByRepo.size ?? 0,
+    totalTrackedBranches,
+  }
+}
+
+/** Test helper — clear Ceo + lXt + tracked-branch caches. */
 export function clearRepoVisibilityCache(): void {
   const hostState = repoVisibilityStateByHost.peek(getBootstrapSessionHost())
   hostState?.visibilityCache.clear()
   hostState?.originSnapshotCache.clear()
+  hostState?.trackedBranchesByRepo.clear()
 }
 
 /** Official lXt seed — used by tests / CCR pre-warm. */
@@ -249,7 +370,16 @@ export function seedRepoOriginCache(
   cwd: string,
   snapshot: RepoOriginSnapshot,
 ): void {
-  getRepoVisibilityHostState().originSnapshotCache.set(cwd, snapshot)
+  const normCwd = normalizeCacheCwd(cwd)
+  setBoundedMapEntry(
+    getRepoVisibilityHostState().originSnapshotCache,
+    normCwd,
+    snapshot,
+    MAX_ORIGIN_SNAPSHOT_CACHE_ENTRIES,
+  )
+  if (snapshot.branch) {
+    recordTrackedBranch(normCwd, snapshot.branch)
+  }
 }
 
 /**
@@ -259,9 +389,13 @@ export async function resolveCurrentBranch(
   cwd: string,
   signal?: AbortSignal,
 ): Promise<string | undefined> {
+  const normCwd = normalizeCacheCwd(cwd)
   const { originSnapshotCache } = getRepoVisibilityHostState()
-  const snap = originSnapshotCache.get(cwd)
-  if (snap?.branch !== undefined) return snap.branch
+  const snap = originSnapshotCache.get(normCwd)
+  if (snap?.branch !== undefined) {
+    recordTrackedBranch(normCwd, snap.branch)
+    return snap.branch
+  }
   const result = await execFileNoThrowWithCwd(
     'git',
     [
@@ -284,8 +418,14 @@ export async function resolveCurrentBranch(
   if (result.code !== 0) return undefined
   const branch = (result.stdout ?? '').trim()
   if (!branch || branch === 'HEAD') return undefined
-  const prev = originSnapshotCache.get(cwd) ?? {}
-  originSnapshotCache.set(cwd, { ...prev, branch })
+  const prev = originSnapshotCache.get(normCwd) ?? {}
+  setBoundedMapEntry(
+    originSnapshotCache,
+    normCwd,
+    { ...prev, branch },
+    MAX_ORIGIN_SNAPSHOT_CACHE_ENTRIES,
+  )
+  recordTrackedBranch(normCwd, branch)
   return branch
 }
 
@@ -300,8 +440,9 @@ export async function resolveOriginRepoState(
   slug: string
   visibility: RepoVisibility
 } | null> {
+  const normCwd = normalizeCacheCwd(cwd)
   const { originSnapshotCache } = getRepoVisibilityHostState()
-  const snap = originSnapshotCache.get(cwd)
+  const snap = originSnapshotCache.get(normCwd)
   if (snap?.host && snap.slug) {
     return {
       host: snap.host,
@@ -322,13 +463,18 @@ export async function resolveOriginRepoState(
     signal,
   )
   const slug = `${ref.owner}/${ref.name}`
-  const prev = originSnapshotCache.get(cwd) ?? {}
-  originSnapshotCache.set(cwd, {
-    ...prev,
-    host: ref.host,
-    slug,
-    visibility,
-  })
+  const prev = originSnapshotCache.get(normCwd) ?? {}
+  setBoundedMapEntry(
+    originSnapshotCache,
+    normCwd,
+    {
+      ...prev,
+      host: ref.host,
+      slug,
+      visibility,
+    },
+    MAX_ORIGIN_SNAPSHOT_CACHE_ENTRIES,
+  )
   return { host: ref.host, slug, visibility }
 }
 

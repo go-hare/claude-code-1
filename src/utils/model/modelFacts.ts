@@ -66,6 +66,7 @@ const UNCLAMPED_BUT_BILLED_PAST_200K = new Set([
   'claude-opus-4-8',
   'claude-opus-5',
   'claude-opus-5-5',
+  'claude-opus-5-6',
 ])
 
 /** densable `ZI` @182054525 — 4 bytes/token families; else 3. */

@@ -101,7 +101,8 @@ export function isNonCustomOpusModel(model: ModelName): boolean {
     model === getModelStrings().opus47 ||
     model === getModelStrings().opus48 ||
     model === getModelStrings().opus5 ||
-    model === getModelStrings().opus55
+    model === getModelStrings().opus55 ||
+    model === getModelStrings().opus56
   )
 }
 
@@ -208,8 +209,44 @@ function getBuiltinDefaultOpusSetting(): ModelName {
   const strings = getModelStrings()
   return (
     resolveCatalogFamilyModelString('opus', strings, getAPIProvider()) ??
-    strings.opus55
+    strings.opus56
   )
+}
+
+/**
+ * Official 2.1.354: Opus 5.6 supports fast mode on Google Cloud's Agent
+ * Platform (Vertex) and Claude Models on Google Cloud (Anthropic managed),
+ * but not on first-party or other providers yet.
+ */
+export function canOpus56RunFastOnProvider(
+  provider = getAPIProvider(),
+): boolean {
+  return provider === 'vertex' || provider === 'anthropicGoogleCloud'
+}
+
+/**
+ * Official 2.1.354: New sessions with fast mode on stay on Opus 5.5 where
+ * Opus 5.6 cannot run fast; on Vertex/GCP where Opus 5.6 runs fast, keep 5.6.
+ */
+export function resolveOpusDefaultForFastMode(
+  defaultOpus: ModelName,
+  opts?: {
+    fastModeOn?: boolean
+    provider?: ReturnType<typeof getAPIProvider>
+  },
+): ModelName {
+  const fastModeOn =
+    opts?.fastModeOn ?? (getSettings_DEPRECATED() || {}).fastMode === true
+  if (!fastModeOn) return defaultOpus
+  const provider = opts?.provider ?? getAPIProvider()
+  if (canOpus56RunFastOnProvider(provider)) return defaultOpus
+  const has1m = /\[1m\]$/i.test(defaultOpus)
+  const base = defaultOpus.replace(/\[1m\]$/i, '')
+  if (firstPartyNameToCanonical(base) === 'claude-opus-5-6') {
+    const opus55 = getModelStrings().opus55
+    return has1m ? `${opus55}[1m]` : opus55
+  }
+  return defaultOpus
 }
 
 /**
@@ -320,9 +357,13 @@ export function getDefaultMainLoopModelSetting(): ModelName | ModelAlias {
         (getAntModelOverrideConfig()?.defaultModel as string) ??
         getDefaultOpusModel() + '[1m]'
     } else if (isMaxSubscriber()) {
-      setting = getDefaultOpusModel() + (isOpus1mMergeEnabled() ? '[1m]' : '')
+      setting =
+        resolveOpusDefaultForFastMode(getDefaultOpusModel()) +
+        (isOpus1mMergeEnabled() ? '[1m]' : '')
     } else if (isTeamPremiumSubscriber()) {
-      setting = getDefaultOpusModel() + (isOpus1mMergeEnabled() ? '[1m]' : '')
+      setting =
+        resolveOpusDefaultForFastMode(getDefaultOpusModel()) +
+        (isOpus1mMergeEnabled() ? '[1m]' : '')
     } else {
       // densable aw — Bedrock/Vertex/Mantle default opus unless sonnet-only catalog.
       const provider = getAPIProvider()
@@ -484,6 +525,9 @@ export function renderModelSetting(setting: ModelName | ModelAlias): string {
  */
 export function getPublicModelDisplayName(model: ModelName): string | null {
   switch (model) {
+    case getModelStrings().opus56:
+    case getModelStrings().opus56 + '[1m]':
+      return 'Opus 5.6'
     case getModelStrings().opus55:
     case getModelStrings().opus55 + '[1m]':
       return 'Opus 5.5'
@@ -506,6 +550,9 @@ export function getPublicModelDisplayName(model: ModelName): string | null {
       return 'Opus 4.1'
     case getModelStrings().opus40:
       return 'Opus 4'
+    case getModelStrings().sonnet56:
+    case getModelStrings().sonnet56 + '[1m]':
+      return 'Sonnet 5.6'
     case getModelStrings().sonnet55:
     case getModelStrings().sonnet55 + '[1m]':
       return 'Sonnet 5.5'
@@ -672,7 +719,10 @@ export function getMarketingNameForModel(modelId: string): string | undefined {
   const has1m = modelId.toLowerCase().includes('[1m]')
   const canonical = getCanonicalName(modelId)
 
-  // densable 2.1.283 catalog display_name; gx 1M set includes opus-5 / opus-5-5
+  // Official 2.1.354 catalog display_name; gx 1M set includes opus-5 / 5-5 / 5-6
+  if (canonical.includes('claude-opus-5-6')) {
+    return has1m ? 'Opus 5.6 (1M context)' : 'Opus 5.6'
+  }
   if (canonical.includes('claude-opus-5-5')) {
     return has1m ? 'Opus 5.5 (1M context)' : 'Opus 5.5'
   }
@@ -697,6 +747,9 @@ export function getMarketingNameForModel(modelId: string): string | undefined {
   }
   if (canonical.includes('claude-opus-4')) {
     return 'Opus 4'
+  }
+  if (canonical.includes('claude-sonnet-5-6')) {
+    return has1m ? 'Sonnet 5.6 (1M context)' : 'Sonnet 5.6'
   }
   if (canonical.includes('claude-sonnet-5-5')) {
     return has1m ? 'Sonnet 5.5 (1M context)' : 'Sonnet 5.5'

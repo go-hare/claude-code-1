@@ -317,6 +317,8 @@ export function matchesWildcardBroadPrefix(
  * Cache mirroring official `_L4`. Keyed by `${toolName}\x00${ruleContent ?? ''}`,
  * isolated per SessionHost via `HostSlot`.
  */
+const MAX_BROAD_RULE_CACHE_ENTRIES = 2048
+
 const broadRuleCacheByHost = new HostSlot<Map<string, boolean>>(() => new Map())
 
 function getBroadRuleCache(): Map<string, boolean> {
@@ -571,6 +573,10 @@ export function isBroadRule(
     isPowerShellBroadRule(toolName, ruleContent) ||
     isAgentBroadRule(toolName) ||
     isMonitorBroadRule(toolName)
+  if (cache.size >= MAX_BROAD_RULE_CACHE_ENTRIES) {
+    const oldest = cache.keys().next().value
+    if (oldest !== undefined) cache.delete(oldest)
+  }
   cache.set(key, result)
   return result
 }

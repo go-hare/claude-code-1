@@ -12,7 +12,7 @@ import {
   stat,
   writeFile,
 } from 'fs/promises'
-import { join, resolve } from 'path'
+import { basename, join, resolve } from 'path'
 import { createInterface } from 'readline'
 import type { Readable, Writable } from 'stream'
 import { ReadStream as TtyReadStream, WriteStream as TtyWriteStream } from 'tty'
@@ -43,12 +43,21 @@ export type PurgePlanItem = {
   path: string
   kind: 'dir' | 'file' | 'config' | 'history'
   label: string
+  /** Optional explicit config project key when removing a subfolder config entry. */
+  configProjectKey?: string
+}
+
+export type PurgeSharedFileNotice = {
+  path: string
+  collidingProjects: string[]
 }
 
 export type PurgePlan = {
   items: PurgePlanItem[]
   warnings: string[]
   projectPath: string | null
+  /** Official 2.1.353 (#165): files/folders left untouched because they are shared with similarly-named projects. */
+  sharedFiles?: PurgeSharedFileNotice[]
 }
 
 function historyPath(): string {
@@ -222,20 +231,99 @@ async function pathExists(p: string): Promise<boolean> {
   }
 }
 
-async function listSessionIds(projectDir: string): Promise<string[]> {
-  if (
-    (await isSymlinkPath(getProjectsDir())) ||
-    (await isSymlinkPath(projectDir))
-  ) {
-    return []
-  }
+function normalizeForPathMatch(p: string): string {
+  const resolved = resolve(p).replace(/\\/g, '/')
+  const trimmed = resolved.length > 1 ? resolved.replace(/\/+$/, '') : resolved
+  return process.platform === 'win32' ? trimmed.toLowerCase() : trimmed
+}
+
+/**
+ * Official 2.1.352/2.1.353 (#165): true iff `candidatePath` is the exact
+ * `rootPath` or a descendant subfolder of `rootPath` (never a sibling with a
+ * shared slug prefix like `my_app` vs `my-app` or `my-app-v2` vs `my-app`).
+ */
+export function isExactOrSubpathOf(
+  candidatePath: string,
+  rootPath: string,
+): boolean {
+  const cand = normalizeForPathMatch(candidatePath)
+  const root = normalizeForPathMatch(rootPath)
+  if (cand === root) return true
+  const prefix = root === '/' ? '/' : `${root}/`
+  return cand.startsWith(prefix)
+}
+
+/**
+ * Official 2.1.352/2.1.353 (#165): inspect a session `.jsonl` transcript to
+ * determine the project working directory (`cwd` / `project`) that owns it.
+ */
+export async function readSessionCwdFromTranscript(
+  transcriptPath: string,
+): Promise<string | null> {
   try {
-    const ents = await readdir(projectDir)
-    return ents
-      .filter(name => name.endsWith('.jsonl'))
-      .map(name => name.slice(0, -'.jsonl'.length))
+    const raw = await readFile(transcriptPath, 'utf8')
+    const sample = raw.length > 32_768 ? raw.slice(0, 32_768) : raw
+    for (const line of sample.split('\n')) {
+      const trimmed = line.trim()
+      if (!trimmed) continue
+      try {
+        const parsed = JSON.parse(trimmed) as {
+          cwd?: unknown
+          project?: unknown
+        }
+        if (typeof parsed.cwd === 'string' && parsed.cwd.trim().length > 0) {
+          return resolve(parsed.cwd)
+        }
+        if (
+          typeof parsed.project === 'string' &&
+          parsed.project.trim().length > 0
+        ) {
+          return resolve(parsed.project)
+        }
+      } catch {
+        // skip malformed line
+      }
+    }
   } catch {
-    return []
+    // unreadable transcript
+  }
+  return null
+}
+
+async function addSessionAssociatedItems(
+  items: PurgePlanItem[],
+  seenPaths: Set<string>,
+  sessionId: string,
+): Promise<void> {
+  const pushUnique = (item: PurgePlanItem) => {
+    const key = `${item.kind}:${item.path}`
+    if (seenPaths.has(key)) return
+    seenPaths.add(key)
+    items.push(item)
+  }
+  const tasks = getTasksDir(sessionId)
+  if (await pathExists(tasks)) {
+    pushUnique({
+      path: tasks,
+      kind: 'dir',
+      label: `tasks for session ${sessionId}`,
+    })
+  }
+  const debugFile = join(debugDir(), `${sessionId}.txt`)
+  if (await pathExists(debugFile)) {
+    pushUnique({
+      path: debugFile,
+      kind: 'file',
+      label: `debug log for session ${sessionId}`,
+    })
+  }
+  const fh = join(fileHistoryRoot(), sessionId)
+  if (await pathExists(fh)) {
+    pushUnique({
+      path: fh,
+      kind: 'dir',
+      label: `file edit history for session ${sessionId}`,
+    })
   }
 }
 
@@ -246,55 +334,22 @@ function resolveTargetPath(pathArg: string | undefined): string {
 export async function buildPurgePlanForProject(
   absolutePath: string,
 ): Promise<PurgePlan> {
+  const normalizedTarget = resolve(absolutePath)
   const items: PurgePlanItem[] = []
   const warnings: string[] = []
-  const projectDir = getProjectDir(absolutePath)
-
-  if (await pathExists(projectDir)) {
-    items.push({
-      path: projectDir,
-      kind: 'dir',
-      label: 'project transcripts (.jsonl) and memory/',
-    })
-  }
-
-  const sessionIds = await listSessionIds(projectDir)
-  for (const sessionId of sessionIds) {
-    const tasks = getTasksDir(sessionId)
-    if (await pathExists(tasks)) {
-      items.push({
-        path: tasks,
-        kind: 'dir',
-        label: `tasks for session ${sessionId}`,
-      })
-    }
-    const debugFile = join(debugDir(), `${sessionId}.txt`)
-    if (await pathExists(debugFile)) {
-      items.push({
-        path: debugFile,
-        kind: 'file',
-        label: `debug log for session ${sessionId}`,
-      })
-    }
-    const fh = join(fileHistoryRoot(), sessionId)
-    if (await pathExists(fh)) {
-      items.push({
-        path: fh,
-        kind: 'dir',
-        label: `file edit history for session ${sessionId}`,
-      })
-    }
+  const sharedFiles: PurgeSharedFileNotice[] = []
+  const seenItemKeys = new Set<string>()
+  const pushItem = (item: PurgePlanItem) => {
+    const key = `${item.kind}:${item.path}`
+    if (seenItemKeys.has(key)) return
+    seenItemKeys.add(key)
+    items.push(item)
   }
 
   const config = getGlobalConfig()
-  if (config.projects?.[absolutePath]) {
-    items.push({
-      path: `projects["${absolutePath}"]`,
-      kind: 'config',
-      label: 'project entry in ~/.claude.json (trust, history, MCP servers)',
-    })
-  }
+  const knownProjectPaths = new Set<string>(Object.keys(config.projects ?? {}))
 
+  // Scan history.jsonl once for both known project paths and matching lines
   let historyLines = 0
   try {
     const raw = await readFile(historyPath(), 'utf8')
@@ -302,7 +357,12 @@ export async function buildPurgePlanForProject(
       if (!line.trim()) continue
       try {
         const row = JSON.parse(line) as { project?: string }
-        if (row.project === absolutePath) historyLines++
+        if (typeof row.project === 'string' && row.project.trim().length > 0) {
+          knownProjectPaths.add(resolve(row.project))
+          if (isExactOrSubpathOf(row.project, normalizedTarget)) {
+            historyLines++
+          }
+        }
       } catch {
         // skip malformed
       }
@@ -310,8 +370,199 @@ export async function buildPurgePlanForProject(
   } catch {
     // no history file
   }
+
+  const projectsRoot = getProjectsDir()
+  const mainProjectDir = getProjectDir(normalizedTarget)
+  const mainSlug = basename(mainProjectDir)
+
+  // Official 2.1.353 (#165): collect the primary project dir AND any subfolder
+  // project dirs under `~/.claude/projects/` (e.g. `<slug>-packages-web`),
+  // while verifying exact path ownership so siblings like `my_app` or
+  // `my-app-v2` are NEVER deleted.
+  const candidateProjectDirs = new Set<string>()
+  if (await pathExists(mainProjectDir)) {
+    candidateProjectDirs.add(mainProjectDir)
+  }
+  for (const knownPath of knownProjectPaths) {
+    if (isExactOrSubpathOf(knownPath, normalizedTarget)) {
+      const knownDir = getProjectDir(knownPath)
+      if (await pathExists(knownDir)) {
+        candidateProjectDirs.add(knownDir)
+      }
+    }
+  }
+  if (!(await isSymlinkPath(projectsRoot))) {
+    try {
+      const projectDirEntries = await readdir(projectsRoot, {
+        withFileTypes: true,
+      })
+      for (const ent of projectDirEntries) {
+        if (!ent.isDirectory() || ent.isSymbolicLink()) continue
+        if (ent.name === mainSlug || ent.name.startsWith(`${mainSlug}-`)) {
+          candidateProjectDirs.add(join(projectsRoot, ent.name))
+        }
+      }
+    } catch {
+      // projectsRoot may not exist yet
+    }
+  }
+
+  for (const dirPath of candidateProjectDirs) {
+    const isMainDir = dirPath === mainProjectDir
+    const isDirSymlink =
+      (await isSymlinkPath(projectsRoot)) || (await isSymlinkPath(dirPath))
+
+    // Collect colliding projects from config/history that hash to this same dir
+    const collidingProjects = new Set<string>()
+    for (const knownPath of knownProjectPaths) {
+      if (
+        getProjectDir(knownPath) === dirPath &&
+        !isExactOrSubpathOf(knownPath, normalizedTarget)
+      ) {
+        collidingProjects.add(knownPath)
+      }
+    }
+
+    // Inspect entries inside dirPath (unless dirPath itself is a symlink —
+    // keep symlink dir item so symlink safety check refuses it cleanly).
+    if (isDirSymlink) {
+      if (isMainDir) {
+        pushItem({
+          path: dirPath,
+          kind: 'dir',
+          label: 'project transcripts (.jsonl) and memory/',
+        })
+      }
+      continue
+    }
+
+    let dirEntries: string[] = []
+    try {
+      dirEntries = await readdir(dirPath)
+    } catch {
+      continue
+    }
+
+    const sessionCwdById = new Map<string, string | null>()
+    let hasMatchingSession = false
+    let hasMatchingKnownPath =
+      isMainDir ||
+      Array.from(knownProjectPaths).some(
+        kp =>
+          getProjectDir(kp) === dirPath &&
+          isExactOrSubpathOf(kp, normalizedTarget),
+      )
+
+    for (const entryName of dirEntries) {
+      if (!entryName.endsWith('.jsonl')) continue
+      const sessionId = entryName.slice(0, -'.jsonl'.length)
+      const sessionCwd = await readSessionCwdFromTranscript(
+        join(dirPath, entryName),
+      )
+      sessionCwdById.set(sessionId, sessionCwd)
+      if (sessionCwd !== null) {
+        if (isExactOrSubpathOf(sessionCwd, normalizedTarget)) {
+          hasMatchingSession = true
+        } else {
+          collidingProjects.add(sessionCwd)
+        }
+      }
+    }
+
+    // Subfolder candidate (e.g. `-Users-alice-my-app-v2` from `/Users/alice/my-app-v2`):
+    // skip entirely if nothing inside proves it belongs under `normalizedTarget`.
+    if (!isMainDir && !hasMatchingSession && !hasMatchingKnownPath) {
+      continue
+    }
+
+    if (collidingProjects.size === 0) {
+      // Safe: no other similarly-named project shares this directory slug
+      pushItem({
+        path: dirPath,
+        kind: 'dir',
+        label: isMainDir
+          ? 'project transcripts (.jsonl) and memory/'
+          : `subfolder project transcripts (.jsonl) and memory/ (${basename(dirPath)})`,
+      })
+      for (const sessionId of sessionCwdById.keys()) {
+        await addSessionAssociatedItems(items, seenItemKeys, sessionId)
+      }
+      continue
+    }
+
+    // Official 2.1.352/2.1.353 (#165): collision detected! Only delete exact
+    // matching sessions belonging to `normalizedTarget` (or its subfolders),
+    // and leave + list shared files (e.g. `memory/`, unknown-cwd transcripts).
+    const collidingList = Array.from(collidingProjects).sort()
+    const matchedSessionIds = new Set<string>()
+    const leftBehindPaths: string[] = []
+
+    for (const [sessionId, sessionCwd] of sessionCwdById) {
+      const transcriptFile = join(dirPath, `${sessionId}.jsonl`)
+      if (
+        sessionCwd !== null &&
+        isExactOrSubpathOf(sessionCwd, normalizedTarget)
+      ) {
+        matchedSessionIds.add(sessionId)
+        pushItem({
+          path: transcriptFile,
+          kind: 'file',
+          label: `transcript for session ${sessionId}`,
+        })
+        const companionDir = join(dirPath, sessionId)
+        if (
+          dirEntries.includes(sessionId) &&
+          (await pathExists(companionDir))
+        ) {
+          pushItem({
+            path: companionDir,
+            kind: 'dir',
+            label: `subagent/session files for session ${sessionId}`,
+          })
+        }
+        await addSessionAssociatedItems(items, seenItemKeys, sessionId)
+      } else if (sessionCwd === null) {
+        leftBehindPaths.push(transcriptFile)
+      }
+    }
+
+    for (const entryName of dirEntries) {
+      if (entryName.endsWith('.jsonl')) continue
+      if (matchedSessionIds.has(entryName)) continue
+      if (sessionCwdById.has(entryName)) continue
+      leftBehindPaths.push(join(dirPath, entryName))
+    }
+
+    for (const sharedPath of leftBehindPaths) {
+      sharedFiles.push({
+        path: sharedPath,
+        collidingProjects: collidingList,
+      })
+    }
+    if (leftBehindPaths.length > 0) {
+      warnings.push(
+        `Shared with similarly named project(s) (${collidingList.join(', ')}) and left untouched: ${leftBehindPaths.join(', ')}`,
+      )
+    } else {
+      warnings.push(
+        `Project folder ${dirPath} is shared with similarly named project(s) (${collidingList.join(', ')}); only sessions belonging to ${normalizedTarget} will be deleted.`,
+      )
+    }
+  }
+
+  for (const key of Object.keys(config.projects ?? {})) {
+    if (isExactOrSubpathOf(key, normalizedTarget)) {
+      pushItem({
+        path: `projects["${key}"]`,
+        kind: 'config',
+        label: 'project entry in ~/.claude.json (trust, history, MCP servers)',
+        configProjectKey: key,
+      })
+    }
+  }
+
   if (historyLines > 0) {
-    items.push({
+    pushItem({
       path: historyPath(),
       kind: 'history',
       label: `${historyLines} prompt(s) typed in this project?`,
@@ -325,7 +576,12 @@ export async function buildPurgePlanForProject(
     'backups/ may still contain this project entry in old .claude.json snapshots',
   )
 
-  return { items, warnings, projectPath: absolutePath }
+  return {
+    items,
+    warnings,
+    projectPath: normalizedTarget,
+    ...(sharedFiles.length > 0 ? { sharedFiles } : {}),
+  }
 }
 
 export async function buildPurgePlanForAll(): Promise<PurgePlan> {
@@ -683,6 +939,7 @@ async function deleteItem(
     }
   }
   if (item.kind === 'config') {
+    const keyToRemove = item.configProjectKey ?? projectPath
     try {
       saveGlobalConfig(current => {
         if (!current.projects) return current
@@ -690,13 +947,15 @@ async function deleteItem(
           return { ...current, projects: {} }
         }
         const next = { ...current.projects }
-        delete next[projectPath]
+        if (keyToRemove !== null) {
+          delete next[keyToRemove]
+        }
         return { ...current, projects: next }
       })
       return null
     } catch {
       return {
-        message: `Failed to remove projects["${projectPath ?? ''}"] from .claude.json — is your config directory writable?`,
+        message: `Failed to remove projects["${keyToRemove ?? ''}"] from .claude.json — is your config directory writable?`,
         code: 'config_write_failed',
       }
     }
@@ -734,7 +993,12 @@ async function deleteItem(
         if (projectPath === null) continue
         try {
           const row = JSON.parse(line) as { project?: string }
-          if (row.project === projectPath) continue
+          if (
+            typeof row.project === 'string' &&
+            isExactOrSubpathOf(row.project, projectPath)
+          ) {
+            continue
+          }
         } catch {
           kept.push(line)
           continue

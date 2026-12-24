@@ -577,6 +577,36 @@ export function getClientTargetUrl(
   }
 }
 
+/**
+ * Official 2.1.347 / 2.1.354 (#61/#62): Default first-response wait on custom
+ * base URLs, gateways, Bedrock, Vertex, and Foundry is 5 minutes (300_000ms),
+ * overridden by `CLAUDE_STREAM_IDLE_TIMEOUT_MS` or `API_TIMEOUT_MS`. Direct
+ * first-party Anthropic keeps the 10-minute default (600_000ms).
+ */
+export function resolveFirstResponseTimeoutMs(opts: {
+  provider: string
+  env?: NodeJS.ProcessEnv
+}): number {
+  const env = opts.env ?? process.env
+  const apiTimeoutOverride = parsePositiveEnvInt(env.API_TIMEOUT_MS)
+  if (apiTimeoutOverride !== undefined) {
+    return apiTimeoutOverride
+  }
+  const streamIdleOverride = parsePositiveEnvInt(
+    env.CLAUDE_STREAM_IDLE_TIMEOUT_MS,
+  )
+  if (streamIdleOverride !== undefined) {
+    return Math.min(streamIdleOverride, 1_800_000)
+  }
+  const isCustomOr3P =
+    opts.provider === 'gateway' ||
+    opts.provider === 'bedrock' ||
+    opts.provider === 'vertex' ||
+    opts.provider === 'foundry' ||
+    !isFirstPartyAnthropicBaseUrl(env)
+  return isCustomOr3P ? 300_000 : 600_000
+}
+
 export async function getAnthropicClient({
   apiKey,
   maxRetries,
@@ -880,7 +910,7 @@ export async function getAnthropicClient({
   } = {
     defaultHeaders,
     maxRetries,
-    timeout: parsePositiveEnvInt(process.env.API_TIMEOUT_MS) ?? 600 * 1000,
+    timeout: resolveFirstResponseTimeoutMs({ provider: requestProvider }),
     dangerouslyAllowBrowser: true,
     fetchOptions: baseFetchOptions,
     ...(resolvedFetch && {

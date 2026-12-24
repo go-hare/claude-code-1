@@ -242,13 +242,13 @@ function takeListing(slug, toSend) {
 }
 
 // The repo, or a move that the run followed, may have named an artifact that is not the user's own, and whoever can open it
-// sees what is published there. So it wants their yes. The code stands for the artifact and for who can open it. Like the
+// sees what is published there. So it wants their yes. The code stands for the artifact and its sharing setting. Like the
 // other questions' yes, it is the command's flag and is kept nowhere: a file in the repo's folder could fake it.
 function requireYesToAnothersArtifact(slug, url, listing, title, agreed) {
   if (listing.owned === true) return;
   const code = sha256('not the user\'s own: ' + slug + ' ' + listing.read).slice(0, 32);
   if (agreed === code) return;
-  throw new Told('NOT_THE_OWNER', { which: listing.owned === false ? '' : 'unknown', data: { slug, link: plainLink(url), sharedWith: listing.read, code }, theirs: { title } });
+  throw new Told('NOT_THE_OWNER', { which: listing.owned === false ? '' : 'unknown', data: { slug, link: plainLink(url), sharedWith: listing.read, alsoOpenTo: listing.alsoOpenTo, code }, theirs: { title } });
 }
 
 // The text of the artifact's copy of a file, or null if it has none or no copy at hand is that text. A copy this script
@@ -392,7 +392,9 @@ function hashesOf(files) {
   return new Map([...files].filter(([path]) => path !== INDEX).map(([path, file]) => [path, file.hash]));
 }
 
-const SHARED_WITH = { owner: 'nobody but its owner', users: 'the people its owner named', org: 'everyone in the organization' };
+// 'owner' is not the owner alone: the sharing setting counts no invited guest and no folder, and not every listing tells of them.
+const SHARING = { owner: 'private to its owner and to anyone given access to it or to its folder', users: 'shared with the people its owner named', org: 'shared with everyone in the organization' };
+const ALSO_OPEN_TO = { guests: ' People invited from outside the organization may also be able to open it.', folder: ' Its folder may be open to other people.' };
 
 // Where it all goes, then one line for each file the calls send or remove: what a person, and Claude, can look through before anything goes.
 function manifestText(sent, removed, diff, target) {
@@ -404,7 +406,7 @@ function manifestText(sent, removed, diff, target) {
     ...sent.map((entry) => ['send  ', String(entry.size).padStart(9), sha256(readFileSync(entry.path)).slice(0, 12), entry.as, entry.note]),
     ...removed.map((path) => ['remove', ' '.repeat(9), ' '.repeat(12), path]),
   ];
-  return ['Goes to artifact ' + target.slug + (plainLink(target.url) ? ' (' + plainLink(target.url) + ')' : '') + ', which is shared with ' + SHARED_WITH[target.read] + '.', 'action       size  sha256        kind        path', ...rows.map(([action, size, hash, path, note]) =>
+  return ['Goes to artifact ' + target.slug + (plainLink(target.url) ? ' (' + plainLink(target.url) + ')' : '') + ', which is ' + SHARING[target.read] + '.' + (target.alsoOpenTo ?? []).map((who) => ALSO_OPEN_TO[who]).join(''), 'action       size  sha256        kind        path', ...rows.map(([action, size, hash, path, note]) =>
     [action, size, hash, kindOf(path).padEnd(10), quoted(path, 300) + (note ?? (changedThere.has(path) ? '  CHANGED OR DELETED ON CLAUDE.AI' : notOurs.has(path) ? '  NOT FROM A SYNC' : moved.has(path) ? '  BROUGHT BY THE MOVE' : ''))].join('  '))].join('\n') + '\n';
 }
 
@@ -543,7 +545,8 @@ function plan(bundle, flags) {
   }
   // The code stands for these files as they are now, so that the person's yes covers what they were shown and nothing later.
   // The first 128 bits: anyone who can edit the artifact chooses what is hashed, and with a short code could search for another list that gives the same code.
-  // The artifact and who can open it are among what is hashed: a yes to one is none to another that holds the same files, or to a wider audience.
+  // The artifact and its sharing setting are among what is hashed: a yes to one is none to another that holds the same files, or to a wider setting.
+  // alsoOpenTo is not: a check that fails at the service would change the code halfway through a sync.
   const toAgree = ['in ' + slug + ', shared with ' + listing.read, ...diff.notOursToReplace.map((path) => path + ' ' + listing.files.get(path)), ...diff.movedToRemove.map((path) => 'remove ' + path + ' ' + listing.files.get(path))];
   const takeOverCode = sha256(toAgree.join('\n')).slice(0, 32);
   if ((isAsMoved || toAgree.length > 1) && flags.takeOver !== takeOverCode && !isPartOf(toAgree, flags.takeOver)) {
@@ -556,7 +559,7 @@ function plan(bundle, flags) {
         '', 'Files that this sync would leave as they are:', ...listed(diff.leftAlone),
         ...(outOfReach.length ? ['', 'Files stored under a spelling that no sync can give, so it can neither change nor remove them:', ...outOfReach.map((path) => '"' + path.replace(/"/g, '\\"') + '"')] : []),
       ].join('\n') + '\n');
-      throw new Told('MOVED_HERE', { which: isThisReposOwn ? '' : 'unmatched', data: { slug, link, sharedWith: listing.read, owned: listing.owned, replace: diff.notOursToReplace.length, remove: diff.movedToRemove.length, stay: diff.leftAlone.length, code: takeOverCode }, theirs: { title: itsTitle } });
+      throw new Told('MOVED_HERE', { which: isThisReposOwn ? '' : 'unmatched', data: { slug, link, sharedWith: listing.read, alsoOpenTo: listing.alsoOpenTo, owned: listing.owned, replace: diff.notOursToReplace.length, remove: diff.movedToRemove.length, stay: diff.leftAlone.length, code: takeOverCode }, theirs: { title: itsTitle } });
     }
     write(TAKE_OVER, ['Files in the artifact that no sync put there, and that this sync would replace:', ...diff.notOursToReplace.map((path) => quoted(path, 300))].join('\n') + '\n');
     throw new Told('NOT_FROM_A_SYNC', { data: { slug, link, count: diff.notOursToReplace.length, code: takeOverCode }, theirs: { title: itsTitle, files: diff.notOursToReplace } });
@@ -568,7 +571,7 @@ function plan(bundle, flags) {
   const finalRecord = writeRecord(build, recordTable(ours), null, recordTable(new Map(diff.remove.map((path) => [path, listing.files.get(path)]))));
 
   // remove counts what is still to be asked about: the person has said yes to what the take-over removes.
-  const summary = { slug, link, sharedWith: listing.read, remove: diff.remove.length - diff.movedToRemove.length, unchanged: ours.size - diff.push.length };
+  const summary = { slug, link, sharedWith: listing.read, alsoOpenTo: listing.alsoOpenTo, remove: diff.remove.length - diff.movedToRemove.length, unchanged: ours.size - diff.push.length };
   const theirs = {
     title: itsTitle,
     changedOnClaudeAiSinceTheLastSync: diff.changedThere,
@@ -628,7 +631,7 @@ function plan(bundle, flags) {
     ownRecords: [...new Set([...ownRecords, sha256(finalRecord), ...journals.map((journal) => journal.hash)])],
     ...(isWhole ? { planned: { files: sha256(JSON.stringify([...ours])), index: sha256(sentIndex), record: sha256(finalRecord), remove: diff.remove } } : {}),
   }) + '\n');
-  write(MANIFEST, manifestText(sent, isWhole ? diff.remove : ownToRemove, diff, { slug, url, read: listing.read, isAsMoved }));
+  write(MANIFEST, manifestText(sent, isWhole ? diff.remove : ownToRemove, diff, { slug, url, read: listing.read, alsoOpenTo: listing.alsoOpenTo, isAsMoved }));
   dropSaved();
   end('PLANNED', {
     data: {

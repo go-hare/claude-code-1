@@ -95,11 +95,12 @@ describe('resolveMax*PerSession', () => {
   })
 })
 
-describe('resolveMaxConcurrentSubagents (densable 2.1.217 #18)', () => {
-  test('default 20', () => {
-    expect(resolveMaxConcurrentSubagents({})).toBe(
-      DEFAULT_MAX_CONCURRENT_SUBAGENTS,
-    )
+describe('resolveMaxConcurrentSubagents (densable 2.1.349)', () => {
+  test('default 64 (> 4 GiB RAM) and 32 (<= 4 GiB RAM)', () => {
+    expect(DEFAULT_MAX_CONCURRENT_SUBAGENTS).toBe(64)
+    expect(resolveMaxConcurrentSubagents({}, 8 * 1024 * 1024 * 1024)).toBe(64)
+    expect(resolveMaxConcurrentSubagents({}, 4 * 1024 * 1024 * 1024)).toBe(32)
+    expect(resolveMaxConcurrentSubagents({}, 2 * 1024 * 1024 * 1024)).toBe(32)
   })
 
   test('env CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS', () => {

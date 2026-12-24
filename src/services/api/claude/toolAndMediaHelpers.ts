@@ -35,6 +35,7 @@ import type { SystemPrompt } from '../../../utils/systemPromptType.js'
 import { logEvent } from '../../analytics/index.js'
 import {
   API_ERROR_MESSAGE_PREFIX,
+  getErrorMessageIfSchemaEnforcementFailed,
   isPromptTooLongErrorMessage,
 } from '../errors.js'
 import {
@@ -123,20 +124,24 @@ export function buildSystemPromptBlocks(
     scopeRefused?: boolean
   },
 ): TextBlockParam[] {
+  // Official 2.1.353 (#173): drop empty or whitespace-only system prompt
+  // blocks so the API never rejects them with HTTP 400.
   return splitSysPromptPrefix(systemPrompt, {
     skipGlobalCacheForSystemPrompt: options?.skipGlobalCacheForSystemPrompt,
-  }).map(block => ({
-    type: 'text' as const,
-    text: block.text,
-    ...(enablePromptCaching &&
-      block.cacheScope !== null && {
-        cache_control: getCacheControl({
-          scope: options?.scopeRefused ? undefined : block.cacheScope,
-          querySource: options?.querySource,
-          agentCacheTtlOverride: options?.agentCacheTtlOverride,
+  })
+    .filter(block => typeof block.text === 'string' && block.text.trim() !== '')
+    .map(block => ({
+      type: 'text' as const,
+      text: block.text,
+      ...(enablePromptCaching &&
+        block.cacheScope !== null && {
+          cache_control: getCacheControl({
+            scope: options?.scopeRefused ? undefined : block.cacheScope,
+            querySource: options?.querySource,
+            agentCacheTtlOverride: options?.agentCacheTtlOverride,
+          }),
         }),
-      }),
-  }))
+    }))
 }
 
 /**
@@ -253,6 +258,12 @@ export function buildCutShortErrorForMessage(
       apiError: 'max_output_tokens',
       error: 'max_output_tokens',
     })
+  }
+
+  const schemaEnforcementError =
+    getErrorMessageIfSchemaEnforcementFailed(stopReason)
+  if (schemaEnforcementError) {
+    return schemaEnforcementError
   }
 
   return undefined

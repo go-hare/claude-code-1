@@ -44,8 +44,19 @@ const MODEL_KEYS = Object.keys(ALL_MODEL_CONFIGS) as ModelKey[]
 
 function getBuiltinModelStrings(provider: APIProvider): ModelStrings {
   const out = {} as ModelStrings
+  // Official 2.1.354: honor ANTHROPIC_BEDROCK_REGION_PREFIX (e.g. `global`)
+  // immediately on interim/builtin Bedrock model strings before async
+  // inference-profile discovery completes.
+  const explicitBedrockPrefix =
+    provider === 'bedrock' && process.env.ANTHROPIC_BEDROCK_REGION_PREFIX
+      ? resolveBedrockRegionPrefix(getAWSRegion())
+      : undefined
   for (const key of MODEL_KEYS) {
-    out[key] = ALL_MODEL_CONFIGS[key][provider]
+    const raw = ALL_MODEL_CONFIGS[key][provider]
+    out[key] =
+      explicitBedrockPrefix !== undefined
+        ? applyPreferredBedrockPrefix(raw, explicitBedrockPrefix)
+        : raw
   }
   return out
 }

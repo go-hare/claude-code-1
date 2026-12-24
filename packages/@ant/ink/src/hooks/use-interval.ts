@@ -2,6 +2,7 @@ import { useCallback, useContext, useRef, useSyncExternalStore } from 'react'
 import {
   ClockContext,
   snapClockIntervalMs,
+  subscribeScrollActivity,
 } from '../components/ClockContext.js'
 
 /** densable `eLe`. */
@@ -11,6 +12,8 @@ const nullSnapshot = (): null => null
 
 /**
  * densable `pDn` — follower clock, quantized.
+ * Official #315: also refresh on scroll/layout resume so fullscreen elapsed
+ * timers recover immediately after file edits or scrolling away and back.
  *
  * Gold: `subscribeFollower` + `Math.floor(u.current/l)*l`.
  */
@@ -21,10 +24,16 @@ export function useAnimationTimer(intervalMs: number | null): number {
   const subscribe = useCallback(
     (onStoreChange: () => void) => {
       if (!clock || snapped === null) return noopSubscribe()
-      return clock.subscribeFollower(() => {
+      const handleTick = () => {
         lastRef.current = clock.now()
         onStoreChange()
-      })
+      }
+      const unsubFollower = clock.subscribeFollower(handleTick)
+      const unsubScroll = subscribeScrollActivity(handleTick)
+      return () => {
+        unsubFollower()
+        unsubScroll()
+      }
     },
     [clock, snapped],
   )

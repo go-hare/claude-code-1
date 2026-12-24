@@ -77,6 +77,8 @@ Calling `generate_tool_call_response()` and then `append_messages()` with its re
 - Tool schemas are generated automatically from function signatures
 - Iteration stops automatically when Claude has no more tool calls
 
+To change tools mid-run, call `runner.add_tools(fn)` or `runner.remove_tools(fn)`, and the runner writes the `tool_addition` and `tool_removal` blocks. Create it with `betas=["inline-tools-2026-09-15"]` (models and platforms: `shared/tool-use-concepts.md`).
+
 ### Server tools with the tool runner
 
 The runner's `tools` list accepts raw server-tool definitions (`web_search_20260318`, `web_fetch_20260318`, code execution) alongside decorated tools - pass the literal tool dict; server tools run on Anthropic's servers, so there is no function to implement.
@@ -117,7 +119,7 @@ async with stdio_client(StdioServerParameters(command="mcp-server")) as (read, w
             print(message)
 ```
 
-For sync usage, use `mcp_tool` instead of `async_mcp_tool`.
+With the sync client, use `mcp_tool` instead of `async_mcp_tool`, and run the runner with `await anyio.to_thread.run_sync(runner.until_done)`. Outside an AnyIO worker thread, every tool call returns an error to Claude.
 
 ### MCP Prompts
 
@@ -153,11 +155,13 @@ response = await client.beta.messages.create(
 
 ### Upload MCP Resources as Files
 
+`client.files` needs SDK 0.124.0 or later.
+
 ```python
 from anthropic.lib.tools.mcp import mcp_resource_to_file
 
 resource = await mcp_client.read_resource(uri="file:///path/to/data.json")
-uploaded = await client.beta.files.upload(file=mcp_resource_to_file(resource))
+uploaded = await client.files.upload(file=mcp_resource_to_file(resource))
 ```
 
 Conversion functions raise `UnsupportedMCPValueError` if an MCP value cannot be converted (e.g., unsupported content types like audio, unsupported MIME types).
@@ -169,6 +173,8 @@ Conversion functions raise `UnsupportedMCPValueError` if an MCP value cannot be 
 For human-in-the-loop approval, custom logging or conditional execution, use the manual loop. If you stay on the runner, put the approval check inside the tool function and return a "user declined" result (see "In the runner, approval gates go inside the tool" above). For everything else, prefer the tool runner, and drop to a manual loop only when you need control the runner does not expose (e.g., a custom transport, request shapes the SDK cannot build, or avoiding a beta dependency - the runner is beta).
 
 Async tools need a manual loop, because the tool runner doesn't support them. Start from the loop in `shared/async-tools.md`, not the one below.
+
+`@beta_tool` works in a manual loop too, so you needn't write schemas or input checks by hand. Pass the decorated functions as `tools` to `client.beta.messages.create()` (`anthropic` 1.5.0 and later), and run one with `get_weather.call(block.input)`, which raises `ValueError` on invalid input.
 
 If you do need a manual loop:
 
@@ -197,6 +203,10 @@ while True:
     if response.stop_reason == "pause_turn":
         messages.append({"role": "assistant", "content": response.content})
         continue
+
+    # Any other stop (max_tokens, refusal, schema_enforcement_failed) can leave calls that must not run
+    if response.stop_reason != "tool_use":
+        raise RuntimeError(f"stopped early: {response.stop_reason}")
 
     # Extract tool use blocks from the response
     tool_use_blocks = [b for b in response.content if b.type == "tool_use"]
@@ -234,7 +244,7 @@ response = client.messages.create(
 )
 
 for block in response.content:
-    if block.type == "tool_use":
+    if block.type == "tool_use" and response.stop_reason == "tool_use":
         tool_name = block.name
         tool_input = block.input
         tool_use_id = block.id
@@ -268,7 +278,7 @@ for block in response.content:
 tool_results = []
 
 for block in response.content:
-    if block.type == "tool_use":
+    if block.type == "tool_use" and response.stop_reason == "tool_use":
         result = execute_tool(block.name, block.input)
         tool_results.append({
             "type": "tool_result",
@@ -307,7 +317,7 @@ tool_result = {
 
 ## Tool Choice
 
-`tool_choice` is `{"type": "auto"}` by default. Forcing a call (`{"type": "any"}` or `{"type": "tool", "name": ...}`) returns a 400 on {{OPUS_NAME}}, {{SONNET_NAME}}, {{FABLE_NAME}}, {{MYTHOS_NAME}}, {{PREV_FABLE_NAME}}, and {{PREV_MYTHOS_NAME}}; {{PREV_OPUS_NAME}}, {{PREV_SONNET_NAME}}, and older models accept it. Steer with the prompt instead, and keep the schema guarantee with `strict: true`:
+`tool_choice` is `{"type": "auto"}` by default. Forcing a call (`{"type": "any"}` or `{"type": "tool", "name": ...}`) returns a 400 on {{OPUS_NAME}}, {{SONNET_NAME}}, {{PREV_OPUS_NAME}}, {{PREV_SONNET_NAME}}, {{FABLE_NAME}}, {{MYTHOS_NAME}}, {{PREV_FABLE_NAME}}, and {{PREV_MYTHOS_NAME}}; Claude Opus 5, Claude Sonnet 5, and older models accept it. Steer with the prompt instead, and enforce the schema with `strict: true`:
 
 ```python
 response = client.messages.create(
@@ -316,7 +326,7 @@ response = client.messages.create(
     tools=[{**tool, "strict": True} for tool in tools],  # schemas must set additionalProperties: false
     messages=[{"role": "user", "content": "What's the weather in Paris? Use the get_weather tool."}]
 )
-# auto does not guarantee a call - check for a tool_use block and re-prompt if none came back
+# auto does not guarantee a call - run one only if stop_reason is "tool_use", and re-prompt if none came back
 ```
 
 ---
@@ -352,9 +362,11 @@ for block in response.content:
 
 ### Upload Files for Analysis
 
+`client.files` needs SDK 0.124.0 or later.
+
 ```python
 # 1. Upload a file
-uploaded = client.beta.files.upload(file=open("sales_data.csv", "rb"))
+uploaded = client.files.upload(file=open("sales_data.csv", "rb"))
 
 # 2. Pass to code execution via container_upload block
 response = client.messages.create(
@@ -385,8 +397,8 @@ for block in response.content:
         if result.type == "bash_code_execution_result" and result.content:
             for file_ref in result.content:
                 if file_ref.type == "bash_code_execution_output":
-                    metadata = client.beta.files.retrieve_metadata(file_ref.file_id)
-                    file_content = client.beta.files.download(file_ref.file_id)
+                    metadata = client.files.retrieve_metadata(file_ref.file_id)
+                    file_content = client.files.download(file_ref.file_id)
                     # Use basename to prevent path traversal; validate result
                     safe_name = os.path.basename(metadata.filename)
                     if not safe_name or safe_name in (".", ".."):
@@ -463,20 +475,12 @@ response = client.messages.create(
 
 ### SDK Memory Helper
 
-Subclass `BetaAbstractMemoryTool`:
+`BetaLocalFilesystemMemoryTool` implements every memory command on local disk and rejects paths outside its directory, so don't write the handlers yourself. Give each user their own `base_path`.
 
 ```python
-from anthropic.lib.tools import BetaAbstractMemoryTool
+from anthropic.tools.memory import BetaLocalFilesystemMemoryTool
 
-class MyMemoryTool(BetaAbstractMemoryTool):
-    def view(self, command): ...
-    def create(self, command): ...
-    def str_replace(self, command): ...
-    def insert(self, command): ...
-    def delete(self, command): ...
-    def rename(self, command): ...
-
-memory = MyMemoryTool()
+memory = BetaLocalFilesystemMemoryTool(base_path="./memory")
 
 # Use with tool runner
 runner = client.beta.messages.tool_runner(
@@ -489,6 +493,8 @@ runner = client.beta.messages.tool_runner(
 for message in runner:
     print(message)
 ```
+
+With `AsyncAnthropic`, use `BetaAsyncLocalFilesystemMemoryTool`. For other storage, such as a database, subclass `BetaAbstractMemoryTool` from the same module and implement `view`, `create`, `str_replace`, `insert`, `delete` and `rename`.
 
 For full implementation examples, fetch:
 
@@ -523,6 +529,10 @@ response = client.messages.parse(
     }],
     output_format=ContactInfo,
 )
+
+# parse() raises pydantic.ValidationError on cut-off JSON, but not on an empty reply
+if response.stop_reason != "end_turn":
+    raise RuntimeError(f"no usable output: {response.stop_reason}")
 
 # response.parsed_output is a validated ContactInfo instance
 contact = response.parsed_output
@@ -559,12 +569,16 @@ response = client.messages.create(
 )
 
 import json
-# output_config.format guarantees the first block is text with valid JSON
-text = next(b.text for b in response.content if b.type == "text")
+if response.stop_reason != "end_turn":  # e.g. max_tokens, schema_enforcement_failed
+    raise RuntimeError(f"no usable output: {response.stop_reason}")
+# The last text block holds the JSON
+text = next(b.text for b in reversed(response.content) if b.type == "text")
 data = json.loads(text)
 ```
 
 ### Strict Tool Use
+
+Run the calls only when `stop_reason` is `tool_use` (`shared/tool-use-concepts.md` -> When output doesn't match the schema).
 
 ```python
 response = client.messages.create(

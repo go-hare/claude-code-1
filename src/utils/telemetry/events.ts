@@ -224,6 +224,66 @@ export function isAssistantResponseLoggingEnabled(
 }
 
 /**
+ * Official 2.1.346: Opt-in logging of custom and appended system prompts on
+ * OpenTelemetry trace spans (`OTEL_LOG_SYSTEM_PROMPTS`). Off by default.
+ */
+export function isSystemPromptLoggingEnabled(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  return isEnvTruthy(env.OTEL_LOG_SYSTEM_PROMPTS)
+}
+
+/**
+ * Official 2.1.352: Opt-in logging of MCP, skill, and plugin names (without
+ * tool inputs) on OpenTelemetry tool, `skill_activated`, and `plugin_loaded`
+ * events (`OTEL_LOG_TOOL_NAMES`).
+ */
+export function isToolNamesLoggingEnabled(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  return isEnvTruthy(env.OTEL_LOG_TOOL_NAMES)
+}
+
+export function isToolDetailsLoggingEnabled(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  return isEnvTruthy(env.OTEL_LOG_TOOL_DETAILS)
+}
+
+export function shouldLogOTelToolNames(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  return isToolNamesLoggingEnabled(env) || isToolDetailsLoggingEnabled(env)
+}
+
+/**
+ * Official 2.1.352: Build OTel tool name metadata (MCP server/tool names,
+ * without tool inputs) gated on `OTEL_LOG_TOOL_NAMES` or `OTEL_LOG_TOOL_DETAILS`.
+ */
+export function buildOTelToolNameMetadata(
+  toolName: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Record<string, string> {
+  if (!shouldLogOTelToolNames(env)) {
+    return {}
+  }
+  if (toolName.startsWith('mcp__')) {
+    const parts = toolName.split('__')
+    const serverName = parts[1]
+    const mcpToolName = parts.slice(2).join('__')
+    if (serverName && mcpToolName) {
+      return {
+        mcp_server_name: serverName,
+        mcp_tool_name: mcpToolName,
+      }
+    }
+  }
+  return {
+    tool_name: toolName,
+  }
+}
+
+/**
  * densable W1 — truncate OTEL content past effective max with dynamic marker.
  * Marker: `\n\n[TRUNCATED - Content exceeds ${NKB|N character} limit]`
  * If marker alone ≥ limit, return raw slice(0, limit) without marker.

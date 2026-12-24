@@ -69,7 +69,7 @@ These are ops/inspection calls - typically made from a terminal, not application
 ```sh
 ant beta:sessions list --transform '{id,title,status,created_at}' --format jsonl
 ant beta:sessions retrieve --session-id "$SID"
-ant beta:sessions:events stream --session-id "$SID"   # watch events live
+ant beta:sessions:events stream --session-id "$SID" --format yaml   # watch events live
 ant beta:sessions archive  --session-id "$SID"
 ant beta:sessions delete   --session-id "$SID"
 ```
@@ -261,7 +261,7 @@ Pass `model` as an object to set the effort level: `{"id": "{{OPUS_ID}}", "effor
 
 > Warning: **A per-session `model` override replaces the agent's `model` object in full, so the agent's own `effort` isn't carried over.** To run the session at a specific effort level, set `effort` inside the override's `model` object. A level the model doesn't support returns a 400 error, and a `model` override without `effort` runs at that model's default effort level.
 
-The same object form carries `speed` for fast mode: `{"id": "{{OPUS_ID}}", "speed": "fast"}`.
+The same object form carries `speed` for fast mode, on a model that has it: `{"id": "claude-opus-5-5", "speed": "fast"}`.
 
 ### Pinning inference geography (`inference_geo`)
 

@@ -1,3 +1,5 @@
+import { existsSync } from 'fs';
+import { basename, dirname, join, resolve } from 'path';
 import type { StructuredPatchHunk } from 'diff';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import type { CommandResultDisplay } from '../../commands.js';
@@ -20,6 +22,7 @@ import { useRegisterKeybindingContext } from '../../keybindings/KeybindingContex
 import { useKeybindings } from '../../keybindings/useKeybinding.js';
 import { useAppState, useSetAppState } from '../../state/AppState.js';
 import type { Message } from '../../types/message.js';
+import { getCwd } from '../../utils/cwd.js';
 import { plural } from '../../utils/stringUtils.js';
 import { ConfigurableShortcutHint } from '../ConfigurableShortcutHint.js';
 import { DiffDetailView } from './DiffDetailView.js';
@@ -82,29 +85,168 @@ export function computeTurnDiffWindow<T extends { turnIndex: number }>(
   };
 }
 
-function turnDiffToDiffData(turn: TurnDiff): DiffData {
-  const files = Array.from(turn.files.values())
-    .map(f => ({
-      path: f.filePath,
-      linesAdded: f.linesAdded,
-      linesRemoved: f.linesRemoved,
-      isBinary: false,
-      isLargeFile: false,
-      isTruncated: false,
-      isNewFile: f.isNewFile,
-    }))
-    .sort((a, b) => a.path.localeCompare(b.path));
+export type DiffRepoTab = {
+  id: string;
+  rootDir: string;
+  label: string;
+};
 
-  const hunks = new Map<string, StructuredPatchHunk[]>();
-  for (const f of turn.files.values()) {
-    hunks.set(f.filePath, f.hunks);
+/**
+ * Official 2.1.352 / 2.1.353 (#221): preserve readable, distinct repository
+ * names in `/diff` tabs even when names are long or share a common prefix or
+ * basename.
+ */
+function middleTruncateRepoLabel(name: string, maxWidth: number): string {
+  if (name.length <= maxWidth) return name;
+  if (maxWidth <= 4) return name.slice(0, maxWidth);
+  const keepEnd = Math.max(4, Math.floor((maxWidth - 1) / 2));
+  const keepStart = Math.max(1, maxWidth - 1 - keepEnd);
+  return `${name.slice(0, keepStart)}…${name.slice(name.length - keepEnd)}`;
+}
+
+export function formatDiffRepoTabLabels(repoPaths: readonly string[], maxLabelWidth = 28): DiffRepoTab[] {
+  const uniquePaths: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of repoPaths) {
+    const normalized = resolve(raw);
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      uniquePaths.push(normalized);
+    }
   }
+
+  const baseCounts = new Map<string, number>();
+  for (const p of uniquePaths) {
+    const base = basename(p) || p;
+    baseCounts.set(base, (baseCounts.get(base) ?? 0) + 1);
+  }
+
+  return uniquePaths.map((rootDir, idx) => {
+    const base = basename(rootDir) || rootDir;
+    let rawLabel = base;
+    if ((baseCounts.get(base) ?? 0) > 1) {
+      const parent = basename(dirname(rootDir));
+      rawLabel = parent ? `${parent}/${base}` : rootDir;
+    }
+    return {
+      id: `repo:${idx}:${rootDir}`,
+      rootDir,
+      label: middleTruncateRepoLabel(rawLabel, maxLabelWidth),
+    };
+  });
+}
+
+function defaultFindGitRepoRoot(dir: string): string | null {
+  let cur = resolve(dir);
+  for (;;) {
+    if (existsSync(join(cur, '.git'))) {
+      return cur;
+    }
+    const parent = dirname(cur);
+    if (parent === cur) return null;
+    cur = parent;
+  }
+}
+
+/**
+ * Official 2.1.352: collect repositories across the primary cwd and any
+ * additional directories (e.g. from `/add-dir` or multi-repo workspace folders)
+ * for `/diff` multi-repo tab switching.
+ */
+export function resolveDiffRepositories(
+  primaryCwd: string,
+  additionalDirs: Iterable<string>,
+  findRepoRoot: (dir: string) => string | null = defaultFindGitRepoRoot,
+): DiffRepoTab[] {
+  const roots: string[] = [];
+  const seen = new Set<string>();
+  const addCandidate = (dir: string) => {
+    if (!dir) return;
+    const root = findRepoRoot(dir);
+    if (root && !seen.has(root)) {
+      seen.add(root);
+      roots.push(root);
+    }
+  };
+  addCandidate(primaryCwd);
+  for (const dir of additionalDirs) {
+    addCandidate(dir);
+  }
+  return formatDiffRepoTabLabels(roots);
+}
+
+/**
+ * Official 2.1.353 (#221): count lines in a newly created file without adding
+ * an extra blank line for a standard trailing newline.
+ */
+export function countFileLinesWithoutTrailingBlank(content: string): number {
+  if (content.length === 0) return 0;
+  const normalized = content.endsWith('\r\n')
+    ? content.slice(0, -2)
+    : content.endsWith('\n')
+      ? content.slice(0, -1)
+      : content;
+  if (normalized.length === 0) return 0;
+  return normalized.split(/\r?\n/).length;
+}
+
+/**
+ * Official 2.1.353 (#221): strip the spurious trailing empty `+` line emitted
+ * by synthetic new-file hunks when a file ends with a trailing newline so
+ * `/diff` does not over-count lines added by +1 for every newly created file.
+ */
+export function normalizeNewFileHunks(
+  hunks: readonly StructuredPatchHunk[],
+  isNewFile?: boolean,
+): { hunks: StructuredPatchHunk[]; trailingBlankLineTrimmed: number } {
+  if (!isNewFile || hunks.length === 0) {
+    return { hunks: [...hunks], trailingBlankLineTrimmed: 0 };
+  }
+  let trimmed = 0;
+  const normalized = hunks.map(hunk => {
+    if (hunk.oldLines === 0 && hunk.lines.length > 1 && hunk.lines[hunk.lines.length - 1] === '+') {
+      trimmed++;
+      const lines = hunk.lines.slice(0, -1);
+      return {
+        ...hunk,
+        newLines: Math.max(0, hunk.newLines - 1),
+        lines,
+      };
+    }
+    return hunk;
+  });
+  return { hunks: normalized, trailingBlankLineTrimmed: trimmed };
+}
+
+export function turnDiffToDiffData(turn: TurnDiff): DiffData {
+  const hunks = new Map<string, StructuredPatchHunk[]>();
+  let totalAdded = 0;
+  let totalRemoved = 0;
+
+  const files = Array.from(turn.files.values())
+    .map(f => {
+      const normalized = normalizeNewFileHunks(f.hunks, f.isNewFile);
+      hunks.set(f.filePath, normalized.hunks);
+      const linesAdded = Math.max(0, f.linesAdded - normalized.trailingBlankLineTrimmed);
+      totalAdded += linesAdded;
+      totalRemoved += f.linesRemoved;
+      return {
+        path: f.filePath,
+        linesAdded,
+        linesRemoved: f.linesRemoved,
+        isBinary: false,
+        isLargeFile: false,
+        isTruncated: false,
+        isNewFile: f.isNewFile,
+      };
+    })
+    .sort((a, b) => a.path.localeCompare(b.path));
 
   return {
     stats: {
       filesCount: turn.stats.filesChanged,
-      linesAdded: turn.stats.linesAdded,
-      linesRemoved: turn.stats.linesRemoved,
+      linesAdded: totalAdded,
+      linesRemoved: totalRemoved,
     },
     files,
     hunks,
@@ -116,10 +258,25 @@ function turnDiffToDiffData(turn: TurnDiff): DiffData {
 
 export function DiffDialog({ messages, onDone }: Props): React.ReactNode {
   const revision = useAppState(s => s.fileHistory.snapshotSequence);
+  const additionalWorkingDirectories = useAppState(s => s.toolPermissionContext.additionalWorkingDirectories);
   const setAppState = useSetAppState();
   const { processQueue } = useNotifications();
   const gitDiffData = useDiffData('uncommitted', revision);
   const turnDiffs = useTurnDiffs(messages);
+
+  // Official 2.1.352: multi-repo tabs when workspace or `/add-dir` includes multiple git repos.
+  const repoTabs = useMemo(
+    () => resolveDiffRepositories(getCwd(), additionalWorkingDirectories.keys()),
+    [additionalWorkingDirectories],
+  );
+  const [activeRepoIndex, setActiveRepoIndex] = useState<number>(0);
+  const activeRepo = repoTabs[activeRepoIndex] ?? repoTabs[0];
+
+  useEffect(() => {
+    if (repoTabs.length > 0 && activeRepoIndex >= repoTabs.length) {
+      setActiveRepoIndex(0);
+    }
+  }, [repoTabs.length, activeRepoIndex]);
 
   // Official 2.1.296 (#503) `uGe`: hold non-exempt toasts while /diff dialog
   // is open and flush `processQueue()` immediately when it closes.
@@ -167,8 +324,44 @@ export function DiffDialog({ messages, onDone }: Props): React.ReactNode {
   }, [turnWindow]);
 
   const diffData = useMemo((): DiffData => {
-    return currentTurn ? turnDiffToDiffData(currentTurn) : gitDiffData;
-  }, [currentTurn, gitDiffData]);
+    const base = currentTurn ? turnDiffToDiffData(currentTurn) : gitDiffData;
+    if (repoTabs.length <= 1 || !activeRepo) {
+      return base;
+    }
+    // Filter files belonging to the selected repository when multiple repos are active.
+    const repoPrefix = `${activeRepo.rootDir}/`;
+    const primaryRoot = repoTabs[0]?.rootDir;
+    const isPrimary = activeRepo.rootDir === primaryRoot;
+    const filteredFiles = base.files.filter(f => {
+      if (f.path.startsWith(repoPrefix)) return true;
+      if (isPrimary && !repoTabs.some((r, i) => i > 0 && f.path.startsWith(`${r.rootDir}/`))) {
+        return true;
+      }
+      return false;
+    });
+    if (filteredFiles.length === base.files.length) {
+      return base;
+    }
+    const filteredHunks = new Map<string, StructuredPatchHunk[]>();
+    let linesAdded = 0;
+    let linesRemoved = 0;
+    for (const f of filteredFiles) {
+      linesAdded += f.linesAdded;
+      linesRemoved += f.linesRemoved;
+      const fileHunks = base.hunks.get(f.path);
+      if (fileHunks) filteredHunks.set(f.path, fileHunks);
+    }
+    return {
+      ...base,
+      files: filteredFiles,
+      hunks: filteredHunks,
+      stats: {
+        filesCount: filteredFiles.length,
+        linesAdded,
+        linesRemoved,
+      },
+    };
+  }, [currentTurn, gitDiffData, repoTabs, activeRepo]);
 
   const selectedFile: ((typeof diffData.files)[number] & { isRestricted?: boolean }) | undefined =
     diffData.files[selectedIndex];
@@ -401,6 +594,24 @@ export function DiffDialog({ messages, onDone }: Props): React.ReactNode {
 
   return (
     <Dialog title={title} onCancel={handleCancel} color="background" inputGuide={inputGuide}>
+      {repoTabs.length > 1 && (
+        <Box marginBottom={1}>
+          <Tabs
+            selectedTab={activeRepo?.id ?? repoTabs[0]?.id}
+            onTabChange={tabId => {
+              const idx = repoTabs.findIndex(r => r.id === tabId);
+              if (idx >= 0) setActiveRepoIndex(idx);
+            }}
+            disableNavigation={viewMode === 'detail'}
+          >
+            {repoTabs.map(repo => (
+              <Tab key={repo.id} id={repo.id} title={repo.label}>
+                {null}
+              </Tab>
+            ))}
+          </Tabs>
+        </Box>
+      )}
       <Tabs
         hidden={sources.length <= 1}
         selectedTab={String(sourceIndex)}

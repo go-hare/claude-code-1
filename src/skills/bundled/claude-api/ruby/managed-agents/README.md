@@ -12,13 +12,17 @@ gem install anthropic
 
 ## Client Initialization
 
+> **Sign-in, through at least gem 2.22.0:** the client never renews an `ant auth login` sign-in. See `ruby/claude-api/README.md`.
+
 ```ruby
 require "anthropic"
 
-# Default (uses ANTHROPIC_API_KEY env var)
+# Default - resolves credentials from the environment:
+# ANTHROPIC_API_KEY, or ANTHROPIC_AUTH_TOKEN, or an `ant auth login` profile.
+# Prefer this for local dev; don't hardcode a key.
 client = Anthropic::Client.new
 
-# Explicit API key
+# Explicit API key (only when you must inject a specific key)
 client = Anthropic::Client.new(api_key: "your-api-key")
 ```
 
@@ -197,7 +201,18 @@ end
 
 ## Provide Custom Tool Result
 
-> Note: The Ruby managed-agents bindings for `user.custom_tool_result` are not yet documented in this skill or in the apps source examples. Refer to `shared/managed-agents-events.md` for the wire format and the `anthropic` Ruby gem repository for the corresponding params.
+Check the event's `evaluated_permission` first: confirm an `ask` before running the tool, and never run or answer a `deny` (`shared/managed-agents-tools.md` -> Custom Tools).
+
+```ruby
+client.beta.sessions.events.send_(
+  session.id,
+  events: [{
+    type: "user.custom_tool_result",
+    custom_tool_use_id: "sevt_abc123", # the agent.custom_tool_use event's id
+    content: [{type: "text", text: "All 42 tests passed."}]
+  }]
+)
+```
 
 ---
 
@@ -245,9 +260,9 @@ resource = client.beta.sessions.resources.add(
 )
 puts resource.id # "sesrsc_01ABC..."
 
-# List resources on the session
+# List resources on the session (a memory store entry has no id)
 listed = client.beta.sessions.resources.list(session.id)
-listed.data.each { |entry| puts "#{entry.id} #{entry.type}" }
+listed.data.each { |entry| puts "#{entry.id} #{entry.type}" unless entry.type == :memory_store }
 
 # Detach a resource
 client.beta.sessions.resources.delete(resource.id, session_id: session.id)

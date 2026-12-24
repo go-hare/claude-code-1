@@ -16,6 +16,12 @@ import {
   isEnterpriseAdminConsoleSignIn,
 } from './auth.js';
 import { getSecureStorage } from './secureStorage/index.js';
+import {
+  checkMemoryEntrypointLimit,
+  ENTRYPOINT_NAME,
+  formatMemoryEntrypointLimitWarning,
+  getAutoMemoryEntrypointStartupWarning,
+} from '../memdir/memdir.js';
 import { getLargeMemoryFiles, getMemoryFiles, MAX_MEMORY_CHARACTER_COUNT } from './claudemd.js';
 import { getDoctorDiagnostic } from './doctorDiagnostic.js';
 import { getAWSRegion, getDefaultVertexRegion, isEnvTruthy } from './envUtils.js';
@@ -474,11 +480,41 @@ export function buildMcpProperties(clients: MCPServerConnection[] = [], theme: T
   ];
 }
 
+/**
+ * Official 2.1.354: build a dedicated `/status` warning line when auto memory's
+ * `MEMORY.md` exceeds its 200-line or 25 KB (25 * 1024 bytes) load limit.
+ */
+export function buildAutoMemoryLimitStatusLine(memoryDir?: string): string | null {
+  return getAutoMemoryEntrypointStartupWarning(memoryDir);
+}
+
 export async function buildMemoryDiagnostics(): Promise<Diagnostic[]> {
   const files = await getMemoryFiles();
   const largeFiles = getLargeMemoryFiles(files);
 
   const diagnostics: Diagnostic[] = [];
+  let addedAutoMemLimitWarning = false;
+
+  for (const file of files) {
+    if (
+      file.path.endsWith(`/${ENTRYPOINT_NAME}`) ||
+      file.path.endsWith(`\\${ENTRYPOINT_NAME}`) ||
+      file.path === ENTRYPOINT_NAME
+    ) {
+      const warning = formatMemoryEntrypointLimitWarning(checkMemoryEntrypointLimit(file.content, file.path));
+      if (warning) {
+        diagnostics.push(warning);
+        addedAutoMemLimitWarning = true;
+      }
+    }
+  }
+
+  if (!addedAutoMemLimitWarning) {
+    const startupWarning = buildAutoMemoryLimitStatusLine();
+    if (startupWarning) {
+      diagnostics.push(startupWarning);
+    }
+  }
 
   largeFiles.forEach(file => {
     const displayPath = getDisplayPath(file.path);

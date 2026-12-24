@@ -2610,6 +2610,7 @@ export function getManagedSettingsKeysForLogging(
       'allowNestedUserNamespaces',
       'enableWeakerNetworkIsolation',
       'allowAppleEvents',
+      'allowNewRepositories',
       'ripgrep',
       'bwrapPath',
       'socatPath',
@@ -2682,6 +2683,45 @@ function getHostSettingsPipelineState(): HostSettingsPipelineState {
 }
 
 /**
+ * Official 2.1.353: `disableAllHooks`, `disableSkillShellExecution`, and
+ * `"skipWebFetchPreflight": false` in user settings win over a project's
+ * `.claude/settings.json` (while still yielding to `.claude/settings.local.json`,
+ * CLI `--settings`, and managed/policy settings merged later).
+ */
+export function applyUserSecurityPrecedenceOverProject(
+  projectLayer: SettingsJson,
+  userLayer: SettingsJson | null | undefined,
+): SettingsJson {
+  if (!userLayer) return projectLayer
+  let next: Record<string, unknown> | undefined
+  const drop = (key: string) => {
+    if (next === undefined) {
+      next = { ...(projectLayer as Record<string, unknown>) }
+    }
+    delete next[key]
+  }
+  if (
+    userLayer.disableAllHooks === true &&
+    projectLayer.disableAllHooks !== undefined
+  ) {
+    drop('disableAllHooks')
+  }
+  if (
+    userLayer.disableSkillShellExecution === true &&
+    projectLayer.disableSkillShellExecution !== undefined
+  ) {
+    drop('disableSkillShellExecution')
+  }
+  if (
+    userLayer.skipWebFetchPreflight === false &&
+    projectLayer.skipWebFetchPreflight !== undefined
+  ) {
+    drop('skipWebFetchPreflight')
+  }
+  return (next as SettingsJson | undefined) ?? projectLayer
+}
+
+/**
  * Load settings from disk without using cache
  * This is the original implementation that actually reads from files
  */
@@ -2713,6 +2753,7 @@ function loadSettingsFromDisk(): SettingsWithErrors {
     const allErrors: ValidationError[] = []
     const seenErrors = new Set<string>()
     const seenFiles = new Set<string>()
+    let loadedUserSettings: SettingsJson | null = null
 
     // Merge settings from each source in priority order with deep merging
     for (const source of getEnabledSettingSources()) {
@@ -2816,10 +2857,19 @@ function loadSettingsFromDisk(): SettingsWithErrors {
           }
 
           if (settings) {
-            const layer =
+            if (source === 'userSettings') {
+              loadedUserSettings = settings
+            }
+            let layer =
               source === 'projectSettings' || source === 'localSettings'
                 ? stripProjectScopedSettings(settings, source)
                 : settings
+            if (source === 'projectSettings' && loadedUserSettings) {
+              layer = applyUserSecurityPrecedenceOverProject(
+                layer,
+                loadedUserSettings,
+              )
+            }
             mergedSettings = mergeWith(
               mergedSettings,
               layer,

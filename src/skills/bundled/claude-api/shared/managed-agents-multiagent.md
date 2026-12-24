@@ -446,7 +446,7 @@ agent = client.beta.agents.create(
 )
 ```
 
-({{OPUS_NAME}} is the default advisor choice. It is a redacted advisor - the agent reads its advice server-side, but the client sees `[{"type": "redacted"}]`; see *Plaintext vs redacted delivery* below. For client-readable advice, a plaintext advisor such as `claude-opus-4-8` is valid only when the agent's own model is `claude-opus-4-8` or below - agents on {{OPUS_NAME}}, {{PREV_OPUS_NAME}}, {{SONNET_NAME}}, {{FABLE_NAME}}, {{MYTHOS_NAME}}, {{PREV_FABLE_NAME}}, or {{PREV_MYTHOS_NAME}} can only pair with redacted advisors, so client-readable advice is not available for them (pairing table: `shared/tool-use-concepts.md`). An agent on {{FABLE_NAME}} or {{MYTHOS_NAME}} accepts only `{{FABLE_ID}}` or `{{MYTHOS_ID}}` as its advisor, so set the advisor's `model` to one of them when you move the agent to those models.)
+({{OPUS_NAME}} is the default advisor choice. It is a redacted advisor - the agent reads its advice server-side, but the client sees `[{"type": "redacted"}]`; see *Plaintext vs redacted delivery* below. For client-readable advice, a plaintext advisor such as `claude-opus-4-8` is valid only when the agent's own model is `claude-opus-4-8` or below - agents on Claude Opus 5 and later, Claude Sonnet 5.5 and later, {{FABLE_NAME}}, {{MYTHOS_NAME}}, {{PREV_FABLE_NAME}}, or {{PREV_MYTHOS_NAME}} can only pair with redacted advisors, so client-readable advice is not available for them (pairing table: `shared/tool-use-concepts.md`). An agent on {{FABLE_NAME}} or {{MYTHOS_NAME}} accepts only `{{FABLE_ID}}` or `{{MYTHOS_ID}}` as its advisor, so set the advisor's `model` to one of them when you move the agent to those models.)
 
 **Rules:**
 - **Reserved name.** An enabled advisor reserves the name `anthropic.advisor` - listing an agent literally named `anthropic.advisor` is then a 400.
@@ -493,7 +493,7 @@ if event.evaluated_permission == "ask" and event.id not in confirmed:
 
 Send `user.custom_tool_result` the same way, when `shared/managed-agents-tools.md` § Custom Tools says to run the call. A workflow run's threads cross-post their calls too; answer those as each event arrives, without waiting for a `requires_action` idle (§ Dynamic workflows -> While a run is open).
 
-**`auto` in multiagent sessions.** Only your `user.message` events on the primary thread count as your intent under `auto`; nothing in a subagent's thread does (your client posts no messages there, and the coordinator's messages to the subagent don't count). The server can still read other text in the session, and it can influence a decision, even toward allowing a call. A call the server denies under `auto` is **not** cross-posted - its event and the error tool result appear only on the subagent's own thread stream, and the subagent keeps running.
+**`auto` in multiagent sessions.** Only what you send on the primary thread counts as your intent under `auto`: the text of your `user.message` events and the description in a `user.define_outcome` event. Nothing in a subagent's thread does (your client posts no messages there, and the coordinator's messages to the subagent don't count). The server can still read other text in the session, and it can influence a decision, even toward allowing a call. A call the server denies under `auto` is **not** cross-posted - its event and the error tool result appear only on the subagent's own thread stream, and the subagent keeps running.
 
 ---
 

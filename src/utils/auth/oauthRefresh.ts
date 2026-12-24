@@ -1,3 +1,5 @@
+import * as nodeFs from 'fs'
+import { rmSync } from 'fs'
 import { mkdir, readdir, rm, stat, unlink } from 'fs/promises'
 import { join, resolve } from 'path'
 import {
@@ -437,6 +439,71 @@ type OAuthRefreshLockSnapshot = {
   mtimeMs: number | undefined
 }
 
+/**
+ * Official 2.1.354 (#88): Remove a stale `.oauth_refresh.lock` directory using
+ * `rmSync(..., { recursive: true, force: true })` instead of `rmdirSync`, which
+ * throws `ENOTEMPTY` when a leftover file sits inside the lock folder.
+ */
+export function removeStaleOAuthRefreshLockDir(lockfilePath: string): void {
+  rmSync(lockfilePath, { recursive: true, force: true })
+}
+
+/**
+ * Official 2.1.354 (#88): Wrap lockfile fs so `rmdir` / `rmdirSync` recover
+ * from `ENOTEMPTY` on a stale `.oauth_refresh.lock` directory containing a
+ * leftover file (instead of causing every prompt to fail with 401).
+ */
+export function createOAuthRefreshLockFs(
+  baseFs: typeof nodeFs = nodeFs,
+): typeof nodeFs {
+  const tolerant = lockfile.createTimestampTolerantLockFs(baseFs)
+
+  const isOAuthLockPath = (p: nodeFs.PathLike): boolean =>
+    String(p).endsWith(OAUTH_REFRESH_LOCK_FILENAME)
+
+  const rmdir = ((path: nodeFs.PathLike, callback: nodeFs.NoParamCallback) => {
+    tolerant.rmdir(path, err => {
+      if (
+        err &&
+        (err.code === 'ENOTEMPTY' || err.code === 'EEXIST') &&
+        isOAuthLockPath(path)
+      ) {
+        try {
+          removeStaleOAuthRefreshLockDir(String(path))
+          callback(null)
+          return
+        } catch (rmErr) {
+          callback(rmErr as NodeJS.ErrnoException)
+          return
+        }
+      }
+      callback(err)
+    })
+  }) as typeof nodeFs.rmdir
+
+  const rmdirSync = ((path: nodeFs.PathLike) => {
+    try {
+      tolerant.rmdirSync(path)
+    } catch (err) {
+      const code = getErrnoCode(err)
+      if (
+        (code === 'ENOTEMPTY' || code === 'EEXIST') &&
+        isOAuthLockPath(path)
+      ) {
+        removeStaleOAuthRefreshLockDir(String(path))
+        return
+      }
+      throw err
+    }
+  }) as typeof nodeFs.rmdirSync
+
+  return {
+    ...tolerant,
+    rmdir,
+    rmdirSync,
+  }
+}
+
 function getOAuthRefreshLockOptions(
   claudeDir: string,
   onCompromisedCb?: () => void,
@@ -446,6 +513,7 @@ function getOAuthRefreshLockOptions(
     realpath: false as const,
     stale: 60_000,
     update: 5_000,
+    fs: createOAuthRefreshLockFs(),
     onCompromised: (err: Error) => {
       logForDebugging(`OAuth refresh lock compromised: ${err.message}`, {
         level: 'error',
@@ -691,6 +759,27 @@ async function checkAndRefreshOAuthTokenIfNeededImpl(
       })
       // densable 2.1.248 vp → "lock_timeout"; leftover boolean API throws Zye
       throw new OAuthRefreshLockTimeoutError()
+    }
+    // Official 2.1.354 (#88): If a leftover non-empty `.oauth_refresh.lock`
+    // directory triggers ENOTEMPTY, recursively remove it and retry once.
+    if (getErrnoCode(err) === 'ENOTEMPTY' && !takenOver) {
+      try {
+        removeStaleOAuthRefreshLockDir(lockOpts.lockfilePath)
+        logForDebugging(
+          'OAuth refresh lock: removed non-empty stale .oauth_refresh.lock directory and retrying',
+        )
+        return checkAndRefreshOAuthTokenIfNeededImpl(
+          0,
+          force,
+          credentials,
+          storageV5,
+          totalWaitMs,
+          undefined,
+          true,
+        )
+      } catch (cleanupErr) {
+        logError(cleanupErr)
+      }
     }
     logError(err)
     logEvent('tengu_oauth_token_refresh_lock_error', {

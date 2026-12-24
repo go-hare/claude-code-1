@@ -937,7 +937,7 @@ describe('Wave 1B (2.1.335–2.1.337) — Plugins CLI, Policy, Validation, MCP, 
     ).toBeNull()
   })
 
-  test('#134: claude plugin validate warns on files in bin/ folder', async () => {
+  test('#134 / 2.1.346: claude plugin validate reports files in bin/ folder as an informational note (not a warning under --strict)', async () => {
     const dir = await makeTempDir('wave337-bin-warn-')
     await mkdir(join(dir, '.claude-plugin'), { recursive: true })
     await mkdir(join(dir, 'bin'), { recursive: true })
@@ -954,16 +954,15 @@ describe('Wave 1B (2.1.335–2.1.337) — Plugins CLI, Policy, Validation, MCP, 
 
     const binRes = await validatePluginBinFolderWarning(dir)
     expect(binRes).not.toBeNull()
-    expect(
-      binRes!.warnings.some(
-        w => w.message === PLUGIN_BIN_FOLDER_WARNING_MESSAGE,
-      ),
-    ).toBe(true)
+    expect(binRes!.warnings).toEqual([])
+    expect(binRes!.notes).toContain(PLUGIN_BIN_FOLDER_WARNING_MESSAGE)
 
     const results = await validatePluginContents(dir)
     expect(
-      results.some(r =>
-        r.warnings.some(w => w.message === PLUGIN_BIN_FOLDER_WARNING_MESSAGE),
+      results.some(
+        r =>
+          r.warnings.length === 0 &&
+          (r.notes ?? []).includes(PLUGIN_BIN_FOLDER_WARNING_MESSAGE),
       ),
     ).toBe(true)
   })

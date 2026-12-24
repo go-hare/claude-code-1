@@ -923,6 +923,96 @@ export function checkDangerousAwkProgram(program: string): string | false {
   return false
 }
 
+export const FIND_PRUNE_DELETE_REFUSAL_MESSAGE =
+  "find: -prune does nothing with -delete, because -delete visits each folder's contents first. Nothing was deleted. Use -exec rm {} + in place of -delete."
+
+/**
+ * Official 2.1.353 (#161): refuse `find` commands that combine BOTH `-prune`
+ * and `-delete`. On macOS and Linux, `-delete` implies `-depth`, which visits
+ * directory contents before `-prune` can skip them and deletes inside pruned
+ * folders.
+ */
+function findTokensHavePruneAndDelete(tokens: readonly string[]): boolean {
+  if (tokens.length === 0) return false
+  const peeled = eutPeelArgv([...tokens], { wide: true })
+  if (peeled.length === 0) return false
+  const cmdName = basenameCommand(peeled[0]!).toLowerCase()
+  if (cmdName !== 'find' && cmdName !== 'gfind') return false
+
+  let sawPrune = false
+  let sawDelete = false
+  let inExec = false
+  for (let i = 1; i < peeled.length; i++) {
+    const tok = peeled[i]!
+    if (inExec) {
+      if (tok === ';' || tok === '+' || tok === '\\;') {
+        inExec = false
+      }
+      continue
+    }
+    if (
+      tok === '-exec' ||
+      tok === '-execdir' ||
+      tok === '-ok' ||
+      tok === '-okdir'
+    ) {
+      inExec = true
+      continue
+    }
+    if (tok === '-prune') {
+      sawPrune = true
+    } else if (tok === '-delete') {
+      sawDelete = true
+    }
+    if (sawPrune && sawDelete) return true
+  }
+  return false
+}
+
+export function checkFindPruneWithDelete(
+  command: string,
+): PermissionResult | null {
+  if (!command.includes('-prune') || !command.includes('-delete')) {
+    return null
+  }
+  const inspectText = (text: string): boolean => {
+    const units = splitCommand(text)
+    for (const unit of units.length > 0 ? units : [text]) {
+      const stripped = stripSafeWrappers(unit)
+      const parsed = tryParseShellCommand(stripped)
+      const tokens = parsed.success
+        ? parsed.tokens
+            .map(shellQuoteTokenText)
+            .filter((t): t is string => t !== null && t.length > 0)
+        : shellSplitTokens(stripped)
+      if (findTokensHavePruneAndDelete(tokens)) {
+        return true
+      }
+    }
+    return false
+  }
+
+  let matched = inspectText(command)
+  if (!matched) {
+    const { scripts } = extractShellDashCScripts(command)
+    for (const script of scripts) {
+      if (inspectText(script)) {
+        matched = true
+        break
+      }
+    }
+  }
+  if (!matched) return null
+  return {
+    behavior: 'deny',
+    message: FIND_PRUNE_DELETE_REFUSAL_MESSAGE,
+    decisionReason: {
+      type: 'other',
+      reason: FIND_PRUNE_DELETE_REFUSAL_MESSAGE,
+    },
+  }
+}
+
 export function checkDangerousAwkInCommand(
   command: string,
 ): PermissionResult | null {

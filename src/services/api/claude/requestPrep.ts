@@ -119,9 +119,19 @@ import {
 } from '../../../utils/systemPromptType.js'
 import {
   isBetaTracingEnabled,
+  isEnhancedTelemetryEnabled,
   type LLMRequestNewContext,
   startLLMRequestSpan,
 } from '../../../utils/telemetry/sessionTracing.js'
+import {
+  isSystemPromptLoggingEnabled,
+  isToolDetailsLoggingEnabled,
+} from '../../../utils/telemetry/events.js'
+import {
+  getBootstrapSession,
+  RootSessionSlot,
+} from '../../../utils/sessionRoot.js'
+import { getSettings_DEPRECATED } from '../../../utils/settings/settings.js'
 import {
   applyThinkingStripPlanToMessages,
   buildThinkingStripPlanFromMessages,
@@ -171,6 +181,48 @@ const autoModeStateModule = feature('TRANSCRIPT_CLASSIFIER')
  * (OpenAI/Gemini/Grok short-circuit after this step, before Anthropic-specific
  * system prompt caching and beta latches).
  */
+/**
+ * Official 2.1.354 (#60): Per-session fast-mode toggle-off latch so switching
+ * fast mode off clears it immediately for the rest of the turn and for any
+ * subagents spawned from this session.
+ */
+const sessionFastModeDisabledSlot = new RootSessionSlot<{ disabled: boolean }>(
+  () => ({ disabled: false }),
+)
+
+export function setSessionFastModeDisabled(disabled: boolean): void {
+  sessionFastModeDisabledSlot.of(getBootstrapSession()).disabled = disabled
+}
+
+export function isSessionFastModeDisabled(): boolean {
+  return (
+    sessionFastModeDisabledSlot.peek(getBootstrapSession())?.disabled === true
+  )
+}
+
+export function resolveEffectiveFastModeForRequest(
+  requestedFastMode: boolean | undefined,
+  getFastMode?: () => boolean | undefined,
+): boolean {
+  if (isSessionFastModeDisabled()) {
+    return false
+  }
+  if (getFastMode !== undefined) {
+    const live = getFastMode()
+    if (live === false) {
+      return false
+    }
+  }
+  try {
+    if ((getSettings_DEPRECATED() || {}).fastMode === false) {
+      return false
+    }
+  } catch {
+    // settings optional in isolated tests
+  }
+  return Boolean(requestedFastMode)
+}
+
 export async function prepareNormalizedMessagesAndTools(
   messages: Message[],
   tools: Tools,
@@ -828,7 +880,7 @@ export function prepareAnthropicRequestContext(params: {
     isFastModeAvailable() &&
     !isFastModeCooldown() &&
     isFastModeSupportedByModel(options.model) &&
-    !!options.fastMode
+    resolveEffectiveFastModeForRequest(options.fastMode, options.getFastMode)
 
   // Sticky-on latches for dynamic beta headers. Each header, once first
   // sent, keeps being sent for the rest of the session so mid-session
@@ -930,13 +982,39 @@ export function prepareAnthropicRequestContext(params: {
     })
   }
 
-  const newContext: LLMRequestNewContext | undefined = isBetaTracingEnabled()
-    ? {
-        systemPrompt: systemPrompt.join('\n\n'),
-        querySource: options.querySource,
-        tools: jsonStringify(allTools),
-      }
-    : undefined
+  const includeBetaContext = isBetaTracingEnabled()
+  const includeSystemPromptContext =
+    includeBetaContext ||
+    (isEnhancedTelemetryEnabled() && isSystemPromptLoggingEnabled())
+  const includeToolNamesContext =
+    includeBetaContext ||
+    (isEnhancedTelemetryEnabled() && isToolDetailsLoggingEnabled())
+  const newContext: LLMRequestNewContext | undefined =
+    includeBetaContext || includeSystemPromptContext || includeToolNamesContext
+      ? {
+          querySource: options.querySource,
+          ...(includeSystemPromptContext
+            ? {
+                systemPrompt: systemPrompt.join('\n\n'),
+                ...(options.hasAppendSystemPrompt
+                  ? { appendSystemPrompt: systemPrompt.at(-1) }
+                  : {}),
+              }
+            : {}),
+          ...(includeBetaContext ? { tools: jsonStringify(allTools) } : {}),
+          ...(includeToolNamesContext
+            ? {
+                toolNames: allTools
+                  .map(t =>
+                    'name' in t && typeof t.name === 'string'
+                      ? t.name
+                      : undefined,
+                  )
+                  .filter((n): n is string => Boolean(n)),
+              }
+            : {}),
+        }
+      : undefined
 
   // Capture the span so we can pass it to endLLMRequestSpan later
   // This ensures responses are matched to the correct request when multiple requests run in parallel

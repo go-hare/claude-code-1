@@ -41,7 +41,7 @@ response=$(curl -s https://api.anthropic.com/v1/messages \
   -d '{"model":"{{OPUS_ID}}","max_tokens":16000,"messages":[{"role":"user","content":"Hello"}]}')
 
 # Print the first text block (-r strips the JSON quotes)
-echo "$response" | jq -r '.content[0].text'
+echo "$response" | jq -r 'first(.content[] | select(.type == "text")).text'
 
 # Read usage fields
 input_tokens=$(echo "$response" | jq -r '.usage.input_tokens')
@@ -182,13 +182,13 @@ For 1-hour TTL: `"cache_control": {"type": "ephemeral", "ttl": "1h"}`. Top-level
 
 ## Extended Thinking
 
-> **Fable / Mythos 5/5.1/5.2, {{OPUS_NAME}}, {{PREV_OPUS_NAME}}, Opus 4.8, Opus 4.7, Opus 4.6, and Sonnet 4.6:** Use adaptive thinking. `budget_tokens` is removed on Fable / Mythos 5/5.1/5.2, {{OPUS_NAME}}, {{PREV_OPUS_NAME}}, Opus 4.8, and 4.7 (400 if sent); deprecated on Opus 4.6 and Sonnet 4.6.
-> **{{OPUS_NAME}}:** thinking is always on - omit `thinking` (or send `{"type": "adaptive"}`, which is equivalent); `{"type": "disabled"}` returns a 400 at every effort, as does a thinking budget. Control depth with `output_config.effort` instead - the default is `medium` on this model, where {{PREV_OPUS_NAME}} defaults to `high`.
-> **{{PREV_OPUS_NAME}}:** thinking is on by default - omitting `"thinking"` runs adaptive (`{"type": "adaptive"}` is equivalent), unlike Opus 4.8/4.7 where omitting it meant no thinking. `{"type": "disabled"}` is accepted only at effort `high` or lower; pairing it with `xhigh`/`max` returns a 400.
+> **Fable / Mythos 5/5.1/5.2, Opus 4.6+, and Sonnet 4.6+:** Use adaptive thinking. `budget_tokens` is removed on Fable / Mythos 5/5.1/5.2, Opus 4.7+, and Sonnet 5+ (400 if sent); deprecated on Opus 4.6 and Sonnet 4.6.
+> **{{OPUS_NAME}}, {{SONNET_NAME}}, {{PREV_OPUS_NAME}}:** thinking is always on - omit `thinking` (or send `{"type": "adaptive"}`, which is equivalent); `{"type": "disabled"}` returns a 400 at every effort, as does a thinking budget. Control depth with `output_config.effort` instead - the default is `medium` on these, where Claude Opus 5 defaults to `high`.
+> **Claude Opus 5:** thinking is on by default - omitting `"thinking"` runs adaptive (`{"type": "adaptive"}` is equivalent), unlike Opus 4.8/4.7 where omitting it meant no thinking. `{"type": "disabled"}` is accepted only at effort `high` or lower; pairing it with `xhigh`/`max` returns a 400.
 > **Older models:** Use `"type": "enabled"` with `"budget_tokens": N` (must be < `max_tokens`, min 1024).
 
 ```bash
-# Fable / Mythos 5/5.1/5.2 / {{OPUS_NAME}} / {{PREV_OPUS_NAME}} / Opus 4.8 / 4.7 / 4.6: adaptive thinking (recommended)
+# Fable / Mythos 5/5.1/5.2 / Opus 4.6+: adaptive thinking (recommended)
 curl https://api.anthropic.com/v1/messages \
   -H "Content-Type: application/json" \
   -H "x-api-key: $ANTHROPIC_API_KEY" \
@@ -203,7 +203,7 @@ curl https://api.anthropic.com/v1/messages \
     "output_config": {
       "effort": "high"
     },
-    "messages": [{"role": "user", "content": "Solve this step by step..."}]
+    "messages": [{"role": "user", "content": "What is 27 * 453?"}]
   }'
 ```
 
@@ -243,7 +243,7 @@ if [ "$(echo "$response" | jq -r '.stop_reason')" != "refusal" ] && \
 fi
 ```
 
-This array form takes `server-side-fallback-2026-06-01` or `-2026-07-01`; the `fallbacks: "default"` scalar form needs `-2026-07-01` (see `shared/model-migration.md` -> Migrating to {{PREV_OPUS_NAME}} -> New API features). Any other `server-side-fallback-*` value returns a 400. The Batches API rejects the parameter. It is unavailable on Amazon Bedrock, Vertex AI and Microsoft Foundry, and the docs don't list it for Claude Platform on AWS. Full semantics (sticky routing, billing, streaming, echoing fallback turns back): `shared/model-migration.md` -> Migrating to {{PREV_FABLE_NAME}} -> `refusal` stop reason.
+This array form takes `server-side-fallback-2026-06-01` or `-2026-07-01`; the `fallbacks: "default"` scalar form needs `-2026-07-01` (see `shared/model-migration.md` -> Migrating to Claude Opus 5 -> New API features). Any other `server-side-fallback-*` value returns a 400. The Batches API rejects the parameter. It is unavailable on Amazon Bedrock, Vertex AI and Microsoft Foundry, and the docs don't list it for Claude Platform on AWS. Full semantics (sticky routing, billing, streaming, echoing fallback turns back): `shared/model-migration.md` -> Migrating to {{PREV_FABLE_NAME}} -> `refusal` stop reason.
 
 ---
 
@@ -255,3 +255,4 @@ This array form takes `server-side-fallback-2026-06-01` or `-2026-07-01`; the `f
 | `x-api-key`         | Your API key       | Authentication             |
 | `anthropic-version` | `2026-10-21`       | Required (API version)     |
 | `anthropic-beta`    | Beta feature IDs   | Required for beta features |
+| `anthropic-workspace-id` | `wrkspc_...` | Required for a key scoped to the whole organization (not on Admin API requests, which refuse it) |

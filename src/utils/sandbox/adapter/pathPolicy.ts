@@ -9,6 +9,8 @@ import type {
   SandboxRuntimeConfig,
 } from '@anthropic-ai/sandbox-runtime'
 import {
+  accessSync,
+  constants as fsConstants,
   lstatSync,
   mkdirSync,
   readdirSync,
@@ -17,7 +19,7 @@ import {
   statSync,
 } from 'fs'
 import { homedir } from 'os'
-import { dirname, isAbsolute, join, resolve } from 'path'
+import { dirname, isAbsolute, join, normalize, resolve } from 'path'
 import {
   getInlinePlugins,
   getInlinePluginsNoMcp,
@@ -459,6 +461,38 @@ export function resolvePathPatternForSandbox(
  * densable `awo`/`c2t` (2.1.224 #10): expand then Mmr strip trailing slash so
  * `denyRead: "~/.aws/"` is not silently bypassable on Linux/macOS.
  */
+/**
+ * Official 2.1.349: expand a path while preserving trailing spaces on macOS,
+ * Linux, and WSL. `expandPath()` calls `.trim()`, which would turn
+ * `"/tmp/dir "` into `"/tmp/dir"` and silently widen `allowRead`/`allowWrite`
+ * to a different path.
+ */
+function expandPathPreservingTrailingSpaces(
+  pattern: string,
+  baseDir: string,
+): string {
+  const plat = getPlatform()
+  if (plat === 'windows') {
+    return expandPath(pattern, baseDir)
+  }
+  const trailingMatch = /([ ]+)$/.exec(pattern)
+  if (!trailingMatch) {
+    return expandPath(pattern, baseDir)
+  }
+  const trailingSpaces = trailingMatch[1]!
+  const withoutTrailing = pattern.slice(0, -trailingSpaces.length)
+  if (withoutTrailing.trim().length === 0) {
+    return expandPath(pattern, baseDir)
+  }
+  if (withoutTrailing.startsWith('~/')) {
+    return `${join(homedir(), withoutTrailing.slice(2)).normalize('NFC')}${trailingSpaces}`
+  }
+  if (isAbsolute(withoutTrailing)) {
+    return `${normalize(withoutTrailing).normalize('NFC')}${trailingSpaces}`
+  }
+  return `${resolve(baseDir, withoutTrailing).normalize('NFC')}${trailingSpaces}`
+}
+
 export function resolveSandboxFilesystemPath(
   pattern: string,
   source: SettingSource,
@@ -469,8 +503,111 @@ export function resolveSandboxFilesystemPath(
     return stripTrailingSlashForSandbox(pattern.slice(1))
   }
   return stripTrailingSlashForSandbox(
-    expandPath(pattern, getSettingsRootPathForSource(source)),
+    expandPathPreservingTrailingSpaces(
+      pattern,
+      getSettingsRootPathForSource(source),
+    ),
   )
+}
+
+/**
+ * Official 2.1.354: collect resolved `sandbox.filesystem.ask` paths across all
+ * enabled settings sources.
+ */
+export function resolveSandboxFilesystemAskPaths(): string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const source of SETTING_SOURCES) {
+    if (!isSettingSourceEnabled(source)) continue
+    const askList = getSettingsForSource(source)?.sandbox?.filesystem?.ask
+    if (!askList || askList.length === 0) continue
+    for (const raw of askList) {
+      if (typeof raw !== 'string' || raw.length === 0) continue
+      const resolved = resolveSandboxFilesystemPath(raw, source)
+      if (!seen.has(resolved)) {
+        seen.add(resolved)
+        out.push(resolved)
+      }
+    }
+  }
+  return out
+}
+
+function globPatternMatchesPath(pattern: string, target: string): boolean {
+  let out = '^'
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!
+    if (ch === '*') {
+      if (pattern[i + 1] === '*') {
+        if (pattern[i + 2] === '/') {
+          out += '(?:.*/)?'
+          i += 2
+        } else {
+          out += '.*'
+          i += 1
+        }
+      } else {
+        out += '[^/]*'
+      }
+    } else if (ch === '?') {
+      out += '[^/]'
+    } else if ('\\^$.|+()[]{}'.includes(ch)) {
+      out += `\\${ch}`
+    } else {
+      out += ch
+    }
+  }
+  out += '$'
+  return new RegExp(out).test(target)
+}
+
+/**
+ * Official 2.1.354: returns the matching `sandbox.filesystem.ask` rule path if
+ * `targetPath` falls under (or matches) any configured `filesystem.ask` entry.
+ */
+export function matchSandboxFilesystemAskPath(
+  targetPath: string,
+  askPaths: readonly string[] = resolveSandboxFilesystemAskPaths(),
+): string | null {
+  if (!targetPath || askPaths.length === 0) return null
+  const normalizedTarget = stripTrailingSlashForSandbox(
+    expandPathPreservingTrailingSpaces(targetPath, getOriginalCwd()),
+  )
+  let realTarget: string | undefined
+  try {
+    // eslint-disable-next-line custom-rules/no-sync-fs -- sync permission check
+    realTarget = stripTrailingSlashForSandbox(realpathSync(normalizedTarget))
+  } catch {
+    // path may not exist yet
+  }
+  const candidates =
+    realTarget && realTarget !== normalizedTarget
+      ? [normalizedTarget, realTarget]
+      : [normalizedTarget]
+
+  for (const rulePath of askPaths) {
+    if (!rulePath) continue
+    const cleanRule = stripTrailingSlashForSandbox(rulePath)
+    const hasGlob =
+      cleanRule.includes('*') ||
+      cleanRule.includes('?') ||
+      cleanRule.includes('[')
+    for (const candidate of candidates) {
+      if (hasGlob) {
+        if (globPatternMatchesPath(cleanRule, candidate)) {
+          return rulePath
+        }
+        continue
+      }
+      if (
+        candidate === cleanRule ||
+        candidate.startsWith(cleanRule === '/' ? '/' : `${cleanRule}/`)
+      ) {
+        return rulePath
+      }
+    }
+  }
+  return null
 }
 
 /**
@@ -766,6 +903,7 @@ export const SANDBOX_NETWORK_BYPASS_KEYS = [
   'allowUnixSockets',
   'allowAllUnixSockets',
   'allowLocalBinding',
+  'allowLocalPorts',
   'allowMachLookup',
   'httpProxyPort',
   'socksProxyPort',
@@ -918,6 +1056,59 @@ export function resolveSandboxRipgrep():
 }
 
 /**
+ * Official 2.1.346: standard system directories searched for Linux `bwrap` and
+ * `socat` binaries, ignoring untrusted `PATH` overrides unless overridden by
+ * managed `sandbox.bwrapPath` / `sandbox.socatPath`.
+ */
+export const SYSTEM_SANDBOX_BIN_DIRS = [
+  '/usr/bin',
+  '/bin',
+  '/usr/sbin',
+  '/sbin',
+  '/usr/local/bin',
+  '/run/current-system/sw/bin',
+] as const
+
+function defaultIsExecutableFile(filePath: string): boolean {
+  try {
+    // eslint-disable-next-line custom-rules/no-sync-fs -- sync sandbox probe
+    if (!statSync(filePath).isFile()) return false
+    // eslint-disable-next-line custom-rules/no-sync-fs -- sync sandbox probe
+    accessSync(filePath, fsConstants.X_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Official 2.1.346: resolve `bwrap` or `socat` on Linux/WSL using managed
+ * policy override first, then pinned system directories (never untrusted PATH).
+ */
+export function resolvePinnedSystemSandboxBinary(
+  name: 'bwrap' | 'socat',
+  opts?: {
+    managedOverride?: string
+    systemDirs?: readonly string[]
+    isExecutable?: (p: string) => boolean
+  },
+): string | undefined {
+  const override = opts?.managedOverride?.trim()
+  if (override && override.length > 0) {
+    return override
+  }
+  const dirs = opts?.systemDirs ?? SYSTEM_SANDBOX_BIN_DIRS
+  const checkExec = opts?.isExecutable ?? defaultIsExecutableFile
+  for (const dir of dirs) {
+    const candidate = join(dir, name)
+    if (checkExec(candidate)) {
+      return candidate
+    }
+  }
+  return undefined
+}
+
+/**
  * densable XEn — sandbox.bwrapPath from managed/policy tiers only.
  * Project/user/flag ignored (schema: admin-controlled managed settings).
  */
@@ -932,6 +1123,38 @@ export function resolveSandboxBwrapPath(): string | undefined {
 export function resolveSandboxSocatPath(): string | undefined {
   const v = getSettingsForSource('policySettings')?.sandbox?.socatPath
   return typeof v === 'string' && v.length > 0 ? v : undefined
+}
+
+/**
+ * Official 2.1.346: effective `bwrap` binary path for Linux/WSL — prefers
+ * managed `policySettings.sandbox.bwrapPath`, otherwise probes pinned system
+ * directories (ignoring untrusted `PATH` entries).
+ */
+export function resolveEffectiveSandboxBwrapPath(opts?: {
+  systemDirs?: readonly string[]
+  isExecutable?: (p: string) => boolean
+}): string | undefined {
+  return resolvePinnedSystemSandboxBinary('bwrap', {
+    managedOverride: resolveSandboxBwrapPath(),
+    systemDirs: opts?.systemDirs,
+    isExecutable: opts?.isExecutable,
+  })
+}
+
+/**
+ * Official 2.1.346: effective `socat` binary path for Linux/WSL — prefers
+ * managed `policySettings.sandbox.socatPath`, otherwise probes pinned system
+ * directories (ignoring untrusted `PATH` entries).
+ */
+export function resolveEffectiveSandboxSocatPath(opts?: {
+  systemDirs?: readonly string[]
+  isExecutable?: (p: string) => boolean
+}): string | undefined {
+  return resolvePinnedSystemSandboxBinary('socat', {
+    managedOverride: resolveSandboxSocatPath(),
+    systemDirs: opts?.systemDirs,
+    isExecutable: opts?.isExecutable,
+  })
 }
 
 /**

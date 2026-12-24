@@ -35,7 +35,11 @@ import {
   createPermissionRequestMessage,
   getRuleByContentsForToolName,
 } from 'src/utils/permissions/permissions.js'
-import { SandboxManager } from 'src/utils/sandbox/sandbox-adapter.js'
+import {
+  getSandboxFilesystemAskPaths,
+  matchSandboxFilesystemAskPath,
+  SandboxManager,
+} from 'src/utils/sandbox/sandbox-adapter.js'
 import {
   checkPathConstraints,
   validateOutputRedirections,
@@ -469,6 +473,70 @@ export function hasNonSandboxOverridableAsk(
 }
 
 /**
+ * Official 2.1.354: check whether a sandboxed Bash command references any path
+ * listed in `sandbox.filesystem.ask`. When matched, return an explicit `'ask'`
+ * decision so sandboxed commands prompt before opening those paths.
+ */
+export function checkSandboxFilesystemAskPaths(
+  input: BashToolInput,
+  cwd: string = getCwd(),
+  askPathsOverride?: readonly string[],
+): PermissionResult | null {
+  const askPaths = askPathsOverride ?? getSandboxFilesystemAskPaths()
+  if (askPaths.length === 0) return null
+  if (
+    askPathsOverride === undefined &&
+    (!SandboxManager.isSandboxingEnabled() || !shouldUseSandbox(input))
+  ) {
+    return null
+  }
+  const command = input.command
+  const parsed = tryParseShellCommand(command)
+  const rawTokens: string[] = []
+  if (parsed.success) {
+    for (const tok of parsed.tokens) {
+      if (typeof tok === 'string' && tok.length > 0) {
+        rawTokens.push(tok)
+      }
+    }
+  } else {
+    rawTokens.push(...command.split(/\s+/).filter(Boolean))
+  }
+
+  for (const raw of rawTokens) {
+    // Strip leading redirection prefixes (e.g. `</secret/file`, `>>/secret/file`)
+    // and `--flag=value` prefixes
+    const cleaned = raw
+      .replace(/^[\d&]*[<>]{1,2}/, '')
+      .replace(/^--?[A-Za-z0-9_-]+=/, '')
+      .replace(/^['"]|['"]$/g, '')
+    if (!cleaned || cleaned.startsWith('-')) continue
+    // Candidate path if absolute, tilde, relative with slash, or direct filename
+    const candidate =
+      cleaned.startsWith('/') || cleaned.startsWith('~')
+        ? cleaned
+        : resolvePath(cwd, cleaned)
+    const matched = matchSandboxFilesystemAskPath(candidate, askPaths)
+    if (matched !== null) {
+      const reason = `Sandboxed command accesses "${matched}" listed in sandbox.filesystem.ask and requires approval`
+      return {
+        behavior: 'ask',
+        message: createPermissionRequestMessage(BASH_TOOL_NAME, {
+          type: 'other',
+          reason,
+        }),
+        decisionReason: {
+          type: 'other',
+          reason,
+        },
+        suppressAlwaysAllowRule: true,
+      }
+    }
+  }
+  return null
+}
+
+/**
  * Checks if a command should be auto-allowed when sandboxed.
  * Returns early if there are explicit deny/ask rules that should be respected.
  *
@@ -627,6 +695,13 @@ export function checkSandboxAutoAllow(
       message:
         'Command sets environment variables or opens a network device and cannot be sandbox auto-allowed',
     }
+  }
+
+  // Official 2.1.354: never sandbox-auto-allow commands accessing
+  // `sandbox.filesystem.ask` paths — prompt the user first.
+  const fsAskResult = checkSandboxFilesystemAskPaths(input)
+  if (fsAskResult !== null) {
+    return fsAskResult
   }
 
   // No explicit rules, so auto-allow with sandbox

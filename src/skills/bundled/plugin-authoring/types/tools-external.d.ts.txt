@@ -56,6 +56,7 @@ declare module 'claude-code' {
       root?: string
       limit?: number
       page_token?: string
+      search?: string
       scope?: "mine" | "shared" | "all"
       title?: string
       description?: string
@@ -71,6 +72,7 @@ declare module 'claude-code' {
       text?: string
       cursor?: string
       acknowledge_duplicate?: boolean
+      asked_in?: "chat"
       out_dir?: string
       path?: string
       paths?: string[]
@@ -88,6 +90,7 @@ declare module 'claude-code' {
       text?: string
       cursor?: string
       acknowledge_duplicate?: boolean
+      asked_in?: "chat"
       on?: boolean
       replies?: boolean
     }
@@ -141,6 +144,13 @@ declare module 'claude-code' {
       description?: string
       run_in_background?: boolean
       dangerouslyDisableSandbox?: boolean
+    }
+    CodeHost: {
+      action: "reply" | "resolve" | "summary" | "rerun"
+      request: string
+      thread?: string
+      text?: string
+      check?: string
     }
     CronCreate: {
       cron: string
@@ -316,6 +326,7 @@ declare module 'claude-code' {
         protocols?: string[]
       }
     }
+    NoReplyNeeded: {}
     NotebookEdit: {
       notebook_path: string
       cell_id?: string
@@ -325,6 +336,10 @@ declare module 'claude-code' {
     }
     OfferChromeSetup: {
       reason?: string
+    }
+    OtherAgentsCheck: {
+      tool_use_id: string
+      ids: string
     }
     PauseGoal: {
       reason: string
@@ -422,6 +437,9 @@ declare module 'claude-code' {
       pages?: string
       allow_large?: boolean
     }
+    read_app_message: {
+      widget_id?: string
+    }
     ReadMcpResourceDirTool: {
       server: string
       uri: string
@@ -454,12 +472,62 @@ declare module 'claude-code' {
         failure_scenario: string
         category?: string
         severity?: "important" | "pre_existing" | "nit"
+        branch?: string
         verdict?: "CONFIRMED" | "PLAUSIBLE"
         outcome?: "fixed" | "skipped" | "no_change_needed"
       }>
     }
     request_computer: {
       task?: unknown
+    }
+    SavePlugin: {
+      path: string
+      description?: string
+      shown?: string[]
+      question?: {
+        digest: string
+        title: string
+        organization: {
+          id: string
+          name?: string
+        }
+        plugin: {
+          name: string
+          version?: string
+        }
+        folder: string
+        mode: "new" | "replace"
+        steps: string[]
+        warnings: string[]
+        writes?: {
+          path: string
+          text: string
+        }
+        sends: {
+          files: number
+          bytes: number
+        }
+        files: Array<{
+          path: string
+          bytes: number
+          sha256: string
+          runs: boolean
+        }>
+        staying: number
+        stays: Array<{
+          path: string
+          why: "link" | "hard-link" | "ignored" | "secret" | "never" | "generated" | "special" | "backslash"
+          words: string
+        }>
+        list: {
+          sha256: string
+          path?: string
+        }
+        unnamed?: {
+          files: number
+          stays: number
+        }
+      }
     }
     ScheduleWakeup: {
       delaySeconds?: number
@@ -510,14 +578,6 @@ declare module 'claude-code' {
     self_hosted_runner_tail_log: {
       log_path: string
       bytes?: number
-    }
-    SendFeedback: {
-      type: "bug" | "idea" | "missing_capability"
-      title: string
-      details: string
-      area?: string
-      failure_mode?: "instruction_following" | "destructive_actions" | "code_quality" | "repetition_and_looping" | "model_regression" | "overconfidence_and_hallucination" | "context_and_memory" | "overeager" | "over_correction" | "stopping_short" | "dispute_or_decline" | "subagent_overspawn" | "tone_or_preachiness" | "excessive_questions" | "unwanted_scope" | "other"
-      task_category?: "code_edit" | "debug" | "explain" | "plan" | "shell" | "search" | "review" | "other"
     }
     SendFile: {
       to: string
@@ -605,6 +665,10 @@ declare module 'claude-code' {
       contextLabel?: string
       trigger?: "user_asked" | "proactive"
     }
+    SwitchModel: {
+      model?: string
+      effort?: "low" | "medium" | "high" | "xhigh" | "max"
+    }
     TaskCreate: {
       subject: string
       description: string
@@ -629,6 +693,18 @@ declare module 'claude-code' {
       addBlockedBy?: string[]
       owner?: string
       metadata?: {}
+    }
+    ThreadsReadMessages: {
+      action: "new" | "list" | "search" | "read"
+      pattern?: string
+      address?: string
+      offset?: number
+      limit?: number
+    }
+    ThreadsSendMessage: {
+      to: string
+      message: string
+      last_message?: boolean
     }
     TodoWrite: {
       todos: Array<{
@@ -692,11 +768,20 @@ declare module 'claude-code' {
       harnessNoteCount?: number
       harnessTailCount?: number
       savedFilesNote?: string
+      pageCounts?: {
+        tried: number
+        missed: number
+      }
       turnLimit?: {
         turns: number
         note: string
       }
       noReportNote?: string
+      reportPointer?: {
+        note: string
+        flagged: boolean
+        laterReportNote?: string
+      }
       adviceNotes?: string[]
       harnessSectionHash?: string
       agentType?: string
@@ -912,6 +997,7 @@ declare module 'claude-code' {
       audience?: string
       folder_audience?: "others" | "unknown"
       outsiders_invited?: true
+      created_this_turn?: true
       seq?: number
       unchanged?: true
       merged_over?: {
@@ -972,6 +1058,10 @@ declare module 'claude-code' {
       pins_enabled?: boolean
       scope?: "shared" | "all"
       external_listed?: true
+      search?: {
+        text?: string
+        foreign?: true
+      }
     } | {
       read: {
         url: string
@@ -1191,6 +1281,7 @@ declare module 'claude-code' {
         resolved_degraded?: boolean
         resolved_by_claude?: boolean
         claude_activated: boolean
+        claude_may_reply?: true
         activated_degraded?: boolean
         carried?: boolean
         anchor_path?: string
@@ -1533,6 +1624,17 @@ declare module 'claude-code' {
           name: string
           level: "view" | "commenter" | "interact" | "edit"
           agents?: string
+        }
+        shared_with?: {
+          people: Array<{
+            name: string
+            level?: "viewer" | "commenter" | "contributor" | "editor" | "manager"
+          }>
+          groups: Array<{
+            name: string
+            level?: "viewer" | "commenter" | "contributor" | "editor" | "manager"
+          }>
+          unnamed: number
         }
         cowritten?: true
         outside_writer?: true
@@ -1806,6 +1908,7 @@ declare module 'claude-code' {
       audience?: string
       folder_audience?: "others" | "unknown"
       outsiders_invited?: true
+      created_this_turn?: true
       seq?: number
       unchanged?: true
       merged_over?: {
@@ -1866,6 +1969,10 @@ declare module 'claude-code' {
       pins_enabled?: boolean
       scope?: "shared" | "all"
       external_listed?: true
+      search?: {
+        text?: string
+        foreign?: true
+      }
     } | {
       read: {
         url: string
@@ -2085,6 +2192,7 @@ declare module 'claude-code' {
         resolved_degraded?: boolean
         resolved_by_claude?: boolean
         claude_activated: boolean
+        claude_may_reply?: true
         activated_degraded?: boolean
         carried?: boolean
         anchor_path?: string
@@ -2427,6 +2535,17 @@ declare module 'claude-code' {
           name: string
           level: "view" | "commenter" | "interact" | "edit"
           agents?: string
+        }
+        shared_with?: {
+          people: Array<{
+            name: string
+            level?: "viewer" | "commenter" | "contributor" | "editor" | "manager"
+          }>
+          groups: Array<{
+            name: string
+            level?: "viewer" | "commenter" | "contributor" | "editor" | "manager"
+          }>
+          unnamed: number
         }
         cowritten?: true
         outside_writer?: true
@@ -2700,6 +2819,7 @@ declare module 'claude-code' {
       audience?: string
       folder_audience?: "others" | "unknown"
       outsiders_invited?: true
+      created_this_turn?: true
       seq?: number
       unchanged?: true
       merged_over?: {
@@ -2760,6 +2880,10 @@ declare module 'claude-code' {
       pins_enabled?: boolean
       scope?: "shared" | "all"
       external_listed?: true
+      search?: {
+        text?: string
+        foreign?: true
+      }
     } | {
       read: {
         url: string
@@ -2979,6 +3103,7 @@ declare module 'claude-code' {
         resolved_degraded?: boolean
         resolved_by_claude?: boolean
         claude_activated: boolean
+        claude_may_reply?: true
         activated_degraded?: boolean
         carried?: boolean
         anchor_path?: string
@@ -3321,6 +3446,17 @@ declare module 'claude-code' {
           name: string
           level: "view" | "commenter" | "interact" | "edit"
           agents?: string
+        }
+        shared_with?: {
+          people: Array<{
+            name: string
+            level?: "viewer" | "commenter" | "contributor" | "editor" | "manager"
+          }>
+          groups: Array<{
+            name: string
+            level?: "viewer" | "commenter" | "contributor" | "editor" | "manager"
+          }>
+          unnamed: number
         }
         cowritten?: true
         outside_writer?: true
@@ -3594,6 +3730,7 @@ declare module 'claude-code' {
       audience?: string
       folder_audience?: "others" | "unknown"
       outsiders_invited?: true
+      created_this_turn?: true
       seq?: number
       unchanged?: true
       merged_over?: {
@@ -3654,6 +3791,10 @@ declare module 'claude-code' {
       pins_enabled?: boolean
       scope?: "shared" | "all"
       external_listed?: true
+      search?: {
+        text?: string
+        foreign?: true
+      }
     } | {
       read: {
         url: string
@@ -3873,6 +4014,7 @@ declare module 'claude-code' {
         resolved_degraded?: boolean
         resolved_by_claude?: boolean
         claude_activated: boolean
+        claude_may_reply?: true
         activated_degraded?: boolean
         carried?: boolean
         anchor_path?: string
@@ -4216,6 +4358,17 @@ declare module 'claude-code' {
           level: "view" | "commenter" | "interact" | "edit"
           agents?: string
         }
+        shared_with?: {
+          people: Array<{
+            name: string
+            level?: "viewer" | "commenter" | "contributor" | "editor" | "manager"
+          }>
+          groups: Array<{
+            name: string
+            level?: "viewer" | "commenter" | "contributor" | "editor" | "manager"
+          }>
+          unnamed: number
+        }
         cowritten?: true
         outside_writer?: true
         public_read?: true
@@ -4403,16 +4556,21 @@ declare module 'claude-code' {
       backgroundedAfterJob?: true
       timedOutAfterMs?: number
       backgroundTimeoutCutToMs?: number
+      backgroundLimitMs?: number
       subagentCapApplied?: true
+      offersWaitCommand?: true
+      mainAgentCapApplied?: true
       backgroundCwdHint?: string
       backgroundEndsWithFinalResponse?: true
       backgroundWakesOwner?: true
       dangerouslyDisableSandbox?: boolean
       returnCodeInterpretation?: string
+      exitMeaning?: "no_match" | "condition_false" | "files_differ" | "partly_inaccessible"
       noOutputExpected?: boolean
       structuredContent?: unknown[]
       persistedOutputPath?: string
       persistedOutputSize?: number
+      unsavedOutputNote?: string
       stdoutHoldsOutputEnd?: boolean
       memoryLimitNote?: string
       triggeredNote?: string
@@ -4464,7 +4622,15 @@ declare module 'claude-code' {
         shared?: true
       }
       viewedImagePaths?: string[]
+      savedMemories?: {
+        added: number
+        updated: number
+      }
       hiddenRunFailure?: "tests" | "other"
+    }
+    CodeHost: {
+      isDone: boolean
+      words: string
     }
     CronCreate: {
       id: string
@@ -4610,6 +4776,7 @@ declare module 'claude-code' {
     ExitPlanMode: {
       plan: string | null
       isAgent: boolean
+      reportsToCaller?: boolean
       filePath?: string
       hasTaskTool?: boolean
       planWasEdited?: boolean
@@ -4626,6 +4793,8 @@ declare module 'claude-code' {
       discardedCommits?: number
       restoredCwd?: string
       originalCwdMissing?: boolean
+      removed?: boolean
+      removalNote?: string
       message: string
       releaseNote?: string
       sandboxNote?: string
@@ -4738,6 +4907,7 @@ declare module 'claude-code' {
       totalMatches?: number
       countIsComplete?: boolean
       timedOut?: boolean
+      stoppedByMessage?: boolean
       cwd?: string
     }
     Grep: {
@@ -4753,11 +4923,13 @@ declare module 'claude-code' {
       appliedLimit?: number
       appliedOffset?: number
       timedOut?: boolean
+      stoppedByMessage?: boolean
     }
     ListAgents: {
       listing: string
       sections?: {
         kind: string
+        source?: string
         total: number
         rows: {
           name?: string
@@ -4771,6 +4943,7 @@ declare module 'claude-code' {
         kind: string
         text: string
       }[]
+      nobodyListed?: string
     }
     ListConnectors: {
       connectors: {
@@ -4893,7 +5066,9 @@ declare module 'claude-code' {
       timeoutMs: number
       persistent?: boolean
       keptInSandboxByCheck?: boolean
+      endsWithFinalResponse?: true
     }
+    NoReplyNeeded: {}
     NotebookEdit: {
       new_source: string
       old_source?: string
@@ -4909,6 +5084,10 @@ declare module 'claude-code' {
     }
     OfferChromeSetup: {
       outcome: "connected" | "not_now" | "no_attempt_yet"
+    }
+    OtherAgentsCheck: {
+      answer: string
+      toolsUsed: string[]
     }
     PauseGoal: {
       condition: string
@@ -4953,6 +5132,7 @@ declare module 'claude-code' {
       isImage?: boolean
       persistedOutputPath?: string
       persistedOutputSize?: number
+      unsavedOutputNote?: string
       backgroundTaskId?: string
       backgroundOutputPath?: string
       backgroundedByUser?: boolean
@@ -4962,8 +5142,15 @@ declare module 'claude-code' {
       backgroundedForAgentReport?: true
       timedOutAfterMs?: number
       backgroundTimeoutCutToMs?: number
+      backgroundLimitMs?: number
       subagentCapApplied?: true
+      offersWaitCommand?: true
+      mainAgentCapApplied?: true
       backgroundEndsWithFinalResponse?: true
+      savedMemories?: {
+        added: number
+        updated: number
+      }
       gitOperation?: {
         commit?: {
           sha: string
@@ -5079,7 +5266,7 @@ declare module 'claude-code' {
       proposalCount: number
     }
     PublishPlugin: {
-      state: "published" | "in-review" | "publishing" | "on-shelf" | "refused"
+      state: "published" | "in-review" | "publishing" | "on-shelf" | "saved" | "scanning" | "refused"
       refusal?: string
       lines: string[]
     }
@@ -5099,6 +5286,7 @@ declare module 'claude-code' {
         startLine: number
         totalLines: number
         truncatedByTokenCap?: boolean
+        notText?: "utf16be" | "utf32le" | "not_utf8" | "nul" | "utf16le_odd_length"
       }
       artifactRead?: {
         slug: string
@@ -5122,6 +5310,10 @@ declare module 'claude-code' {
       file: {
         filePath: string
         cells: unknown[]
+        part?: {
+          firstCell: number
+          totalCells: number
+        }
       }
     } | {
       type: "pdf"
@@ -5146,7 +5338,11 @@ declare module 'claude-code' {
         error?: string
         text?: string
       }>
-      pageTexts?: string[]
+    }
+    read_app_message: {
+      messages: {}[]
+      unread_left: number
+      notification_ids: string[]
     }
     ReadMcpResourceDirTool: {
       resources: Array<{
@@ -5170,6 +5366,7 @@ declare module 'claude-code' {
       notifications: Array<{
         notification_id: string
         origin: string
+        fire_reason?: string
         queued_at: string
         content: string
         arrived_at?: string
@@ -5215,6 +5412,7 @@ declare module 'claude-code' {
         failure_scenario: string
         category?: string
         severity?: "important" | "pre_existing" | "nit"
+        branch?: string
         verdict?: "CONFIRMED" | "PLAUSIBLE"
         outcome?: "fixed" | "skipped" | "no_change_needed"
       }>
@@ -5222,12 +5420,19 @@ declare module 'claude-code' {
     request_computer: {
       message: string
     }
+    SavePlugin: {
+      state: "published" | "in-review" | "publishing" | "on-shelf" | "saved" | "scanning" | "refused"
+      refusal?: string
+      lines: string[]
+    }
     ScheduleWakeup: {
       scheduledFor: number
       clampedDelaySeconds: number
       wasClamped: boolean
       stopped?: boolean
       cancelledWakeups?: number
+      endsTurnWhenAlone?: boolean
+      outsideLoop?: boolean
     }
     SearchMcpRegistry: {
       results: {
@@ -5319,10 +5524,6 @@ declare module 'claude-code' {
       bytes_read: number
       error?: string
     }
-    SendFeedback: {
-      success: boolean
-      message: string
-    }
     SendFile: {
       success: boolean
       message: string
@@ -5371,6 +5572,7 @@ declare module 'claude-code' {
         isImage: boolean
         file_uuid?: string
         content_sha256?: string
+        signed_sha256?: string
         media_type?: string
         pathValidated?: boolean
         upload_error?: string
@@ -5409,6 +5611,7 @@ declare module 'claude-code' {
         isImage: boolean
         file_uuid?: string
         content_sha256?: string
+        signed_sha256?: string
         media_type?: string
         pathValidated?: boolean
         upload_error?: string
@@ -5429,6 +5632,10 @@ declare module 'claude-code' {
         image_height?: number
       }[]
       sentAt?: string
+      kept_back?: {
+        path: string
+        reason: string
+      }[]
       rendered_locally?: boolean
     }
     SetGoal: {
@@ -5493,6 +5700,10 @@ declare module 'claude-code' {
       }>
       trigger?: "user_asked" | "proactive"
     }
+    SwitchModel: {
+      isSwitched: boolean
+      message: string
+    }
     TaskCreate: {
       task: {
         id: string
@@ -5535,6 +5746,15 @@ declare module 'claude-code' {
         from: string
         to: string
       }
+      openBlockers?: string[]
+    }
+    ThreadsReadMessages: {
+      rows: {}[]
+      note: string
+    }
+    ThreadsSendMessage: {
+      status: string
+      text: string
     }
     TodoWrite: {
       oldTodos: Array<{
@@ -5582,6 +5802,7 @@ declare module 'claude-code' {
       durationMs: number
       url: string
       citable?: true
+      namesPage?: true
       pageText?: true
       siteStatus?: number
       artifactRead?: {
@@ -5626,7 +5847,7 @@ declare module 'claude-code' {
         actions: Array<{
           label: string
         } | {
-          action: "verify" | "fix_ci" | "address_comments" | "resolve_conflicts"
+          action: "verify" | "fix_ci" | "address_comments" | "resolve_conflicts" | "archive"
         }>
       }
     }

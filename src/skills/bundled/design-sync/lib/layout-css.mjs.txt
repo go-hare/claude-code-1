@@ -18,7 +18,7 @@ export const INLINE_MAX_BYTES = 1024 * 1024;
 export const INLINE_TOTAL_BYTES = 8 * 1024 * 1024;
 // The most one file of an artifact may be. Joining stops here: a sheet imported
 // under many conditions is written once for each.
-export const SHEET_MAX_BYTES = 15 * 1024 * 1024;
+export const SHEET_MAX_BYTES = 32 * 1024 * 1024;
 const MAX_IMPORT_DEPTH = 8;
 
 function extOf(path) {
@@ -387,7 +387,7 @@ function expand(join, file, under) {
       if (!imp) { warn(join, 'CSS_IMPORT_UNREADABLE', where + 'the statement ' + quoted(s.prelude) + ' cannot be read as an @import and was left out'); continue; }
       if (/^(?:https?:)?\/\//i.test(imp.url)) {
         join.remote.add(imp.text);
-        if (!/^(?:https:)?\/\/fonts\.googleapis\.com\//i.test(imp.url)) warn(join, 'CSS_REMOTE_IMPORT', where + 'the @import of ' + quoted(imp.url) + ' was kept but will not load: an artifact page loads a stylesheet by address only from Google Fonts');
+        if (!/^(?:https:)?\/\/(?:fonts\.googleapis\.com|cdnjs\.cloudflare\.com|cdn\.jsdelivr\.net\/npm|unpkg\.com)\//i.test(imp.url)) warn(join, 'CSS_REMOTE_IMPORT', where + 'the @import of ' + quoted(imp.url) + ' was kept but will not load, because an artifact page loads a remote stylesheet only over https and only from Google Fonts, cdnjs, jsDelivr (npm) or unpkg');
         continue;
       }
       const target = resolveInTree(file, imp.url);

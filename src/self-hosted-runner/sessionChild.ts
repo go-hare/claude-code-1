@@ -2,6 +2,7 @@
  * densable 2.1.224 session child spawn helpers (sjv / Njv / tBh / fff / xWl / AFi).
  * Pure recovered surface — full process lifecycle lives in sessionHandler.
  */
+import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { writeFile } from 'node:fs/promises'
 import { isAbsolute, join, resolve, sep } from 'node:path'
@@ -15,6 +16,54 @@ import {
   RUNNER_WRAPPER_REQUIRED_ENV_VARS,
   sessionChildProxyEnvOverlay,
 } from './egressProxyAuth.js'
+
+/** Official 2.1.353: stand-in token prefix used inside Bash sandbox when `--hide-token-from-sandbox` is enabled. */
+export const SANDBOX_STANDIN_SESSION_TOKEN_PREFIX = 'sk-ant-sandbox-standin-'
+
+/**
+ * Official 2.1.353: derive a non-secret stand-in session token for sandboxed
+ * Bash commands so the real session token is never exposed inside the sandbox.
+ */
+export function createSandboxStandinToken(sessionId: string): string {
+  const digest = createHash('sha256')
+    .update(`sandbox-standin:${sessionId}`)
+    .digest('hex')
+    .slice(0, 32)
+  return `${SANDBOX_STANDIN_SESSION_TOKEN_PREFIX}${digest}`
+}
+
+/**
+ * Official 2.1.353: apply `--hide-token-from-sandbox` (non-Windows) to a
+ * sandboxed child environment by replacing raw session token values with a
+ * deterministic stand-in token.
+ */
+export function applyHideTokenFromSandboxEnv(
+  env: Record<string, string | undefined>,
+  opts: {
+    enabled: boolean
+    sessionId: string
+    rawToken: string
+    platform?: NodeJS.Platform
+  },
+): { env: Record<string, string | undefined>; standinToken?: string } {
+  const platform = opts.platform ?? process.platform
+  if (!opts.enabled || platform === 'win32' || !opts.rawToken) {
+    return { env }
+  }
+  const standinToken = createSandboxStandinToken(opts.sessionId)
+  const next: Record<string, string | undefined> = { ...env }
+  if (next.CLAUDE_CODE_SESSION_ACCESS_TOKEN === opts.rawToken) {
+    next.CLAUDE_CODE_SESSION_ACCESS_TOKEN = standinToken
+  }
+  if (next.ANTHROPIC_AUTH_TOKEN === opts.rawToken) {
+    next.ANTHROPIC_AUTH_TOKEN = standinToken
+  }
+  if (next.CLAUDE_CODE_OAUTH_TOKEN === opts.rawToken) {
+    next.CLAUDE_CODE_OAUTH_TOKEN = standinToken
+  }
+  next.CLAUDE_CODE_HIDE_TOKEN_FROM_SANDBOX = '1'
+  return { env: next, standinToken }
+}
 
 /** Official 2.1.345 (#262, #267) — threshold above which bulky CLI args spill to --session-args-file */
 export const SESSION_ARGS_FILE_THRESHOLD_BYTES = 32_768

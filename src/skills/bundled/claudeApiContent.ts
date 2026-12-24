@@ -24,6 +24,9 @@ import csharpClaudeApiStreaming from './claude-api/csharp/claude-api/streaming.m
 import csharpClaudeApiToolUse from './claude-api/csharp/claude-api/tool-use.md' with {
   type: 'text',
 }
+import csharpManagedAgentsReadme from './claude-api/csharp/managed-agents/README.md' with {
+  type: 'text',
+}
 import curlExamples from './claude-api/curl/examples.md' with { type: 'text' }
 import curlManagedAgents from './claude-api/curl/managed-agents.md' with {
   type: 'text',
@@ -131,6 +134,12 @@ import rubyClaudeApiToolUse from './claude-api/ruby/claude-api/tool-use.md' with
   type: 'text',
 }
 import rubyManagedAgentsReadme from './claude-api/ruby/managed-agents/README.md' with {
+  type: 'text',
+}
+import rustClaudeApiReadme from './claude-api/rust/claude-api/README.md' with {
+  type: 'text',
+}
+import rustManagedAgentsReadme from './claude-api/rust/managed-agents/README.md' with {
   type: 'text',
 }
 import sharedAdminApi from './claude-api/shared/admin-api.md' with {
@@ -391,18 +400,18 @@ export const SKILL_MODEL_VARS = {
   PREV_FABLE_NAME: 'Claude Fable 5.1',
   PREV_MYTHOS_ID: 'claude-mythos-5-1',
   PREV_MYTHOS_NAME: 'Claude Mythos 5.1',
-  OPUS_ID: 'claude-opus-5-5',
-  OPUS_NAME: 'Claude Opus 5.5',
-  PREV_OPUS_ID: 'claude-opus-5',
-  PREV_OPUS_NAME: 'Claude Opus 5',
-  SONNET_ID: 'claude-sonnet-5-5',
-  SONNET_NAME: 'Claude Sonnet 5.5',
+  OPUS_ID: 'claude-opus-5-6',
+  OPUS_NAME: 'Claude Opus 5.6',
+  PREV_OPUS_ID: 'claude-opus-5-5',
+  PREV_OPUS_NAME: 'Claude Opus 5.5',
+  SONNET_ID: 'claude-sonnet-5-6',
+  SONNET_NAME: 'Claude Sonnet 5.6',
   HAIKU_ID: 'claude-haiku-5-5',
   HAIKU_NAME: 'Claude Haiku 5.5',
-  PREV_SONNET_ID: 'claude-sonnet-5',
-  PREV_SONNET_NAME: 'Claude Sonnet 5',
-  SONNET_NEXT_ID: 'claude-sonnet-5-5',
-  SONNET_NEXT_NAME: 'Claude Sonnet 5.5',
+  PREV_SONNET_ID: 'claude-sonnet-5-5',
+  PREV_SONNET_NAME: 'Claude Sonnet 5.5',
+  SONNET_NEXT_ID: 'claude-sonnet-5-6',
+  SONNET_NEXT_NAME: 'Claude Sonnet 5.6',
 } satisfies Record<string, string>
 
 export const SKILL_PROMPT: string = skillPrompt
@@ -423,6 +432,7 @@ export const SKILL_FILES: Record<string, string> = {
   'csharp/claude-api/README.md': csharpClaudeApiReadme,
   'csharp/claude-api/streaming.md': csharpClaudeApiStreaming,
   'csharp/claude-api/tool-use.md': csharpClaudeApiToolUse,
+  'csharp/managed-agents/README.md': csharpManagedAgentsReadme,
   'curl/examples.md': curlExamples,
   'curl/managed-agents.md': curlManagedAgents,
   'go/claude-api/batches.md': goClaudeApiBatches,
@@ -460,6 +470,8 @@ export const SKILL_FILES: Record<string, string> = {
   'ruby/claude-api/streaming.md': rubyClaudeApiStreaming,
   'ruby/claude-api/tool-use.md': rubyClaudeApiToolUse,
   'ruby/managed-agents/README.md': rubyManagedAgentsReadme,
+  'rust/claude-api/README.md': rustClaudeApiReadme,
+  'rust/managed-agents/README.md': rustManagedAgentsReadme,
   'shared/admin-api.md': sharedAdminApi,
   'shared/agent-design.md': sharedAgentDesign,
   'shared/anthropic-cli.md': sharedAnthropicCli,

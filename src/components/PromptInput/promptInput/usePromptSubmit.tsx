@@ -75,6 +75,28 @@ type UsePromptSubmitParams = {
   clearExpandPasteHint: () => void;
 };
 
+/**
+ * Official 2.1.354 (#33): detect whether a queued editable command is a slash
+ * command (e.g. `/clear`, `/compact`) so Up-arrow recall never concatenates a
+ * queued slash command together with a queued follow-up message.
+ */
+export function isQueuedSlashCommand(cmd: { value: unknown; mode?: string }): boolean {
+  return cmd.mode !== 'bash' && typeof cmd.value === 'string' && cmd.value.trimStart().startsWith('/');
+}
+
+/**
+ * Official 2.1.354 (#33): decide whether Up-arrow recall should pop only the
+ * most recent queued command instead of joining all editable queued commands
+ * into a single prompt. Returns true whenever the queue mixes a slash command
+ * with another command.
+ */
+export function shouldPopSingleQueuedCommand(
+  editableCommands: ReadonlyArray<{ value: unknown; mode?: string }>,
+): boolean {
+  if (editableCommands.length <= 1) return false;
+  return editableCommands.some(isQueuedSlashCommand);
+}
+
 export function usePromptSubmit({
   mode,
   onModeChange,
@@ -175,8 +197,14 @@ export function usePromptSubmit({
   ]);
 
   // densable Phe: fii(h6(), Xe, S) — live draft, not the render snapshot.
+  // Official 2.1.354 (#33): when queued items include a slash command (such as
+  // `/clear`) alongside a follow-up message, pop only the latest queued item
+  // via `popEditableAt` so Up-arrow never concatenates them into one prompt.
   const popAllCommandsFromQueue = useCallback((): boolean => {
-    const result = messageQueue.popAllEditable(liveInputRef.current, cursorOffsetRef.current);
+    const editable = queuedCommands.filter(isQueuedCommandEditable);
+    const result = shouldPopSingleQueuedCommand(editable)
+      ? messageQueue.popEditableAt(editable.length - 1, liveInputRef.current, cursorOffsetRef.current)
+      : messageQueue.popAllEditable(liveInputRef.current, cursorOffsetRef.current);
     if (!result) {
       return false;
     }
@@ -216,6 +244,7 @@ export function usePromptSubmit({
     setPastedContents,
     setAppState,
     messageQueue,
+    queuedCommands,
   ]);
 
   const onSubmit = useCallback(

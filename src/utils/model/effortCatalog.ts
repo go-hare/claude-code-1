@@ -49,6 +49,16 @@ const CATALOG: Array<{
     },
   },
   {
+    // Official 2.1.354: Sonnet 5.6 defaults to medium effort
+    match: 'claude-sonnet-5-6',
+    entry: {
+      defaultEffort: 'medium',
+      effort: true,
+      maxEffort: true,
+      xhighEffort: true,
+    },
+  },
+  {
     // densable 2.1.289: longer match wins over bare claude-sonnet-5
     match: 'claude-sonnet-5-5',
     entry: {
@@ -90,6 +100,16 @@ const CATALOG: Array<{
     match: 'claude-opus-4-8',
     entry: {
       defaultEffort: 'high',
+      effort: true,
+      maxEffort: true,
+      xhighEffort: true,
+    },
+  },
+  // Official 2.1.354: Opus 5.6 defaults to medium effort
+  {
+    match: 'claude-opus-5-6',
+    entry: {
+      defaultEffort: 'medium',
       effort: true,
       maxEffort: true,
       xhighEffort: true,

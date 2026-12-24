@@ -30,6 +30,24 @@ import { useTerminalSize } from '../../../hooks/useTerminalSize.js';
 import { QuestionNavigationBar } from './QuestionNavigationBar.js';
 import type { QuestionState } from './use-multiple-choice-state.js';
 
+/**
+ * Official 2.1.349 (#372): sanitize multi-line paste in AskUserQuestion custom
+ * answer input so CRLF / bare CR / stray replacement chars (`\uFFFD`) never
+ * corrupt line breaks or render replacement characters between lines.
+ */
+export function sanitizeAskUserQuestionAnswerPaste(value: string): string {
+  if (!value) return value;
+  return (
+    value
+      .replace(/\r\n/g, '\n')
+      .replace(/\r/g, '\n')
+      .replace(/\uFFFD/g, '')
+      .replace(/\t/g, '  ')
+      // biome-ignore lint/suspicious/noControlCharactersInRegex: strip stray non-newline C0 control chars in pasted answer
+      .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '')
+  );
+}
+
 type Props = {
   question: Question;
   questions: Question[];
@@ -171,10 +189,11 @@ export function QuestionView({
         const result = editPromptInEditor(currentValue);
 
         if (result.content !== null && result.content !== currentValue) {
+          const sanitized = sanitizeAskUserQuestionAnswerPaste(result.content);
           // Update the Select's internal state for immediate UI update
-          setValue(result.content);
+          setValue(sanitized);
           // Also update the question state for persistence
-          onUpdateQuestionState(questionText, { textInputValue: result.content }, question.multiSelect ?? false);
+          onUpdateQuestionState(questionText, { textInputValue: sanitized }, question.multiSelect ?? false);
         }
       } finally {
         updateLastInteractionTime(true);
@@ -194,13 +213,14 @@ export function QuestionView({
     // Official 2.1.339 (#48): typing on any option row jumps into own-words input.
     takesTypingFromOtherRows: true,
     onChange: (value: string) => {
-      latestOtherInputRef.current = { question: questionText, value };
+      const sanitized = sanitizeAskUserQuestionAnswerPaste(value);
+      latestOtherInputRef.current = { question: questionText, value: sanitized };
       if (isVimEnabled) {
         setVimState(prev =>
           prev?.mode === 'INSERT' && prev.takesEscape ? prev : { mode: 'INSERT', takesEscape: true },
         );
       }
-      onUpdateQuestionState(questionText, { textInputValue: value }, question.multiSelect ?? false);
+      onUpdateQuestionState(questionText, { textInputValue: sanitized }, question.multiSelect ?? false);
     },
   };
 

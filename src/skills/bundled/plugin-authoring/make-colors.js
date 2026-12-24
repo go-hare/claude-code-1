@@ -756,8 +756,7 @@ function evaluator(graph, inputs, dark) {
         throw Error(
           `The theme graph reads ${name}, which is neither a theme input nor in the graph. This is a bug in make-colors.js.`,
         )
-      known.set(name, value)
-      return value
+      return known.set(name, value), value
     }
   return name =>
     Object.hasOwn(graph, name) || Object.hasOwn(inputs, name)
@@ -996,8 +995,7 @@ function colorsAt(from, keys, where, why) {
     keys.map(k => {
       let hex =
         from[k] ?? fail(`${where} has no ${k}. ${why}: ${keys.join(', ')}.`)
-      assertHexColor(hex, `${where}[${k}]`)
-      return [k, hex]
+      return assertHexColor(hex, `${where}[${k}]`), [k, hex]
     }),
   )
 }
@@ -1070,8 +1068,11 @@ function roleSpec(v, where, grid) {
       `${where} is ${shown(v)}. Give a color like "#1e66f5", or an object with seed, stops or fillShade.`,
     )
   let spec = typeof v === 'string' ? { seed: v } : fieldsOf(v)
-  onlyKeys(spec, ['seed', 'stops', 'fillShade'], where)
-  if (spec.seed !== void 0) assertHexColor(spec.seed, `${where}.seed`)
+  if (
+    (onlyKeys(spec, ['seed', 'stops', 'fillShade'], where),
+    spec.seed !== void 0)
+  )
+    assertHexColor(spec.seed, `${where}.seed`)
   let byHand = part(spec.stops, `${where}.stops`)
   onlyKeys(byHand, grid.map(String), `${where}.stops`)
   for (let [stop, hex] of Object.entries(byHand))
@@ -1133,8 +1134,10 @@ function deriveWith(data, def) {
     'The theme definition',
   )
   let { id, label } = def
-  assertThemeId(id)
-  if (typeof label !== 'string' || label === '' || label.length > 64)
+  if (
+    (assertThemeId(id),
+    typeof label !== 'string' || label === '' || label.length > 64)
+  )
     fail(
       `The theme "${id}" needs a label of 1 to 64 characters: the name people see in a picker.`,
     )
@@ -1157,16 +1160,21 @@ function deriveWith(data, def) {
       let stock = stockInputsOf(data, mode),
         half = def[mode] === void 0 ? void 0 : part(def[mode], mode),
         out = {}
-      if (half !== void 0) {
-        onlyKeys(half, ['gray', 'roles', 'git'], mode)
-        onlyKeys(part(half.roles, `${mode}.roles`), roleNames, `${mode}.roles`)
-      }
+      if (half !== void 0)
+        onlyKeys(half, ['gray', 'roles', 'git'], mode),
+          onlyKeys(
+            part(half.roles, `${mode}.roles`),
+            roleNames,
+            `${mode}.roles`,
+          )
       let stockGray = Object.fromEntries(
           stops.map(s => [s, stock[`gray-${s}`] ?? '']),
         ),
         g = part(half?.gray, `${mode}.gray`)
-      onlyKeys(g, ['anchors', 'stops'], `${mode}.gray`)
-      if (half?.gray !== void 0 && !g.stops && !g.anchors)
+      if (
+        (onlyKeys(g, ['anchors', 'stops'], `${mode}.gray`),
+        half?.gray !== void 0 && !g.stops && !g.anchors)
+      )
         fail(
           `${mode}.gray needs "anchors" (a few colors named after what they paint, with "stops" for single stops set by hand) or "stops" alone (all ${stops.length} stops).`,
         )
@@ -1324,12 +1332,12 @@ var THEME_DERIVE_DATA = {
     darkGrayInputs: DARK_GRAY_INPUTS,
     gitFills: GIT_FILLS,
   },
-  freeze = o => {
+  freeze = o => (
     Object.values(o).forEach(v => {
       if (typeof v === 'object' && v !== null) freeze(v)
-    })
-    return Object.freeze(o)
-  }
+    }),
+    Object.freeze(o)
+  )
 function defineTheme(def) {
   return freeze(deriveWith(THEME_DERIVE_DATA, def))
 }

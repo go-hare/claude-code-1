@@ -9,7 +9,7 @@ export const INDEX = 'project/design-system.json';
 export const RECORD = 'project/_ds_sync.json';
 // One publish call: the stricter of what the service takes and what the
 // artifact type's own instructions ask writers to stay under.
-export const CALL_LIMITS = { paths: 256, bytes: 16 * 1024 * 1024 };
+export const CALL_LIMITS = { paths: 256, bytes: 32 * 1024 * 1024 };
 // The record is read back through the conversation, so it keeps the start of each hash: 128 bits, since anyone who can
 // edit the artifact chooses what is hashed, and with fewer could search for a change that reads as none.
 const SHORT = 32;
@@ -133,9 +133,10 @@ function untagged(name) {
   return typeof name === 'string' ? /^<(untrusted-document-[0-9a-f]{1,64})>(.*)<\/\1>$/su.exec(name)?.[2] ?? name : name;
 }
 
-// list_files' answer as { version, read, files, typeFiles, content, owned, stateTitle, isTitleTagged }; throws Need if it is not that, or is of
+// list_files' answer as { version, read, alsoOpenTo, files, typeFiles, content, owned, stateTitle, isTitleTagged }; throws Need if it is not that, or is of
 // another artifact. files: its own paths to their sha256 ('' where none is given). typeFiles: the paths marked of_type,
-// which no one can change. read: who it is shared with, as the answer says it. content: the answer's "content" object, or
+// which no one can change. read: who it is shared with, as the answer says it.
+// alsoOpenTo: whom read leaves out, 'guests' and 'folder', or undefined where the answer names neither. content: the answer's "content" object, or
 // null. owned: false where the answer says owned_by_user false, which it says to no owner; else true. stateTitle: null
 // for an owner, whose publish call is refused for stating the artifact's title where the tool doesn't list them that
 // argument. Anyone else's has to state it, exactly: for them, the title the answer gives, or { missing } where it gives
@@ -171,7 +172,9 @@ export function readListing(text, slug) {
     : listing.title_withheld || title === '' || (hasTitle && /[\p{Cc}\p{Zl}\p{Zp}]/u.test(title)) ? { missing: 'withheld' }
       : hasTitle ? title : { missing: 'none' };
   const content = listing.content === undefined ? null : { ...listing.content, index: untagged(listing.content.index) };
-  return { version: listing.version, read: listing.read, files, typeFiles, content, owned: listing.owned_by_user !== false, stateTitle, isTitleTagged: title !== listing.title };
+  // The service gives outside_guests, and folder_audience 'unknown', also where it could not check.
+  const alsoOpenTo = [...(listing.outside_guests ? ['guests'] : []), ...(['others', 'unknown'].includes(listing.folder_audience) ? ['folder'] : [])];
+  return { version: listing.version, read: listing.read, alsoOpenTo: alsoOpenTo.length ? alsoOpenTo : undefined, files, typeFiles, content, owned: listing.owned_by_user !== false, stateTitle, isTitleTagged: title !== listing.title };
 }
 
 // Text on one line, of no more than max characters, with no character in it that is not seen or that stands for a

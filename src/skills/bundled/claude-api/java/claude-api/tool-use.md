@@ -57,6 +57,29 @@ for (BetaMessage message : toolRunner) {
 }
 ```
 
+For a tool that needs your own objects, such as a database client, pass a lambda to `BetaRunnableTool.of` (in `com.anthropic.helpers`). The class then only holds the input: `.addTool(BetaRunnableTool.of(LookupOrder.class, input -> BetaToolResultBlockParam.Content.ofString(orders.find(input.orderId))))`.
+
+In a manual loop on `client.beta().messages()`, `.addTool(GetWeather.class)` still builds the schema, and `toolUse.input(GetWeather.class)` parses the call.
+
+### MCP Tools
+
+To use an MCP server that your own process connects to, add `com.anthropic:anthropic-java-mcp` (same version as the SDK; Java 17+). `BetaMcp` converts the server's tools and their results, and the runner makes the calls.
+
+```java
+import com.anthropic.mcp.BetaMcp;
+import com.anthropic.models.beta.messages.MessageCreateParams;
+
+// mcpClient is an initialized io.modelcontextprotocol.client.McpSyncClient
+BetaToolRunner toolRunner = client.beta().messages().toolRunner(
+    MessageCreateParams.builder()
+        .model("{{OPUS_ID}}")
+        .maxTokens(16000L)
+        .addTools(BetaMcp.mcpTools(mcpClient.listTools().tools(), mcpClient))
+        .addUserMessage("Use the available tools")
+        .build());
+toolRunner.forEach(System.out::println);
+```
+
 ### Memory Tool
 
 The Java SDK provides `BetaMemoryToolHandler` for implementing the memory tool backend. You supply a handler that manages file storage, and the `BetaToolRunner` handles memory tool calls automatically.
@@ -119,7 +142,7 @@ MessageCreateParams params = MessageCreateParams.builder()
     .build();
 ```
 
-For manual tool loops, handle `tool_use` blocks in the response, send `tool_result` back, loop until `stop_reason` is `"end_turn"`. See [shared tool use concepts](../../shared/tool-use-concepts.md).
+For manual tool loops, handle `tool_use` blocks and send `tool_result` back while `stop_reason` is `"tool_use"`; run no tools on any other stop. On `"pause_turn"`, append the assistant turn and send again. See [shared tool use concepts](../../shared/tool-use-concepts.md).
 
 Async tools need a manual loop, because the tool runner doesn't support them, and their loop doesn't stop at `end_turn` while a call is running. Follow `shared/async-tools.md`.
 
@@ -149,6 +172,7 @@ MessageParam toolResultMsg = MessageParam.ofUserOfContentBlockParams(results);
 The class-based overload auto-derives the JSON schema from your POJO and gives you a typed `.text()` return - no manual schema, no manual parsing.
 
 ```java
+import com.anthropic.models.messages.StopReason;
 import com.anthropic.models.messages.StructuredMessageCreateParams;
 
 record Book(String title, String author) {}
@@ -161,15 +185,20 @@ StructuredMessageCreateParams<BookList> params = MessageCreateParams.builder()
     .addUserMessage("List 3 classic novels")
     .build();
 
-client.messages().create(params).content().stream()
+var response = client.messages().create(params);
+StopReason stop = response.stopReason().orElse(null);
+if (!StopReason.END_TURN.equals(stop)) throw new IllegalStateException("no usable output: " + stop);
+
+response.content().stream()
     .flatMap(cb -> cb.text().stream())
-    .forEach(typed -> {
+    .reduce((earlier, last) -> last)  // the last text block holds the JSON
+    .ifPresent(typed -> {
         // typed.text() returns BookList, not String
         for (Book b : typed.text().books()) System.out.println(b.title());
     });
 ```
 
-Supports Jackson annotations: `@JsonPropertyDescription`, `@JsonIgnore`, `@ArraySchema(minItems=...)`. Manual schema path: `OutputConfig.builder().format(JsonOutputFormat.builder().schema(...).build())`.
+Supports Jackson annotations: `@JsonPropertyDescription`, `@JsonIgnore`. Swagger's `@ArraySchema(minItems = 1)` works too; the API rejects a larger `minItems`. Manual schema path: `OutputConfig.builder().format(JsonOutputFormat.builder().schema(...).build())`.
 
 ---
 

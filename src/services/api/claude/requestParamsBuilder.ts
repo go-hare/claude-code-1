@@ -99,6 +99,12 @@ import {
   normalizeModelStringForAPI,
 } from '../../../utils/model/model.js'
 import { sanitizeLoneSurrogatesInPlace } from '../../../utils/sanitization.js'
+import { stripNulBytesInPlace } from '../../../utils/messages/stripNulBytes.js'
+import {
+  isModelMarkedNoImageInput,
+  stripAllImageBlocksFromMessages,
+} from './apiErrorAdaptation.js'
+import { resolveEffectiveFastModeForRequest } from './requestPrep.js'
 import {
   buildSystemPromptSnapshotKey,
   getSystemPromptSnapshotOption,
@@ -615,7 +621,10 @@ export function createParamsFromContext(deps: {
       isFastModeAvailable() &&
       !isFastModeCooldown() &&
       isFastModeSupportedByModel(options.model) &&
-      !!retryContext.fastMode
+      resolveEffectiveFastModeForRequest(
+        retryContext.fastMode,
+        options.getFastMode,
+      )
     if (isFastModeForRetry) {
       speed = 'fast'
     }
@@ -765,8 +774,17 @@ export function createParamsFromContext(deps: {
     )
     state.lastSentToolSchemas = resolvedTools
 
+    // Official 2.1.354 (#63): if this model previously rejected image input,
+    // strip image blocks before sending so subsequent messages and `/compact`
+    // do not fail with "does not support image input".
+    const apiMessagesForBuild =
+      isModelMarkedNoImageInput(options.model) ||
+      isModelMarkedNoImageInput(resolvedModel)
+        ? stripAllImageBlocksFromMessages(state.messagesForAPI).messages
+        : state.messagesForAPI
+
     const messagesWithBreakpoints = addCacheBreakpoints(
-      state.messagesForAPI,
+      apiMessagesForBuild,
       enablePromptCaching,
       options.querySource,
       options.skipCacheWrite,
@@ -776,6 +794,9 @@ export function createParamsFromContext(deps: {
     // values AND object keys (e.g. broken emoji characters in tool_use input
     // parameter names) before serialization so strict JSON parsers accept them.
     sanitizeLoneSurrogatesInPlace(messagesWithBreakpoints, true)
+    // Official 2.1.354 (#65): strip NUL bytes (`\0`) from tool results and
+    // text blocks so gateways do not reject subsequent turns.
+    stripNulBytesInPlace(messagesWithBreakpoints)
     state.lastSentWireMessages = messagesWithBreakpoints
 
     // Official 2.1.337 (`chunk-872997pb.js@4747120` `q$o`): strip protected
@@ -814,6 +835,8 @@ export function createParamsFromContext(deps: {
       wireSystem = recordOrReplaySystemPromptSnapshot(snapshotKey, state.system)
     }
 
+    const normalizedSystem = normalizeSystemPromptBlocksForAPI(wireSystem)
+
     return {
       // Official: skip extra body overlays that depend on stripped betas when simulating proxy.
       // Spread BEFORE core fields so `extraBodyParams` can never overwrite
@@ -821,7 +844,7 @@ export function createParamsFromContext(deps: {
       ...(!simulateProxy ? extraBodyParams : {}),
       model: normalizeModelStringForAPI(options.model),
       messages: messagesWithBreakpoints,
-      system: wireSystem,
+      ...(normalizedSystem !== undefined && { system: normalizedSystem }),
       tools: resolvedTools,
       tool_choice: toolChoice,
       ...(sendBetasWithFallback && { betas: requestBetas }),
@@ -854,6 +877,33 @@ export function createParamsFromContext(deps: {
         }),
     }
   }
+}
+
+/**
+ * Official 2.1.353 (#173): normalize or omit whitespace-only system prompt
+ * strings and text blocks before sending to the API so empty/whitespace system
+ * prompts never trigger HTTP 400 errors.
+ */
+export function normalizeSystemPromptBlocksForAPI(
+  system: BetaMessageStreamParams['system'],
+): BetaMessageStreamParams['system'] | undefined {
+  if (system === undefined) {
+    return undefined
+  }
+  if (typeof system === 'string') {
+    return system.trim().length > 0 ? system : undefined
+  }
+  if (!Array.isArray(system)) {
+    return system
+  }
+  const filtered = system.filter(block => {
+    if (!block || typeof block !== 'object') return false
+    if (block.type === 'text') {
+      return typeof block.text === 'string' && block.text.trim().length > 0
+    }
+    return true
+  })
+  return filtered.length > 0 ? filtered : undefined
 }
 
 /**

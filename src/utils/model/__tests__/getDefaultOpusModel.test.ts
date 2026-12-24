@@ -63,23 +63,23 @@ describe('getDefaultOpusModel', () => {
     resetProviderState()
   })
 
-  test('returns Opus 5.5 for firstParty (densable 2.1.283)', () => {
-    expect(getDefaultOpusModel()).toBe(ALL_MODEL_CONFIGS.opus55.firstParty)
+  test('returns Opus 5.6 for firstParty (2.1.354 catalog alias)', () => {
+    expect(getDefaultOpusModel()).toBe(ALL_MODEL_CONFIGS.opus56.firstParty)
   })
 
-  test('returns Opus 5.5 for bedrock (2.1.332 catalog alias)', () => {
+  test('returns Opus 5.6 for bedrock (2.1.354 catalog alias)', () => {
     process.env.CLAUDE_CODE_USE_BEDROCK = '1'
-    expect(getDefaultOpusModel()).toBe(ALL_MODEL_CONFIGS.opus55.bedrock)
+    expect(getDefaultOpusModel()).toBe(ALL_MODEL_CONFIGS.opus56.bedrock)
   })
 
-  test('returns Opus 5.5 for vertex (2.1.332 catalog alias)', () => {
+  test('returns Opus 5.6 for vertex (2.1.354 catalog alias)', () => {
     process.env.CLAUDE_CODE_USE_VERTEX = '1'
-    expect(getDefaultOpusModel()).toBe(ALL_MODEL_CONFIGS.opus55.vertex)
+    expect(getDefaultOpusModel()).toBe(ALL_MODEL_CONFIGS.opus56.vertex)
   })
 
-  test('returns Opus 5.5 for foundry (2.1.332 #98)', () => {
+  test('returns Opus 5.6 for foundry (2.1.354 catalog alias)', () => {
     process.env.CLAUDE_CODE_USE_FOUNDRY = '1'
-    expect(getDefaultOpusModel()).toBe(ALL_MODEL_CONFIGS.opus55.foundry)
+    expect(getDefaultOpusModel()).toBe(ALL_MODEL_CONFIGS.opus56.foundry)
   })
 
   test('honors ANTHROPIC_DEFAULT_OPUS_MODEL env override (any provider)', () => {

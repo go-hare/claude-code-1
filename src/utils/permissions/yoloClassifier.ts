@@ -1022,12 +1022,24 @@ function parseXmlSeverity(text: string): number | null {
   return Number(matches[0]![1])
 }
 
-function parseSeverityFromResponse(
-  result: Anthropic.Beta.Messages.BetaMessage,
+/**
+ * Official 2.1.354 (#74): normalize classifier `stop_reason` case-insensitively
+ * so gateways that emit uppercase `END_TURN` / `STOP_SEQUENCE` / `REFUSAL` are
+ * parsed identically to lowercase first-party responses.
+ */
+export function normalizeClassifierStopReason(
+  stopReason: string | null | undefined,
+): string | undefined {
+  return typeof stopReason === 'string' ? stopReason.toLowerCase() : undefined
+}
+
+export function parseSeverityFromResponse(
+  result: Pick<Anthropic.Beta.Messages.BetaMessage, 'stop_reason' | 'content'>,
 ): number | null {
+  const normalizedStopReason = normalizeClassifierStopReason(result.stop_reason)
   if (
-    result.stop_reason !== 'stop_sequence' &&
-    result.stop_reason !== 'end_turn'
+    normalizedStopReason !== 'stop_sequence' &&
+    normalizedStopReason !== 'end_turn'
   ) {
     return null
   }
@@ -1346,8 +1358,10 @@ async function classifyYoloActionXml(
           return {
             shouldBlock: true,
             reason: 'Classifier stage 1 unparseable - blocking for safety',
-            // densable 2.1.225: stop_reason==="refusal" → refusedBySafeguard
-            refusedBySafeguard: stage1Raw.stop_reason === 'refusal',
+            // densable 2.1.225 + 2.1.354 #74: case-insensitive stop_reason==="refusal"
+            refusedBySafeguard:
+              normalizeClassifierStopReason(stage1Raw.stop_reason) ===
+              'refusal',
             model,
             usage: stage1Usage,
             durationMs: stage1DurationMs,
@@ -1448,8 +1462,9 @@ async function classifyYoloActionXml(
       return {
         shouldBlock: true,
         reason: 'Classifier stage 2 unparseable - blocking for safety',
-        // densable 2.1.225: stop_reason==="refusal" → refusedBySafeguard
-        refusedBySafeguard: stage2Raw.stop_reason === 'refusal',
+        // densable 2.1.225 + 2.1.354 #74: case-insensitive stop_reason==="refusal"
+        refusedBySafeguard:
+          normalizeClassifierStopReason(stage2Raw.stop_reason) === 'refusal',
         model,
         usage: totalUsage,
         durationMs: totalDurationMs,

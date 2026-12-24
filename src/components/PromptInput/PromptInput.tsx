@@ -784,17 +784,15 @@ function PromptInput({
     focus: !isSearchingHistory && !isModalOverlayActive && !footerNav.footerItemSelected,
     showCursor: !footerNav.footerItemSelected && !isSearchingHistory && !cursorAtImageChip,
     argumentHint: typeahead.commandArgumentHint,
-    onUndo: canUndo
-      ? () => {
-          const previousState = undo();
-          if (previousState) {
-            trackAndSetInput(previousState.text, undefined, { kind: 'undo' });
-            setCursorOffset(previousState.cursorOffset);
-            setPastedContents(previousState.pastedContents);
-            pastedContentsRef.current = previousState.pastedContents;
-          }
-        }
-      : undefined,
+    onUndo: () => {
+      const previousState = undo();
+      if (previousState) {
+        trackAndSetInput(previousState.text, undefined, { kind: 'undo' });
+        setCursorOffset(previousState.cursorOffset);
+        setPastedContents(previousState.pastedContents);
+        pastedContentsRef.current = previousState.pastedContents;
+      }
+    },
     highlights: combinedHighlights,
     inlineGhostText: typeahead.inlineGhostText,
     inputFilter: paste.lazySpaceInputFilter,

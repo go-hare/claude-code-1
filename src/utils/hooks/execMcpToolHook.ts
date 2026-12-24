@@ -46,6 +46,68 @@ export type McpToolHookResult = {
   error?: string
   aborted?: boolean
   withheld?: boolean
+  connectionOrSessionLost?: boolean
+}
+
+const MCP_CONNECTION_OR_SESSION_LOST_RE =
+  /not connected|connection closed|transport dropped|invalid session|session expired|session not found|session.*lost|server.*closed|socket hang up|econnrefused|econnreset|epipe|fetch failed|failed to reconnect|mcp error -32000/i
+
+const MCP_FAIL_CLOSED_EXCLUDED_EVENTS = new Set<string>([
+  ...NON_BLOCKING_EVENTS,
+  'Stop',
+  'SubagentStop',
+  'TaskCompleted',
+  'TeammateIdle',
+])
+
+export function isMcpToolHookConnectionOrSessionLostError(
+  error: unknown,
+): boolean {
+  if (!error) return false
+  if (typeof error === 'string') {
+    return MCP_CONNECTION_OR_SESSION_LOST_RE.test(error)
+  }
+  if (error instanceof Error) {
+    if (
+      error.name === 'McpSessionExpiredError' ||
+      error.name === 'McpConnectionClosedError'
+    ) {
+      return true
+    }
+    if (MCP_CONNECTION_OR_SESSION_LOST_RE.test(error.message)) {
+      return true
+    }
+    const code = (error as NodeJS.ErrnoException).code
+    if (
+      code === 'ECONNREFUSED' ||
+      code === 'ECONNRESET' ||
+      code === 'EPIPE' ||
+      code === 'ENOTCONN'
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Official 2.1.353: `mcp_tool` hooks fail closed (block the guarded action)
+ * when their MCP server connection or session is lost, unless the hook
+ * explicitly specifies `"onFailure": "continue"`.
+ */
+export function shouldFailClosedMcpToolHook(
+  hook: { type: string; onFailure?: 'continue' | 'block' },
+  hookEvent: HookEvent,
+  result: Pick<McpToolHookResult, 'ok' | 'error' | 'connectionOrSessionLost'>,
+): boolean {
+  if (hook.type !== 'mcp_tool') return false
+  if (result.ok) return false
+  if (hook.onFailure === 'continue') return false
+  if (MCP_FAIL_CLOSED_EXCLUDED_EVENTS.has(hookEvent)) return false
+  return (
+    result.connectionOrSessionLost === true ||
+    isMcpToolHookConnectionOrSessionLostError(result.error)
+  )
 }
 
 /** densable jzo: interpolation preserves non-string values and recursively visits containers. */
@@ -173,7 +235,7 @@ export async function execMcpToolHook(
     logForDebugging(`Hooks: mcp_tool hook skipped — ${error}`, {
       level: 'warn',
     })
-    return { ok: false, body: '', error }
+    return { ok: false, body: '', error, connectionOrSessionLost: true }
   }
   const remaining = deadline - Date.now()
   if (remaining <= 0) return { ok: false, body: '', aborted: true }
@@ -198,6 +260,7 @@ export async function execMcpToolHook(
         ok: false,
         body: '',
         error: `MCP server '${hook.server}' not connected`,
+        connectionOrSessionLost: true,
       }
     const connection = createCombinedAbortSignal(combined.signal, {
       timeoutMs: Math.min(remaining, getMcpTimeoutMs()),
@@ -285,6 +348,14 @@ export async function execMcpToolHook(
         body: '',
         error: `MCP tool "${hook.tool}" on server "${hook.server}" ${overflowReason}, so this hook gave no verdict. If this keeps happening, the tool must send a smaller answer.`,
         withheld: true,
+      }
+    }
+    if (isMcpToolHookConnectionOrSessionLostError(error)) {
+      return {
+        ok: false,
+        body: '',
+        error: message,
+        connectionOrSessionLost: true,
       }
     }
     return { ok: false, body: '', error: message }

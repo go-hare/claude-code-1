@@ -203,11 +203,10 @@ export function getDefaultOpusModel(): ModelName {
   // when the user configured a third-party provider.
   const primaryModel = getProviderPrimaryModel()
   if (primaryModel) return primaryModel
-  // Official 2.1.332 (#34, #98, #99) pn()/ed()/Pf(): resolve per-provider
-  // catalog alias target (e.g. Foundry opus → opus-5-5, gateway → opus-4-7).
+  // Official 2.1.354: resolve per-provider catalog alias target (e.g. 1P/Bedrock/Vertex/Foundry → opus-5-6, Mantle/Gateway → opus-5-5).
   const strings = getModelStrings()
   return (
-    resolveCatalogFamilyModelString('opus', strings, provider) ?? strings.opus55
+    resolveCatalogFamilyModelString('opus', strings, provider) ?? strings.opus56
   )
 }
 
@@ -241,13 +240,13 @@ export function getDefaultSonnetModel(): ModelName {
   // Anthropic when the user configured a third-party endpoint.
   const primaryModel = getProviderPrimaryModel()
   if (primaryModel) return primaryModel
-  // Official 2.1.332 (#34, #98, #99): resolve per-provider sonnet alias:
-  //   firstParty/vertex/foundry → sonnet55, mantle → sonnet5,
-  //   bedrock → sonnet45, anthropicAws/gateway → sonnet46.
+  // Official 2.1.354: resolve per-provider sonnet alias:
+  //   firstParty/bedrock/vertex/foundry/anthropicAws/anthropicGoogleCloud → sonnet56,
+  //   mantle/gateway → sonnet55.
   const strings = getModelStrings()
   return (
     resolveCatalogFamilyModelString('sonnet', strings, provider) ??
-    strings.sonnet55
+    strings.sonnet56
   )
 }
 
@@ -339,8 +338,10 @@ const MODELS_WITHOUT_1M_SUFFIX_EFFECT = new Set([
   'claude-opus-4-8',
   'claude-opus-5',
   'claude-opus-5-5',
+  'claude-opus-5-6',
   'claude-sonnet-5',
   'claude-sonnet-5-5',
+  'claude-sonnet-5-6',
   'claude-fable-5',
   'claude-fable-5-1',
   'claude-fable-5-2',

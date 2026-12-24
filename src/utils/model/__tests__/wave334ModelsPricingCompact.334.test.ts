@@ -102,18 +102,18 @@ afterEach(() => {
 })
 
 describe('Wave 1A (2.1.332–2.1.334) — Models, Pricing, Effort, Boundary & UI', () => {
-  test('#34 & #98 & #99: provider aliases — Mantle sonnet -> sonnet-5, Vertex/Foundry sonnet -> sonnet-5-5, Foundry opus -> opus-5-5, Bedrock sonnet stays sonnet-4-5', () => {
-    expect(resolveCatalogAlias('sonnet', 'mantle')).toBe('claude-sonnet-5')
-    expect(resolveCatalogAlias('sonnet', 'vertex')).toBe('claude-sonnet-5-5')
-    expect(resolveCatalogAlias('sonnet', 'foundry')).toBe('claude-sonnet-5-5')
-    expect(resolveCatalogAlias('opus', 'foundry')).toBe('claude-opus-5-5')
-    expect(resolveCatalogAlias('sonnet', 'bedrock')).toBe('claude-sonnet-4-5')
+  test('#34 & #98 & #99: provider aliases — Mantle sonnet -> sonnet-5-5, Vertex/Foundry/Bedrock sonnet -> sonnet-5-6, Foundry opus -> opus-5-6 (updated 2.1.354)', () => {
+    expect(resolveCatalogAlias('sonnet', 'mantle')).toBe('claude-sonnet-5-5')
+    expect(resolveCatalogAlias('sonnet', 'vertex')).toBe('claude-sonnet-5-6')
+    expect(resolveCatalogAlias('sonnet', 'foundry')).toBe('claude-sonnet-5-6')
+    expect(resolveCatalogAlias('opus', 'foundry')).toBe('claude-opus-5-6')
+    expect(resolveCatalogAlias('sonnet', 'bedrock')).toBe('claude-sonnet-5-6')
 
     process.env.CLAUDE_CODE_USE_FOUNDRY = '1'
     delete process.env.ANTHROPIC_DEFAULT_SONNET_MODEL
     delete process.env.ANTHROPIC_DEFAULT_OPUS_MODEL
-    expect(getDefaultSonnetModel()).toBe('claude-sonnet-5-5')
-    expect(getDefaultOpusModel()).toBe('claude-opus-5-5')
+    expect(getDefaultSonnetModel()).toBe('claude-sonnet-5-6')
+    expect(getDefaultOpusModel()).toBe('claude-opus-5-6')
   })
 
   test('#97: Sonnet 5 and Sonnet 5.5 support auto mode on Mantle, Vertex and Foundry', () => {

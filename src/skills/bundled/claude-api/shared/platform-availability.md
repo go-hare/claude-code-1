@@ -6,6 +6,8 @@ Columns: **1P** = first-party Claude API, **P-AWS** = Claude Platform on AWS (An
 
 **{{FABLE_NAME}} and {{MYTHOS_NAME}} on Amazon Bedrock:** Bedrock serves them on `bedrock-runtime` only, so the Bedrock column doesn't settle what they support: that endpoint's page (`shared/live-sources.md`) lists what it lacks, except that automatic caching follows the table below. The docs list neither model on Bedrock for on-demand, background or keep-tail compaction, the tool runner compaction helper, fallback credit, mid-conversation tool changes, or the SDK classes that connect browser or computer use to your own browser or desktop, so don't count on these. Token counting is unconfirmed too.
 
+**{{OPUS_NAME}} and {{SONNET_NAME}}** are also on `bedrock-runtime` only (unless the docs add Mantle), so check that endpoint's page for them too. On Foundry, {{OPUS_NAME}} is Hosted on Anthropic only, and {{SONNET_NAME}} has both hosting options.
+
 **Claude Models on Google Cloud (Anthropic managed)** has no column: see the section after the table. The docs call Claude on Vertex AI "Claude Models on Google Cloud (Google managed)".
 
 | Feature | 1P | P-AWS | Bedrock | Vertex | Foundry | Notes |
@@ -31,16 +33,16 @@ Columns: **1P** = first-party Claude API, **P-AWS** = Claude Platform on AWS (An
 | &nbsp;&nbsp;Web search | Yes | Yes | No | Yes | Yes | Vertex: basic `web_search_20250305` only (no `_20260209` dynamic filtering). Foundry Hosted on Azure: basic `web_search_20250305` only |
 | &nbsp;&nbsp;Web fetch | Yes | Yes | No | No | Yes | Foundry Hosted on Azure: basic `web_fetch_20250910` only |
 | &nbsp;&nbsp;Code execution | Yes | Yes | No | No | Yes | Foundry: Hosted on Anthropic deployments only - Hosted on Azure returns a 400 |
-| &nbsp;&nbsp;Tool search | Yes | Yes | Yes | Yes | Yes | Bedrock: InvokeModel API only, not Converse |
+| &nbsp;&nbsp;Tool search | Yes | Yes | Yes | Yes | Yes | On Bedrock's `bedrock-runtime` endpoint: InvokeModel API only, not Converse |
 | &nbsp;&nbsp;Advisor tool | beta | beta | No | No | No | |
 | **Client-implemented tools** | | | | | | |
 | &nbsp;&nbsp;Bash, text editor, memory | Yes | Yes | Yes | Yes | Yes | |
-| &nbsp;&nbsp;Computer use | beta | beta | beta | beta | beta | `computer_20251124` and older versions: beta on all five platforms. {{OPUS_NAME}} accepts only `computer_toolset_20260801` (GA, no beta header) on the Claude API and Google Cloud, and still accepts `computer_20251124` on Amazon Bedrock (`shared/model-migration.md` -> Migrating to {{OPUS_NAME}}, breaking change 4). {{SONNET_NAME}} accepts only the toolset on the Claude API and Google Cloud, but still accepts `computer_20251124` on Amazon Bedrock, and rejects `computer_20250124` everywhere (`shared/model-migration.md` -> Migrating to {{SONNET_NAME}}, breaking change 4). {{FABLE_NAME}} and {{MYTHOS_NAME}} reject `computer_20251124` everywhere except Amazon Bedrock, and `computer_20250124` everywhere; they take the toolset wherever computer use is offered |
+| &nbsp;&nbsp;Computer use | Yes | Yes | Yes | Yes | Yes | `computer_20251124` and older versions: beta on all five platforms. {{PREV_OPUS_NAME}} accepts only `computer_toolset_20260801` (GA, no beta header) on the Claude API and Google Cloud, and still accepts `computer_20251124` on Amazon Bedrock (`shared/model-migration.md` -> Migrating to {{PREV_OPUS_NAME}}, breaking change 4). {{PREV_SONNET_NAME}} accepts only the toolset on the Claude API and Google Cloud, but still accepts `computer_20251124` on Amazon Bedrock, and rejects `computer_20250124` everywhere (`shared/model-migration.md` -> Migrating to {{PREV_SONNET_NAME}}, breaking change 4). Use the toolset on {{OPUS_NAME}} and {{SONNET_NAME}}, which reject the earlier tools, on Amazon Bedrock too. {{FABLE_NAME}} and {{MYTHOS_NAME}} reject `computer_20251124` everywhere except Amazon Bedrock, and `computer_20250124` everywhere; they take the toolset wherever computer use is offered |
 | **Agentic / orchestration** | | | | | | |
 | &nbsp;&nbsp;Agent Skills (Messages API) | Yes | Yes | No | No | Yes | Foundry: Hosted on Anthropic deployments only - Hosted on Azure returns a 400 |
 | &nbsp;&nbsp;Programmatic tool calling | Yes | Yes | No | No | Yes | Foundry: Hosted on Anthropic deployments only - Hosted on Azure returns a 400 |
 | &nbsp;&nbsp;MCP connector | beta | beta | No | No | beta | |
-| &nbsp;&nbsp;Managed Agents | beta | beta | No | No | No | Foundry: No (inferred; not in Foundry docs either way) |
+| &nbsp;&nbsp;Managed Agents | beta | beta | beta | No | No | Bedrock: a different SDK client and fewer features (https://platform.claude.com/docs/en/managed-agents/amazon-bedrock.md) |
 | &nbsp;&nbsp;Self-hosted sandboxes | beta | beta | No | No | No | P-AWS: worker authenticates with IAM/SigV4 or an AWS-Console API key + `AnthropicSelfHostedEnvironmentAccess` (Console environment keys don't work there); sessions on self-hosted environments cannot attach memory stores; `GET /v1/environments/{id}/work` list endpoint not supported, other work endpoints OK |
 | OpenTelemetry tracing - SDK spans | beta | beta | beta | beta | beta | Emitted in the application by the SDKs (`shared/opentelemetry.md`) |
 | OpenTelemetry tracing - API spans (destinations) | beta | beta | No | No | No | Destinations are added through the Admin API or the Console (on P-AWS, through Amazon's gateway with SigV4 and IAM, or the Console); Messages API and Managed Agents (`shared/opentelemetry.md`) |
@@ -49,14 +51,14 @@ Columns: **1P** = first-party Claude API, **P-AWS** = Claude Platform on AWS (An
 | &nbsp;&nbsp;Files API | Yes | Yes | No | No | Yes | Foundry: Hosted on Anthropic deployments only - Hosted on Azure returns a 400 |
 | &nbsp;&nbsp;Models API | Yes | Yes | No | No | No | |
 | **Other** | | | | | | |
-| &nbsp;&nbsp;Mid-conversation system messages | Yes | Yes | Yes | Yes | No | {{PREV_OPUS_NAME}}, {{OPUS_NAME}}, Claude Opus 4.8, Claude Fable 5, {{PREV_FABLE_NAME}}, {{FABLE_NAME}}, Claude Mythos 5, {{PREV_MYTHOS_NAME}}, {{MYTHOS_NAME}}, {{SONNET_NAME}}, {{HAIKU_NAME}}; not {{PREV_SONNET_NAME}}. Bedrock's InvokeModel API takes them on fewer models: no ARN-versioned models and no older Mythos models |
-| &nbsp;&nbsp;Mid-conversation tool changes | beta | beta | beta | beta | No | Same models as mid-conversation system messages. By reference: beta `mid-conversation-tool-changes-2026-07-01`. By value or by reference, on the Claude API, Claude Platform on AWS and Claude Models on Google Cloud (Anthropic managed): beta `inline-tools-2026-09-15`. Bedrock: not through the InvokeModel API, per the docs |
-| &nbsp;&nbsp;Turn-scoped (`clear_at`) system messages | beta | beta | beta | beta | No | Same models as mid-conversation system messages; beta `mid-conversation-system-clear-at-2026-08-21` (on Bedrock/Vertex pass the value as a beta) |
-| &nbsp;&nbsp;Per-message `effort` (system message `output_config`) | beta | beta | beta | beta | beta | {{FABLE_NAME}}, {{MYTHOS_NAME}}, {{PREV_FABLE_NAME}}, {{PREV_MYTHOS_NAME}}, {{PREV_OPUS_NAME}}, {{OPUS_NAME}}, {{SONNET_NAME}} and {{HAIKU_NAME}} (thinking on only - a 400 with `between_tools` on the first, `disabled` on the second); beta `mid-conversation-output-config-2026-07-01`; on the Claude API and Google Cloud ({{FABLE_NAME}} and {{MYTHOS_NAME}} where offered), open to any organization that sends the header. Claude Platform on AWS: not the Mythos models. Claude in Amazon Bedrock: {{PREV_FABLE_NAME}}, {{PREV_MYTHOS_NAME}} and {{OPUS_NAME}}; through the Bedrock InvokeModel API, {{FABLE_NAME}}, {{MYTHOS_NAME}}, {{PREV_FABLE_NAME}} and {{OPUS_NAME}}, with the value in the request body's `anthropic_beta` array. Foundry: all the models above, with the Fable and Mythos models on Hosted on Anthropic deployments only |
-| &nbsp;&nbsp;`thinking.display: "updates"` | beta | beta | beta | beta | beta | {{FABLE_NAME}}, {{MYTHOS_NAME}}, {{PREV_FABLE_NAME}}, {{PREV_MYTHOS_NAME}}, Claude Fable 5, {{OPUS_NAME}}, {{SONNET_NAME}} (with adaptive thinking); beta `thinking-display-updates-2026-08-18` (pass the beta value per platform); without it `"updates"` is rejected as an unknown `display` value |
-| &nbsp;&nbsp;Thinking block-binding controls | beta | beta | beta | beta | unconfirmed | `thinking.block_binding` + `input_transformations`; beta `thinking-binding-controls-2026-08-01` (the same beta name on the Claude API, Claude Platform on AWS, Bedrock, and Vertex - Bedrock: the `anthropic-beta` header on Claude in Amazon Bedrock, the `anthropic_beta` body field on InvokeModel; Vertex: the `anthropic-beta` HTTP header); Foundry unconfirmed; wherever the header is rejected, use strip-and-retry; the history-editing enforcement itself follows the rule in `shared/model-migration.md` -> Migrating to {{PREV_FABLE_NAME}} from Claude Fable 5 (on {{FABLE_NAME}} and {{MYTHOS_NAME}} it is enforced for every account) |
+| &nbsp;&nbsp;Mid-conversation system messages | Yes | Yes | Yes | Yes | Yes | Claude Opus 5, {{OPUS_NAME}}, {{PREV_OPUS_NAME}}, Claude Opus 4.8, Claude Fable 5, {{PREV_FABLE_NAME}}, {{FABLE_NAME}}, Claude Mythos 5, {{PREV_MYTHOS_NAME}}, {{MYTHOS_NAME}}, {{SONNET_NAME}}, {{PREV_SONNET_NAME}}, {{HAIKU_NAME}}; not Claude Sonnet 5. Bedrock's InvokeModel API takes them on fewer models: no ARN-versioned models and no older Mythos models |
+| &nbsp;&nbsp;Mid-conversation tool changes | beta | beta | beta | beta | beta | Same models as mid-conversation system messages. By reference: beta `mid-conversation-tool-changes-2026-07-01`. By value or by reference, on the Claude API, Claude Platform on AWS, Claude Models on Google Cloud (Anthropic managed) and Microsoft Foundry: beta `inline-tools-2026-09-15`. Bedrock: not through the InvokeModel API, per the docs |
+| &nbsp;&nbsp;Turn-scoped (`clear_at`) system messages | beta | beta | beta | beta | beta | Same models as mid-conversation system messages; beta `mid-conversation-system-clear-at-2026-08-21` (on Bedrock/Vertex pass the value as a beta) |
+| &nbsp;&nbsp;Per-message `effort` (system message `output_config`) | beta | beta | beta | beta | beta | {{FABLE_NAME}}, {{MYTHOS_NAME}}, {{PREV_FABLE_NAME}}, {{PREV_MYTHOS_NAME}}, Claude Opus 5, {{OPUS_NAME}}, {{SONNET_NAME}}, {{PREV_OPUS_NAME}}, {{PREV_SONNET_NAME}} and {{HAIKU_NAME}} (thinking on only - a 400 with `between_tools` on the first, `disabled` on the second); beta `mid-conversation-output-config-2026-07-01`; on the Claude API and Google Cloud, open to any organization that sends the header. Claude Platform on AWS: not the Mythos models. Claude in Amazon Bedrock: {{PREV_FABLE_NAME}}, {{PREV_MYTHOS_NAME}} and {{PREV_OPUS_NAME}}; through the Bedrock InvokeModel API, {{OPUS_NAME}}, {{SONNET_NAME}}, {{FABLE_NAME}}, {{MYTHOS_NAME}}, {{PREV_FABLE_NAME}} and {{PREV_OPUS_NAME}}, with the value in the request body's `anthropic_beta` array. Foundry: all the models above, with {{OPUS_NAME}} and the Fable and Mythos models on Hosted on Anthropic deployments only |
+| &nbsp;&nbsp;`thinking.display: "updates"` | beta | beta | beta | beta | beta | {{FABLE_NAME}}, {{MYTHOS_NAME}}, {{PREV_FABLE_NAME}}, {{PREV_MYTHOS_NAME}}, Claude Fable 5, {{OPUS_NAME}}, {{PREV_OPUS_NAME}}, {{SONNET_NAME}}, {{PREV_SONNET_NAME}} (with adaptive thinking); beta `thinking-display-updates-2026-08-18` (pass the beta value per platform); without it `"updates"` is rejected as an unknown `display` value |
+| &nbsp;&nbsp;Thinking block-binding controls | beta | beta | beta | beta | unconfirmed | `thinking.block_binding` + `input_transformations`; beta `thinking-binding-controls-2026-08-01` (the same beta name on the Claude API, Claude Platform on AWS, Bedrock, and Vertex - Bedrock: the `anthropic-beta` header on Claude in Amazon Bedrock, the `anthropic_beta` body field on InvokeModel; Vertex: the `anthropic-beta` HTTP header); Foundry unconfirmed; wherever the header is rejected, use strip-and-retry; the history-editing enforcement itself follows the rule in `shared/model-migration.md` -> Migrating to {{PREV_FABLE_NAME}} from Claude Fable 5 (on {{OPUS_NAME}}, {{SONNET_NAME}}, {{FABLE_NAME}} and {{MYTHOS_NAME}} it is enforced for every account) |
 | &nbsp;&nbsp;Server-side `fallbacks` | beta | unconfirmed | No | No | No | `"default"` -> beta `server-side-fallback-2026-07-01`; array form -> either that or beta `server-side-fallback-2026-06-01`. The docs page doesn't name Claude Platform on AWS, so use the SDK middleware there (`shared/model-migration.md`) |
-| &nbsp;&nbsp;Fast mode | Yes | No | No | unconfirmed | Yes | {{OPUS_NAME}}: $8 / $40, no beta flag; Foundry: hosted on Azure only, as a separate `{{OPUS_ID}}-fast` deployment. {{PREV_OPUS_NAME}}: research preview on the first-party API, beta `fast-mode-2026-02-01` in Messages API requests, $10 / $50. {{FABLE_NAME}} and {{MYTHOS_NAME}}: SKILL.md -> Fast Mode. On Vertex and Foundry they are available only if the Fast Mode page in `shared/live-sources.md` names them, which is why the Vertex cell says unconfirmed. On Vertex, read that page before adding or removing `speed`. Fast mode on the Opus models isn't available on Vertex |
+| &nbsp;&nbsp;Fast mode | Yes | No | No | Yes | Yes | Not on {{OPUS_NAME}}, unless the Fast Mode page lists it. {{PREV_OPUS_NAME}}: $8 / $40, no beta flag; Foundry: hosted on Azure only, as a separate `{{PREV_OPUS_ID}}-fast` deployment. Claude Opus 5: research preview on the first-party API, beta `fast-mode-2026-02-01` in Messages API requests, $10 / $50. {{FABLE_NAME}} and {{MYTHOS_NAME}}: SKILL.md -> Fast Mode. On Vertex, only those two have fast mode, plus {{OPUS_NAME}} if the Fast Mode page lists it there |
 | &nbsp;&nbsp;Cache diagnostics | Yes | unconfirmed | No | No | unconfirmed | Opt in with the `diagnostics` object; no beta header needed. The docs page doesn't list Claude Platform on AWS or Foundry, so test there before relying on it |
 | &nbsp;&nbsp;Task budgets | beta | beta | No | beta | beta | Beta header `task-budgets-2026-03-13` |
 
@@ -68,14 +70,13 @@ Before relying on a feature marked unconfirmed, check its page in `shared/live-s
 
 | Feature | Status here |
 |---|---|
-| OpenTelemetry tracing - API spans (destinations) | No |
-| Fast mode | Yes on Claude Opus 5.5: set `speed: "fast"` on a plain Messages request, without the `fast-mode-2026-02-01` beta flag. In Managed Agents here, only {{OPUS_NAME}} has it. {{PREV_OPUS_NAME}} has it only on the Claude API (Messages and Managed Agents), not here. {{FABLE_NAME}} and {{MYTHOS_NAME}}: read the Fast Mode page in `shared/live-sources.md` before adding or removing `speed`. Other models are unconfirmed; Claude Opus 4.6 with `speed: "fast"` returns a 400 here |
-| Task budgets | unconfirmed: the docs don't name this platform |
+| OpenTelemetry tracing - API spans (destinations) | Only if the API tracing page in `shared/live-sources.md` names this platform (`shared/opentelemetry.md`) |
+| Fast mode | Yes on Claude Opus 5.5: set `speed: "fast"` on a plain Messages request, without the `fast-mode-2026-02-01` beta flag. In Managed Agents here, only {{PREV_OPUS_NAME}} has it. Claude Opus 5 has it only on the Claude API (Messages and Managed Agents), not here. {{FABLE_NAME}} and {{MYTHOS_NAME}} have it in Messages API requests. Other models are unconfirmed; Claude Opus 4.6 with `speed: "fast"` returns a 400 here |
 | Thinking block-binding controls | unconfirmed |
-| Per-message `effort` (system message `output_config`) | beta on {{FABLE_NAME}}, {{MYTHOS_NAME}}, {{PREV_FABLE_NAME}}, {{PREV_MYTHOS_NAME}}, {{OPUS_NAME}}, {{PREV_OPUS_NAME}}, {{SONNET_NAME}} and {{HAIKU_NAME}} |
+| Per-message `effort` (system message `output_config`) | beta on {{FABLE_NAME}}, {{MYTHOS_NAME}}, {{PREV_FABLE_NAME}}, {{PREV_MYTHOS_NAME}}, {{OPUS_NAME}}, {{PREV_OPUS_NAME}}, Claude Opus 5, {{SONNET_NAME}}, {{PREV_SONNET_NAME}} and {{HAIKU_NAME}} |
 | Managed Agents webhooks | unconfirmed |
 | MCP tunnels | No |
-| Computer use | beta; which tool versions it accepts is unconfirmed, except that {{FABLE_NAME}} and {{MYTHOS_NAME}} reject `computer_20251124` here, as they do everywhere but Amazon Bedrock |
+| Computer use | Yes; which tool versions it accepts is unconfirmed, except that {{FABLE_NAME}} and {{MYTHOS_NAME}} reject `computer_20251124` here, as they do everywhere but Amazon Bedrock. {{OPUS_NAME}} and {{SONNET_NAME}} reject it too: use `computer_toolset_20260801` |
 | Self-hosted sandboxes | beta; write your own worker against the Environments Work endpoints, because `ant beta:worker` and the SDK worker helpers aren't supported. It authenticates with Google Cloud credentials, not an environment key, and its sessions can't use memory stores |
 | Server-side `fallbacks` | beta, including the `"default"` form on Claude Sonnet 5.5. If the API rejects the field, drop it and use the SDK's `BetaRefusalFallbackMiddleware` (`shared/model-migration.md`) |
 | Fine-grained tool streaming | Yes - if `eager_input_streaming` returns a 400, leave it off |
@@ -99,12 +100,9 @@ older vendored snapshot):
   "Additional features not supported when hosted on Azure".
 - Computer use row note: live page agents-and-tools/tool-use/computer-use-tool,
   "Compatibility" (not part of the 2026-09-19 re-check), as cited by
-  model-migration.md § Migrating to {{OPUS_NAME}}, breaking change 4.
+  model-migration.md § Migrating to {{PREV_OPUS_NAME}}, breaking change 4.
 - Mid-conversation tool changes row: build-with-claude/mid-conversation-system-messages
-  (same models as system messages; Claude API, Bedrock, Google Cloud). P-AWS is
-  beta by parity: build-with-claude/claude-platform-on-aws, "Feature support"
-  ("full feature parity with the first-party Claude API (except where noted in
-  the feature limitations)"), whose limitations do not list tool changes.
+  (same models as system messages).
 
 Claude Models on Google Cloud (Anthropic managed) section (every path here is a live page): checked on 2026-10-22 against
 the live pages build-with-claude/claude-models-on-google-cloud/anthropic-managed and those
@@ -116,15 +114,15 @@ API's request handling.
   token counting, batches, models, Managed Agents, self-hosted sandboxes, fallbacks.
   "Features not supported": API keys, MCP tunnels, memory stores on self-hosted
   environments, and the pre-built self-hosted workers.
-- API spans: No. manage-claude/opentelemetry lists only the Claude API and Claude Platform
-  on AWS for them, the Messages API's customer-span code turns them on for Claude Platform
-  on AWS only, and the Console's OpenTelemetry pages were behind a separate launch flag for this
-  platform's organizations on 2026-10-22.
+- API spans: left to manage-claude/opentelemetry/api, which listed only the Claude API and
+  Claude Platform on AWS on 2026-12-14.
 - Fast mode: build-with-claude/fast-mode and the "Feature support" list on the
   anthropic-managed page name this platform for Claude Opus 5.5, and the launch team said
-  on 2026-10-19 that it's live. The docs don't name this platform for other models, apart from
-  Claude Opus 4.6's 400 and launch text for Fable 5.2 that is behind a launch flag
-  (models/fable-5-2/whats-new-fable-5-2).
+  on 2026-10-19 that it's live. The fast mode page also names this platform for Fable 5.2 and
+  Mythos 5.2 (read 2026-12-17). The docs don't name it for other models, apart from
+  Claude Opus 4.6's 400.
+- Task budgets: build-with-claude/task-budgets lists this platform as beta, like the 1P column
+  (read 2026-12-17).
 - Block-binding, webhooks and computer use
   tool versions: the docs don't name this platform for them, and tests are missing or
   don't settle it. One exception: models/fable-5-2/whats-new-fable-5-2 says Fable 5.2 and
@@ -138,16 +136,15 @@ API's request handling.
 - fallbacks: build-with-claude/refusals-and-fallback says beta here, and
   models/sonnet-5-5/whats-new-sonnet-5-5 names the "default" form here. The nightly tests
   treat it as off by convention, so they don't exercise it.
-- Fine-grained tool streaming: the last test found is from 2026-09-08, and the docs list
-  doesn't name this platform.
+- Fine-grained tool streaming: agents-and-tools/tool-use/fine-grained-tool-streaming names this
+  platform (read 2026-12-17).
 - inference_geo: manage-claude/data-residency and about-claude/pricing name this platform.
 - User profiles: manage-claude/user-profiles and the "Administration and compliance" list on
   the anthropic-managed page name this platform (read 2026-11-30). The first working versions
   come from each SDK's changelog. The 404 comes from reading server code, not from a public page.
 
-Primary source: build-with-claude/overview.mdx <PlatformAvailability> props
-(claudeApi->1P, claudePlatformAws->P-AWS, bedrock->Bedrock, vertexAi->Vertex,
-azureAi->Foundry; *Beta suffix->beta; prop absent->No). Per-row citations:
+Per-row citations. apps/console/scripts/sync-skill-availability.ts fills the platform cells of the
+rows it lists from the docs' features.json, so for those cells that data outranks what's cited here:
 
   Context windows          ov:44
   Adaptive thinking        ov:45
@@ -174,7 +171,7 @@ azureAi->Foundry; *Beta suffix->beta; prop absent->No). Per-row citations:
                            platform's 1P reading holds. Its Bedrock row, added later that day, has no Fable/Mythos 5.2
   MCP connector            ov:85; agents-and-tools/mcp-connector.mdx:36
   Programmatic tool call   ov:86
-  Tool search              ov:87; agents-and-tools/tool-use/tool-search-tool.mdx:24-30
+  Tool search              ov:87; live page agents-and-tools/tool-use/tool-search-tool, section Availability (2026-12-17)
   Compaction               ov:95
   Context editing          ov:96
   Message threads          the Message Threads docs page's feature data, read 2026-10-29 before the live page existed;
@@ -189,8 +186,8 @@ azureAi->Foundry; *Beta suffix->beta; prop absent->No). Per-row citations:
   Self-hosted sandboxes    build-with-claude/claude-platform-on-aws.mdx:525,547
   Mid-convo system msgs    build-with-claude/mid-conversation-system-messages.mdx:15
   Mid-convo tool changes   live page build-with-claude/mid-conversation-system-messages (2026-09-19)
-  Per-message effort       live page build-with-claude/effort-per-message, section Availability (2026-11-12)
-  Fast mode                build-with-claude/fast-mode, section Availability; its Fable 5.2 and Mythos 5.2 lines are hidden until each model's docs flag is on
+  Per-message effort       live page build-with-claude/effort-per-message, section Availability (2026-12-17)
+  Fast mode                live page build-with-claude/fast-mode, section Availability (2026-12-17)
   Cache diagnostics        build-with-claude/cache-diagnostics.mdx:15,1379; live page's supportedPlatforms (2026-12-02)
   Server-side fallbacks    live page build-with-claude/refusals-and-fallback, "Server-side fallback" (2026-12-02):
                            beta on the Claude API and Claude Models on Google Cloud (Anthropic managed) only;

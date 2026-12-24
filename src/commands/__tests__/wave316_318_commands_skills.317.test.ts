@@ -174,15 +174,15 @@ describe('Wave 316-318 Commands / Hooks / Skills / Tasks alignment', () => {
     expect(src).toContain('if (ideToInstallExtension && isVSCodeIde(ideType))')
   })
 
-  test('#1585 design-sync/SKILL.md includes preflight moveState check and early stop instruction', () => {
+  test('#1585 design-sync/SKILL.md publishes to claude.ai Design System artifact (updated 2.1.357)', () => {
     const md = readFileSync(
       join(ROOT, 'src/skills/bundled/design-sync/SKILL.md'),
       'utf8',
     )
-    expect(md).toContain('has this design system moved to Claude?')
     expect(md).toContain(
-      'This sync stopped before building or uploading anything.',
+      'Sync a design system to a Design System artifact on claude.ai',
     )
+    expect(md).toContain('artifact-publish.mjs')
   })
 
   test('#1594 plugin-authoring/SKILL.md includes mod sharing guidance (updated 2.1.334)', () => {

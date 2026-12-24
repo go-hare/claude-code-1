@@ -642,6 +642,120 @@ export async function processMCPResult(
   )
 }
 
+export const DEFAULT_BACKGROUND_MCP_MAX_RESULT_CHARS = 50_000
+
+export function resolveBackgroundMcpMaxResultSizeChars(
+  toolMeta?: Record<string, unknown>,
+): number {
+  const raw = toolMeta?.['anthropic/maxResultSizeChars']
+  if (raw === Number.POSITIVE_INFINITY) {
+    return Number.POSITIVE_INFINITY
+  }
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return Math.floor(raw)
+  }
+  return DEFAULT_BACKGROUND_MCP_MAX_RESULT_CHARS
+}
+
+function extractBackgroundMcpPayloadString(result: unknown): {
+  text: string | undefined
+  hasImages: boolean
+} {
+  if (typeof result === 'string') {
+    return { text: result, hasImages: false }
+  }
+  if (Array.isArray(result)) {
+    const hasImages = result.some(
+      b =>
+        typeof b === 'object' &&
+        b !== null &&
+        (b as { type?: unknown }).type === 'image',
+    )
+    if (hasImages) return { text: undefined, hasImages: true }
+    if (
+      result.length === 1 &&
+      typeof result[0] === 'object' &&
+      result[0] !== null &&
+      (result[0] as { type?: unknown }).type === 'text' &&
+      typeof (result[0] as { text?: unknown }).text === 'string'
+    ) {
+      return { text: (result[0] as { text: string }).text, hasImages: false }
+    }
+    return { text: jsonStringify(result, null, 2), hasImages: false }
+  }
+  if (result && typeof result === 'object') {
+    const rec = result as Record<string, unknown>
+    if (typeof rec.content === 'string') {
+      return { text: rec.content, hasImages: false }
+    }
+    if (Array.isArray(rec.content)) {
+      return extractBackgroundMcpPayloadString(rec.content)
+    }
+    if (rec.structuredContent !== undefined) {
+      return {
+        text: jsonStringify(rec.structuredContent, null, 2),
+        hasImages: false,
+      }
+    }
+    if (rec.toolResult !== undefined) {
+      return { text: String(rec.toolResult), hasImages: false }
+    }
+  }
+  return { text: undefined, hasImages: false }
+}
+
+/**
+ * Official 2.1.346: background MCP tool results exceeding 50,000 characters
+ * (or the tool's `anthropic/maxResultSizeChars` annotation) are persisted to
+ * a file and replaced with a concise file-path summary to save context.
+ */
+export async function persistBackgroundMcpResultIfNeeded<T>(
+  result: T,
+  opts: {
+    serverName: string
+    toolName: string
+    maxResultSizeChars?: number
+  },
+): Promise<T> {
+  if (opts.serverName === 'ide') return result
+  if (isEnvDefinedFalsy(process.env.ENABLE_MCP_LARGE_OUTPUT_FILES)) {
+    return result
+  }
+  const threshold =
+    opts.maxResultSizeChars ?? DEFAULT_BACKGROUND_MCP_MAX_RESULT_CHARS
+  if (threshold === Number.POSITIVE_INFINITY) return result
+
+  const { text, hasImages } = extractBackgroundMcpPayloadString(result)
+  if (hasImages || text === undefined || text.length <= threshold) {
+    return result
+  }
+
+  const persistId = `mcp-bg-${normalizeNameForMCP(opts.serverName)}-${normalizeNameForMCP(opts.toolName)}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  const persistResult = await persistToolResult(text, persistId)
+
+  const summaryText = isPersistError(persistResult)
+    ? `Background MCP result (${text.length.toLocaleString()} characters) exceeded ${threshold.toLocaleString()} character limit. Failed to save output to file: ${persistResult.error}. Preview:\n${text.slice(0, 2000)}`
+    : getLargeOutputInstructions(
+        persistResult.filepath,
+        persistResult.originalSize,
+        getFormatDescription('toolResult'),
+      )
+
+  if (typeof result === 'string') {
+    return summaryText as unknown as T
+  }
+  if (Array.isArray(result)) {
+    return [{ type: 'text', text: summaryText }] as unknown as T
+  }
+  if (result && typeof result === 'object') {
+    return {
+      ...(result as Record<string, unknown>),
+      content: [{ type: 'text', text: summaryText }],
+    } as T
+  }
+  return result
+}
+
 /**
  * Returns true when the large-string output format is enabled (matches
  * binary's `sf8()`). When enabled, processMCPResult unwraps a single bare

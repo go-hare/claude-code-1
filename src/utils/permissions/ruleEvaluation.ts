@@ -383,11 +383,12 @@ export async function checkRuleBasedPermissions(
     getEffectiveToolPermissionContext(context),
   )
 
-  // 1a. Entire tool is denied by rule
+  // 1a. Entire tool (or matching MCP single-parameter rule) is denied
   const denyRule = getDenyRuleForTool(
     toolPermissionContext,
     tool,
     context.options?.mcpClients,
+    input,
   )
   if (denyRule) {
     return {
@@ -400,11 +401,12 @@ export async function checkRuleBasedPermissions(
     }
   }
 
-  // 1b. Entire tool has an ask rule
+  // 1b. Entire tool (or matching MCP single-parameter rule) has an ask rule
   const askRule = getAskRuleForTool(
     toolPermissionContext,
     tool,
     context.options?.mcpClients,
+    input,
   )
   if (askRule) {
     const canSandboxAutoAllow =
@@ -578,11 +580,12 @@ export async function hasPermissionsToUseToolInner(
   )
 
   // 1. Check if the tool is denied
-  // 1a. Entire tool is denied
+  // 1a. Entire tool (or matching MCP single-parameter rule) is denied
   const denyRule = getDenyRuleForTool(
     toolPermissionContext,
     tool,
     context.options?.mcpClients,
+    input,
   )
   if (denyRule) {
     return {
@@ -595,11 +598,12 @@ export async function hasPermissionsToUseToolInner(
     }
   }
 
-  // 1b. Check if the entire tool should always ask for permission
+  // 1b. Check if the entire tool (or matching MCP single-parameter rule) should always ask
   const askRule = getAskRuleForTool(
     toolPermissionContext,
     tool,
     context.options?.mcpClients,
+    input,
   )
   if (askRule) {
     // When autoAllowBashIfSandboxed is on, sandboxed commands skip the ask rule and

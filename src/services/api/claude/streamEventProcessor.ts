@@ -58,6 +58,7 @@ import {
   API_ERROR_MESSAGE_PREFIX,
   type Context1mBetaRetryPhase,
   getErrorMessageIfRefusal,
+  getErrorMessageIfSchemaEnforcementFailed,
   resolveCryptanalysisSafeguardFallback,
 } from '../errors.js'
 import { EMPTY_USAGE } from '../logging.js'
@@ -1303,6 +1304,13 @@ export async function* processStreamEvent(deps: {
         if (!refusalHandledByFallback) {
           yield refusalMessage
         }
+      }
+
+      const schemaEnforcementMessage = getErrorMessageIfSchemaEnforcementFailed(
+        part.delta.stop_reason,
+      )
+      if (schemaEnforcementMessage) {
+        yield schemaEnforcementMessage
       }
 
       if (runtime.stopReason === 'max_tokens') {

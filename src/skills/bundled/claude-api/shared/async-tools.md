@@ -71,7 +71,7 @@ Results differ in two ways: when you send them and whether they end the call. Th
 - Write the tool loop yourself and call the Messages API directly. The SDK's tool runner doesn't support async tools: it answers a wait call with its error for an unknown tool, such as `Error: Tool 'wait' not found`. A tool function also can't return a running result.
 - Don't end the loop when Claude ends its turn while a call is running, whether the loop tests for `end_turn` or runs `while stop_reason == "tool_use"`. Wait for the result and send it ("Continue after Claude ends its turn" below).
 - Raise the client's retries, as the loop below does with `max_retries=10` (the SDK table under it has the other SDKs). With the SDK's default of 2, a short API overload can end the loop within seconds, and the loop's `finally` block then stops the work that's still running.
-- The model must support async tools. Claude Opus 4.8 and newer models do: `claude-fable-5-2`, `claude-mythos-5-2`, `claude-fable-5-1`, `claude-mythos-5-1`, `claude-fable-5`, `claude-mythos-5`, `claude-opus-5-5`, `claude-opus-5`, `claude-opus-4-8`, `claude-sonnet-5-5`, `claude-sonnet-5`, `claude-haiku-5-5`. On an older model, a request with the wait tool, a running result, or a late result returns a 400 error. On the Claude API, to check a model in code before you send a request, read its `capabilities.async_tools.supported` value from the Models API. Do that for a model that's newer than this list.
+- The model must support async tools. Claude Opus 4.8 and newer models do: `claude-fable-5-2`, `claude-mythos-5-2`, `claude-fable-5-1`, `claude-mythos-5-1`, `claude-fable-5`, `claude-mythos-5`, `{{OPUS_ID}}`, `claude-opus-5-5`, `claude-opus-5`, `claude-opus-4-8`, `{{SONNET_ID}}`, `claude-sonnet-5-5`, `claude-sonnet-5`, `claude-haiku-5-5`. On an older model, a request with the wait tool, a running result, or a late result returns a 400 error. On the Claude API, to check a model in code before you send a request, read its `capabilities.async_tools.supported` value from the Models API. Do that for a model that's newer than this list.
 - Use the latest version of the SDK, which has the types for `status` and the wait tool. If the installed SDK lacks the types, ask the user before upgrading it (an upgrade across a major version or to a new API version goes through this skill's `upgrade` or `api-version` subcommand).
 - A call can be async only if its tool is a custom tool that the request defines. These calls can't be async: a call to a server tool or to a tool of the MCP connector; a call to an Anthropic-schema client tool, such as the bash, text editor, memory, or computer use tool; a call to the wait tool; a call that Claude's code made (programmatic tool calling); a call whose tool the request no longer defines; a call whose result has `tool_reference` blocks, as in custom tool search (once the tool has finished, answer it with one final result that has only those blocks). If your agent runs slow commands through an Anthropic-schema client tool, such as the bash tool, give it a custom tool for them.
 - Async tools aren't available with batch processing or compaction on demand. The `thread` field, server tools, the MCP connector, programmatic tool calling and server-side fallback have limits. See "Use with other features" below.
@@ -149,6 +149,8 @@ If the user sends a message while you hold a wait call, stop holding it. Answer 
 ```text
 If a message from the user follows that you have not answered and it needs a tool call, make that call now. Otherwise write your reply in a response with no call, even if you can only say that the work is still running. Do not call wait in that response.
 ```
+
+The user's message can also arrive while Claude is calling other tools. With no wait call to answer, this text has no place to go, and Claude's reply often doesn't reach you. If the message can wait, keep it until Claude calls only `wait` or ends its turn.
 
 Claude's text before a `wait` call doesn't always reach you as a `text` block: see "Show Claude's text to the user" below.
 
@@ -256,7 +258,7 @@ To stay short, the program leaves these things out:
 - **Server tools, the MCP connector and programmatic tool calling.** With them, add the cases of "With server tools in the request".
 - **This skill's defaults, such as the `thinking` parameter and `fallbacks`.** A response can have thinking blocks, so store each response's whole `content`, as the loop does. The loop prints only `text` blocks, so text that comes back as a `thinking` block isn't shown ("Show Claude's text to the user"). For `fallbacks`, see the paragraph on beta features under the SDK table.
 
-The tutorial has a program like this one in Python, TypeScript, C#, Go, Java, PHP and Ruby, in five parts that go in one file in order. It leaves out the same things. For another language, add `?sdk_languages=<name>` to the tutorial's URL (`typescript`, `csharp`, `go`, `java`, `php` or `ruby`), and start from that program. If your fetch tool summarizes pages, ask it for the code word for word. If the fetch fails, adapt this loop with the SDK table under it. Either way, if a quick tool fails or a slow tool can't start, answer the call with a `failed` result, as this loop does. Don't let the error end the loop. For your own tools, the tutorial's programs leave that step to you.
+The tutorial has a program like this one in Python, TypeScript, C#, Go, Java, PHP, Ruby and Rust, in five parts that go in one file in order. It leaves out the same things. For another language, add `?sdk_languages=<name>` to the tutorial's URL (`typescript`, `csharp`, `go`, `java`, `php`, `ruby` or `rust`), and start from that program. If your fetch tool summarizes pages, ask it for the code word for word. If the fetch fails or has no program in your language, adapt this loop with the SDK table under it. Either way, if a quick tool fails or a slow tool can't start, answer the call with a `failed` result, as this loop does. Don't let the error end the loop. For your own tools, the tutorial's programs leave that step to you.
 
 ```python
 import threading
@@ -402,7 +404,7 @@ finally:  # no request is sent here: the results matter if the conversation is s
     # To send the conversation again later, save messages here, even if the loop failed.
 ```
 
-The client, the wait tool and `status` in the other SDKs, as the tutorial's programs write them:
+The client, the wait tool and `status` in the other SDKs:
 
 | SDK | Client with 10 retries | Wait tool in `tools` | `status` on a `tool_result` |
 | --- | --- | --- | --- |
@@ -412,6 +414,7 @@ The client, the wait tool and `status` in the other SDKs, as the tutorial's prog
 | Java | `AnthropicOkHttpClient.builder().fromEnv().maxRetries(10).build()` | `ToolUnion.ofWaitTool20261101(WaitTool20261101.builder().maxWaitSeconds(600L).build())` | `.status(ToolResultBlockParam.Status.RUNNING)` on `ToolResultBlockParam.builder()` |
 | PHP | `new Client(requestOptions: ['maxRetries' => 10])` | `WaitTool20261101::with(maxWaitSeconds: 600)` (`Anthropic\Messages\WaitTool20261101`) | `status: Status::RUNNING` in `ToolResultBlockParam::with(...)` (`Anthropic\Messages\ToolResultBlockParam\Status`) |
 | Ruby | `Anthropic::Client.new(max_retries: 10)` | `{type: "wait_20261101", name: "wait", max_wait_seconds: 600}` | `status: "running"` |
+| Rust | `anthropic::ClientBuilder::from_env().max_retries(10).build()?` | `.add_tool(WaitTool20261101::new().max_wait_seconds(600))` | `call.result("...").status(ToolResultBlockParamStatus::Running)`; not `error_result()`, which sets `is_error` |
 
 A block can't have both `status` and `is_error`. If an SDK helper sets `is_error` for you, build the `tool_result` block yourself without the helper.
 
@@ -446,10 +449,10 @@ Claude's text doesn't always reach you as a `text` block. On some models, text t
 
 Claude can report on one call and then use `wait` for another, so the report is text before a tool call. If your application has to show such a report, give Claude a tool that sends the user a message:
 
-- In the system prompt, tell Claude to use it for such reports and not for replies to the user's messages.
+- In the system prompt, tell Claude to use it for such reports and to reply in ordinary text when no call is running.
 - As with the wait tool, declare it in `tools` on the first request.
 
-For a sample tool, see "Add a `send_to_user` tool" under "Long-running agent recommendations" in `shared/model-migration.md`. The sample tool there isn't specific to one model. That passage lists a direct answer among the tool's uses. With async tools, keep replies to the user's messages out of this tool.
+For a sample tool, see "Add a `send_to_user` tool" under "Long-running agent recommendations" in `shared/model-migration.md`. The sample tool there isn't specific to one model.
 
 This tool and the text that "Answer a wait call" recommends make it more likely that your application gets Claude's reply or report. Claude can still write text and then call `wait`. The recommended text helps less on Claude Fable 5 than on the other models.
 
@@ -521,7 +524,7 @@ A response can have a `server_tool_use` or `mcp_tool_use` block with no result: 
 - **`tool_use`:** As usual, answer the response's `tool_use` blocks in one `user` message. A first result can be a running result, and late results of earlier calls can go in the same message. Don't hold a wait call. That would delay the server tool call or MCP connector call.
 - **Another value, such as `max_tokens`:** Leave the response out of `messages`. See "After a response that you leave out" above.
 
-With programmatic tool calling, a `tool_use` block whose `caller` field names code execution is a call that Claude's code made. It can't be async, so answer it with a final result. A late result of another call can go in the same message. To avoid such calls to a slow tool, set the tool's `allowed_callers` field to `["direct"]` or leave the field out. Claude then calls the tool directly, and a direct call can be async.
+With programmatic tool calling, a `tool_use` block whose `caller` field names code execution is a call that Claude's code made. It can't be async, so answer it with a final result. The code waits about 4 minutes for that result. If the work takes longer, send a final result within that time that says the work continues, and let Claude get the output from a later tool call. A late result of another call can go in the same message. To avoid such calls to a slow tool, set the tool's `allowed_callers` field to `["direct"]` or leave the field out. Claude then calls the tool directly, and a direct call can be async.
 
 While a server tool call, an MCP connector call, or a run of Claude's code is unfinished, the `user` message can contain only `tool_result` blocks. Keep the user's text until a response leaves none of them unfinished.
 

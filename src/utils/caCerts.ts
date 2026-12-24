@@ -458,31 +458,75 @@ export function filterLoopedCrossCertificates(
  * that env var from settings.json at CLI init; this module stays config-free
  * so `proxy.ts`/`mtls.ts` don't transitively pull in the command registry.
  */
-export const getCACertificates = memoizePerHost((): string[] | undefined => {
-  // Official JEm densable — CLAUDE_CODE_CERT_STORE=bundled,system (order unique).
+/**
+ * Official 2.1.354 (#93 / anthropics/claude-code#91426): Determine which CA
+ * certificate stores to load.
+ *
+ * With `NODE_OPTIONS=--use-system-ca`, keep built-in bundled roots alongside
+ * system CAs on every OS unless `CLAUDE_CODE_CERT_STORE=system` (without
+ * `bundled`) or `NODE_OPTIONS=--use-openssl-ca` explicitly omits bundled roots.
+ */
+export function resolveCACertStoreSelection(
+  env: NodeJS.ProcessEnv = process.env,
+  onUnrecognized?: (token: string) => void,
+): {
+  certStoreSources: Array<'bundled' | 'system'>
+  includeSystem: boolean
+  includeBundled: boolean
+  explicitSystemOnly: boolean
+  extraCertsPath: string | undefined
+} {
   const certStoreSources = parseCertStoreSources({
-    onUnrecognized: token => {
-      logForDebugging(
-        `CA certs: unrecognized CLAUDE_CODE_CERT_STORE source '${token}', ignoring`,
-        { level: 'warn' },
-      )
-    },
+    env,
+    onUnrecognized,
   })
-  const useSystemCA =
-    certStoreSources.includes('system') ||
-    hasNodeOption('--use-system-ca') ||
-    hasNodeOption('--use-openssl-ca')
-  // Explicit CERT_STORE=bundled forces bundled base even without extra certs.
+  const hasFlagInEnv = (flag: string): boolean => {
+    if (env === process.env) return hasNodeOption(flag)
+    const nodeOpts = env.NODE_OPTIONS
+    return Boolean(nodeOpts && nodeOpts.split(/\s+/).includes(flag))
+  }
+  const hasUseSystemCa = hasFlagInEnv('--use-system-ca')
+  const hasUseOpensslCa = hasFlagInEnv('--use-openssl-ca')
+  const includeSystem =
+    certStoreSources.includes('system') || hasUseSystemCa || hasUseOpensslCa
+  const explicitSystemOnly =
+    (certStoreSources.length > 0 &&
+      certStoreSources.includes('system') &&
+      !certStoreSources.includes('bundled')) ||
+    (certStoreSources.length === 0 && hasUseOpensslCa && !hasUseSystemCa)
+  const includeBundled =
+    certStoreSources.includes('bundled') || !explicitSystemOnly
+  const extraCertsPath = env.NODE_EXTRA_CA_CERTS
+  return {
+    certStoreSources,
+    includeSystem,
+    includeBundled,
+    explicitSystemOnly,
+    extraCertsPath,
+  }
+}
+
+export const getCACertificates = memoizePerHost((): string[] | undefined => {
+  const {
+    certStoreSources,
+    includeSystem,
+    includeBundled,
+    explicitSystemOnly,
+    extraCertsPath,
+  } = resolveCACertStoreSelection(process.env, token => {
+    logForDebugging(
+      `CA certs: unrecognized CLAUDE_CODE_CERT_STORE source '${token}', ignoring`,
+      { level: 'warn' },
+    )
+  })
   const forceBundled = certStoreSources.includes('bundled')
 
-  const extraCertsPath = process.env.NODE_EXTRA_CA_CERTS
-
   logForDebugging(
-    `CA certs: useSystemCA=${useSystemCA}, forceBundled=${forceBundled}, extraCertsPath=${extraCertsPath}, certStore=${certStoreSources.join(',') || '(default)'}`,
+    `CA certs: includeSystem=${includeSystem}, includeBundled=${includeBundled}, explicitSystemOnly=${explicitSystemOnly}, extraCertsPath=${extraCertsPath}, certStore=${certStoreSources.join(',') || '(default)'}`,
   )
 
   // If neither is set, return undefined (use runtime defaults, no override)
-  if (!useSystemCA && !extraCertsPath && !forceBundled) {
+  if (!includeSystem && !extraCertsPath && !forceBundled) {
     return undefined
   }
 
@@ -507,7 +551,8 @@ export const getCACertificates = memoizePerHost((): string[] | undefined => {
     }
   }
 
-  if (useSystemCA) {
+  let loadedSystemCerts = false
+  if (includeSystem) {
     // Load system CA store (Bun API)
     const getCACerts = (
       tls as typeof tls & { getCACertificates?: (type: string) => string[] }
@@ -515,28 +560,26 @@ export const getCACertificates = memoizePerHost((): string[] | undefined => {
     const systemCAs = getCACerts?.('system')
     if (systemCAs && systemCAs.length > 0) {
       pushFilteredCerts(systemCAs, 'system')
+      loadedSystemCerts = true
+      logForDebugging(`CA certs: Loaded ${certs.length} system CA certificates`)
+    } else if (!getCACerts && !extraCertsPath && explicitSystemOnly) {
+      // Under Node.js where getCACertificates doesn't exist and system-only
+      // was requested with no extra certs, defer to runtime.
       logForDebugging(
-        `CA certs: Loaded ${certs.length} system CA certificates (--use-system-ca)`,
-      )
-    } else if (!getCACerts && !extraCertsPath) {
-      // Under Node.js where getCACertificates doesn't exist and no extra certs,
-      // return undefined to let Node.js handle --use-system-ca natively.
-      logForDebugging(
-        'CA certs: --use-system-ca set but system CA API unavailable, deferring to runtime',
+        'CA certs: system CA requested but system CA API unavailable, deferring to runtime',
       )
       return undefined
-    } else {
-      // System CA API returned empty or unavailable; fall back to bundled root certs
-      pushFilteredCerts(tls.rootCertificates, 'bundled')
-      logForDebugging(
-        `CA certs: Loaded ${certs.length} bundled root certificates as base (--use-system-ca fallback)`,
-      )
     }
-  } else {
-    // Must include bundled Mozilla CAs as base since ca replaces defaults
+  }
+
+  // Official 2.1.354 (#93): keep built-in bundled root certificates alongside
+  // system CAs on every OS unless CLAUDE_CODE_CERT_STORE=system explicitly
+  // excludes them (or fall back to bundled if system store returned empty).
+  if (includeBundled || !loadedSystemCerts) {
+    const beforeCount = certs.length
     pushFilteredCerts(tls.rootCertificates, 'bundled')
     logForDebugging(
-      `CA certs: Loaded ${certs.length} bundled root certificates as base`,
+      `CA certs: Loaded ${certs.length - beforeCount} bundled root certificates`,
     )
   }
 

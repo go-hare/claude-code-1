@@ -41,7 +41,10 @@ export function firstPartyNameToCanonical(name: string): string {
     return 'claude-mythos-5'
   }
   // Special cases for Claude 4+ models to differentiate versions
-  // Order matters: check more specific versions first (5-5 before 5, 4-8 before 4)
+  // Order matters: check more specific versions first (5-6 / 5-5 before 5, 4-8 before 4)
+  if (name.includes('claude-opus-5-6')) {
+    return 'claude-opus-5-6'
+  }
   if (name.includes('claude-opus-5-5')) {
     return 'claude-opus-5-5'
   }
@@ -74,7 +77,10 @@ export function firstPartyNameToCanonical(name: string): string {
   if (/claude-opus-4(?!-\d(?!\d))/.test(name)) {
     return 'claude-opus-4-0'
   }
-  // densable QO / 2.1.289: 5-5 before bare sonnet-5 (includes would mis-hit)
+  // densable QO / 2.1.354: 5-6 / 5-5 before bare sonnet-5 (includes would mis-hit)
+  if (name.includes('claude-sonnet-5-6')) {
+    return 'claude-sonnet-5-6'
+  }
   if (name.includes('claude-sonnet-5-5')) {
     return 'claude-sonnet-5-5'
   }

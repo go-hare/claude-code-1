@@ -47,6 +47,8 @@ import {
   ensureConfigScope,
   getProjectMcpServerStatusStrict,
   getScopeLabel,
+  redactMcpEnvValueForGet,
+  redactMcpHeaderValueForGet,
 } from '../../services/mcp/utils.js';
 import { AppStateProvider } from '../../state/AppState.js';
 import { openBrowser } from '../../utils/browser.js';
@@ -581,7 +583,7 @@ export async function mcpGetHandler(name: string): Promise<void> {
     if (server.headers) {
       console.log('  Headers:');
       for (const [key, value] of Object.entries(server.headers)) {
-        console.log(`    ${key}: ${value}`);
+        console.log(`    ${key}: ${redactMcpHeaderValueForGet(key, value)}`);
       }
     }
     if (server.oauth?.clientId || server.oauth?.callbackPort) {
@@ -600,7 +602,7 @@ export async function mcpGetHandler(name: string): Promise<void> {
     if (server.headers) {
       console.log('  Headers:');
       for (const [key, value] of Object.entries(server.headers)) {
-        console.log(`    ${key}: ${value}`);
+        console.log(`    ${key}: ${redactMcpHeaderValueForGet(key, value)}`);
       }
     }
     if (server.oauth?.clientId || server.oauth?.callbackPort) {
@@ -621,7 +623,7 @@ export async function mcpGetHandler(name: string): Promise<void> {
     if (server.env) {
       console.log('  Environment:');
       for (const [key, value] of Object.entries(server.env)) {
-        console.log(`    ${key}=${value}`);
+        console.log(`    ${key}=${redactMcpEnvValueForGet(key, value)}`);
       }
     }
   }

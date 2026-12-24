@@ -786,3 +786,56 @@ export function countMcpNeedsAuth(
   }
   return n
 }
+
+const MCP_GET_SECRET_HEADER_KEY_RE =
+  /^(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|api-key|x-auth-token|x-access-token|x-session-token|x-csrf-token|x-xsrf-token)$|(?:auth|token|secret|key|cookie|password|passwd|pwd|credential|session|bearer|private)/i
+
+const MCP_GET_SECRET_HEADER_VALUE_RE = /^\s*(?:bearer|basic)\s+\S/i
+
+const MCP_GET_SECRET_ENV_KEY_RE =
+  /(?:token|secret|key|password|passwd|pwd|auth|credential|cookie|private|jwt|bearer|dsn|cert|pat(?:_|$))/i
+
+export const MCP_GET_REDACTED_VALUE = '[REDACTED]'
+
+export function isSensitiveMcpHeaderKey(key: string): boolean {
+  return MCP_GET_SECRET_HEADER_KEY_RE.test(key)
+}
+
+export function isSensitiveMcpEnvKey(key: string): boolean {
+  return MCP_GET_SECRET_ENV_KEY_RE.test(key)
+}
+
+export function redactMcpHeaderValueForGet(key: string, value: string): string {
+  if (
+    isSensitiveMcpHeaderKey(key) ||
+    MCP_GET_SECRET_HEADER_VALUE_RE.test(value)
+  ) {
+    return MCP_GET_REDACTED_VALUE
+  }
+  return value
+}
+
+export function redactMcpEnvValueForGet(key: string, value: string): string {
+  return isSensitiveMcpEnvKey(key) ? MCP_GET_REDACTED_VALUE : value
+}
+
+export function redactMcpHeadersForGet(
+  headers: Record<string, string> | undefined,
+): Record<string, string> {
+  if (!headers) return {}
+  return Object.fromEntries(
+    Object.entries(headers).map(([k, v]) => [
+      k,
+      redactMcpHeaderValueForGet(k, v),
+    ]),
+  )
+}
+
+export function redactMcpEnvForGet(
+  env: Record<string, string> | undefined,
+): Record<string, string> {
+  if (!env) return {}
+  return Object.fromEntries(
+    Object.entries(env).map(([k, v]) => [k, redactMcpEnvValueForGet(k, v)]),
+  )
+}

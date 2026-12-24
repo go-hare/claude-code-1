@@ -15,6 +15,7 @@ import {
   getToolNameForPermissionCheck,
 } from '../../services/mcp/mcpStringUtils.js'
 import {
+  parseMcpParamRuleContent,
   permissionRuleValueFromString,
   permissionRuleValueToString,
 } from './permissionRuleParser.js'
@@ -752,20 +753,15 @@ export function stripCommandAllowedToolsForBackgroundAgent(
 }
 
 /**
- * Check if the entire tool matches a rule
- * For example, this matches "Bash" but not "Bash(prefix:*)" for BashTool
- * This also matches MCP tools with a server name, e.g. the rule "mcp__server1"
+ * Check if the tool name portion of a rule matches `tool` (ignoring ruleContent).
+ * Shared between whole-tool matching (`toolMatchesRule`) and MCP single-parameter
+ * matching (`toolMatchesMcpParamRule`).
  */
-export function toolMatchesRule(
+function toolNameMatchesRule(
   tool: Pick<Tool, 'name' | 'mcpInfo'>,
   rule: PermissionRule,
   mcpClients?: readonly MCPServerConnection[],
 ): boolean {
-  // Rule must not have content to match the entire tool
-  if (rule.ruleValue.ruleContent !== undefined) {
-    return false
-  }
-
   // MCP tools are matched by their fully qualified mcp__server__tool name. In
   // skip-prefix mode (CLAUDE_AGENT_SDK_MCP_NO_PREFIX), MCP tools have unprefixed
   // display names (e.g., "Write") that collide with builtin names; rules targeting
@@ -834,6 +830,88 @@ export function toolMatchesRule(
         mcpClients,
       ))
   )
+}
+
+/**
+ * Official 2.1.352: match a single MCP tool parameter value against a glob
+ * pattern (`*` wildcard supported).
+ */
+export function matchMcpParamRuleValue(
+  actualValue: unknown,
+  valuePattern: string,
+): boolean {
+  if (actualValue === undefined) return false
+  const matcher = compileWildcardMatcher(valuePattern)
+  if (actualValue === null) {
+    return matcher('null')
+  }
+  if (typeof actualValue === 'string') {
+    return matcher(actualValue)
+  }
+  if (typeof actualValue === 'number' || typeof actualValue === 'boolean') {
+    return matcher(String(actualValue))
+  }
+  if (Array.isArray(actualValue)) {
+    return actualValue.some(item => matchMcpParamRuleValue(item, valuePattern))
+  }
+  try {
+    return matcher(JSON.stringify(actualValue))
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Official 2.1.352: match an MCP single-parameter `deny` or `ask` rule such as
+ * `mcp__github__create_pull_request(repo:acme*)` against a tool call's input.
+ * Strictly ignored for `allow` rules.
+ */
+export function toolMatchesMcpParamRule(
+  tool: Pick<Tool, 'name' | 'mcpInfo'>,
+  rule: PermissionRule,
+  input: Record<string, unknown> | undefined,
+  mcpClients?: readonly MCPServerConnection[],
+): boolean {
+  if (rule.ruleBehavior === 'allow') return false
+  if (rule.ruleValue.ruleContent === undefined) return false
+  if (!input || typeof input !== 'object') return false
+  const nameForRuleMatch = getToolNameForPermissionCheck(tool)
+  if (
+    !nameForRuleMatch.startsWith(MCP_PREFIX) &&
+    !rule.ruleValue.toolName.startsWith(MCP_PREFIX)
+  ) {
+    return false
+  }
+  if (!toolNameMatchesRule(tool, rule, mcpClients)) {
+    return false
+  }
+  const parsedParam = parseMcpParamRuleContent(rule.ruleValue.ruleContent)
+  if (!parsedParam) return false
+  if (!Object.hasOwn(input, parsedParam.paramName)) {
+    return false
+  }
+  return matchMcpParamRuleValue(
+    input[parsedParam.paramName],
+    parsedParam.valuePattern,
+  )
+}
+
+/**
+ * Check if the entire tool matches a rule
+ * For example, this matches "Bash" but not "Bash(prefix:*)" for BashTool
+ * This also matches MCP tools with a server name, e.g. the rule "mcp__server1"
+ */
+export function toolMatchesRule(
+  tool: Pick<Tool, 'name' | 'mcpInfo'>,
+  rule: PermissionRule,
+  mcpClients?: readonly MCPServerConnection[],
+): boolean {
+  // Rule must not have content to match the entire tool
+  if (rule.ruleValue.ruleContent !== undefined) {
+    return false
+  }
+
+  return toolNameMatchesRule(tool, rule, mcpClients)
 }
 
 /**
@@ -1114,9 +1192,15 @@ export function getDenyRuleForTool(
     underlyingV1ToolName?: string
   },
   mcpClients?: readonly MCPServerConnection[],
+  input?: Record<string, unknown>,
 ): PermissionRule | null {
   const rules = getDenyRules(context)
-  const direct = rules.find(rule => toolMatchesRule(tool, rule, mcpClients))
+  const direct = rules.find(
+    rule =>
+      toolMatchesRule(tool, rule, mcpClients) ||
+      (input !== undefined &&
+        toolMatchesMcpParamRule(tool, rule, input, mcpClients)),
+  )
   if (direct) return direct
   if (tool.underlyingV1ToolName) {
     const v1Rule = rules.find(rule =>
@@ -1145,10 +1229,14 @@ export function getAskRuleForTool(
   context: ToolPermissionContext,
   tool: Pick<Tool, 'name' | 'mcpInfo'>,
   mcpClients?: readonly MCPServerConnection[],
+  input?: Record<string, unknown>,
 ): PermissionRule | null {
   return (
-    getAskRules(context).find(rule =>
-      toolMatchesRule(tool, rule, mcpClients),
+    getAskRules(context).find(
+      rule =>
+        toolMatchesRule(tool, rule, mcpClients) ||
+        (input !== undefined &&
+          toolMatchesMcpParamRule(tool, rule, input, mcpClients)),
     ) || null
   )
 }

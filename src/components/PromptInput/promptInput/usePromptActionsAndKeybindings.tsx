@@ -191,7 +191,7 @@ export function usePromptActionsAndKeybindings({
   clearExpandPasteHint,
   pushToBuffer,
   undo,
-  canUndo,
+  canUndo: _canUndo,
 }: UsePromptActionsAndKeybindingsParams): {
   handleHistoryUp: () => void;
   handleHistoryDown: () => void;
@@ -363,17 +363,18 @@ export function usePromptActionsAndKeybindings({
   useIdeAtMentioned(mcpClients, onIdeAtMentioned);
 
   // Handler for chat:undo - undo last edit
+  // Official 2.1.348 (#452): invoke undo() directly against live ref state
+  // (without gating on stale render-time canUndo) so Ctrl+_ still works
+  // immediately after closing a modal dialog.
   const handleUndo = useCallback(() => {
-    if (canUndo) {
-      const previousState = undo();
-      if (previousState) {
-        trackAndSetInput(previousState.text, undefined, { kind: 'undo' });
-        setCursorOffset(previousState.cursorOffset);
-        setPastedContents(previousState.pastedContents);
-        pastedContentsRef.current = previousState.pastedContents;
-      }
+    const previousState = undo();
+    if (previousState) {
+      trackAndSetInput(previousState.text, undefined, { kind: 'undo' });
+      setCursorOffset(previousState.cursorOffset);
+      setPastedContents(previousState.pastedContents);
+      pastedContentsRef.current = previousState.pastedContents;
     }
-  }, [canUndo, undo, trackAndSetInput, setCursorOffset, setPastedContents, pastedContentsRef]);
+  }, [undo, trackAndSetInput, setCursorOffset, setPastedContents, pastedContentsRef]);
 
   // Handler for chat:newline - insert a newline at the cursor position
   const handleNewline = useCallback(() => {

@@ -55,7 +55,7 @@ const finalMessage = await client.beta.messages.toolRunner({
 console.log(finalMessage.content);
 ```
 
-Zod is optional - `betaTool()` from `@anthropic-ai/sdk/helpers/beta/json-schema` accepts a raw JSON Schema `inputSchema` plus a `run` function if you don't want a Zod dependency.
+Zod is optional - `betaTool()` from `@anthropic-ai/sdk/helpers/beta/json-schema` accepts a raw JSON Schema `inputSchema` plus a `run` function if you don't want a Zod dependency. If the project uses another Standard Schema library, pass its schema to `betaStandardSchemaTool()` from `@anthropic-ai/sdk/helpers/beta/standard-schema` (wrap a Valibot schema in `toStandardJsonSchema()` from `@valibot/to-json-schema`).
 
 **Key benefits of the tool runner:**
 
@@ -63,6 +63,24 @@ Zod is optional - `betaTool()` from `@anthropic-ai/sdk/helpers/beta/json-schema`
 - Type-safe tool inputs via Zod schemas (or raw JSON Schema via `betaTool()`)
 - Tool schemas are generated automatically from Zod definitions
 - Iteration stops automatically when Claude has no more tool calls
+- If `run` throws, the runner sends Claude the error's message as an `is_error` result
+
+### MCP tools with the tool runner
+
+`mcpTools()` converts an MCP server's tools and their results, so don't write that bridge by hand. The same module converts prompts (`mcpMessages`) and resources (`mcpResourceToContent`).
+
+```typescript
+import { mcpTools, type MCPClientLike } from "@anthropic-ai/sdk/helpers/beta/mcp";
+
+// mcpClient is a connected Client from @modelcontextprotocol/sdk
+const { tools } = await mcpClient.listTools(); // follow nextCursor if the server pages
+const finalMessage = await client.beta.messages.toolRunner({
+  model: "{{OPUS_ID}}",
+  max_tokens: 16000,
+  tools: mcpTools(tools, mcpClient as MCPClientLike), // the cast is needed to compile
+  messages: [{ role: "user", content: "Use the available tools" }],
+});
+```
 
 ### Server tools with the tool runner
 
@@ -101,7 +119,7 @@ for await (const message of runner) {
   const calls = message.content.filter(
     (b): b is Anthropic.Beta.Messages.BetaToolUseBlock => b.type === "tool_use",
   );
-  if (calls.length === 0 || userApproved(calls)) continue; // the runner runs the tools, or the loop ends
+  if (calls.length === 0 || (await userApproved(calls))) continue; // the runner runs the tools, or the loop ends
   runner.pushMessages(
     { role: "assistant", content: message.content },
     {
@@ -151,6 +169,9 @@ while (true) {
     continue;
   }
 
+  // Any other stop (max_tokens, refusal, schema_enforcement_failed) can leave calls that must not run
+  if (response.stop_reason !== "tool_use") throw new Error(`stopped early: ${response.stop_reason}`);
+
   const toolUseBlocks = response.content.filter(
     (b): b is Anthropic.ToolUseBlock => b.type === "tool_use",
   );
@@ -173,7 +194,7 @@ while (true) {
 
 ### Streaming Manual Loop
 
-Use `client.messages.stream()` + `finalMessage()` instead of `.create()` when you need streaming within a manual loop. Text deltas are streamed on each iteration; `finalMessage()` collects the complete `Message` so you can inspect `stop_reason` and extract tool-use blocks. Set `eager_input_streaming: true` on each tool so large inputs stream as generated; the server then no longer validates them, so validate each parsed input against the tool's schema before running it, stop on `max_tokens` / `refusal`, and retry the SDK's JSON error, rethrowing API errors (`shared/tool-use-concepts.md` -> Eager input streaming). Schema validation is not path validation: the model-supplied `path` is untrusted output, so confine it to a project root before writing (the text-editor security note in the same file):
+Use `client.messages.stream()` + `finalMessage()` instead of `.create()` when you need streaming within a manual loop. Text deltas are streamed on each iteration; `finalMessage()` collects the complete `Message` so you can inspect `stop_reason` and extract tool-use blocks. Set `eager_input_streaming: true` on each tool so large inputs stream as generated; the server then no longer validates them, so validate each parsed input against the tool's schema before running it, run tools only when `stop_reason` is `tool_use`, and retry the SDK's JSON error, rethrowing API errors (`shared/tool-use-concepts.md` -> Eager input streaming). Schema validation is not path validation: the model-supplied `path` is untrusted output, so confine it to a project root before writing (the text-editor security note in the same file):
 
 ```typescript
 import Anthropic from "@anthropic-ai/sdk";
@@ -239,6 +260,9 @@ while (true) {
   const toolUseBlocks = message.content.filter(
     (b): b is Anthropic.ToolUseBlock => b.type === "tool_use",
   );
+  if ((message.stop_reason as string) === "schema_enforcement_failed") {
+    throw new Error("output never matched the schema");
+  }
   if (toolUseBlocks.length === 0) break; // other terminal stop
 
   // A tool input cut off at max_tokens usually parses as a valid partial
@@ -247,6 +271,8 @@ while (true) {
   if (message.stop_reason === "max_tokens") {
     throw new Error("tool input truncated (max_tokens); retry with a higher max_tokens");
   }
+  // Other early stops can cut a call off too.
+  if (message.stop_reason !== "tool_use") throw new Error(`stopped early: ${message.stop_reason}`);
 
   messages.push({ role: "assistant", content: message.content });
 
@@ -310,7 +336,7 @@ const response = await client.messages.create({
 });
 
 for (const block of response.content) {
-  if (block.type === "tool_use") {
+  if (block.type === "tool_use" && response.stop_reason === "tool_use") {
     const result = await executeTool(block.name, block.input);
 
     const followup = await client.messages.create({
@@ -336,7 +362,7 @@ for (const block of response.content) {
 
 ## Tool Choice
 
-`tool_choice` is `{ type: "auto" }` by default. Forcing a call (`{ type: "any" }` or `{ type: "tool", name: ... }`) returns a 400 on {{OPUS_NAME}}, {{SONNET_NAME}}, {{FABLE_NAME}}, {{MYTHOS_NAME}}, {{PREV_FABLE_NAME}}, and {{PREV_MYTHOS_NAME}}; {{PREV_OPUS_NAME}}, {{PREV_SONNET_NAME}}, and older models accept it. Steer with the prompt instead, and keep the schema guarantee with `strict: true`:
+`tool_choice` is `{ type: "auto" }` by default. Forcing a call (`{ type: "any" }` or `{ type: "tool", name: ... }`) returns a 400 on {{OPUS_NAME}}, {{SONNET_NAME}}, {{PREV_OPUS_NAME}}, {{PREV_SONNET_NAME}}, {{FABLE_NAME}}, {{MYTHOS_NAME}}, {{PREV_FABLE_NAME}}, and {{PREV_MYTHOS_NAME}}; Claude Opus 5, Claude Sonnet 5, and older models accept it. Steer with the prompt instead, and enforce the schema with `strict: true`:
 
 ```typescript
 const response = await client.messages.create({
@@ -345,7 +371,7 @@ const response = await client.messages.create({
   tools: tools.map((tool) => ({ ...tool, strict: true })), // schemas must set additionalProperties: false
   messages: [{ role: "user", content: "What's the weather in Paris? Use the get_weather tool." }],
 });
-// auto does not guarantee a call - check for a tool_use block and re-prompt if none came back
+// auto does not guarantee a call - run one only if stop_reason is "tool_use", and re-prompt if none came back
 ```
 
 ---
@@ -370,7 +396,7 @@ const response = await client.messages.create({
   messages: [{ role: "user", content: "..." }],
 });
 
-// Bad: this is a TS2352 - Tool is the CUSTOM tool variant only
+// Bad: this is a TS2322 - Tool is the CUSTOM tool variant only
 // const tools: Anthropic.Tool[] = [{ type: "text_editor_20250728", ... }]
 ```
 
@@ -429,6 +455,8 @@ Or use a CWD-relative path if the script runs from a known directory: `readFileS
 
 ### Upload Files for Analysis
 
+`client.files` needs SDK 0.119.0 or later.
+
 ```typescript
 import Anthropic, { toFile } from "@anthropic-ai/sdk";
 import { createReadStream } from "fs";
@@ -436,7 +464,7 @@ import { createReadStream } from "fs";
 const client = new Anthropic();
 
 // 1. Upload a file
-const uploaded = await client.beta.files.upload({
+const uploaded = await client.files.upload({
   file: await toFile(createReadStream("sales_data.csv"), undefined, {
     type: "text/csv",
   }),
@@ -479,10 +507,10 @@ for (const block of response.content) {
     if (result.type === "bash_code_execution_result" && result.content) {
       for (const fileRef of result.content) {
         if (fileRef.type === "bash_code_execution_output") {
-          const metadata = await client.beta.files.retrieveMetadata(
+          const metadata = await client.files.retrieveMetadata(
             fileRef.file_id,
           );
-          const downloadResponse = await client.beta.files.download(fileRef.file_id);
+          const downloadResponse = await client.files.download(fileRef.file_id);
           const fileBytes = Buffer.from(await downloadResponse.arrayBuffer());
           const safeName = path.basename(metadata.filename);
           if (!safeName || safeName === "." || safeName === "..") {
@@ -555,24 +583,12 @@ const response = await client.messages.create({
 
 ### SDK Memory Helper
 
-Use `betaMemoryTool` with a `MemoryToolHandlers` implementation:
+To keep memories in local files, use `BetaLocalFilesystemMemoryTool`. It implements all six commands and refuses paths outside its directory. Give each user their own directory.
 
 ```typescript
-import {
-  betaMemoryTool,
-  type MemoryToolHandlers,
-} from "@anthropic-ai/sdk/helpers/beta/memory";
+import { betaMemoryTool, BetaLocalFilesystemMemoryTool } from "@anthropic-ai/sdk/tools/memory/node";
 
-const handlers: MemoryToolHandlers = {
-  async view(command) { ... },
-  async create(command) { ... },
-  async str_replace(command) { ... },
-  async insert(command) { ... },
-  async delete(command) { ... },
-  async rename(command) { ... },
-};
-
-const memory = betaMemoryTool(handlers);
+const memory = betaMemoryTool(await BetaLocalFilesystemMemoryTool.init("./memory"));
 
 const runner = client.beta.messages.toolRunner({
   model: "{{OPUS_ID}}",
@@ -586,13 +602,13 @@ for await (const message of runner) {
 }
 ```
 
-For full implementation examples, fetch:
-
-- `https://github.com/anthropics/anthropic-sdk-typescript/blob/main/examples/tools-helpers-memory.ts`
+For other storage, such as a database, pass `betaMemoryTool` your own `MemoryToolHandlers` (both in `@anthropic-ai/sdk/helpers/beta/memory`): an object with `view`, `create`, `str_replace`, `insert`, `delete` and `rename` methods.
 
 ---
 
 ## Structured Outputs
+
+`messages.parse()` adapts the schema for the API and returns a typed `parsed_output`, so don't call `JSON.parse` on the reply. Without Zod, set `format` to `jsonSchemaOutputFormat(schema)` from `@anthropic-ai/sdk/helpers/json-schema` (it doesn't validate the reply), or on `client.beta.messages.parse()` to `betaStandardSchemaOutputFormat(schema)` from `@anthropic-ai/sdk/helpers/beta/standard-schema`.
 
 ### JSON Outputs (Zod - Recommended)
 
@@ -626,11 +642,14 @@ const response = await client.messages.parse({
   },
 });
 
-// parsed_output is null if parsing failed - assert or guard
+// parse() throws on cut-off JSON; an empty reply leaves parsed_output null
+if (response.stop_reason !== "end_turn") throw new Error(`no usable output: ${response.stop_reason}`);
 console.log(response.parsed_output!.name); // "Jane Doe"
 ```
 
 ### Strict Tool Use
+
+Run the calls only when `stop_reason` is `tool_use` (`shared/tool-use-concepts.md` -> When output doesn't match the schema).
 
 ```typescript
 const response = await client.messages.create({

@@ -23,6 +23,7 @@ import { TOOL_RESULTS_SUBDIR } from '../constants/toolResults.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../services/analytics/growthbook.js'
 import { logEvent } from '../services/analytics/index.js'
 import { sanitizeToolNameForAnalytics } from '../services/analytics/metadata.js'
+import { stripNulBytesFromToolResultContent } from './messages/stripNulBytes.js'
 import type { Message } from '../types/message.js'
 import { registerCleanup } from './cleanupRegistry.js'
 import { logForDebugging } from './debug.js'
@@ -477,6 +478,18 @@ async function maybePersistLargeToolResult(
   toolName: string,
   persistenceThreshold?: number,
 ): Promise<ToolResultBlockParam> {
+  // Official 2.1.354 (#65): strip NUL bytes from tool output text (e.g.
+  // `find -print0`) before storing or sending to the API so gateways never
+  // reject every subsequent turn.
+  const sanitizedContent = stripNulBytesFromToolResultContent(
+    toolResultBlock.content,
+  )
+  if (sanitizedContent !== toolResultBlock.content) {
+    toolResultBlock = {
+      ...toolResultBlock,
+      content: sanitizedContent,
+    }
+  }
   // Check size first before doing any async work - most tool results are small
   const content = toolResultBlock.content
 

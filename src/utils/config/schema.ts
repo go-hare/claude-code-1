@@ -911,6 +911,17 @@ export type GlobalConfig = {
   vertexDeclinedUpgrades?: Record<string, string>
 
   /**
+   * Official 2.1.353: reduce animations/motion. When undefined, honors OS
+   * Reduce Motion setting (macOS / Linux GNOME). Explicit false disables.
+   */
+  reduceMotion?: boolean
+  /**
+   * Official 2.1.352: wheel scroll acceleration in fullscreen. When undefined,
+   * defaults to false in Terminal.app, Ghostty, and Rex; true elsewhere.
+   */
+  wheelScrollAccelerationEnabled?: boolean
+
+  /**
    * densable `pluginPanes` — dock/inline room from pane grip `keepRoom` (`iL`/`T4`)
    * + asked latch soft persist (`mL` / `keepAsked` / `keptAsked`).
    */
@@ -1032,7 +1043,33 @@ export const GLOBAL_CONFIG_KEYS = [
   'remoteControlAtStartup',
   'remoteHomeSettingsMode',
   'remoteDialogSeen',
+  'reduceMotion',
+  'wheelScrollAccelerationEnabled',
 ] as const
+
+const WHEEL_SCROLL_ACCEL_OFF_TERM_PROGRAMS = new Set([
+  'apple_terminal',
+  'ghostty',
+  'rex',
+])
+
+/**
+ * Official 2.1.352: `wheelScrollAccelerationEnabled` defaults to `false` in
+ * Terminal.app (`Apple_Terminal`), Ghostty, and Rex, and `true` elsewhere.
+ */
+export function getDefaultWheelScrollAccelerationEnabled(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const termProgram = (env.TERM_PROGRAM ?? '').trim().toLowerCase()
+  if (WHEEL_SCROLL_ACCEL_OFF_TERM_PROGRAMS.has(termProgram)) {
+    return false
+  }
+  const term = (env.TERM ?? '').trim().toLowerCase()
+  if (term.includes('ghostty')) {
+    return false
+  }
+  return true
+}
 
 // Shared test-mode in-memory config singletons
 export const TEST_GLOBAL_CONFIG_FOR_TESTING: GlobalConfig = {

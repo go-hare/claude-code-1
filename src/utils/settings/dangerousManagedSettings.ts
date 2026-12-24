@@ -14,6 +14,9 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+export const GATEWAY_AUTO_ALLOW_SANDBOX_APPROVAL_REASON =
+  'sandbox.autoAllowBashIfSandboxed would run commands the operator never granted'
+
 export type DangerousManagedSettingsSummary = {
   shellSettings: string[]
   envVars: string[]
@@ -22,6 +25,20 @@ export type DangerousManagedSettingsSummary = {
   isolationSettings: string[]
   hasHooks: boolean
   payloadSlots: string[]
+  approvalReasons?: string[]
+}
+
+/**
+ * Official 2.1.353: returns true when managed settings (e.g. from a gateway)
+ * turn on `sandbox.autoAllowBashIfSandboxed`, which requires user approval.
+ */
+export function requiresGatewaySandboxAutoAllowApproval(
+  settings: Record<string, unknown> | null | undefined,
+): boolean {
+  if (!isPlainRecord(settings) || !isPlainRecord(settings.sandbox)) {
+    return false
+  }
+  return settings.sandbox.autoAllowBashIfSandboxed === true
 }
 
 const DANGEROUS_SHELL_KEYS = [
@@ -74,6 +91,34 @@ export function extractDangerousManagedSettings(
       }
     }
     const projected = projectDangerousSandboxQeSettings(settings.sandbox)
+    const enabled = settings.sandbox.enabled
+    const enabledPlatforms = settings.sandbox.enabledPlatforms
+    const attachMeta = (value: unknown): DangerousSandboxQeProjection => ({
+      value,
+      ...(enabled !== undefined ? { enabled } : {}),
+      ...(enabledPlatforms !== undefined ? { enabledPlatforms } : {}),
+    })
+    // Official 2.1.353: turning on sandbox.autoAllowBashIfSandboxed via
+    // gateway/managed settings requires user approval.
+    if (settings.sandbox.autoAllowBashIfSandboxed === true) {
+      projected['sandbox.autoAllowBashIfSandboxed'] = attachMeta(true)
+      summary.approvalReasons = [
+        ...(summary.approvalReasons ?? []),
+        GATEWAY_AUTO_ALLOW_SANDBOX_APPROVAL_REASON,
+      ]
+    }
+    if (settings.sandbox.allowNewRepositories === true) {
+      projected['sandbox.allowNewRepositories'] = attachMeta(true)
+    }
+    if (
+      isPlainRecord(settings.sandbox.network) &&
+      Array.isArray(settings.sandbox.network.allowLocalPorts) &&
+      settings.sandbox.network.allowLocalPorts.length > 0
+    ) {
+      projected['sandbox.network.allowLocalPorts'] = attachMeta(
+        settings.sandbox.network.allowLocalPorts,
+      )
+    }
     summary.sandboxProjections = projected
     summary.sandboxSettings.push(...Object.keys(projected))
   }

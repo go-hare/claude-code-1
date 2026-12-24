@@ -17,7 +17,15 @@ import {
   CAPPED_DEFAULT_MAX_TOKENS,
   getModelMaxOutputTokens,
 } from '../../../utils/context.js'
-import { isEnvTruthy, parsePositiveEnvInt } from '../../../utils/envUtils.js'
+import {
+  isEnvDefinedFalsy,
+  isEnvTruthy,
+  parsePositiveEnvInt,
+} from '../../../utils/envUtils.js'
+import {
+  getAPIProvider,
+  isCustomAnthropicBaseUrlProxy,
+} from '../../../utils/model/providers.js'
 import { validateBoundedIntEnvVar } from '../../../utils/envValidation.js'
 import { errorMessage } from '../../../utils/errors.js'
 import { safeParseJSON } from '../../../utils/json.js'
@@ -257,6 +265,15 @@ export function getAPIMetadata() {
     }
   }
 
+  // Official 2.1.346: include `cc_entrypoint` in `metadata.user_id` for
+  // requests routed through an LLM gateway unless CLAUDE_CODE_ATTRIBUTION_HEADER=0.
+  const isGatewayRouted =
+    getAPIProvider() === 'gateway' || isCustomAnthropicBaseUrlProxy()
+  const includeEntrypoint =
+    isGatewayRouted &&
+    !isEnvDefinedFalsy(process.env.CLAUDE_CODE_ATTRIBUTION_HEADER)
+  const ccEntrypoint = process.env.CLAUDE_CODE_ENTRYPOINT || 'cli'
+
   return {
     user_id: jsonStringify({
       ...extra,
@@ -264,6 +281,7 @@ export function getAPIMetadata() {
       // Only include OAuth account UUID when actively using OAuth authentication
       account_uuid: getOauthAccountInfo()?.accountUuid ?? '',
       session_id: getSessionId(),
+      ...(includeEntrypoint ? { cc_entrypoint: ccEntrypoint } : {}),
     }),
   }
 }
@@ -283,6 +301,17 @@ export function getAPIMetadata() {
 export function getNonstreamingFallbackTimeoutMs(): number {
   const override = parsePositiveEnvInt(process.env.API_TIMEOUT_MS)
   if (override !== undefined) return override
+  // Official 2.1.354 (#62): Bedrock requests with betas off or after a failed
+  // stream wait up to 15 minutes unless CLAUDE_STREAM_IDLE_TIMEOUT_MS overrides.
+  if (getAPIProvider() === 'bedrock') {
+    const streamIdleOverride = parsePositiveEnvInt(
+      process.env.CLAUDE_STREAM_IDLE_TIMEOUT_MS,
+    )
+    if (streamIdleOverride !== undefined) {
+      return streamIdleOverride
+    }
+    return 900_000
+  }
   // Official REMOTE densable — shorter non-streaming timeout under CCR.
   let isRemote = isRemoteEnvEnabled()
   return isRemote ? 120_000 : 300_000

@@ -474,6 +474,125 @@ function readConfigWithNfsRetry(
 }
 
 /**
+ * Official 2.1.348: when `CLAUDE_CODE_RESTORE_CONFIG_FROM_BACKUP` is truthy,
+ * non-interactive / `claude -p` startup restores a damaged `~/.claude.json`
+ * from its newest valid backup instead of exiting with an error.
+ */
+export function isRestoreConfigFromBackupEnabled(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  return isEnvTruthy(env.CLAUDE_CODE_RESTORE_CONFIG_FROM_BACKUP)
+}
+
+/**
+ * Official 2.1.352: emit a startup warning when `CLAUDE_CONFIG_DIR` begins
+ * with a literal `~` (tilde is not shell-expanded in env vars, so each project
+ * would otherwise get its own relative `~` config folder).
+ */
+export function getUnexpandedClaudeConfigDirWarning(
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  const raw = env.CLAUDE_CONFIG_DIR?.trim()
+  if (!raw) return null
+  if (raw === '~' || raw.startsWith('~/') || raw.startsWith('~\\')) {
+    return "CLAUDE_CONFIG_DIR needs a full path — ~ isn't expanded. With ~, each project gets its own config folder."
+  }
+  return null
+}
+
+let unexpandedConfigDirWarningEmitted = false
+
+export function warnIfUnexpandedClaudeConfigDir(
+  env: NodeJS.ProcessEnv = process.env,
+  writeFn?: (line: string) => void,
+): string | null {
+  const warning = getUnexpandedClaudeConfigDirWarning(env)
+  if (!warning) return null
+  if (writeFn) {
+    writeFn(`${warning}\n`)
+    return warning
+  }
+  if (!unexpandedConfigDirWarningEmitted) {
+    unexpandedConfigDirWarningEmitted = true
+    process.stderr.write(`Warning: ${warning}\n`)
+  }
+  return warning
+}
+
+function collectBackupCandidatesNewestFirst(file: string): string[] {
+  const fs = getFsImplementation()
+  const fileBase = basename(file)
+  const seen = new Set<string>()
+  const ordered: string[] = []
+  const add = (candidate: string | null | undefined) => {
+    if (candidate && !seen.has(candidate)) {
+      seen.add(candidate)
+      ordered.push(candidate)
+    }
+  }
+  add(findMostRecentBackup(file))
+  const dirs = [getConfigBackupDir(), dirname(file)]
+  for (const dir of dirs) {
+    try {
+      const names = fs
+        .readdirStringSync(dir)
+        .filter(f => f.startsWith(`${fileBase}.backup.`))
+        .sort()
+        .reverse()
+      for (const name of names) {
+        add(join(dir, name))
+      }
+    } catch {
+      // Directory may not exist
+    }
+  }
+  add(`${file}.backup`)
+  return ordered
+}
+
+export function tryRestoreConfigFromBackup<A extends object>(
+  file: string,
+  createDefault: () => A,
+): { restored: true; config: A; backupPath: string } | { restored: false } {
+  const fs = getFsImplementation()
+  const candidates = collectBackupCandidatesNewestFirst(file)
+  for (const backupPath of candidates) {
+    try {
+      const content = fs.readFileSync(backupPath, { encoding: 'utf-8' })
+      if (EMPTY_OR_NULL_RE.test(content)) continue
+      const parsed = jsonParse(stripBOM(content))
+      if (
+        parsed === null ||
+        typeof parsed !== 'object' ||
+        Array.isArray(parsed)
+      ) {
+        continue
+      }
+      const config = sanitizeConfigFieldsAgainstDefaults(
+        parsed,
+        createDefault(),
+      )
+      try {
+        fs.copyFileSync(backupPath, file)
+      } catch {
+        // Best-effort restore on disk; still return valid parsed config
+      }
+      logForDebugging(
+        `Restored damaged config ${file} from backup ${backupPath}`,
+        { level: 'warn' },
+      )
+      process.stderr.write(
+        `Claude configuration file at ${file} was damaged; restored from backup: ${backupPath}\n`,
+      )
+      return { restored: true, config, backupPath }
+    } catch {
+      // Try next older backup
+    }
+  }
+  return { restored: false }
+}
+
+/**
  * Official 2.1.332 #75 (`ZNn = [50, 150, 450]` in `E_`): retry reading and
  * parsing `~/.claude.json` briefly when another session is mid-save so a
  * transient half-written read is not reported as corrupted.
@@ -615,6 +734,20 @@ export function getConfig<A extends object>(
         ;(fallback as Record<string, unknown>).mcpServers = {}
       }
       return fallback
+    }
+
+    // Official 2.1.348: when CLAUDE_CODE_RESTORE_CONFIG_FROM_BACKUP is truthy,
+    // restore a damaged config from its newest valid backup instead of exiting.
+    if (
+      error instanceof ConfigParseError &&
+      isRestoreConfigFromBackupEnabled()
+    ) {
+      const restored = tryRestoreConfigFromBackup(file, createDefault)
+      if (restored.restored) {
+        hostState.lastGetConfigOutcome = 'parsed'
+        hostState.lastReadErrno = undefined
+        return restored.config
+      }
     }
 
     // Re-throw ConfigParseError if throwOnInvalid is true
@@ -837,6 +970,9 @@ export function enableConfigs(storageV5?: StorageV5): void {
 
   const startTime = Date.now()
   logForDiagnosticsNoPII('info', 'enable_configs_started')
+  if (process.env.NODE_ENV !== 'test') {
+    warnIfUnexpandedClaudeConfigDir()
+  }
 
   // Any reads to configuration before this flag is set show an console warning
   // to prevent us from adding config reading during module initialization

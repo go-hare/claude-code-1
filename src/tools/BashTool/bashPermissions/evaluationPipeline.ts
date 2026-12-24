@@ -96,6 +96,7 @@ import {
   checkDangerousAwkInCommand,
   checkDangerousRmAfterEutPeel,
   checkDangerousRmInShellDashC,
+  checkFindPruneWithDelete,
 } from './dangerousCommandChecks.js'
 import {
   applyAssignedVariableGate,
@@ -107,6 +108,7 @@ import {
   checkPreGateDenyRules,
   checkSandboxAutoAllow,
   checkSandboxEnvAssignmentWhenAutoAllowOff,
+  checkSandboxFilesystemAskPaths,
   checkSemanticsDeny,
   enforceDangerouslyDisableSandboxAsk,
   filterCdCwdSubcommands,
@@ -199,6 +201,12 @@ export async function bashToolHasPermission(
   const awkDanger = checkDangerousAwkInCommand(input.command)
   if (awkDanger) {
     return preGateAskOrDeny(awkDanger)
+  }
+
+  // Official 2.1.353 (#161): refuse `find` commands combining both `-prune` and `-delete`.
+  const findPruneDeleteDeny = checkFindPruneWithDelete(input.command)
+  if (findPruneDeleteDeny) {
+    return findPruneDeleteDeny
   }
 
   // Official 2.1.326 #312 (`Ojo` / `Bpt`): check if variables/substitutions
@@ -1104,6 +1112,14 @@ async function bashToolHasPermissionInner(
       decisionReason,
       message: createPermissionRequestMessage(BASH_TOOL_NAME, decisionReason),
     }
+  }
+
+  // Official 2.1.354: sandboxed commands accessing `sandbox.filesystem.ask`
+  // paths must prompt before proceeding (even if autoAllowBashIfSandboxed or
+  // an allow rule would otherwise permit them).
+  const sandboxFsAskResult = checkSandboxFilesystemAskPaths(input, cwd)
+  if (sandboxFsAskResult !== null) {
+    return sandboxFsAskResult
   }
 
   // Sandbox auto-allow (E-C2): evaluated ONLY after prompt deny/ask rules,

@@ -84,6 +84,9 @@ export function usePromptInputHistory({
       abortSpeculation(setAppState);
 
       const isKeystroke = options?.isKeystroke !== false;
+      // Official 2.1.348 (#452): non-keystroke changes (e.g. history pick)
+      // create an immediate discrete undo boundary.
+      const undoOpts = !isKeystroke ? { immediate: true } : undefined;
 
       // Check if this is a single character insertion at the start
       const isSingleCharInsertion = value.length === input.length + 1;
@@ -100,7 +103,7 @@ export function usePromptInputHistory({
         if (input.length === 0) {
           onModeChange(nextMode);
           const valueWithoutMode = getValueFromInput(value).replaceAll('\t', '    ');
-          pushToBuffer(input, cursorOffset, pastedContents);
+          pushToBuffer(input, cursorOffset, pastedContents, { immediate: true });
           if (isKeystroke) {
             noteUserEditForTruncation(valueWithoutMode, keepsFullTextRef);
           }
@@ -114,7 +117,7 @@ export function usePromptInputHistory({
 
       // Push current state to buffer before making changes
       if (input !== processedValue) {
-        pushToBuffer(input, cursorOffset, pastedContents);
+        pushToBuffer(input, cursorOffset, pastedContents, undoOpts);
       }
 
       // Deselect footer items when user types
@@ -157,6 +160,7 @@ export function usePromptInputHistory({
       (value: string, historyMode: HistoryMode, historyPasted: Record<number, PastedContent>) => {
         // Official 2.1.328 (`wM` @999400): history recall is not a typed keystroke,
         // so restored >10k prompts still truncate via useMaybeTruncateInput.
+        // Official 2.1.348 (#452): non-keystroke applyInputChange creates an immediate undo boundary.
         applyInputChange(value, { isKeystroke: false });
         onModeChange(historyMode);
         setPastedContents(historyPasted);
@@ -292,6 +296,18 @@ export function usePromptTypeahead({
     };
   }, [input, cursorOffset, mode, isSearchingHistory, historyIndex]);
 
+  // Official 2.1.348 (#452): record a discrete undo boundary before typeahead
+  // completion replaces text so Ctrl+_ undoes only the completion.
+  const handleTypeaheadInputChange = useCallback<TrackAndSetInput>(
+    (value, delta, source) => {
+      if (value !== liveInputRef.current) {
+        pushToBuffer(liveInputRef.current, cursorOffsetRef.current, pastedContentsRef.current, { immediate: true });
+      }
+      trackAndSetInput(value, delta, source);
+    },
+    [liveInputRef, cursorOffsetRef, pastedContentsRef, pushToBuffer, trackAndSetInput],
+  );
+
   const {
     suggestions: typeaheadSuggestions,
     selectedSuggestion,
@@ -302,7 +318,7 @@ export function usePromptTypeahead({
     submitOverSuggestions,
   } = useTypeahead({
     commands,
-    onInputChange: trackAndSetInput,
+    onInputChange: handleTypeaheadInputChange,
     onSubmit,
     setCursorOffset,
     input,

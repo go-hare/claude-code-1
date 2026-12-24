@@ -146,7 +146,11 @@ export function rememberApprovedAccountMove(
 }
 
 export type SessionOwnerMismatchEvaluation =
-  | { mismatch: false }
+  | {
+      mismatch: false
+      /** Official 2.1.353 (#294): set when expired claude.ai OAuth with a fallback API key/profile suppressed a false mismatch. */
+      suppressedReason?: 'expired_claudeai_with_fallback'
+    }
   | {
       mismatch: true
       bypassed: boolean
@@ -157,6 +161,29 @@ export type SessionOwnerMismatchEvaluation =
     }
 
 /**
+ * Official 2.1.353 (#294): do not falsely report "This session belongs to
+ * another account" solely because a claude.ai OAuth login expired while a
+ * Console API key or `ant auth login` profile is also configured.
+ */
+export function isExpiredClaudeAiWithConfiguredFallback(opts: {
+  sessionOwner: SessionOwnerInfo | null | undefined
+  currentOwner: SessionOwnerInfo | null | undefined
+  claudeAiLoginExpired?: boolean
+  hasConfiguredApiKeyOrProfile?: boolean
+}): boolean {
+  if (!opts.claudeAiLoginExpired || !opts.hasConfiguredApiKeyOrProfile) {
+    return false
+  }
+  if (opts.sessionOwner?.authKind !== 'claudeai') {
+    return false
+  }
+  return (
+    opts.currentOwner?.authKind === 'apiKey' ||
+    opts.currentOwner?.authKind === 'other'
+  )
+}
+
+/**
  * Evaluate whether resuming a session under `currentOwner` crosses an account
  * or organization boundary relative to `sessionOwner`.
  */
@@ -165,9 +192,19 @@ export function evaluateSessionOwnerMismatch(opts: {
   sessionOwner: SessionOwnerInfo | null | undefined
   currentOwner: SessionOwnerInfo | null | undefined
   allowAccountSwitch?: boolean
+  /** Official #294: true when the stored claude.ai OAuth login has expired. */
+  claudeAiLoginExpired?: boolean
+  /** Official #294: true when a Console API key or `ant auth login` profile is configured alongside claude.ai. */
+  hasConfiguredApiKeyOrProfile?: boolean
   env?: NodeJS.ProcessEnv
   config?: Pick<GlobalConfig, 'approvedAccountMoves'>
 }): SessionOwnerMismatchEvaluation {
+  if (isExpiredClaudeAiWithConfiguredFallback(opts)) {
+    return {
+      mismatch: false,
+      suppressedReason: 'expired_claudeai_with_fallback',
+    }
+  }
   if (doSessionOwnersMatch(opts.sessionOwner, opts.currentOwner)) {
     return { mismatch: false }
   }

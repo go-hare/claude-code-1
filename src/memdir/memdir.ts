@@ -43,6 +43,91 @@ export const MAX_ENTRYPOINT_LINES = 200
 // ~125 chars/line at 200 lines. At p97 today; catches long-line indexes that
 // slip past the line cap (p100 observed: 197KB under 200 lines).
 export const MAX_ENTRYPOINT_BYTES = 25_000
+/**
+ * Official 2.1.354: startup & `/status` warning thresholds for auto-memory
+ * `MEMORY.md` (200 lines or 25 KB = 25 * 1024 bytes).
+ */
+export const MEMORY_ENTRYPOINT_WARN_MAX_LINES = 200
+export const MEMORY_ENTRYPOINT_WARN_MAX_BYTES = 25 * 1024
+
+export type MemoryEntrypointLimitStatus = {
+  path: string
+  lineCount: number
+  byteCount: number
+  exceedsLines: boolean
+  exceedsBytes: boolean
+  exceedsLimit: boolean
+}
+
+/**
+ * Official 2.1.354: inspect `MEMORY.md` content against the 200-line / 25 KB
+ * load limit.
+ */
+export function checkMemoryEntrypointLimit(
+  content: string,
+  path: string = ENTRYPOINT_NAME,
+): MemoryEntrypointLimitStatus {
+  const trimmed = content.trim()
+  const lineCount = trimmed.length === 0 ? 0 : trimmed.split('\n').length
+  const byteCount = Buffer.byteLength(content, 'utf8')
+  const exceedsLines = lineCount > MEMORY_ENTRYPOINT_WARN_MAX_LINES
+  const exceedsBytes = byteCount > MEMORY_ENTRYPOINT_WARN_MAX_BYTES
+  return {
+    path,
+    lineCount,
+    byteCount,
+    exceedsLines,
+    exceedsBytes,
+    exceedsLimit: exceedsLines || exceedsBytes,
+  }
+}
+
+/**
+ * Official 2.1.354: format startup and `/status` warning text when `MEMORY.md`
+ * exceeds its 200-line or 25 KB load limit.
+ */
+export function formatMemoryEntrypointLimitWarning(
+  status: MemoryEntrypointLimitStatus,
+): string | null {
+  if (!status.exceedsLimit) return null
+  const reasons: string[] = []
+  if (status.exceedsLines) {
+    reasons.push(
+      `${status.lineCount} lines (limit: ${MEMORY_ENTRYPOINT_WARN_MAX_LINES})`,
+    )
+  }
+  if (status.exceedsBytes) {
+    reasons.push(
+      `${formatFileSize(status.byteCount)} (limit: ${formatFileSize(MEMORY_ENTRYPOINT_WARN_MAX_BYTES)})`,
+    )
+  }
+  return `Auto memory ${ENTRYPOINT_NAME} exceeds the 200-line / 25KB load limit (${reasons.join(', ')}); entries past the limit won't load at startup. Move details into topic files.`
+}
+
+/**
+ * Official 2.1.354: startup warning helper that inspects auto-memory's
+ * `MEMORY.md` on disk and returns a formatted warning if it exceeds 200 lines
+ * or 25 KB (25 * 1024 bytes), or `null` otherwise.
+ */
+export function getAutoMemoryEntrypointStartupWarning(
+  memoryDir?: string,
+): string | null {
+  if (memoryDir === undefined && !isAutoMemoryEnabled()) {
+    return null
+  }
+  const dir = memoryDir ?? getAutoMemPath()
+  const entrypointPath = join(dir, ENTRYPOINT_NAME)
+  try {
+    const content = getFsImplementation().readFileSync(entrypointPath, {
+      encoding: 'utf-8',
+    })
+    return formatMemoryEntrypointLimitWarning(
+      checkMemoryEntrypointLimit(content, entrypointPath),
+    )
+  } catch {
+    return null
+  }
+}
 export const MAX_MEMORY_FILE_BYTES = 4096
 export const MAX_MEMORY_FILE_SIZE_HINT = `Keep each memory file under ${formatFileSize(MAX_MEMORY_FILE_BYTES)} including frontmatter (recall shows only the first ${formatFileSize(MAX_MEMORY_FILE_BYTES)}) and the description to one specific line; when a file outgrows that, split or summarize it rather than continuing it in a second file.`
 const AUTO_MEM_DISPLAY_NAME = 'auto memory'

@@ -36,7 +36,12 @@ import { isEnvDefinedFalsy, isEnvTruthy } from '../envUtils.js'
 import { RootSessionSlot } from '../hostSlot.js'
 import { getBootstrapSession } from '../sessionRoot.js'
 import { getTelemetryAttributes } from '../telemetryAttributes.js'
-import { formatUserPromptForOTel, type OTelPromptOriginLike } from './events.js'
+import {
+  formatUserPromptForOTel,
+  isSystemPromptLoggingEnabled,
+  isToolDetailsLoggingEnabled,
+  type OTelPromptOriginLike,
+} from './events.js'
 import {
   addBetaInteractionAttributes,
   addBetaLLMRequestAttributes,
@@ -530,7 +535,11 @@ export function startInteractionSpan(
   return span
 }
 
-export function endInteractionSpan(): void {
+export function endInteractionSpan(metadata?: {
+  success?: boolean
+  error?: string
+  errorType?: string
+}): void {
   const spanContext = getCurrentInteractionContext()
   if (!spanContext) {
     return
@@ -560,9 +569,21 @@ export function endInteractionSpan(): void {
   }
 
   const duration = Date.now() - spanContext.startTime
-  spanContext.span.setAttributes({
+  const endAttrs: Record<string, string | number | boolean> = {
     'interaction.duration_ms': duration,
-  })
+  }
+  if (metadata?.success !== undefined) {
+    endAttrs['success'] = metadata.success
+  }
+  // Official 2.1.346: record error.type and SpanStatusCode.ERROR on failed turns.
+  if (metadata?.success === false) {
+    endAttrs['error.type'] = metadata.errorType ?? 'turn_error'
+    if (metadata.error) {
+      endAttrs['error'] = metadata.error
+    }
+    spanContext.span.setStatus(buildErrorStatus(metadata.error))
+  }
+  spanContext.span.setAttributes(endAttrs)
 
   spanContext.span.end()
   spanContext.ended = true
@@ -608,10 +629,13 @@ export function startLLMRequestSpan(
   const tracer = getTracer()
   const parentSpanCtx = getCurrentInteractionContext()
 
+  // Official 2.1.347: strip `[1m]` suffix from `gen_ai.request.model`.
+  const normalizedGenAiModel = model.replace(/\[1m\]$/i, '').trim()
+
   const attributes = createSpanAttributes('llm_request', {
     model: model,
     'gen_ai.system': 'anthropic',
-    'gen_ai.request.model': model,
+    'gen_ai.request.model': normalizedGenAiModel,
     'gen_ai.conversation.id': getSessionId(),
     'llm_request.context': parentSpanCtx ? 'interaction' : 'standalone',
     speed: fastMode ? 'fast' : 'normal',
@@ -625,6 +649,65 @@ export function startLLMRequestSpan(
   // Add query_source (agent name) if provided
   if (newContext?.querySource) {
     span.setAttribute('query_source', newContext.querySource)
+  }
+
+  // Official 2.1.346: attach custom and appended system prompts on OTel trace
+  // spans when OTEL_LOG_SYSTEM_PROMPTS is truthy (off by default).
+  if (isSystemPromptLoggingEnabled()) {
+    if (newContext?.customSystemPrompt) {
+      const { content, truncated } = truncateContent(
+        newContext.customSystemPrompt,
+      )
+      span.setAttribute('system_prompt.custom', content)
+      if (truncated) {
+        span.setAttribute('system_prompt.custom_truncated', true)
+      }
+    }
+    if (newContext?.appendSystemPrompt) {
+      const { content, truncated } = truncateContent(
+        newContext.appendSystemPrompt,
+      )
+      span.setAttribute('system_prompt.append', content)
+      if (truncated) {
+        span.setAttribute('system_prompt.append_truncated', true)
+      }
+    }
+    if (
+      newContext?.systemPrompt &&
+      !newContext.customSystemPrompt &&
+      !newContext.appendSystemPrompt
+    ) {
+      const { content, truncated } = truncateContent(newContext.systemPrompt)
+      span.setAttribute('system_prompt', content)
+      if (truncated) {
+        span.setAttribute('system_prompt_truncated', true)
+      }
+    }
+  }
+
+  // Official 2.1.346: when OTEL_LOG_TOOL_DETAILS is truthy, include names of
+  // tools offered to the model on the LLM request trace span.
+  if (isToolDetailsLoggingEnabled()) {
+    let offeredToolNames = newContext?.toolNames
+    if (
+      (!offeredToolNames || offeredToolNames.length === 0) &&
+      newContext?.tools
+    ) {
+      try {
+        const parsed = JSON.parse(newContext.tools) as Array<{ name?: unknown }>
+        if (Array.isArray(parsed)) {
+          offeredToolNames = parsed
+            .map(t => (typeof t?.name === 'string' ? t.name : undefined))
+            .filter((n): n is string => Boolean(n))
+        }
+      } catch {
+        // ignore unparseable tools JSON
+      }
+    }
+    if (offeredToolNames && offeredToolNames.length > 0) {
+      span.setAttribute('tool_names', offeredToolNames)
+      span.setAttribute('tools_count', offeredToolNames.length)
+    }
   }
 
   // Add experimental attributes (system prompt, new_context)
@@ -676,6 +759,8 @@ export function endLLMRequestSpan(
     statusCode?: number
     error?: string
     errorClass?: string
+    /** Official 2.1.346: OTel semantic error.type on failed LLM requests */
+    errorType?: string
     attempt?: number
     modelResponse?: string
     /** Text output from the model (non-thinking content) */
@@ -693,6 +778,8 @@ export function endLLMRequestSpan(
     /** Timestamps (Date.now()) of each attempt start — used to emit retry sub-spans */
     attemptStartTimes?: number[]
     requestId?: string
+    /** Official 2.1.347: API message ID for gen_ai.response.id (absent on failed requests) */
+    messageId?: string
     clientRequestId?: string
     stopReason?: string
     traceresponse?: string
@@ -781,7 +868,21 @@ export function endLLMRequestSpan(
     if (metadata.effort !== undefined) endAttributes['effort'] = metadata.effort
     if (metadata.requestId !== undefined) {
       endAttributes['request_id'] = metadata.requestId
-      endAttributes['gen_ai.response.id'] = metadata.requestId
+    }
+    // Official 2.1.347: gen_ai.response.id is the message ID and is absent on
+    // failed requests.
+    if (metadata.success !== false && metadata.messageId) {
+      endAttributes['gen_ai.response.id'] = metadata.messageId
+    }
+    // Official 2.1.346: record error.type on failed LLM request spans.
+    if (metadata.success === false) {
+      const resolvedErrorType =
+        metadata.errorType ??
+        metadata.errorClass ??
+        (metadata.statusCode !== undefined
+          ? String(metadata.statusCode)
+          : 'api_error')
+      endAttributes['error.type'] = resolvedErrorType
     }
     if (metadata.clientRequestId !== undefined) {
       endAttributes['client_request_id'] = metadata.clientRequestId

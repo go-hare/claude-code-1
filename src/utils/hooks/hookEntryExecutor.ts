@@ -13,7 +13,10 @@ import { errorMessage } from '../errors.js'
 import { isPluginRootContainmentError } from '../plugins/pathGuard.js'
 import { execAgentHook } from './execAgentHook.js'
 import { execHttpHook } from './execHttpHook.js'
-import { execMcpToolHook } from './execMcpToolHook.js'
+import {
+  execMcpToolHook,
+  shouldFailClosedMcpToolHook,
+} from './execMcpToolHook.js'
 import { execPromptHook } from './execPromptHook.js'
 import {
   remapHookInputForMatchedHook,
@@ -386,6 +389,7 @@ export async function* runSingleMatchedHook({
         error?: string
         aborted?: boolean
         withheld?: boolean
+        connectionOrSessionLost?: boolean
         statusCode?: number
       } =
         hook.type === 'http'
@@ -463,6 +467,28 @@ export async function* runSingleMatchedHook({
           (hook.type === 'mcp_tool'
             ? 'MCP tool returned an error'
             : `HTTP ${httpResult.statusCode} from ${getHookDisplayText(hook)}`)
+        if (
+          hook.type === 'mcp_tool' &&
+          shouldFailClosedMcpToolHook(hook, hookEvent, httpResult)
+        ) {
+          const reason = `${hookEvent} mcp_tool hook failed because its MCP server connection or session was lost (${stderr}); blocking by default (set "onFailure": "continue" on the hook to allow the action to proceed)`
+          emitHookResponse({
+            hookId,
+            hookName,
+            hookEvent,
+            output: reason,
+            stdout: errorStdout,
+            stderr,
+            exitCode: 2,
+            outcome: 'error',
+          })
+          yield {
+            blockingError: { blockingError: reason, command: hookCommand },
+            outcome: 'blocking',
+            hook,
+          }
+          return
+        }
         emitHookResponse({
           hookId,
           hookName,

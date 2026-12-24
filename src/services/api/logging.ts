@@ -428,6 +428,7 @@ export function logAPIError({
     success: false,
     statusCode: status ? parseInt(status, 10) : undefined,
     error: errStr,
+    errorType,
     attempt,
     requestId: requestId ?? undefined,
     effort,
@@ -892,6 +893,10 @@ export function logAPISuccessAndDuration({
   }
 
   // Pass the span to correctly match responses to requests when beta tracing is enabled
+  const responseMessageId =
+    newMessages?.find(
+      m => typeof m.message?.id === 'string' && m.message.id.length > 0,
+    )?.message.id ?? undefined
   endLLMRequestSpan(llmSpan, {
     success: true,
     inputTokens: usage.input_tokens,
@@ -906,6 +911,7 @@ export function logAPISuccessAndDuration({
     requestSetupMs,
     attemptStartTimes,
     requestId: requestId ?? undefined,
+    messageId: responseMessageId,
     stopReason: stopReason ?? undefined,
     effort,
   })

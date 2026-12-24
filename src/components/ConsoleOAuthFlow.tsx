@@ -16,6 +16,7 @@ import {
   useTerminalNotification,
   Box,
   Link,
+  RawAnsi,
   Text,
   KeyboardShortcutHint,
   useInput,
@@ -67,6 +68,15 @@ import { Select } from './CustomSelect/select.js';
 import { GatewayConnect } from './GatewayConnect.js';
 import { Spinner } from './Spinner.js';
 import TextInput from './TextInput.js';
+
+/**
+ * Official 2.1.352 (#329): format `claude setup-token` token as a single
+ * unbroken line with no mid-token whitespace or line breaks so copying from
+ * narrow terminals never inserts newlines that fail sign-in.
+ */
+export function formatSetupTokenForTerminal(token: string): string {
+  return token.replace(/[\r\n\s]+/g, '');
+}
 
 type Props = {
   onDone(): void;
@@ -874,7 +884,10 @@ export function ConsoleOAuthFlow({
           <Text color="success">✓ Long-lived authentication token created successfully!</Text>
           <Box flexDirection="column" gap={1}>
             <Text>Your OAuth token (valid for 1 year):</Text>
-            <Text color="warning">{oauthStatus.token}</Text>
+            <RawAnsi
+              lines={[formatSetupTokenForTerminal(oauthStatus.token)]}
+              width={Math.max(1, formatSetupTokenForTerminal(oauthStatus.token).length)}
+            />
             <Text dimColor>Store this token securely. You won&apos;t be able to see it again.</Text>
             <Text dimColor>Use this token by setting: export CLAUDE_CODE_OAUTH_TOKEN=&lt;token&gt;</Text>
           </Box>

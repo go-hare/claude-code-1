@@ -374,11 +374,45 @@ export async function savePluginOptions(
  * the uninstall itself succeeded and we don't want to surface a confusing
  * "uninstall failed" message for a cleanup side-effect.
  */
+export type DeletePluginOptionsResult = {
+  optionsCleanupFailed: boolean
+  secretsCleanupFailed: boolean
+  warnings: string[]
+}
+
+/**
+ * Official 2.1.346: format a user-facing uninstall warning with cleanup
+ * instructions when a plugin's saved options or secrets could not be deleted.
+ */
+export function formatPluginUninstallCleanupWarning(
+  pluginId: string,
+  result: DeletePluginOptionsResult,
+): string | undefined {
+  if (!result.optionsCleanupFailed && !result.secretsCleanupFailed) {
+    return undefined
+  }
+  const parts: string[] = []
+  if (result.optionsCleanupFailed) {
+    parts.push(
+      `Saved options for "${pluginId}" may remain in ~/.claude/settings.json under "pluginConfigs.${pluginId}" (remove that entry manually).`,
+    )
+  }
+  if (result.secretsCleanupFailed) {
+    parts.push(
+      `Saved secrets for "${pluginId}" may remain in your system keychain or credentials file (remove entries for "${pluginId}" manually).`,
+    )
+  }
+  return parts.join(' ')
+}
+
 export async function deletePluginOptions(
   pluginId: string,
   storageV5?: unknown,
   credentials?: unknown,
-): Promise<void> {
+): Promise<DeletePluginOptionsResult> {
+  let optionsCleanupFailed = false
+  let secretsCleanupFailed = false
+  const warnings: string[] = []
   // Settings side — also wipes the legacy mcpServers sub-key (same story:
   // orphaned on uninstall, never cleaned up before this PR).
   //
@@ -410,6 +444,10 @@ export async function deletePluginOptions(
       storageV5,
     )
     if (error) {
+      optionsCleanupFailed = true
+      warnings.push(
+        `Failed to remove saved options for ${pluginId}: ${error.message}`,
+      )
       logForDebugging(
         `deletePluginOptions: failed to clear settings.pluginConfigs[${pluginId}]: ${error.message}`,
         { level: 'warn' },
@@ -459,12 +497,20 @@ export async function deletePluginOptions(
             return storage.update(next)
           })()
     if (!result.success) {
+      secretsCleanupFailed = true
+      warnings.push(
+        `Failed to clear saved secrets for ${pluginId} from keychain`,
+      )
       logForDebugging(
         `deletePluginOptions: failed to clear pluginSecrets for ${pluginId} from keychain`,
         { level: 'warn' },
       )
     }
   } catch (error) {
+    secretsCleanupFailed = true
+    warnings.push(
+      `Saved secrets for ${pluginId} could not be removed (storage unavailable: ${errorMessage(error)})`,
+    )
     logForDebugging(
       `deletePluginOptions: storage lock unavailable for ${pluginId}: ${errorMessage(error)}`,
       { level: 'warn' },
@@ -472,6 +518,7 @@ export async function deletePluginOptions(
   }
 
   clearPluginOptionsCache()
+  return { optionsCleanupFailed, secretsCleanupFailed, warnings }
 }
 
 /**

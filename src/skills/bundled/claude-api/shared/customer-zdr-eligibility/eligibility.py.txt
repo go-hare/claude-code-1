@@ -61,7 +61,7 @@ DOCS_FIRST = {1: "terms", 4: "workspaces", 5: "access"}
 STOPPED = "Stopped. Nothing was changed."
 SAID = {"terms": "you accepted the terms for your customers' traffic", "deploy": "your engineer reviewed, deployed and migrated the code, with routing off",
         "workspaces": "you set up the workspaces as the docs, or the instructions you were given, say", "access": "you confirmed that access to ZDR is on, as checklist step 5 says"}
-HELP = {400: "the beta header is missing, the version isn't published, your organization has no access to the list, or it's a test organization",
+HELP = {400: "the beta header is missing, the list version isn't published or is retired (if you were marking, repeat step 3 to use the newest), or your organization has no access to the list",
         401: "the credential was refused or lacks the developer scope, so sign in again with the right workspace or check the key",
         403: "the credential lacks the developer role, or your organization doesn't have access yet. Check that you accepted the terms and that "
              "the credential belongs to the organization that serves your customers. If it continues, ask your account team",
@@ -259,7 +259,8 @@ class Api:
         status, body = self.json("/eligibility_lists?policy=%s&limit=1" % self.policy)
         if status == 404:
             sys.exit("Your organization doesn't have access to the list yet (404). Check that you accepted the terms and that the credential belongs "
-                     "to the organization that serves your customers. Access can take a few minutes. If it continues, ask your account team.")
+                     "to the organization that serves your customers. Access can take a few minutes. If it continues, ask your account team. "
+                     "If your customers apply to Anthropic directly for ZDR, you don't get the list, so follow %s/end-customer-applications instead." % DOCS)
         if status == 200 and not body.get("data"):
             sys.exit("No list is published for your organization. Ask your account team.")
         if status != 200 or not an_id(body["data"][0].get("id")):
@@ -267,9 +268,9 @@ class Api:
         return body["data"][0]
 
 
-def quote(heading, name="eligib", whole=False):
+def quote(heading, name="eligib", without=None):
     """One section of a page that the docs link to, as it reads now, without code samples, and with links to docs pages cut to their text.
-    With whole, its subsections too. None or "" if it can't be read."""
+    It includes subsections, except any whose heading contains without. None or "" if it can't be read."""
     fetch = lambda url: urllib.request.build_opener(NoRedirect).open(
         urllib.request.Request(url + ".md", headers=AGENT), timeout=30).read(1 << 20).decode("utf-8", "replace")
     try:
@@ -285,8 +286,9 @@ def quote(heading, name="eligib", whole=False):
     page = re.sub(r"\[([^][\n]{1,200})\]\((?:https://platform\.claude\.com/docs/[^()\s]{1,300}|([^()\s]{1,300}))\)", lambda m: m[1] + " (%s)" % m[2] * bool(m[2]), page)
     page = re.sub(r"(?ms)^ *```.*?^ *```[^\n]*$|</?[A-Z][^<>\n]{0,300}>|^ *</?[a-z][^<>\n]{0,300}>[ \t]*$", "", page)
     start = re.search(r"(?im)^(#+) [^\n]{0,200}%s[^\n]{0,200}\n" % heading, page)
-    found = start and re.match(r"(?ms)(.+?)(?=^#%s |\Z)" % ("{1,%d}" % len(start[1]) if whole else "+"), page[start.end():])
-    text = re.sub(r"[^\n\x20-\x7e]", "?", re.sub(r"\n\s*\n", "\n\n", found[1].strip().translate(STRAIGHT))) if found else ""
+    found = start and re.match(r"(?ms)(.+?)(?=^#{1,%d} |\Z)" % len(start[1]), page[start.end():])
+    text = re.sub(r"(?ims)^(#+) [^\n]{0,200}%s.*?(?=^(?!\1#)#+ |\Z)" % without, "", found[1]) if found and without else found and found[1]
+    text = re.sub(r"[^\n\x20-\x7e]", "?", re.sub(r"\n\s*\n", "\n\n", text.strip().translate(STRAIGHT))) if found else ""
     return text and "From %s:\n\n%s\n" % (url, text if len(text) <= 6000 else text[:6000] + " ... (the rest is on the page)")
 
 
@@ -429,15 +431,18 @@ def match(state, args):
         notes = [text for text, found in (("not confirmed as one legal entity", r["confirmed"].lower() != "yes"),
                                           ("several customers match this company", companies[r["name_on_list"]] > 1),
                                           ("shares its profile, so it can't be marked", r["shared"])) if found]
-        r["ask"] = r["why"] == GONE or (r["why"] == NONE and old.get("basis") == "list")
-        r["why"] = DROPPED if r["ask"] and r["why"] == NONE else r["why"]
         r["facts"] = [r[k] for k in ("why", "legal_name", "domain", "name_on_list", "domain_on_list")] + notes
-        r["decision"], r["criteria"] = "yes" if r["why"] == BOTH and not notes else "", ""
+        # The person turned down a match of domain and name. That lasts until they record the customer as eligible.
+        r["refused"] = old.get("eligible") == "no" and (old.get("refused") or old["facts"][0] == BOTH and (old["decision"] == "no" or not old["facts"][5:]))
+        r["decision"], r["criteria"] = ("no" if r["refused"] else "yes") if r["why"] == BOTH and not notes else "", ""
         current = not by_hand or old.get("basis") == "criteria" or old.get("reference") == state["list"]["version"]
-        if old.get("facts") == r["facts"] and current and not r["ask"]:
+        if old.get("facts") == r["facts"] and current and r["why"] != GONE:
             r["decision"], r["criteria"] = old["decision"], old["criteria"]
+        r["ask"] = r["why"] == GONE or (old.get("eligible") == "yes" and not r["decision"] and not by_hand)
         r["listed"] = by_hand and r["why"] != GONE or bool(r["name_on_list"] or r["domain_on_list"])
-        r["why"] = "; ".join([r["why"]] + notes * r["listed"])
+        renamed = r["ask"] and "" != exact(old["legal_name"]) != exact(r["legal_name"])
+        why = DROPPED if r["why"] == NONE and old.get("basis") == "list" and not renamed else r["why"]
+        r["why"] = "; ".join([why] + notes * (r["listed"] or r["ask"]) + ["last recorded as eligible"] * r["ask"] + ["its legal name was " + old.get("legal_name", "")] * renamed)
     rows.sort(key=lambda r: (not r["ask"], bool(r["decision"]), not r["listed"]))
     for number, r in enumerate(rows):
         r["row"] = "r%s-%d" % (tag, number + 1)
@@ -455,10 +460,10 @@ def review(can_keep):
           "            match doesn't cover a related entity unless Anthropic confirmed it in writing\n"
           "  criteria  it meets criteria that Anthropic approved in writing. Name them in the criteria column\n"
           "  no        not eligible. An empty cell means the same" + bool(can_keep) * (
-          "\n  keep      leave the last result as it is. With routing on, an eligible customer's requests then stay in the ZDR\n"
-          "            workspace. A customer no longer on the list or in your export needs keep, no, or criteria. For one no\n"
-          "            longer on the list, follow \"When there's a new version\" in the docs. As a precaution, if you haven't\n"
-          "            served them with ZDR, or aren't sure, write no, or criteria if they meet approved criteria.\n"
+          "\n  keep      leave the last result as it is. With routing on, this doesn't move an eligible customer's requests.\n"
+          "            A row that says \"last recorded as eligible\" needs keep, no, criteria, or yes if they're still on the list.\n"
+          "            The script doesn't mark a kept customer. For rows still in your export, follow \"When there's a new version\"\n"
+          "            in the docs. As a precaution, write keep only if it's still the same legal entity and you've served them with ZDR.\n"
           "            If you match with your own tool, keep works for any customer with a result")), rest=" " * 12))
     print(wrap("Empty rows come first. The script filled in the others, from your last decision or because the domain and legal "
                "name match and your export confirms them, so read those too."))
@@ -493,7 +498,7 @@ def record(state, args):
     lost = [key for key, r in results.items() if r["eligible"] == "no" and state["results"].get(key, {}).get("eligible") == "yes"]
     yes = [r for r in rows if results[r["customer_id"]]["eligible"] == "yes"]
     ask("This records %s as eligible (%d filled in by the script) and %d as not eligible.%s" % (
-        many(len(yes)), sum(1 for r in yes if r["decision"]), len(rows) - len(yes), " %s will lose eligibility, so once you load this with "
+        many(len(yes)), sum(1 for r in yes if r["decision"] == results[r["customer_id"]]["decision"]), len(rows) - len(yes), " %s will lose eligibility, so once you load this with "
         "routing on, their requests stop going through the ZDR workspace." % many(len(lost)) if lost else ""), "yes")
     write(private("results.csv"), csv_bytes(RESULTS, list(results.values())))
     write(private("record-%s.csv" % time.strftime("%Y%m%d-%H%M%S")), csv_bytes(RESULTS + CUSTOMERS[1:2] + REVIEW[1:4] + REVIEW[5:], list(results.values()), True))
@@ -546,7 +551,7 @@ def mark(state, args):
     if not chosen:
         return print("No customer to mark. Eligible customers are already marked or can't be marked yet, for example because they have no user profile (/claude-api user-profiles adds them). "
                      "Mark customers who meet approved criteria by hand, as the docs show.")
-    words = quote("mark each", whole=True)
+    words = quote("mark each")
     state["no_page"] = not words
     if not words:
         sys.exit("Marking is off, because the docs section that says what a mark means couldn't be read. Try again later.")
@@ -573,16 +578,16 @@ def unmark(state, args):
         return print("No mark to remove.")
     api = Api(state)
     ask("%s\n%s to clear, because the customer is no longer eligible or the profile is now shared or replaced. First load your decisions (for a shared profile, write no "
-        "for its customers), and make sure their requests no longer go through the ZDR workspace." % (quote("remove a mark", whole=True) or "Read the docs section on removing a mark first.", many(len(chosen), "marked profile")), "moved")
+        "for its customers), and make sure their requests no longer go through the ZDR workspace." % (quote("remove a mark") or "Read the docs section on removing a mark first.", many(len(chosen), "marked profile")), "moved")
     ask("This removes %s at %s." % (many(len(chosen), "mark"), api.shown), "yes")
     update(state, api, chosen, None)
 
 
 def show_docs(name):
     own = {"access": "check that access", "workspaces": "separate eligible"}.get(name)
-    text = (own and quote(own) or quote("(?:set up|accept the terms)", "offer") or not own and quote("before you begin")
+    text = (own and quote(own, without="check that access") or quote("(?:set up|accept the terms)", "offer") or not own and quote("before you begin")
             or "The docs section for this step couldn't be read. It's linked from %s." % DOCS)
-    print(wrap(re.sub(r"\*\*|`", "", re.sub(r"(?m)^( *)\* ", r"\1- ", text)).rstrip()))
+    print(wrap(re.sub(r"(?m)\*\*|`|^#+ ", "", re.sub(r"(?m)^( *)\* ", r"\1- ", text)).rstrip()))
 
 
 def note(state, args):
@@ -622,8 +627,8 @@ def status_text(state):
     if matched:
         rows = matched["rows"]
         lines.append("Matched against it: %s; " % many(len(rows)) + ("decisions recorded" if matched["recorded"] else (
-            "decisions not recorded yet, %d left for you to review, %d no longer on the list or in your export" % (
-                count(rows, lambda r: r["listed"] and not r["decision"]), count(rows, lambda r: r["ask"])))))
+            "decisions not recorded yet, %d to decide again because they were last recorded as eligible, %d more to review" % (
+                count(rows, lambda r: r["ask"]), count(rows, lambda r: r["listed"] and not (r["decision"] or r["ask"]))))))
     if results:
         yes = [r for r in results if r["eligible"] == "yes"]
         lines.append("Last recorded: %d eligible by the list, %d by approved criteria, %d not eligible; of the eligible, %d have no "

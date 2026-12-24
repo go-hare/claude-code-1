@@ -14,6 +14,7 @@
  * 2.1.217 #18/#19: takeConcurrencySlot + CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH.
  */
 
+import { totalmem } from 'node:os'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from 'src/services/analytics/growthbook.js'
 import type { AppState } from 'src/state/AppState.js'
 import { getAbortReasonMessage } from 'src/utils/abortController.js'
@@ -37,8 +38,10 @@ export const DEFAULT_WEB_SEARCH_REFILLS_PER_HOUR = 100
 export const MAX_WEB_SEARCH_REFILLS_PER_HOUR = 3600
 export const WEB_SEARCH_REFILL_FEATURE = 'tengu_memoized_turtle'
 const WEB_SEARCH_REFILL_WINDOW_MS = 3_600_000
-/** densable vBg */
-export const DEFAULT_MAX_CONCURRENT_SUBAGENTS = 20
+/** Official 2.1.349: raised concurrent subagent default from 20 -> 64 (32 on <= 4 GiB RAM). */
+export const DEFAULT_MAX_CONCURRENT_SUBAGENTS = 64
+export const LOW_MEMORY_MAX_CONCURRENT_SUBAGENTS = 32
+export const LOW_MEMORY_SUBAGENT_CAP_THRESHOLD_BYTES = 4 * 1024 * 1024 * 1024
 /** densable qPu/Evu (2.1.219) — main depth 0; default max 3 ⇒ nested spawn allowed */
 export const DEFAULT_MAX_SUBAGENT_SPAWN_DEPTH = 3
 /** densable pBg */
@@ -92,13 +95,23 @@ export function resolveMaxWebSearchesPerSession(
   )
 }
 
-/** densable $vu — CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS ?? vBg=20 */
+/** Official 2.1.349: 32 on <= 4 GiB RAM, otherwise 64. */
+export function getDefaultMaxConcurrentSubagents(
+  totalMemBytes: number = totalmem(),
+): number {
+  return totalMemBytes <= LOW_MEMORY_SUBAGENT_CAP_THRESHOLD_BYTES
+    ? LOW_MEMORY_MAX_CONCURRENT_SUBAGENTS
+    : DEFAULT_MAX_CONCURRENT_SUBAGENTS
+}
+
+/** Official 2.1.349: CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS ?? (<=4 GiB ? 32 : 64) */
 export function resolveMaxConcurrentSubagents(
   env: NodeJS.ProcessEnv = process.env,
+  totalMemBytes?: number,
 ): number {
   return parseSessionCap(
     env.CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS,
-    DEFAULT_MAX_CONCURRENT_SUBAGENTS,
+    getDefaultMaxConcurrentSubagents(totalMemBytes),
   )
 }
 

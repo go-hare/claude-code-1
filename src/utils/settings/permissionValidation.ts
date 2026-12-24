@@ -2,6 +2,8 @@ import { z } from 'zod/v4'
 import { mcpInfoFromString } from '../../services/mcp/mcpStringUtils.js'
 import { lazySchema } from '../lazySchema.js'
 import {
+  isWindowsDrivePathWithoutParamName,
+  parseMcpParamRuleContent,
   permissionRuleValueFromString,
   permissionRuleValueToString,
 } from '../permissions/permissionRuleParser.js'
@@ -186,28 +188,62 @@ export function validatePermissionRule(
   // MCP validation - must be done before general tool validation
   const mcpInfo = mcpInfoFromString(parsed.toolName)
   if (mcpInfo) {
-    // MCP rules support server-level, tool-level, and wildcard permissions
-    // Valid formats:
-    // - mcp__server (server-level, all tools)
-    // - mcp__server__* (wildcard, all tools - equivalent to server-level)
-    // - mcp__server__tool (specific tool)
-
-    // MCP rules cannot have any pattern/content (parentheses)
-    // Check both parsed content and raw string since the parser normalizes
-    // standalone wildcards (e.g., "mcp__server(*)") to undefined ruleContent
+    // MCP rules support server-level, tool-level, wildcard permissions, and
+    // (2.1.352) single-parameter deny/ask rules like
+    // `mcp__github__create_pull_request(repo:acme*)`.
     if (parsed.ruleContent !== undefined || countUnescapedChar(rule, '(') > 0) {
-      return {
-        valid: false,
-        error: 'MCP rules do not support patterns in parentheses',
-        suggestion: `Use "${parsed.toolName}" without parentheses, or use "mcp__${mcpInfo.serverName}__*" for all tools`,
-        examples: [
-          `mcp__${mcpInfo.serverName}`,
-          `mcp__${mcpInfo.serverName}__*`,
-          mcpInfo.toolName && mcpInfo.toolName !== '*'
-            ? `mcp__${mcpInfo.serverName}__${mcpInfo.toolName}`
-            : undefined,
-        ].filter(Boolean) as string[],
+      if (behavior === 'allow') {
+        return {
+          valid: false,
+          error:
+            'MCP parameter rules in parentheses are only supported for deny and ask rules',
+          suggestion: `Use "${parsed.toolName}" without parentheses, or move this rule to permissions.deny or permissions.ask`,
+          examples: [
+            `mcp__${mcpInfo.serverName}`,
+            `mcp__${mcpInfo.serverName}__*`,
+            mcpInfo.toolName && mcpInfo.toolName !== '*'
+              ? `mcp__${mcpInfo.serverName}__${mcpInfo.toolName}`
+              : undefined,
+          ].filter(Boolean) as string[],
+        }
       }
+      if (parsed.ruleContent === undefined) {
+        return {
+          valid: false,
+          error:
+            'MCP rules do not support wildcard-only patterns in parentheses',
+          suggestion: `Use "${parsed.toolName}" without parentheses, or specify a parameter pattern like "${parsed.toolName}(param:value*)"`,
+          examples: [
+            `mcp__${mcpInfo.serverName}`,
+            `mcp__${mcpInfo.serverName}__*`,
+            `${parsed.toolName}(repo:acme*)`,
+          ],
+        }
+      }
+      const paramRule = parseMcpParamRuleContent(parsed.ruleContent)
+      if (!paramRule) {
+        return {
+          valid: false,
+          error:
+            'MCP parameter rules must use "param:value" format inside parentheses',
+          suggestion: `Specify a parameter name before ":", such as "${parsed.toolName}(repo:acme*)"`,
+          examples: [
+            `${parsed.toolName}(repo:acme*)`,
+            `mcp__${mcpInfo.serverName}__*`,
+          ],
+        }
+      }
+      // Official 2.1.354 (#73): warn when an MCP deny/ask rule contains a
+      // Windows drive path like `C:/...` without a parameter name, since the
+      // parser interprets the drive letter as a parameter name.
+      if (isWindowsDrivePathWithoutParamName(parsed.ruleContent)) {
+        const driveLetter = parsed.ruleContent[0]!
+        return {
+          valid: true,
+          warning: `Rule "${rule}" parses "${driveLetter}" as a parameter name, not a drive. For a Windows path, put the parameter name first, as in (path:${parsed.ruleContent}).`,
+        }
+      }
+      return { valid: true }
     }
 
     return { valid: true } // Valid MCP rule

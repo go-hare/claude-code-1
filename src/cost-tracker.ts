@@ -295,6 +295,115 @@ export type SessionCostAttribution = {
   /** Request intended TTL (`Sr`) when ephemeral buckets are absent. */
   intendedPromptCacheTtl?: '5m' | '1h'
   agentContext?: { agentType?: string } | null
+  /** Official 2.1.354 (#90): API response message ID for usage deduplication. */
+  messageId?: string
+  /** Official 2.1.354 (#90): API request ID fallback for usage deduplication. */
+  requestId?: string
+}
+
+type CountedResponseUsage = {
+  costUSD: number
+  inputTokens: number
+  outputTokens: number
+  cacheReadInputTokens: number
+  cacheCreationInputTokens: number
+  webSearchRequests: number
+}
+
+const countedResponseUsageBySession = new Map<
+  string,
+  Map<string, CountedResponseUsage>
+>()
+
+export function resetCountedResponseUsage(sessionId?: string): void {
+  if (sessionId !== undefined) {
+    countedResponseUsageBySession.delete(sessionId)
+  } else {
+    countedResponseUsageBySession.clear()
+  }
+}
+
+export type ResponseUsageEntryLike = {
+  messageId?: string
+  requestId?: string
+  message?: {
+    id?: string
+    usage?: {
+      input_tokens?: number
+      output_tokens?: number
+      cache_read_input_tokens?: number | null
+      cache_creation_input_tokens?: number | null
+    }
+  }
+  usage?: {
+    input_tokens?: number
+    output_tokens?: number
+    cache_read_input_tokens?: number | null
+    cache_creation_input_tokens?: number | null
+  }
+}
+
+function getResponseDedupKey(
+  entry: ResponseUsageEntryLike,
+): string | undefined {
+  const msgId = entry.messageId ?? entry.message?.id
+  if (typeof msgId === 'string' && msgId.length > 0) return `msg:${msgId}`
+  if (typeof entry.requestId === 'string' && entry.requestId.length > 0) {
+    return `req:${entry.requestId}`
+  }
+  return undefined
+}
+
+function getEntryTotalTokens(entry: ResponseUsageEntryLike): number {
+  const u = entry.usage ?? entry.message?.usage
+  if (!u) return 0
+  return (
+    (u.input_tokens ?? 0) +
+    (u.output_tokens ?? 0) +
+    (u.cache_read_input_tokens ?? 0) +
+    (u.cache_creation_input_tokens ?? 0)
+  )
+}
+
+/**
+ * Official 2.1.354 (#90): deduplicate API response usage entries by message ID
+ * (or request ID) so each API response is counted once instead of 2–3x when
+ * streaming transcripts record multiple blocks for the same response.
+ * When duplicates exist for the same response ID, retains the final entry with
+ * the highest token total (preserving order of first appearance).
+ */
+export function deduplicateResponseUsageEntries<
+  T extends ResponseUsageEntryLike,
+>(entries: readonly T[]): T[] {
+  const result: T[] = []
+  const indexByKey = new Map<string, number>()
+
+  for (const entry of entries) {
+    const key = getResponseDedupKey(entry)
+    if (key === undefined) {
+      result.push(entry)
+      continue
+    }
+    const existingIdx = indexByKey.get(key)
+    if (existingIdx === undefined) {
+      indexByKey.set(key, result.length)
+      result.push(entry)
+    } else {
+      const prev = result[existingIdx]!
+      const prevOutput =
+        prev.usage?.output_tokens ?? prev.message?.usage?.output_tokens ?? 0
+      const nextOutput =
+        entry.usage?.output_tokens ?? entry.message?.usage?.output_tokens ?? 0
+      if (
+        nextOutput > prevOutput ||
+        (nextOutput === prevOutput &&
+          getEntryTotalTokens(entry) >= getEntryTotalTokens(prev))
+      ) {
+        result[existingIdx] = entry
+      }
+    }
+  }
+  return result
 }
 
 export function addToTotalSessionCost(
@@ -303,8 +412,101 @@ export function addToTotalSessionCost(
   model: string,
   attribution?: SessionCostAttribution,
 ): number {
-  const modelUsage = addToTotalModelUsage(cost, usage, model)
-  addToTotalCostState(cost, modelUsage, model)
+  let effectiveCost = cost
+  let effectiveUsage: Usage = usage
+
+  // Official 2.1.354 (#90): deduplicate session cost & token accumulation by
+  // response messageId / requestId so repeated chunks for the same API
+  // response are counted once (or only by positive delta if output grew).
+  const responseKey =
+    attribution?.messageId && attribution.messageId.length > 0
+      ? `msg:${attribution.messageId}`
+      : attribution?.requestId && attribution.requestId.length > 0
+        ? `req:${attribution.requestId}`
+        : undefined
+  if (responseKey !== undefined) {
+    const sid = getSessionId()
+    let seen = countedResponseUsageBySession.get(sid)
+    if (!seen) {
+      seen = new Map()
+      countedResponseUsageBySession.set(sid, seen)
+    }
+    const nextSnapshot: CountedResponseUsage = {
+      costUSD: cost,
+      inputTokens: usage.input_tokens ?? 0,
+      outputTokens: usage.output_tokens ?? 0,
+      cacheReadInputTokens: usage.cache_read_input_tokens ?? 0,
+      cacheCreationInputTokens: usage.cache_creation_input_tokens ?? 0,
+      webSearchRequests: usage.server_tool_use?.web_search_requests ?? 0,
+    }
+    const prev = seen.get(responseKey)
+    if (prev) {
+      const deltaCost = Math.max(0, nextSnapshot.costUSD - prev.costUSD)
+      const deltaIn = Math.max(0, nextSnapshot.inputTokens - prev.inputTokens)
+      const deltaOut = Math.max(
+        0,
+        nextSnapshot.outputTokens - prev.outputTokens,
+      )
+      const deltaCacheRead = Math.max(
+        0,
+        nextSnapshot.cacheReadInputTokens - prev.cacheReadInputTokens,
+      )
+      const deltaCacheCreate = Math.max(
+        0,
+        nextSnapshot.cacheCreationInputTokens - prev.cacheCreationInputTokens,
+      )
+      const deltaWebSearch = Math.max(
+        0,
+        nextSnapshot.webSearchRequests - prev.webSearchRequests,
+      )
+      if (
+        deltaCost === 0 &&
+        deltaIn === 0 &&
+        deltaOut === 0 &&
+        deltaCacheRead === 0 &&
+        deltaCacheCreate === 0 &&
+        deltaWebSearch === 0
+      ) {
+        return 0
+      }
+      seen.set(responseKey, {
+        costUSD: Math.max(prev.costUSD, nextSnapshot.costUSD),
+        inputTokens: Math.max(prev.inputTokens, nextSnapshot.inputTokens),
+        outputTokens: Math.max(prev.outputTokens, nextSnapshot.outputTokens),
+        cacheReadInputTokens: Math.max(
+          prev.cacheReadInputTokens,
+          nextSnapshot.cacheReadInputTokens,
+        ),
+        cacheCreationInputTokens: Math.max(
+          prev.cacheCreationInputTokens,
+          nextSnapshot.cacheCreationInputTokens,
+        ),
+        webSearchRequests: Math.max(
+          prev.webSearchRequests,
+          nextSnapshot.webSearchRequests,
+        ),
+      })
+      effectiveCost = deltaCost
+      effectiveUsage = {
+        ...usage,
+        input_tokens: deltaIn,
+        output_tokens: deltaOut,
+        cache_read_input_tokens: deltaCacheRead,
+        cache_creation_input_tokens: deltaCacheCreate,
+        server_tool_use: usage.server_tool_use
+          ? {
+              ...usage.server_tool_use,
+              web_search_requests: deltaWebSearch,
+            }
+          : usage.server_tool_use,
+      }
+    } else {
+      seen.set(responseKey, nextSnapshot)
+    }
+  }
+
+  const modelUsage = addToTotalModelUsage(effectiveCost, effectiveUsage, model)
+  addToTotalCostState(effectiveCost, modelUsage, model)
 
   // densable 2.1.251 D6e — live prompt-cache accumulate on main-thread credit
   if (attribution?.querySource !== undefined) {
@@ -340,21 +542,27 @@ export function addToTotalSessionCost(
       ? { model, speed: 'fast', ...mcpAttrs }
       : { model, ...mcpAttrs }
 
-  getCostCounter()?.add(cost, attrs)
-  getTokenCounter()?.add(usage.input_tokens, { ...attrs, type: 'input' })
-  getTokenCounter()?.add(usage.output_tokens, { ...attrs, type: 'output' })
-  getTokenCounter()?.add(usage.cache_read_input_tokens ?? 0, {
+  getCostCounter()?.add(effectiveCost, attrs)
+  getTokenCounter()?.add(effectiveUsage.input_tokens, {
+    ...attrs,
+    type: 'input',
+  })
+  getTokenCounter()?.add(effectiveUsage.output_tokens, {
+    ...attrs,
+    type: 'output',
+  })
+  getTokenCounter()?.add(effectiveUsage.cache_read_input_tokens ?? 0, {
     ...attrs,
     type: 'cacheRead',
   })
-  getTokenCounter()?.add(usage.cache_creation_input_tokens ?? 0, {
+  getTokenCounter()?.add(effectiveUsage.cache_creation_input_tokens ?? 0, {
     ...attrs,
     type: 'cacheCreation',
   })
 
   // Official 2.1.333 (#186): emit `session.measure` with cost and promptCache status.
-  const cacheReadTokens = usage.cache_read_input_tokens ?? 0
-  const cacheCreateTokens = usage.cache_creation_input_tokens ?? 0
+  const cacheReadTokens = effectiveUsage.cache_read_input_tokens ?? 0
+  const cacheCreateTokens = effectiveUsage.cache_creation_input_tokens ?? 0
   const cacheWarm = cacheReadTokens > 0 || cacheCreateTokens > 0
   const ttlMs =
     attribution?.intendedPromptCacheTtl === '1h' ? 3_600_000 : 300_000
@@ -362,10 +570,10 @@ export function addToTotalSessionCost(
     .then(({ dispatchSessionMeasure }) =>
       dispatchSessionMeasure(['cost', 'promptCache'], {
         cost: {
-          usd: cost,
+          usd: effectiveCost,
           model,
-          inputTokens: usage.input_tokens,
-          outputTokens: usage.output_tokens,
+          inputTokens: effectiveUsage.input_tokens,
+          outputTokens: effectiveUsage.output_tokens,
         },
         promptCache: {
           isWarm: cacheWarm,
@@ -375,8 +583,8 @@ export function addToTotalSessionCost(
     )
     .catch(() => {})
 
-  let totalCost = cost
-  for (const advisorUsage of getAdvisorUsage(usage)) {
+  let totalCost = effectiveCost
+  for (const advisorUsage of getAdvisorUsage(effectiveUsage)) {
     const advisorCost = calculateUSDCost(advisorUsage.model, advisorUsage)
     logEvent('tengu_advisor_tool_token_usage', {
       advisor_model:
@@ -388,12 +596,19 @@ export function addToTotalSessionCost(
         advisorUsage.cache_creation_input_tokens ?? 0,
       cost_usd_micros: Math.round(advisorCost * 1_000_000),
     })
-    // densable: advisor recursion keeps same skill/mcp attribution bag
+    // densable: advisor recursion keeps same skill/mcp attribution bag (without parent responseId)
+    const advisorAttribution = attribution
+      ? {
+          ...attribution,
+          messageId: undefined,
+          requestId: undefined,
+        }
+      : undefined
     totalCost += addToTotalSessionCost(
       advisorCost,
       advisorUsage,
       advisorUsage.model,
-      attribution,
+      advisorAttribution,
     )
   }
   return totalCost

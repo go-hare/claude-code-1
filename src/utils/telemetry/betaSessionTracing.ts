@@ -222,10 +222,16 @@ function formatMessagesForContext(messages: UserMessage[]): FormattedMessages {
 export interface LLMRequestNewContext {
   /** System prompt (typically only on first request or if changed) */
   systemPrompt?: string
+  /** Custom system prompt passed by user/SDK (logged when OTEL_LOG_SYSTEM_PROMPTS is truthy) */
+  customSystemPrompt?: string
+  /** Appended system prompt passed by user/SDK (logged when OTEL_LOG_SYSTEM_PROMPTS is truthy) */
+  appendSystemPrompt?: string
   /** Query source identifying the agent/purpose (e.g., 'repl_main_thread', 'agent:builtin') */
   querySource?: string
   /** Tool schemas sent with the request */
   tools?: string
+  /** Names of tools offered to the model (logged on spans when OTEL_LOG_TOOL_DETAILS is truthy) */
+  toolNames?: string[]
 }
 
 /**

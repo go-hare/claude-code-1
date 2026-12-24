@@ -115,6 +115,7 @@ import {
 import {
   prepareAnthropicRequestContext,
   prepareNormalizedMessagesAndTools,
+  resolveEffectiveFastModeForRequest,
 } from './claude/requestPrep.js'
 import {
   createInitialEnvelopeState,
@@ -285,6 +286,27 @@ export async function queryModelWithoutStreaming({
     throw new Error('No assistant message found')
   }
   return assistantMessage
+}
+
+/**
+ * Official 2.1.354 (#61/#62): On Foundry, Vertex, and Bedrock, SSE keep-alive
+ * `ping` events keep resetting the stream idle watchdog timer so long replies
+ * are not cut off at 5 minutes while pings continue arriving. Other providers
+ * retain the consecutive ping cap (`CONSECUTIVE_PING_CAP = 30`).
+ */
+export function shouldResetStreamIdleOnPing(opts: {
+  provider: string
+  consecutivePingCount: number
+  cap?: number
+}): boolean {
+  if (
+    opts.provider === 'foundry' ||
+    opts.provider === 'vertex' ||
+    opts.provider === 'bedrock'
+  ) {
+    return true
+  }
+  return opts.consecutivePingCount <= (opts.cap ?? 30)
 }
 
 export async function* queryModelWithStreaming({
@@ -577,7 +599,10 @@ async function* queryModel(
             }),
           async (anthropic, attemptNum, context) => {
             runtime.attemptNumber = attemptNum
-            runtime.isFastModeRequest = context.fastMode ?? false
+            runtime.isFastModeRequest = resolveEffectiveFastModeForRequest(
+              context.fastMode,
+              options.getFastMode,
+            )
             runtime.start = Date.now()
             runtime.attemptStartTimes.push(runtime.start)
             queryCheckpoint('query_client_creation_end')
@@ -889,6 +914,7 @@ async function* queryModel(
         try {
           const CONSECUTIVE_PING_CAP = 30
           let consecutivePingCount = 0
+          const pingProvider = getAPIProvider()
 
           // Official 2.1.328 `Wno` (`chunk@294254613.js:3202790, 3435194`):
           // wrap stream with transparent server-side `pause_turn` /
@@ -1040,7 +1066,14 @@ async function* queryModel(
           )) {
             if (isStreamPingEvent(partOrPing)) {
               consecutivePingCount++
-              if (consecutivePingCount <= CONSECUTIVE_PING_CAP) {
+              const withinPingCap =
+                consecutivePingCount <= CONSECUTIVE_PING_CAP ||
+                shouldResetStreamIdleOnPing({
+                  provider: pingProvider,
+                  consecutivePingCount,
+                  cap: CONSECUTIVE_PING_CAP,
+                })
+              if (withinPingCap) {
                 resetStreamIdleTimer()
               } else if (
                 !streamWatchdogEnabled ||

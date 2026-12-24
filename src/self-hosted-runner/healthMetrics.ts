@@ -2,6 +2,7 @@
  * densable 2.1.224 self-hosted-runner health HTTP (hFh) + Prometheus (tqv/rqv).
  * 1:1 from SEA `/tmp/shr-extract-224/health-hFh.js` + `metrics-*.js`.
  */
+import { readFileSync } from 'node:fs'
 import { createServer, type Server } from 'node:http'
 
 /** densable `pFh` */
@@ -24,6 +25,14 @@ export type PollErrorKind = (typeof POLL_ERROR_KINDS)[number]
 export const SESSION_INIT_DURATION_BOUNDS = [
   1, 2.5, 5, 10, 20, 40, 80, 160, 320, 640, 1280,
 ] as const
+
+/** Official 2.1.347: queue wait histogram bounds (seconds). */
+export const SESSION_QUEUE_WAIT_BOUNDS = [
+  0.5, 1, 2.5, 5, 10, 20, 40, 80, 160, 320, 640,
+] as const
+
+/** Default threshold (512 MiB) below which Linux memory is reported as low. */
+export const DEFAULT_LOW_MEMORY_THRESHOLD_BYTES = 512 * 1024 * 1024
 
 export type HistogramState = {
   buckets: number[]
@@ -69,7 +78,25 @@ export type RunnerHealthState = {
   sessionInitStepDurations?: Map<string, HistogramState>
   /** Official 2.1.345 (#361): tool calls a failing PreToolUse hook did not check. */
   preToolUseUncheckedCalls?: number
+  /** Official 2.1.346 / 2.1.347: `/healthz` connection status & most recent poll error. */
+  connected?: boolean
+  lastError?: string | null
+  /** Official 2.1.347: histogram of seconds sessions waited in queue before assignment. */
+  sessionQueueWaitSeconds?: HistogramState
+  /** Official 2.1.347: environment secret expiration Unix timestamp in seconds (omitted if unreadable or work-order). */
+  environmentSecretExpirationSec?: number | null
+  /** Official 2.1.346: Linux available memory gauge (bytes) and low-memory threshold. */
+  memoryAvailableBytes?: number | null
+  memoryLowThresholdBytes?: number
   childMetrics?: Map<string, ChildMetricSeries>
+}
+
+export function emptyQueueWaitHistogram(): HistogramState {
+  return {
+    buckets: SESSION_QUEUE_WAIT_BOUNDS.map(() => 0),
+    sum: 0,
+    count: 0,
+  }
 }
 
 /** densable `uFh` */
@@ -124,6 +151,158 @@ export function createRunnerHealthState(opts: {
     sessionReleaseRefusedAt: new Map(),
     sessionInitStepDurations: new Map(),
     preToolUseUncheckedCalls: 0,
+    connected: false,
+    lastError: null,
+    sessionQueueWaitSeconds: emptyQueueWaitHistogram(),
+    environmentSecretExpirationSec: null,
+    memoryAvailableBytes: null,
+    memoryLowThresholdBytes: DEFAULT_LOW_MEMORY_THRESHOLD_BYTES,
+  }
+}
+
+/** Official 2.1.346: mark a successful poll on health state (`connected=true`, `last_error=null`). */
+export function recordPollSuccess(
+  state: RunnerHealthState,
+  nowMs: number = Date.now(),
+): void {
+  state.lastPollAt = nowMs
+  state.connected = true
+  state.lastError = null
+}
+
+/** Official 2.1.346: mark a failed poll on health state (`connected=false`, `last_error=<msg>`). */
+export function recordPollFailure(
+  state: RunnerHealthState,
+  errorMessage: string,
+): void {
+  state.connected = false
+  state.lastError = errorMessage
+}
+
+/** Official 2.1.347: observe session queue wait duration in seconds. */
+export function observeSessionQueueWait(
+  state: RunnerHealthState,
+  waitSec: number,
+): void {
+  if (!Number.isFinite(waitSec) || waitSec < 0) return
+  const hist = (state.sessionQueueWaitSeconds ??= emptyQueueWaitHistogram())
+  hist.count++
+  hist.sum += waitSec
+  for (let i = 0; i < SESSION_QUEUE_WAIT_BOUNDS.length; i++) {
+    if (waitSec <= SESSION_QUEUE_WAIT_BOUNDS[i]!) {
+      hist.buckets[i]!++
+    }
+  }
+}
+
+/** Official 2.1.347: record environment secret expiry timestamp in Unix seconds. */
+export function setEnvironmentSecretExpiration(
+  state: RunnerHealthState,
+  expirationSec: number | null,
+): void {
+  state.environmentSecretExpirationSec =
+    typeof expirationSec === 'number' && Number.isFinite(expirationSec)
+      ? expirationSec
+      : null
+}
+
+export type LinuxMemorySnapshot = {
+  availableBytes: number
+  limitBytes: number | null
+  isLowMemory: boolean
+}
+
+/**
+ * Official 2.1.346: read Linux available memory (minimum of `/proc/meminfo`
+ * `MemAvailable` and cgroup v2/v1 remaining headroom) for low-memory gauges.
+ */
+export function readLinuxMemorySnapshot(opts?: {
+  platform?: NodeJS.Platform
+  readTextSync?: (path: string) => string
+  lowThresholdBytes?: number
+}): LinuxMemorySnapshot | null {
+  const platform = opts?.platform ?? process.platform
+  if (platform !== 'linux') return null
+  const readText =
+    opts?.readTextSync ?? ((path: string) => readFileSync(path, 'utf8'))
+  const threshold =
+    opts?.lowThresholdBytes ?? DEFAULT_LOW_MEMORY_THRESHOLD_BYTES
+
+  let hostAvail: number | null = null
+  try {
+    const meminfo = readText('/proc/meminfo')
+    const match = /^MemAvailable:\s+(\d+)\s+kB$/m.exec(meminfo)
+    if (match?.[1]) {
+      hostAvail = Number(match[1]) * 1024
+    }
+  } catch {
+    // /proc/meminfo unreadable
+  }
+
+  let cgroupAvail: number | null = null
+  let limitBytes: number | null = null
+  try {
+    const maxRaw = readText('/sys/fs/cgroup/memory.max').trim()
+    const curRaw = readText('/sys/fs/cgroup/memory.current').trim()
+    if (maxRaw !== 'max' && /^\d+$/.test(maxRaw) && /^\d+$/.test(curRaw)) {
+      const maxVal = Number(maxRaw)
+      const curVal = Number(curRaw)
+      if (Number.isFinite(maxVal) && Number.isFinite(curVal) && maxVal > 0) {
+        limitBytes = maxVal
+        cgroupAvail = Math.max(0, maxVal - curVal)
+      }
+    }
+  } catch {
+    // Try cgroup v1
+    try {
+      const maxRaw = readText(
+        '/sys/fs/cgroup/memory/memory.limit_in_bytes',
+      ).trim()
+      const curRaw = readText(
+        '/sys/fs/cgroup/memory/memory.usage_in_bytes',
+      ).trim()
+      if (/^\d+$/.test(maxRaw) && /^\d+$/.test(curRaw)) {
+        const maxVal = Number(maxRaw)
+        const curVal = Number(curRaw)
+        // Ignore sentinel "unlimited" cgroup v1 values (>= 2^60)
+        if (
+          Number.isFinite(maxVal) &&
+          Number.isFinite(curVal) &&
+          maxVal > 0 &&
+          maxVal < 1_000_000_000_000_000
+        ) {
+          limitBytes = maxVal
+          cgroupAvail = Math.max(0, maxVal - curVal)
+        }
+      }
+    } catch {
+      // No cgroup memory limit
+    }
+  }
+
+  const availableBytes =
+    hostAvail !== null && cgroupAvail !== null
+      ? Math.min(hostAvail, cgroupAvail)
+      : (cgroupAvail ?? hostAvail)
+  if (availableBytes === null || !Number.isFinite(availableBytes)) {
+    return null
+  }
+  return {
+    availableBytes,
+    limitBytes,
+    isLowMemory: availableBytes < threshold,
+  }
+}
+
+export function updateLinuxMemoryMetrics(
+  state: RunnerHealthState,
+  snapshot: Pick<LinuxMemorySnapshot, 'availableBytes'> & {
+    lowThresholdBytes?: number
+  },
+): void {
+  state.memoryAvailableBytes = snapshot.availableBytes
+  if (snapshot.lowThresholdBytes !== undefined) {
+    state.memoryLowThresholdBytes = snapshot.lowThresholdBytes
   }
 }
 
@@ -502,6 +681,36 @@ export function renderPrometheusMetrics(
       state.sessionClientPlatform.get(sid) ?? UNKNOWN_CLIENT_PLATFORM
     out += `${p}_session_idle_seconds{session_id="${promEscapeLabel(sid)}",client_platform="${promEscapeLabel(platform)}"} ${sec}\n`
   }
+  const queueHist = state.sessionQueueWaitSeconds ?? emptyQueueWaitHistogram()
+  out += `# HELP ${p}_session_queue_wait_seconds Seconds each session waited in the queue before it was assigned to this runner by a poll.\n`
+  out += `# TYPE ${p}_session_queue_wait_seconds histogram\n`
+  for (let i = 0; i < SESSION_QUEUE_WAIT_BOUNDS.length; i++) {
+    out += `${p}_session_queue_wait_seconds_bucket{le="${SESSION_QUEUE_WAIT_BOUNDS[i]}"} ${queueHist.buckets[i]}\n`
+  }
+  out += `${p}_session_queue_wait_seconds_bucket{le="+Inf"} ${queueHist.count}\n`
+  out += `${p}_session_queue_wait_seconds_sum ${queueHist.sum}\n`
+  out += `${p}_session_queue_wait_seconds_count ${queueHist.count}\n`
+  out += `# HELP ${p}_environment_secret_expiration_timestamp_seconds When the environment secret that this runner was started with expires, in Unix seconds. Sample omitted for a work order and where the date cannot be read.\n`
+  out += `# TYPE ${p}_environment_secret_expiration_timestamp_seconds gauge\n`
+  if (
+    typeof state.environmentSecretExpirationSec === 'number' &&
+    Number.isFinite(state.environmentSecretExpirationSec)
+  ) {
+    out += `${p}_environment_secret_expiration_timestamp_seconds ${state.environmentSecretExpirationSec}\n`
+  }
+  out += `# HELP ${p}_memory_available_bytes About how much memory is left before the kernel starts killing processes: under this runner's memory limit, or on the machine if that is less. Caches that the kernel can free count as left.\n`
+  out += `# TYPE ${p}_memory_available_bytes gauge\n`
+  out += `# HELP ${p}_memory_low Whether available memory is below the low-memory threshold (1=low, 0=ok).\n`
+  out += `# TYPE ${p}_memory_low gauge\n`
+  if (
+    typeof state.memoryAvailableBytes === 'number' &&
+    Number.isFinite(state.memoryAvailableBytes)
+  ) {
+    const lowThreshold =
+      state.memoryLowThresholdBytes ?? DEFAULT_LOW_MEMORY_THRESHOLD_BYTES
+    out += `${p}_memory_available_bytes ${state.memoryAvailableBytes}\n`
+    out += `${p}_memory_low ${state.memoryAvailableBytes < lowThreshold ? 1 : 0}\n`
+  }
   for (const [name, series] of state.childMetrics ?? []) {
     const help = series.help.replace(/\\/g, '\\\\').replace(/\n/g, '\\n')
     out += `# HELP ${name} ${help}\n`
@@ -579,9 +788,15 @@ export function startHealthServer(
     }
     const now = Date.now()
     const age = state.lastPollAt > 0 ? now - state.lastPollAt : null
+    const connected =
+      state.connected !== undefined
+        ? state.connected
+        : state.lastPollAt > 0 && !state.lastError
     const payload = JSON.stringify({
       status: 'ok',
       runner_id: state.runnerId,
+      connected,
+      last_error: state.lastError ?? null,
       active_sessions: state.activeSessions,
       last_poll_at:
         state.lastPollAt > 0 ? new Date(state.lastPollAt).toISOString() : null,

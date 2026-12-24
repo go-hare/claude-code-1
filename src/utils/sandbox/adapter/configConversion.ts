@@ -123,7 +123,10 @@ import {
   pickPolicySandboxValue,
   pickTrustedSandboxValue,
   pushProtectedClaudeDirEntries,
+  resolveEffectiveSandboxBwrapPath,
+  resolveEffectiveSandboxSocatPath,
   resolvePathPatternForSandbox,
+  resolveSandboxFilesystemAskPaths,
   resolveSandboxFilesystemDisabled,
   resolveSandboxFilesystemPath,
   resolveSandboxRipgrep,
@@ -138,6 +141,7 @@ import {
 export type TrustedSandboxSettingsResolution = {
   allowAppleEvents: boolean | undefined
   allowNestedUserNamespaces: boolean | undefined
+  allowNewRepositories: boolean | undefined
   enableWeakerNestedSandbox: boolean | undefined
   enableWeakerNetworkIsolation: boolean | undefined
   ignoreViolations: Record<string, string[]> | undefined
@@ -145,6 +149,7 @@ export type TrustedSandboxSettingsResolution = {
     allowUnixSockets: string[] | undefined
     allowAllUnixSockets: boolean | undefined
     allowLocalBinding: boolean | undefined
+    allowLocalPorts: number[] | undefined
     allowMachLookup: string[] | undefined
     httpProxyPort: number | undefined
     socksProxyPort: number | undefined
@@ -152,6 +157,23 @@ export type TrustedSandboxSettingsResolution = {
   adminMandated: boolean
   trustedNetworkRestricted: boolean
   managedDomainsOnly: boolean
+}
+
+function normalizeLocalPorts(
+  ports: readonly unknown[] | undefined,
+): number[] | undefined {
+  if (!Array.isArray(ports) || ports.length === 0) return undefined
+  const seen = new Set<number>()
+  const out: number[] = []
+  for (const p of ports) {
+    if (typeof p === 'number' && Number.isInteger(p) && p >= 1 && p <= 65535) {
+      if (!seen.has(p)) {
+        seen.add(p)
+        out.push(p)
+      }
+    }
+  }
+  return out.length > 0 ? out : undefined
 }
 
 /**
@@ -184,6 +206,9 @@ export function resolveTrustedSandboxSettings(
   const allowNestedUserNamespaces = pickTrustedSandboxValue(
     s => s.allowNestedUserNamespaces,
   )
+  const allowNewRepositories = pickTrustedSandboxValue(
+    s => s.allowNewRepositories,
+  )
   const enableWeakerNestedSandbox = pickTrustedSandboxValue(
     s => s.enableWeakerNestedSandbox,
   )
@@ -196,10 +221,12 @@ export function resolveTrustedSandboxSettings(
     : settings.sandbox?.ignoreViolations
 
   const mergedNetwork = settings.sandbox?.network
+  const mergedLocalPorts = normalizeLocalPorts(mergedNetwork?.allowLocalPorts)
   if (!adminMandated && !trustedNetworkRestricted) {
     return {
       allowAppleEvents,
       allowNestedUserNamespaces,
+      allowNewRepositories,
       enableWeakerNestedSandbox,
       enableWeakerNetworkIsolation,
       ignoreViolations,
@@ -207,6 +234,7 @@ export function resolveTrustedSandboxSettings(
         allowUnixSockets: mergedNetwork?.allowUnixSockets,
         allowAllUnixSockets: mergedNetwork?.allowAllUnixSockets,
         allowLocalBinding: mergedNetwork?.allowLocalBinding,
+        allowLocalPorts: mergedLocalPorts,
         allowMachLookup: mergedNetwork?.allowMachLookup,
         httpProxyPort: mergedNetwork?.httpProxyPort ?? hostProxy?.httpProxyPort,
         socksProxyPort:
@@ -272,6 +300,7 @@ export function resolveTrustedSandboxSettings(
     return {
       allowAppleEvents,
       allowNestedUserNamespaces,
+      allowNewRepositories,
       enableWeakerNestedSandbox,
       enableWeakerNetworkIsolation,
       ignoreViolations,
@@ -279,6 +308,7 @@ export function resolveTrustedSandboxSettings(
         allowUnixSockets: mergedNetwork?.allowUnixSockets,
         allowAllUnixSockets: mergedNetwork?.allowAllUnixSockets,
         allowLocalBinding: mergedNetwork?.allowLocalBinding,
+        allowLocalPorts: mergedLocalPorts,
         allowMachLookup: mergedNetwork?.allowMachLookup,
         httpProxyPort,
         socksProxyPort,
@@ -291,6 +321,9 @@ export function resolveTrustedSandboxSettings(
 
   const allowUnixSockets = mergeTrustedSandboxArray(
     s => s.network?.allowUnixSockets,
+  )
+  const allowLocalPorts = normalizeLocalPorts(
+    mergeTrustedSandboxArray(s => s.network?.allowLocalPorts),
   )
   const allowMachLookup = mergeTrustedSandboxArray(
     s => s.network?.allowMachLookup,
@@ -307,6 +340,7 @@ export function resolveTrustedSandboxSettings(
   return {
     allowAppleEvents,
     allowNestedUserNamespaces,
+    allowNewRepositories,
     enableWeakerNestedSandbox,
     enableWeakerNetworkIsolation,
     ignoreViolations,
@@ -315,6 +349,7 @@ export function resolveTrustedSandboxSettings(
         allowUnixSockets.length > 0 ? allowUnixSockets : undefined,
       allowAllUnixSockets,
       allowLocalBinding,
+      allowLocalPorts,
       allowMachLookup: allowMachLookup.length > 0 ? allowMachLookup : undefined,
       httpProxyPort,
       socksProxyPort,
@@ -494,6 +529,7 @@ export function convertToSandboxRuntimeConfig(
   const denyWrite: string[] = []
   const denyRead: string[] = []
   const allowRead: string[] = []
+  const askPaths: string[] = []
   const trustedDenyRoots: string[] = []
   const forwardedUntrustedGrants: ForwardedUntrustedGrant[] = []
 
@@ -1090,6 +1126,12 @@ export function convertToSandboxRuntimeConfig(
           }
         }
       }
+      for (const p of fs.ask || []) {
+        const resolvedAsk = resolveSandboxFilesystemPath(p, source)
+        if (!askPaths.includes(resolvedAsk)) {
+          askPaths.push(resolvedAsk)
+        }
+      }
     }
 
     // densable: credentials.files are NOT merged into filesystem.denyRead here.
@@ -1317,6 +1359,7 @@ export function convertToSandboxRuntimeConfig(
   const trusted = resolveTrustedSandboxSettings(settings, hostProxy)
   const network: SandboxRuntimeConfig['network'] & {
     strictAllowlist?: boolean
+    allowLocalPorts?: number[]
   } = {
     allowedDomains,
     deniedDomains,
@@ -1326,6 +1369,9 @@ export function convertToSandboxRuntimeConfig(
     // densable 2.1.251 #66 qe — network.allowMachLookup (macOS XPC allowlist)
     allowMachLookup: trusted.network.allowMachLookup,
     allowLocalBinding: trusted.network.allowLocalBinding,
+    ...(trusted.network.allowLocalPorts !== undefined
+      ? { allowLocalPorts: trusted.network.allowLocalPorts }
+      : {}),
     httpProxyPort: trusted.network.httpProxyPort,
     socksProxyPort: trusted.network.socksProxyPort,
   }
@@ -1397,6 +1443,18 @@ export function convertToSandboxRuntimeConfig(
       ? pruneDenyWriteInsideDenyRead(denyWrite, denyRead)
       : denyWrite
 
+  // Official 2.1.346: on Linux/WSL, pin bwrap and socat to system paths
+  // (ignoring untrusted PATH overrides) unless managed policySettings sets
+  // sandbox.bwrapPath / sandbox.socatPath.
+  const pinnedBwrapPath =
+    currentPlat === 'linux' || currentPlat === 'wsl'
+      ? resolveEffectiveSandboxBwrapPath()
+      : undefined
+  const pinnedSocatPath =
+    currentPlat === 'linux' || currentPlat === 'wsl'
+      ? resolveEffectiveSandboxSocatPath()
+      : undefined
+
   // densable Pa: `Nu=!1`; WeakMap.set(Ya, Nu) then return Ya
   // Official 2.1.328 (`chunk@283546038.js@20294`, `chunk@290312616.js@926803`):
   // weakening flags (allowAppleEvents, allowNestedUserNamespaces,
@@ -1410,19 +1468,39 @@ export function convertToSandboxRuntimeConfig(
       allowRead,
       allowWrite,
       denyWrite: effectiveDenyWrite,
+      ...(askPaths.length > 0 ? { ask: askPaths } : {}),
       ...(filesystemDisabled ? { disabled: true as const } : {}),
     },
     ...(credentials !== undefined ? { credentials } : {}),
     ...(windowsConfig !== undefined ? { windows: windowsConfig } : {}),
+    ...(pinnedBwrapPath !== undefined ? { bwrapPath: pinnedBwrapPath } : {}),
+    ...(pinnedSocatPath !== undefined ? { socatPath: pinnedSocatPath } : {}),
     ignoreViolations: trusted.ignoreViolations,
     enableWeakerNestedSandbox: trusted.enableWeakerNestedSandbox,
     enableWeakerNetworkIsolation: trusted.enableWeakerNetworkIsolation,
     allowAppleEvents: trusted.allowAppleEvents,
     allowNestedUserNamespaces: trusted.allowNestedUserNamespaces,
+    ...(trusted.allowNewRepositories !== undefined
+      ? { allowNewRepositories: trusted.allowNewRepositories }
+      : {}),
     ripgrep: ripgrepConfig,
   }
   rememberBuiltConfigAllowlist(config, false)
   return config
+}
+
+/**
+ * Official 2.1.354: return the active `sandbox.filesystem.ask` paths from the
+ * live runtime config (falling back to settings sources).
+ */
+export function getSandboxFilesystemAskPaths(): string[] {
+  const cfg = BaseSandboxManager.getConfig?.() as
+    | { filesystem?: { ask?: string[] } }
+    | undefined
+  if (Array.isArray(cfg?.filesystem?.ask) && cfg.filesystem.ask.length > 0) {
+    return [...cfg.filesystem.ask]
+  }
+  return resolveSandboxFilesystemAskPaths()
 }
 
 function buildRawFsReadConfig(

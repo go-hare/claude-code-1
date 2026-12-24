@@ -11,21 +11,19 @@ import {
 } from '../BashTool/utils.js'
 
 describe('Wave 2 Tools/Skills/Swarm alignment', () => {
-  test('#896/#1585 design-sync SKILL.md handles moved-to-Claude check & design-login retains December 14, 2026 sunset notice', () => {
-    // 2.1.317 (#1585) superseded the static sunset blockquote in design-sync/SKILL.md
-    // with the dynamic moveState preflight check, while designLogin.tsx keeps the
-    // December 14, 2026 standalone Claude Design sunset notice.
+  test('#896/#1585 design-sync SKILL.md targets claude.ai Design System artifact & design-login retains sunset notice (updated 2.1.357)', () => {
+    // 2.1.357 migrated design-sync/SKILL.md to publish directly to claude.ai
+    // Design System artifacts via artifact-publish.mjs (retiring /design-login
+    // from command registration while keeping designLogin.tsx sunset text).
     const skillContent = readFileSync(
       join(process.cwd(), 'src/skills/bundled/design-sync/SKILL.md'),
       'utf8',
     )
     expect(skillContent).toContain(
-      'First, on a re-sync: has this design system moved to Claude?',
+      'Sync a design system to a Design System artifact on claude.ai',
     )
-    expect(skillContent).toContain('moveState')
-    expect(skillContent).toContain(
-      'This sync stopped before building or uploading anything.',
-    )
+    expect(skillContent).toContain('artifact-publish.mjs')
+    expect(skillContent).toContain('PLANNED')
 
     const loginContent = readFileSync(
       join(process.cwd(), 'src/commands/design-login/designLogin.tsx'),

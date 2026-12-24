@@ -82,23 +82,23 @@ describe('densable 2.1.283 catalog ids', () => {
     expect(firstPartyNameToCanonical('claude-sonnet-5')).toBe('claude-sonnet-5')
   })
 
-  test('firstParty live defaults are fable52 / opus55 / sonnet55', () => {
+  test('firstParty live defaults are fable52 / opus56 / sonnet56', () => {
     expect(getDefaultFableModel()).toBe('claude-fable-5-2')
-    expect(getDefaultOpusModel()).toBe('claude-opus-5-5')
-    expect(getDefaultSonnetModel()).toBe('claude-sonnet-5-5')
+    expect(getDefaultOpusModel()).toBe('claude-opus-5-6')
+    expect(getDefaultSonnetModel()).toBe('claude-sonnet-5-6')
   })
 
-  test('gateway fable still Fable 5 per aliases; default fable is 5.2; sonnet default 5.5', () => {
+  test('gateway fable still Fable 5 per aliases; default fable is 5.2; opus/sonnet defaults 5.6 (gateway 5.5)', () => {
     expect(resolveCatalogAlias('fable', 'gateway')).toBe('claude-fable-5')
     expect(resolveCatalogAlias('fable')).toBe('claude-fable-5-2')
-    expect(resolveCatalogAlias('opus')).toBe('claude-opus-5-5')
-    expect(resolveCatalogAlias('opus', 'gateway')).toBe('claude-opus-4-7')
-    expect(resolveCatalogAlias('sonnet')).toBe('claude-sonnet-5-5')
-    expect(resolveCatalogAlias('sonnet', 'bedrock')).toBe('claude-sonnet-4-5')
+    expect(resolveCatalogAlias('opus')).toBe('claude-opus-5-6')
+    expect(resolveCatalogAlias('opus', 'gateway')).toBe('claude-opus-5-5')
+    expect(resolveCatalogAlias('sonnet')).toBe('claude-sonnet-5-6')
+    expect(resolveCatalogAlias('sonnet', 'bedrock')).toBe('claude-sonnet-5-6')
   })
 
-  test('best alias respects catalog best:"opus" (claude-opus-5-5)', () => {
-    expect(getBestModel()).toBe('claude-opus-5-5')
+  test('best alias respects catalog best:"opus" (claude-opus-5-6)', () => {
+    expect(getBestModel()).toBe('claude-opus-5-6')
   })
 
   test('BH2-P1-5: getPublicModelDisplayName and isNonCustomOpusModel recognize claude-opus-5-5', () => {

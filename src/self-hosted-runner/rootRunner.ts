@@ -89,10 +89,16 @@ import {
   markSessionReleaseRefused,
   observeInitDuration,
   observeInitStepDuration,
+  observeSessionQueueWait,
+  readLinuxMemorySnapshot,
+  recordPollFailure,
+  recordPollSuccess,
   recordPreToolUseUncheckedCall,
   recordReleaseCall,
   recordTurnApiError,
+  setEnvironmentSecretExpiration,
   startHealthServer,
+  updateLinuxMemoryMetrics,
   UNKNOWN_CLIENT_PLATFORM,
   type RunnerHealthState,
 } from './healthMetrics.js'
@@ -260,6 +266,8 @@ export type RootRunnerArgs = {
   trustWorkspace: boolean
   /** #1826: `--remove-session-state` / `SELF_HOSTED_RUNNER_REMOVE_SESSION_STATE` (default false). */
   removeSessionState: boolean
+  /** Official 2.1.353: `--hide-token-from-sandbox` (non-Windows) gives Bash sandbox a stand-in session token. */
+  hideTokenFromSandbox: boolean
   confineRepoSettings: ConfineRepoSettings
   /**
    * densable 2.1.238 — `--proxy-authorization-command` value (pre-resolve).
@@ -828,6 +836,9 @@ export function parseRootArgs(
     removeSessionState: isEnvTruthy(
       process.env.SELF_HOSTED_RUNNER_REMOVE_SESSION_STATE,
     ),
+    hideTokenFromSandbox: isEnvTruthy(
+      process.env.SELF_HOSTED_RUNNER_HIDE_TOKEN_FROM_SANDBOX,
+    ),
     confineRepoSettings: parseConfineRepoSettingsEnv(
       process.env.SELF_HOSTED_RUNNER_CONFINE_REPO_SETTINGS,
     ),
@@ -974,6 +985,22 @@ export function parseRootArgs(
           n++
         } else {
           t.removeSessionState = true
+        }
+        break
+      case '--hide-token-from-sandbox':
+        if (i === 'false' || i === '0') {
+          t.hideTokenFromSandbox = false
+          n++
+        } else if (i === 'true' || i === '1') {
+          t.hideTokenFromSandbox = true
+          n++
+        } else {
+          t.hideTokenFromSandbox = true
+        }
+        if (t.hideTokenFromSandbox && process.platform === 'win32') {
+          throw new Error(
+            '--hide-token-from-sandbox is not supported on Windows',
+          )
         }
         break
       case '--confine-repo-settings':
@@ -1323,6 +1350,69 @@ export async function resolveEnvironmentSecret(
   )
 }
 
+export type EnvironmentSecretRotator = {
+  getCurrentSecret: () => string
+  checkForRotation: (opts?: {
+    forceRead?: boolean
+  }) => Promise<{ rotated: boolean; secret: string }>
+}
+
+/**
+ * Official 2.1.347: support environment secret rotation without restarting the
+ * runner by re-reading `--environment-secret-file` whenever its mtime changes
+ * or when an auth failure triggers a forced re-read.
+ */
+export function createEnvironmentSecretRotator(opts: {
+  initialSecret: string
+  secretFile: string | undefined
+  onRotated?: (nextSecret: string) => void
+  onStatus?: (msg: string) => void
+}): EnvironmentSecretRotator {
+  let currentSecret = opts.initialSecret
+  let lastMtimeMs: number | undefined
+
+  return {
+    getCurrentSecret: () => currentSecret,
+    async checkForRotation(checkOpts?: {
+      forceRead?: boolean
+    }): Promise<{ rotated: boolean; secret: string }> {
+      if (!opts.secretFile) {
+        return { rotated: false, secret: currentSecret }
+      }
+      try {
+        const st = await stat(opts.secretFile)
+        if (
+          !checkOpts?.forceRead &&
+          lastMtimeMs !== undefined &&
+          st.mtimeMs === lastMtimeMs
+        ) {
+          return { rotated: false, secret: currentSecret }
+        }
+        const raw = await withTimeoutMs(
+          readFile(opts.secretFile, { encoding: 'utf-8' }),
+          SECRET_READ_TIMEOUT_MS,
+          `environment-secret rotation read from ${opts.secretFile}`,
+        )
+        const nextSecret = raw.trim()
+        lastMtimeMs = st.mtimeMs
+        if (nextSecret && nextSecret !== currentSecret) {
+          currentSecret = nextSecret
+          opts.onRotated?.(nextSecret)
+          opts.onStatus?.(
+            `[runner] Reloaded rotated environment secret from ${opts.secretFile} without restart`,
+          )
+          return { rotated: true, secret: currentSecret }
+        }
+      } catch (err) {
+        opts.onStatus?.(
+          `[runner:warn] Failed to re-read rotated secret file ${opts.secretFile}: ${errMsg(err)}`,
+        )
+      }
+      return { rotated: false, secret: currentSecret }
+    },
+  }
+}
+
 /** densable `RBh` */
 export function resolveExec(execPath: string | undefined): {
   execPath: string
@@ -1548,6 +1638,10 @@ Runtime:
   --hooks-dir <path>          Directory of lifecycle hook scripts (checkout, command, post-session).
                               Absent hooks fall through to built-in behavior.
                               [env: SELF_HOSTED_RUNNER_HOOKS_DIR]
+  --hide-token-from-sandbox [true|false]
+                              Give commands in the Bash sandbox a stand-in for the session token
+                              instead of exposing the raw token (not supported on Windows).
+                              [env: SELF_HOSTED_RUNNER_HIDE_TOKEN_FROM_SANDBOX]
   --session-stop-grace-sec <n>
                               How long to wait for the Claude process to exit cleanly after a
                               session ends, before force-killing it. The post-session hook runs
@@ -1702,6 +1796,12 @@ export type PollSkeletonOpts = {
   managedSettings?: ManagedRunnerAuthSettings
   /** Official 2.1.345 (#364): override TMPDIR writability probe in tests */
   probeTmpdir?: () => Promise<{ writable: boolean; reason?: string }>
+  /** Official 2.1.347: live environment secret rotator (re-reads --environment-secret-file without restart). */
+  secretRotator?: EnvironmentSecretRotator
+  /** Official 2.1.353: hide raw session token from Bash sandbox commands. */
+  hideTokenFromSandbox?: boolean
+  clientLabel?: string
+  lockToAccountId?: string
   onStatus: (msg: string) => void
   onDebug: (msg: string) => void
   /**
@@ -2134,6 +2234,7 @@ export async function runPollSkeleton(
             session_assignments?: Array<{
               session_id?: string
               client_platform?: string
+              queue_wait_started_at?: string
             }>
           }
         ).session_assignments
@@ -2146,6 +2247,15 @@ export async function runPollSkeleton(
             ) {
               platformBySession.set(a.session_id, a.client_platform)
             }
+            if (health && typeof a.queue_wait_started_at === 'string') {
+              const startedMs = Date.parse(a.queue_wait_started_at)
+              if (Number.isFinite(startedMs)) {
+                observeSessionQueueWait(
+                  health,
+                  Math.max(0, (Date.now() - startedMs) / 1000),
+                )
+              }
+            }
           }
         }
         lastPollAt = Date.now()
@@ -2153,8 +2263,13 @@ export async function runPollSkeleton(
         consecutiveTimeout = 0
         lastLeaseExpiresAt = lease
         if (health) {
-          health.lastPollAt = lastPollAt
+          recordPollSuccess(health, lastPollAt)
           health.activeSessions = occupiedSlotCount()
+          const memSnap = readLinuxMemorySnapshot()
+          if (memSnap) updateLinuxMemoryMetrics(health, memSnap)
+        }
+        if (opts.secretRotator) {
+          await opts.secretRotator.checkForRotation()
         }
       } catch (err) {
         if (signal.aborted) break
@@ -2165,9 +2280,39 @@ export async function runPollSkeleton(
           await sleepMs(opts.pollIntervalOverrideMs ?? 5_000, signal)
           continue
         }
-        if (health) health.pollErrors[classifyPollError(err)]++
         const msg = errMsg(err)
+        if (health) {
+          health.pollErrors[classifyPollError(err)]++
+          recordPollFailure(health, msg)
+        }
         if (isAuthFailure(err)) {
+          if (opts.secretRotator) {
+            const rot = await opts.secretRotator.checkForRotation({
+              forceRead: true,
+            })
+            if (rot.rotated) {
+              try {
+                const reg = await api.registerRunner(
+                  opts.clientLabel,
+                  opts.lockToAccountId,
+                )
+                const nextToken = String(
+                  (reg as { runner_token?: string }).runner_token ?? '',
+                )
+                if (nextToken) {
+                  opts.tokenState.runnerToken = nextToken
+                  opts.onStatus(
+                    '[runner] Re-registered with rotated environment secret; continuing poll loop without restart.',
+                  )
+                  continue
+                }
+              } catch (reRegErr) {
+                opts.onStatus(
+                  `[runner:warn] Re-registration with rotated secret failed: ${errMsg(reRegErr)}`,
+                )
+              }
+            }
+          }
           opts.onStatus(
             '[runner:fatal] poll auth failed — token expired or revoked. Draining and exiting for clean restart.',
           )
@@ -3869,6 +4014,26 @@ export async function selfHostedRunnerMain(
     clientLabel,
     capacity: args.capacity,
   })
+  if (!isWorkOrderRunner) {
+    setEnvironmentSecretExpiration(
+      healthState,
+      decodeRunnerTokenExpirySeconds(secret) ?? null,
+    )
+  }
+  const secretRotator = createEnvironmentSecretRotator({
+    initialSecret: secret,
+    secretFile: args.poolSecretFile,
+    onRotated: nextSecret => {
+      api.setPoolSecret?.(nextSecret)
+      if (!isWorkOrderRunner) {
+        setEnvironmentSecretExpiration(
+          healthState,
+          decodeRunnerTokenExpirySeconds(nextSecret) ?? null,
+        )
+      }
+    },
+    onStatus,
+  })
   const healthServer =
     args.healthPort > 0
       ? startHealthServer(args.healthPort, healthState, onStatus)
@@ -4202,6 +4367,10 @@ export async function selfHostedRunnerMain(
         useAnthropicGitProxy: args.useAnthropicGitProxy,
         useAnthropicGh: args.useAnthropicGh,
         managedSettings: managedSettingsForPosture,
+        secretRotator,
+        hideTokenFromSandbox: args.hideTokenFromSandbox,
+        clientLabel,
+        lockToAccountId: args.lockToAccountId,
         anthropicGitProxyBaseUrl: args.useAnthropicGitProxy
           ? args.apiUrl
           : undefined,

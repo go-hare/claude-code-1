@@ -92,6 +92,8 @@ import {
   isClaudeAiProxyListAuthError,
   MAX_MCP_TOOL_NAME_LENGTH,
   mcpToolInputToAutoClassifierInput,
+  persistBackgroundMcpResultIfNeeded,
+  resolveBackgroundMcpMaxResultSizeChars,
   throwIfMcpToolCallInterrupted,
   transformResultContent,
 } from '../clientHelpers.js'
@@ -527,8 +529,14 @@ export function composeMcpToolsFromRawListing(
                   context.options.isNonInteractiveSession,
               })
 
-              const runMcp = (signal: AbortSignal) =>
-                callMCPToolWithUrlElicitationRetry({
+              const bgMaxResultSizeChars =
+                resolveBackgroundMcpMaxResultSizeChars(
+                  tool._meta as Record<string, unknown> | undefined,
+                )
+              let movedToBackground = false
+
+              const runMcp = async (signal: AbortSignal) => {
+                const res = await callMCPToolWithUrlElicitationRetry({
                   client: connectedClient,
                   clientConnection: client,
                   tool: tool.name,
@@ -554,6 +562,15 @@ export function composeMcpToolsFromRawListing(
                       'number' || context.innerCall === true,
                   model: context.options.mainLoopModel,
                 })
+                if (movedToBackground && !res.isError) {
+                  return await persistBackgroundMcpResultIfNeeded(res, {
+                    serverName: client.name,
+                    toolName: tool.name,
+                    maxResultSizeChars: bgMaxResultSizeChars,
+                  })
+                }
+                return res
+              }
 
               let mcpResult =
                 autoBgMs > 0
@@ -594,6 +611,14 @@ export function composeMcpToolsFromRawListing(
                       },
                     })
                   : await runMcp(context.abortController.signal)
+              if (
+                mcpResult &&
+                typeof mcpResult === 'object' &&
+                'autoBackgrounded' in mcpResult &&
+                mcpResult.autoBackgrounded === true
+              ) {
+                movedToBackground = true
+              }
 
               // Official 325 #1701 & #1702: when an MCP server runs a tool
               // call as a SEP-2663 task, immediately background it (unless
@@ -663,12 +688,20 @@ export function composeMcpToolsFromRawListing(
                           consecutiveErrors = 0
                           const st = String(statusRes?.status ?? '')
                           if (st === 'completed') {
-                            return await rawClient.request(
+                            const taskRes = await rawClient.request(
                               {
                                 method: 'tasks/result',
                                 params: { taskId: sep2663Task.mcpTaskId },
                               },
                               { signal: pollSignal },
+                            )
+                            return await persistBackgroundMcpResultIfNeeded(
+                              taskRes,
+                              {
+                                serverName: client.name,
+                                toolName: tool.name,
+                                maxResultSizeChars: bgMaxResultSizeChars,
+                              },
                             )
                           }
                           if (st === 'failed' || st === 'cancelled') {

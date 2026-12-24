@@ -30,7 +30,7 @@ import {
 import { SERVER_PLUGIN_ID_RE } from '../plugins/syncedPluginHydrate.js'
 import { HostSlot } from '../hostSlot.js'
 import { getBootstrapSessionHost } from '../sessionRoot.js'
-import { logOTelEvent } from './events.js'
+import { logOTelEvent, shouldLogOTelToolNames } from './events.js'
 
 // builtinPlugins.ts:BUILTIN_MARKETPLACE_NAME — inlined to avoid the cycle
 // through commands.js. Marketplace schemas.ts enforces 'builtin' is reserved.
@@ -292,6 +292,11 @@ export function logPluginsEnabledForSession(
       registerFirstPartyPluginForAttribution(plugin.name, marketplace)
     }
 
+    const pluginFields = buildPluginTelemetryFields(
+      plugin.name,
+      marketplace,
+      managedNames,
+    )
     logEvent('tengu_plugin_enabled_for_session', {
       _PROTO_plugin_name:
         plugin.name as AnalyticsMetadata_I_VERIFIED_THIS_IS_PII_TAGGED,
@@ -299,7 +304,7 @@ export function logPluginsEnabledForSession(
         _PROTO_marketplace_name:
           marketplace as AnalyticsMetadata_I_VERIFIED_THIS_IS_PII_TAGGED,
       }),
-      ...buildPluginTelemetryFields(plugin.name, marketplace, managedNames),
+      ...pluginFields,
       ...(serverPluginId !== undefined && { server_plugin_id: serverPluginId }),
       enabled_via: getEnabledVia(
         plugin,
@@ -317,6 +322,20 @@ export function logPluginsEnabledForSession(
         version: plugin.manifest
           .version as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
       }),
+    })
+
+    // Official 2.1.352: emit OTel `plugin_loaded` event; include third-party
+    // plugin/marketplace names when OTEL_LOG_TOOL_NAMES (or OTEL_LOG_TOOL_DETAILS)
+    // is enabled, without logging tool inputs.
+    const exposeNames =
+      pluginFields.is_official_plugin || shouldLogOTelToolNames()
+    void logOTelEvent('plugin_loaded', {
+      plugin_name: exposeNames ? plugin.name : 'third-party',
+      ...(marketplace
+        ? { marketplace_name: exposeNames ? marketplace : 'third-party' }
+        : {}),
+      plugin_scope: String(pluginFields.plugin_scope),
+      plugin_id_hash: String(pluginFields.plugin_id_hash),
     })
   }
 }
@@ -545,7 +564,7 @@ export function sanitizeAttributionForOTel(
   }
 
   if (attributionPlugin !== undefined) {
-    if (firstPartyPlugins.has(attributionPlugin)) {
+    if (firstPartyPlugins.has(attributionPlugin) || shouldLogOTelToolNames()) {
       sanitized.attributionPlugin = attributionPlugin
       if (attributionSkill !== undefined) {
         sanitized.attributionSkill = attributionSkill
@@ -561,6 +580,32 @@ export function sanitizeAttributionForOTel(
   }
 
   return sanitized
+}
+
+/**
+ * Official 2.1.352: emit OTel `skill_activated` event, logging skill/plugin
+ * names (without skill arguments or tool inputs) when `OTEL_LOG_TOOL_NAMES`
+ * (or `OTEL_LOG_TOOL_DETAILS`) is truthy or the skill is official/built-in.
+ */
+export async function logSkillActivatedOTelEvent(
+  input: {
+    skillName: string
+    pluginName?: string
+    isOfficial?: boolean
+    source?: string
+    trigger?: InvocationTrigger
+  },
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<void> {
+  const exposeNames = input.isOfficial === true || shouldLogOTelToolNames(env)
+  await logOTelEvent('skill_activated', {
+    skill_name: exposeNames ? input.skillName : 'custom',
+    ...(input.pluginName
+      ? { plugin_name: exposeNames ? input.pluginName : 'third-party' }
+      : {}),
+    ...(input.source ? { skill_source: input.source } : {}),
+    ...(input.trigger ? { trigger: input.trigger } : {}),
+  })
 }
 
 /**

@@ -205,7 +205,7 @@ export const CLAUDE_OPUS_5_CONFIG = {
   grok: 'claude-opus-5',
 } as const satisfies ModelConfig
 
-// densable 2.1.283: Claude Opus 5.5 (live default Opus; native 1M; fast mode)
+// densable 2.1.283: Claude Opus 5.5 (native 1M; fast mode)
 export const CLAUDE_OPUS_5_5_CONFIG = {
   firstParty: 'claude-opus-5-5',
   bedrock: 'us.anthropic.claude-opus-5-5',
@@ -218,6 +218,21 @@ export const CLAUDE_OPUS_5_5_CONFIG = {
   openai: 'claude-opus-5-5',
   gemini: 'claude-opus-5-5',
   grok: 'claude-opus-5-5',
+} as const satisfies ModelConfig
+
+// Official 2.1.354: Claude Opus 5.6 (live default Opus; 1M context, 128K output, $4/$20, $0.20 cache read)
+export const CLAUDE_OPUS_5_6_CONFIG = {
+  firstParty: 'claude-opus-5-6',
+  bedrock: 'us.anthropic.claude-opus-5-6',
+  vertex: 'claude-opus-5-6',
+  foundry: 'claude-opus-5-6',
+  anthropicAws: 'claude-opus-5-6',
+  anthropicGoogleCloud: 'claude-opus-5-6',
+  mantle: 'anthropic.claude-opus-5-6',
+  gateway: 'claude-opus-5-6',
+  openai: 'claude-opus-5-6',
+  gemini: 'claude-opus-5-6',
+  grok: 'claude-opus-5-6',
 } as const satisfies ModelConfig
 
 // Official 2.1.239 qNn / EHl claude-fable-5
@@ -294,7 +309,7 @@ export const CLAUDE_SONNET_5_CONFIG = {
   grok: 'claude-sonnet-5',
 } as const satisfies ModelConfig
 
-// densable 2.1.289: Claude Sonnet 5.5 (live default Sonnet; native 1M).
+// densable 2.1.289: Claude Sonnet 5.5 (native 1M).
 export const CLAUDE_SONNET_5_5_CONFIG = {
   firstParty: 'claude-sonnet-5-5',
   bedrock: 'us.anthropic.claude-sonnet-5-5',
@@ -307,6 +322,21 @@ export const CLAUDE_SONNET_5_5_CONFIG = {
   openai: 'claude-sonnet-5-5',
   gemini: 'claude-sonnet-5-5',
   grok: 'claude-sonnet-5-5',
+} as const satisfies ModelConfig
+
+// Official 2.1.354: Claude Sonnet 5.6 (live default Sonnet; 1M context, 128K output, $2/$10, $0.10 cache read)
+export const CLAUDE_SONNET_5_6_CONFIG = {
+  firstParty: 'claude-sonnet-5-6',
+  bedrock: 'us.anthropic.claude-sonnet-5-6',
+  vertex: 'claude-sonnet-5-6',
+  foundry: 'claude-sonnet-5-6',
+  anthropicAws: 'claude-sonnet-5-6',
+  anthropicGoogleCloud: 'claude-sonnet-5-6',
+  mantle: 'anthropic.claude-sonnet-5-6',
+  gateway: 'claude-sonnet-5-6',
+  openai: 'claude-sonnet-5-6',
+  gemini: 'claude-sonnet-5-6',
+  grok: 'claude-sonnet-5-6',
 } as const satisfies ModelConfig
 
 // Official 2.1.328 (`chunk@284530264.js@19815`): Mythos 5 family (first-party 1M context).
@@ -363,8 +393,10 @@ export const ALL_MODEL_CONFIGS = {
   sonnet45: CLAUDE_SONNET_4_5_CONFIG,
   sonnet46: CLAUDE_SONNET_4_6_CONFIG,
   sonnet5: CLAUDE_SONNET_5_CONFIG,
-  // densable 2.1.289 live Sonnet
+  // densable 2.1.289 Sonnet 5.5
   sonnet55: CLAUDE_SONNET_5_5_CONFIG,
+  // Official 2.1.354 live Sonnet
+  sonnet56: CLAUDE_SONNET_5_6_CONFIG,
   opus40: CLAUDE_OPUS_4_CONFIG,
   opus41: CLAUDE_OPUS_4_1_CONFIG,
   opus45: CLAUDE_OPUS_4_5_CONFIG,
@@ -373,8 +405,10 @@ export const ALL_MODEL_CONFIGS = {
   opus48: CLAUDE_OPUS_4_8_CONFIG,
   // densable 2.1.219 #1
   opus5: CLAUDE_OPUS_5_CONFIG,
-  // densable 2.1.283 live Opus
+  // densable 2.1.283 Opus 5.5
   opus55: CLAUDE_OPUS_5_5_CONFIG,
+  // Official 2.1.354 live Opus
+  opus56: CLAUDE_OPUS_5_6_CONFIG,
   // Official 2.1.239 qNn
   fable5: CLAUDE_FABLE_5_CONFIG,
   // densable 2.1.283 Fable 5.1
@@ -408,6 +442,8 @@ export const OFFICIAL_MANTLE_MODEL_IDS: Readonly<
   sonnet46: null,
   sonnet5: 'anthropic.claude-sonnet-5',
   sonnet55: 'anthropic.claude-sonnet-5-5',
+  // Official 2.1.354: 5.6 models are not yet available on bedrock-mantle.
+  sonnet56: null,
   opus40: null,
   opus41: null,
   opus45: null,
@@ -416,6 +452,7 @@ export const OFFICIAL_MANTLE_MODEL_IDS: Readonly<
   opus48: 'anthropic.claude-opus-4-8',
   opus5: 'anthropic.claude-opus-5',
   opus55: 'anthropic.claude-opus-5-5',
+  opus56: null,
   fable5: 'anthropic.claude-fable-5',
   fable51: 'anthropic.claude-fable-5-1',
   fable52: 'anthropic.claude-fable-5-2',

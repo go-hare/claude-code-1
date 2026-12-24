@@ -356,6 +356,61 @@ export function shouldSkipUserPromptSubmitForCodeModeScriptOutput(opts?: {
   return opts?.isCodeModeScriptOutput === true
 }
 
+/**
+ * Official 2.1.348: image or document attachment descriptor passed to
+ * `UserPromptSubmit` hooks (`attachments` field in `UserPromptSubmitHookInput`).
+ */
+export type UserPromptSubmitHookAttachment = {
+  type: 'image' | 'document'
+  media_type?: string
+  file_path?: string
+}
+
+/**
+ * Extract `UserPromptSubmit` hook `attachments` from raw prompt content blocks
+ * or attachment descriptors. Images include `file_path` when available;
+ * documents omit `file_path`. Files named only by path in prose are excluded.
+ */
+export function extractUserPromptSubmitAttachments(
+  items: readonly unknown[] | undefined,
+): UserPromptSubmitHookAttachment[] {
+  if (!Array.isArray(items) || items.length === 0) return []
+  const out: UserPromptSubmitHookAttachment[] = []
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue
+    const rec = item as Record<string, unknown>
+    const rawType = rec.type
+    if (rawType !== 'image' && rawType !== 'document') continue
+    const source =
+      rec.source && typeof rec.source === 'object'
+        ? (rec.source as Record<string, unknown>)
+        : undefined
+    const mediaType =
+      typeof rec.media_type === 'string' && rec.media_type
+        ? rec.media_type
+        : typeof source?.media_type === 'string' && source.media_type
+          ? source.media_type
+          : undefined
+    const entry: UserPromptSubmitHookAttachment = { type: rawType }
+    if (mediaType) {
+      entry.media_type = mediaType
+    }
+    if (rawType === 'image') {
+      const filePath =
+        typeof rec.file_path === 'string' && rec.file_path
+          ? rec.file_path
+          : typeof rec.filePath === 'string' && rec.filePath
+            ? rec.filePath
+            : undefined
+      if (filePath) {
+        entry.file_path = filePath
+      }
+    }
+    out.push(entry)
+  }
+  return out
+}
+
 export async function* executeUserPromptSubmitHooks(
   prompt: string,
   permissionMode: string,
@@ -364,7 +419,11 @@ export async function* executeUserPromptSubmitHooks(
     sourceName: string,
     toolInputSummary?: string | null,
   ) => (request: PromptRequest) => Promise<PromptResponse>,
-  options?: { isCodeModeScriptOutput?: boolean },
+  options?: {
+    isCodeModeScriptOutput?: boolean
+    attachments?: readonly UserPromptSubmitHookAttachment[]
+    promptContentBlocks?: readonly unknown[]
+  },
 ): AsyncGenerator<AggregatedHookResult> {
   if (shouldSkipUserPromptSubmitForCodeModeScriptOutput(options)) {
     return
@@ -375,11 +434,19 @@ export async function* executeUserPromptSubmitHooks(
     return
   }
 
-  const hookInput: UserPromptSubmitHookInput = {
+  const normalizedAttachments = extractUserPromptSubmitAttachments(
+    options?.attachments ?? options?.promptContentBlocks,
+  )
+  const hookInput: UserPromptSubmitHookInput & {
+    attachments?: UserPromptSubmitHookAttachment[]
+  } = {
     ...createBaseHookInput(permissionMode, undefined, toolUseContext),
     hook_event_name: 'UserPromptSubmit',
     prompt,
     session_title: getCurrentSessionTitle(getSessionId()),
+    ...(normalizedAttachments.length > 0
+      ? { attachments: normalizedAttachments }
+      : {}),
   }
 
   // 2.1.323 #2051: when Stop is pressed right after sending a message while

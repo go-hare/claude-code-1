@@ -114,7 +114,10 @@ import {
   loadAllPlugins,
   loadPluginManifest,
 } from '../../utils/plugins/pluginLoader.js'
-import { deletePluginOptions } from '../../utils/plugins/pluginOptionsStorage.js'
+import {
+  deletePluginOptions,
+  formatPluginUninstallCleanupWarning,
+} from '../../utils/plugins/pluginOptionsStorage.js'
 import { isPluginBlockedByPolicy } from '../../utils/plugins/pluginPolicy.js'
 import { getPluginEditableScopes } from '../../utils/plugins/pluginStartupCheck.js'
 import {
@@ -224,6 +227,8 @@ export type PluginOperationResult = {
   commandStderr?: string
   /** Official 2.1.323 #2189: true when the plugin's install command printed to stderr. */
   commandPrinted?: boolean
+  /** Official 2.1.346: non-fatal warnings (e.g. leftover options/secrets on uninstall). */
+  warnings?: string[]
 }
 
 /**
@@ -849,8 +854,13 @@ export async function uninstallPluginOp(
   // feature gate: deletePluginOptions no-ops when nothing is stored, and
   // pluginConfigs.mcpServers is written ungated so its cleanup must run
   // ungated too.
+  let cleanupWarning: string | undefined
   if (isLastScope) {
-    await deletePluginOptions(pluginId)
+    const cleanupResult = await deletePluginOptions(pluginId)
+    cleanupWarning = formatPluginUninstallCleanupWarning(
+      pluginId,
+      cleanupResult,
+    )
     if (deleteDataDir) {
       await deletePluginDataDir(pluginId)
     } else {
@@ -865,15 +875,17 @@ export async function uninstallPluginOp(
   // plugin. Load-time verifyAndDemote catches the fallout.
   const reverseDependents = findReverseDependents(pluginId, allPlugins)
   const depWarn = formatReverseDependentsSuffix(reverseDependents)
+  const cleanupWarnSuffix = cleanupWarning ? `\nWarning: ${cleanupWarning}` : ''
 
   return {
     success: true,
-    message: `Successfully uninstalled plugin: ${pluginName} (scope: ${scope})${depWarn}`,
+    message: `Successfully uninstalled plugin: ${pluginName} (scope: ${scope})${depWarn}${cleanupWarnSuffix}`,
     pluginId,
     pluginName,
     scope,
     reverseDependents:
       reverseDependents.length > 0 ? reverseDependents : undefined,
+    warnings: cleanupWarning ? [cleanupWarning] : undefined,
   }
 }
 
@@ -1142,14 +1154,26 @@ export async function disablePluginOp(
 }
 
 /**
- * Disable all enabled plugins
+ * Official 2.1.353: `claude plugin disable --all` leaves default-on built-in
+ * plugins untouched (explicit `claude plugin disable <name>@builtin` still works).
+ */
+export function shouldSkipBuiltinInDisableAll(pluginId: string): boolean {
+  return isBuiltinPluginId(pluginId)
+}
+
+/**
+ * Disable all enabled plugins (excluding default-on built-in plugins per 2.1.353).
  *
  * @returns Result indicating success/failure with count of disabled plugins
  */
 export async function disableAllPluginsOp(): Promise<PluginOperationResult> {
   // leftover 239 J1h: T0r only (L1h kicked at init; N1h at load)
   await hydrateSyncedPluginDirsFromDisk()
-  const enabledPlugins = getPluginEditableScopes()
+  const enabledPlugins = new Map(
+    Array.from(getPluginEditableScopes()).filter(
+      ([pluginId]) => !shouldSkipBuiltinInDisableAll(pluginId),
+    ),
+  )
 
   const syncedNames = await Promise.all(
     getSyncedPluginDirs().map(dir => readSyncedPluginName(dir)),

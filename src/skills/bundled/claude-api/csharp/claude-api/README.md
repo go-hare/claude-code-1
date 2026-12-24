@@ -28,7 +28,7 @@ Write from this table instead of reflecting the SDK assembly. Endpoint column te
 |---|---|---|
 | User profiles | non-beta | `client.UserProfiles.Create(...)` / `.Retrieve(id)` / `.List()`. Pass the returned profile id as `UserProfileID` on `MessageCreateParams`. |
 | Agent Skills | non-beta | `ContainerParams` (with `Skills = [new SkillParams { ... }]`), `CodeExecutionTool20260521`. Download the output via `client.Files.Download(fileId)`, then `ReadAsStream()` on the response (see `files-api.md`). |
-| Advisor tool | beta | `BetaAdvisorTool20260301` - may not be in all SDK releases yet |
+| Advisor tool | beta | `BetaAdvisorTool20260301` |
 | Cache diagnostics | non-beta | `Diagnostics = new() { PreviousMessageID = ... }`, `CacheControlEphemeral`, `ContentBlockParam` |
 | Context editing | beta | `ContextManagement = new BetaContextManagementConfig { Edits = [new BetaClearToolUses20250919Edit { Trigger = new BetaInputTokensTrigger(30000), Keep = new BetaToolUsesKeep(3), ClearAtLeast = new BetaInputTokensClearAtLeast(5000) }] }` (the three settings are optional). `Betas = ["context-management-2025-06-27"]` (not `compact-2026-01-12` - that's for `BetaCompact20260112Edit`). |
 | Memory tool | non-beta | `Tools = [new ToolUnion(new MemoryTool20250818())]` |
@@ -93,7 +93,7 @@ If a type name the feature needs isn't in this file, write it following the nami
 ### Common C# compile errors
 
 - **CS8803 (top-level statements must precede type declarations):** put any `record`/`class`/`struct` definitions **after** the last top-level statement, at the end of the file. A record defined above `var client = new AnthropicClient()` will not compile.
-- **`await foreach` on a `Task<...Page>`:** `client.Models.List()` returns a `Task<ModelListPage>`, which is not directly async-enumerable. Await it first, then iterate: `var page = await client.Models.List(); foreach (var m in page.Items) {...}`. For auto-pagination, check whether the page type exposes `AutoPagingEachAsync()` or similar before reaching for `await foreach`.
+- **`await foreach` on a `Task<...Page>`:** `client.Models.List()` returns a `Task<ModelListPage>`, which is not directly async-enumerable. Await it first, then iterate: `var page = await client.Models.List(); foreach (var m in page.Items) {...}`. `Items` holds one page; for every page, `await foreach (var m in page.Paginate()) {...}`.
 
 ## Installation
 
@@ -106,12 +106,15 @@ dotnet add package Anthropic
 ```csharp
 using Anthropic;
 
-// Default (uses ANTHROPIC_API_KEY env var)
+// Default - resolves credentials from the environment:
+// ANTHROPIC_API_KEY, or ANTHROPIC_AUTH_TOKEN, or an `ant auth login` profile.
+// Prefer this for local dev; don't hardcode a key.
 AnthropicClient client = new();
 
-// Explicit API key (use environment variables - never hardcode keys)
+// Explicit API key (only when you must inject a specific key; never hardcode it).
+// Setting ApiKey, even to null, stops the client reading an `ant auth login` profile.
 AnthropicClient client = new() {
-    ApiKey = Environment.GetEnvironmentVariable("ANTHROPIC_API_KEY")
+    ApiKey = Environment.GetEnvironmentVariable("MY_API_KEY") ?? throw new Exception("MY_API_KEY is not set")
 };
 ```
 
@@ -145,9 +148,9 @@ foreach (var text in response.Content.Select(b => b.Value).OfType<TextBlock>())
 
 **Adaptive thinking is the recommended mode for Claude 4.6+ models.** Claude decides dynamically when and how much to think.
 
-> **Fable / Mythos 5/5.1/5.2, {{OPUS_NAME}}, {{PREV_OPUS_NAME}}, Opus 4.8, Opus 4.7, Opus 4.6, and Sonnet 4.6:** Use adaptive thinking (below). `new ThinkingConfigEnabled { BudgetTokens = N }` is removed on Fable / Mythos 5/5.1/5.2, {{OPUS_NAME}}, {{PREV_OPUS_NAME}}, Opus 4.8, and 4.7 (400 if sent); deprecated on Opus 4.6 and Sonnet 4.6.
-> **{{OPUS_NAME}}:** thinking is always on - omit `Thinking` (or send `ThinkingConfigAdaptive`, which is equivalent); `ThinkingConfigDisabled` returns a 400 at every effort, as does a thinking budget. Control depth with `OutputConfig.Effort` instead - the default is `medium` on this model, where {{PREV_OPUS_NAME}} defaults to `high`.
-> **{{PREV_OPUS_NAME}}:** thinking is on by default - omitting `Thinking` runs adaptive (`ThinkingConfigAdaptive` is equivalent), unlike Opus 4.8/4.7 where omitting it meant no thinking. `ThinkingConfigDisabled` is accepted only at effort `high` or lower; pairing it with `xhigh`/`max` returns a 400.
+> **Fable / Mythos 5/5.1/5.2, Opus 4.6+, and Sonnet 4.6+:** Use adaptive thinking (below). `new ThinkingConfigEnabled { BudgetTokens = N }` is removed on Fable / Mythos 5/5.1/5.2, Opus 4.7+, and Sonnet 5+ (400 if sent); deprecated on Opus 4.6 and Sonnet 4.6.
+> **{{OPUS_NAME}}, {{SONNET_NAME}}, {{PREV_OPUS_NAME}}:** thinking is always on - omit `Thinking` (or send `ThinkingConfigAdaptive`, which is equivalent); `ThinkingConfigDisabled` returns a 400 at every effort, as does a thinking budget. Control depth with `OutputConfig.Effort` instead - the default is `medium` on these, where Claude Opus 5 defaults to `high`.
+> **Claude Opus 5:** thinking is on by default - omitting `Thinking` runs adaptive (`ThinkingConfigAdaptive` is equivalent), unlike Opus 4.8/4.7 where omitting it meant no thinking. `ThinkingConfigDisabled` is accepted only at effort `high` or lower; pairing it with `xhigh`/`max` returns a 400.
 > **Older models:** Use `new ThinkingConfigEnabled { BudgetTokens = N }` (budget must be < `MaxTokens`, min 1024).
 
 ```csharp
@@ -159,7 +162,7 @@ var response = await client.Messages.Create(new MessageCreateParams
     MaxTokens = 16000,
     // ThinkingConfigParam? implicitly converts from the concrete variant classes -
     // no wrapper needed.
-    // display opt-in: default is omitted (empty thinking text) on Fable 5/5.1/5.2, Mythos 5/5.1/5.2, {{OPUS_NAME}}, {{PREV_OPUS_NAME}}, Opus 4.8/4.7, {{SONNET_NAME}}, and {{PREV_SONNET_NAME}}
+    // display opt-in: default is omitted (empty thinking text) on Fable 5/5.1/5.2, Mythos 5/5.1/5.2, Opus 4.7+, and Sonnet 5+
     Thinking = new ThinkingConfigAdaptive { Display = Display.Summarized },
     Messages =
     [
@@ -219,8 +222,8 @@ foreach (BetaContentBlock block in resp.Content)
 {
     if (block.TryPickCompaction(out BetaCompactionBlock? compaction))
     {
-        // Content is nullable - compaction can fail server-side
-        Console.WriteLine($"compaction summary: {compaction.Content}");
+        // Content is null if compaction failed. Don't show or log it: it can hold secrets
+        Console.WriteLine($"compacted: {compaction.Content is not null}");
     }
 }
 
@@ -295,7 +298,7 @@ long tokens = result.InputTokens;
 
 ## PDF / Document Input
 
-`DocumentBlockParam` takes a `DocumentBlockParamSource` union: `Base64PdfSource` / `UrlPdfSource` / `PlainTextSource` / `ContentBlockSource`. `Base64PdfSource` auto-sets `MediaType = "application/pdf"` and `Type = "base64"`.
+`DocumentBlockParam` takes a `DocumentBlockParamSource` union: `Base64PdfSource` / `UrlPdfSource` / `PlainTextSource` / `ContentBlockSource` / `FileDocumentSource`. `Base64PdfSource` auto-sets `MediaType = "application/pdf"` and `Type = "base64"`.
 
 ```csharp
 new UserMessageParam {
@@ -312,8 +315,8 @@ new UserMessageParam {
 
 ```csharp
 var response = await client.Messages.Create(new MessageCreateParams {
-    Model = "{{OPUS_ID}}", MaxTokens = 4096,
-    Speed = Speed.Fast,
+    Model = "{{PREV_OPUS_ID}}", MaxTokens = 4096,
+    Speed = Speed.Fast, // models: SKILL.md -> Fast Mode
     Messages = [...],
 });
 ```
@@ -322,7 +325,7 @@ var response = await client.Messages.Create(new MessageCreateParams {
 
 ```csharp
 var page = await client.Models.List();
-foreach (var m in page.Items) { Console.WriteLine(m.ID); }
+await foreach (var m in page.Paginate()) { Console.WriteLine(m.ID); }
 var one = await client.Models.Retrieve("{{OPUS_ID}}");
 ```
 
@@ -330,7 +333,7 @@ var one = await client.Models.Retrieve("{{OPUS_ID}}");
 
 Set `MaxTokens = 128000` on `client.Messages` and use the streaming path (see `streaming.md`). On Claude 4+ models, 128k output is native - no `output-128k-*` beta header or beta namespace is needed.
 
-**Prefilling the assistant message** (putting a trailing `AssistantMessageParam` in the input) is **not supported** on Fable 5/5.1/5.2, Mythos 5/5.1/5.2, {{OPUS_NAME}}, {{PREV_OPUS_NAME}}, Opus 4.8, Opus 4.7, Opus 4.6, {{SONNET_NAME}}, {{PREV_SONNET_NAME}}, Sonnet 4.6, and {{HAIKU_NAME}} - requests return a 400. Use `OutputConfig.Format` (structured outputs) instead.
+**Prefilling the assistant message** (putting a trailing `AssistantMessageParam` in the input) is **not supported** on Fable 5/5.1/5.2, Mythos 5/5.1/5.2, Opus 4.6+, Sonnet 4.6+, and {{HAIKU_NAME}} - requests return a 400. Use `OutputConfig.Format` (structured outputs) instead.
 
 ## Stop Details
 
@@ -339,15 +342,15 @@ When `StopReason` is `"refusal"`, the response includes structured `StopDetails`
 ```csharp
 if (response.StopReason == "refusal" && response.StopDetails is { } details)
 {
-    Console.WriteLine($"Category: {details.Category}");
+    Console.WriteLine($"Category: {details.Category?.Raw()}");
     Console.WriteLine($"Explanation: {details.Explanation}");
 }
 ```
 
-**Refusal fallbacks - opt in by default.** Fallbacks are opt-in: without them a refused request simply stops. In `{{FABLE_ID}}`, `{{PREV_FABLE_ID}}`, `{{OPUS_ID}}`, `{{PREV_OPUS_ID}}`, and `{{SONNET_ID}}` code, include `Fallbacks = new Default()` (the API's `"default"` form) plus `Betas = ["server-side-fallback-2026-07-01"]` on the beta messages call by default - a decline in a category that has a recommended fallback is re-served by that model inside the same call; in other categories the refusal stands. The array form takes the same beta: `Fallbacks = new([new("claude-opus-4-8")])` (a bare `[...]` doesn't compile on the request); for `{{SONNET_ID}}` it may name only `claude-sonnet-5`. Both forms are documented only for the Claude API and Claude Models on Google Cloud (Anthropic managed). Elsewhere, set `Handlers` on the platform's client (shown here on `AnthropicClient`): `new AnthropicClient { Handlers = [new BetaRefusalFallbackHandler { Fallbacks = [new("claude-opus-4-8")] }] }` (namespace `Anthropic.Helpers`), with per-conversation state via `BetaFallbackState.Create()` scoped with `using (fallbackState.Use()) { ... }`. A `{{SONNET_ID}}` request that sends `between_tools` can't use the handler: see `shared/model-migration.md` -> Migrating to {{SONNET_NAME}} -> Safeguards and fallback. Full semantics (billing, sticky routing, streaming) and a runnable example: `shared/model-migration.md` -> Migrating to {{PREV_FABLE_NAME}} -> `refusal` stop reason, and the C# SDK repo's `examples/` (fetch it from `shared/live-sources.md`).
+**Refusal fallbacks - opt in by default.** Fallbacks are opt-in: without them a refused request simply stops. In `{{FABLE_ID}}`, `{{PREV_FABLE_ID}}`, `{{OPUS_ID}}`, `{{PREV_OPUS_ID}}`, `claude-opus-5`, `{{SONNET_ID}}`, and `{{PREV_SONNET_ID}}` code, include `Fallbacks = new Default()` (the API's `"default"` form) plus `Betas = ["server-side-fallback-2026-07-01"]` on the beta messages call by default - a decline in a category that has a recommended fallback is re-served by that model inside the same call; in other categories the refusal stands. The array form takes the same beta: `Fallbacks = new([new("claude-opus-4-8")])` (a bare `[...]` doesn't compile on the request); for `{{PREV_SONNET_ID}}` it may name only `claude-sonnet-5`, and for `{{SONNET_ID}}` only those two. Both forms are documented only for the Claude API and Claude Models on Google Cloud (Anthropic managed). Elsewhere, set `Handlers` on the platform's client (shown here on `AnthropicClient`): `new AnthropicClient { Handlers = [new BetaRefusalFallbackHandler { Fallbacks = [new("claude-opus-4-8")] }] }` (namespace `Anthropic.Helpers`), with per-conversation state via `BetaFallbackState.Create()` scoped with `using (fallbackState.Use()) { ... }`. A `{{PREV_SONNET_ID}}` request that sends `between_tools` can't use the handler: see `shared/model-migration.md` -> Migrating to {{PREV_SONNET_NAME}} -> Safeguards and fallback. Full semantics (billing, sticky routing, streaming) and a runnable example: `shared/model-migration.md` -> Migrating to {{PREV_FABLE_NAME}} -> `refusal` stop reason, and the C# SDK repo's `examples/` (fetch it from `shared/live-sources.md`).
 
 ---
 
 ## Managed Agents (Beta)
 
-The C# SDK supports Managed Agents via `client.Beta.Agents`, `client.Beta.Sessions`, `client.Beta.Environments`, and related namespaces. See `shared/managed-agents-overview.md` for the architecture and `curl/managed-agents.md` for the wire-level reference.
+The C# SDK supports Managed Agents via `client.Beta.Agents`, `client.Beta.Sessions`, `client.Beta.Environments`, and related namespaces. See `shared/managed-agents-overview.md` for the architecture and `csharp/managed-agents/README.md` for code.

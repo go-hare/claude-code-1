@@ -6,6 +6,11 @@ import type {
   PermissionDecisionReason,
 } from './PermissionResult.js'
 import { isBroadRule, isClassifyAllShellEnabled } from './broadRuleFilter.js'
+import {
+  extractFileEditTargetPath,
+  isPathReferencedBySecurityHook,
+  isRecursiveDeleteToolCall,
+} from './hookScriptPaths.js'
 import { permissionRuleValueFromString } from './permissionRuleParser.js'
 import {
   getRemoteNativeToolCheck,
@@ -634,13 +639,21 @@ export const evaluateToolPermission: CanUseToolFn = async (
       // (including `matchedAskRule`, e.g. Monitor `ws` under a Bash ask rule)
       // must fall back to interactive prompt even in auto mode (except
       // non-destructive mcpServerPolicy asks).
+      // Official 2.1.352: for a recursive delete covered by an ask rule when
+      // interactive, run the safety classifier FIRST so a flagged recursive
+      // delete is blocked instead of bypassing straight to the ask prompt; if
+      // the classifier allows it, fall back to opening the ask rule's prompt.
       const isMcpPolicyAsk =
         isMcpServerPolicyAskReason(result.decisionReason) ||
         result.matchedAskRule?.source === 'mcpServerPolicy'
       const askRuleFallback =
         hasMatchedAskRule(result) &&
         !(isMcpPolicyAsk && !(tool.isDestructive?.(input as never) ?? false))
-      if (askRuleFallback) {
+      const recursiveDeleteWithAskRule =
+        askRuleFallback &&
+        !layeredPermissionContext.shouldAvoidPermissionPrompts &&
+        isRecursiveDeleteToolCall(tool.name, input)
+      if (askRuleFallback && !recursiveDeleteWithAskRule) {
         if (layeredPermissionContext.shouldAvoidPermissionPrompts) {
           return {
             behavior: 'deny',
@@ -920,8 +933,17 @@ export const evaluateToolPermission: CanUseToolFn = async (
         toolWithSandboxNetworkLists.sandboxNetworkLists?.(input) !==
           undefined ||
         (Array.isArray(allowedDomainsInput) && allowedDomainsInput.length > 0)
+      // Official 2.1.346 (+ 2.1.348 fix): edits to script files executed by
+      // configured `PreToolUse` / `PermissionRequest` hooks must NOT fast-path
+      // via `acceptEdits`; route them through the auto-mode safety classifier.
+      const editTargetPath = extractFileEditTargetPath(tool.name, input)
+      const editsSecurityHookScript =
+        editTargetPath !== null &&
+        isPathReferencedBySecurityHook(editTargetPath)
       if (
         result.behavior === 'ask' &&
+        !recursiveDeleteWithAskRule &&
+        !editsSecurityHookScript &&
         !classifyAskUserQuestion &&
         !isReplOrEvalTool &&
         !isSandboxOverride &&
@@ -1966,6 +1988,18 @@ export const evaluateToolPermission: CanUseToolFn = async (
         logEvent('tengu_auto_mode_fallback_to_ask', {
           reason:
             'requires_user_interaction' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+          toolName: sanitizeToolNameForAnalytics(tool.name),
+        })
+        return result
+      }
+
+      // Official 2.1.352: when a recursive delete was covered by an ask rule
+      // and cleared by the safety classifier, still open the ask rule's prompt
+      // rather than silently auto-allowing past the ask rule.
+      if (recursiveDeleteWithAskRule) {
+        logEvent('tengu_auto_mode_fallback_to_ask', {
+          reason:
+            'ask_rule' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
           toolName: sanitizeToolNameForAnalytics(tool.name),
         })
         return result

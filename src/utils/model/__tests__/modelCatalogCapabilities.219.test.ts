@@ -58,11 +58,13 @@ const CURRENT_CATALOG_IDS = [
   'claude-haiku-5-5',
   'claude-mythos-5-1',
   'claude-mythos-5-2',
+  'claude-opus-5-6',
   'claude-sonnet-5-5',
+  'claude-sonnet-5-6',
 ].sort()
 
-describe('official 2.1.328 catalog contracts (Ips)', () => {
-  test('SQ: schema_version 1, 24 models including 328 additions, 12 pricing tiers', () => {
+describe('official 2.1.354 catalog contracts (Ips)', () => {
+  test('SQ: schema_version 1, 26 models including 354 additions, 12 pricing tiers', () => {
     const sq = getDensableModelCatalog()
     expect(sq.schema_version).toBe(1)
     expect(sq.models.map(model => model.id).sort()).toEqual(CURRENT_CATALOG_IDS)
@@ -85,8 +87,8 @@ describe('official 2.1.328 catalog contracts (Ips)', () => {
     expect(sq.best).toBe('opus')
     expect(sq.latest_per_family).toEqual({
       fable: 'claude-fable-5-2',
-      opus: 'claude-opus-5-5',
-      sonnet: 'claude-sonnet-5-5',
+      opus: 'claude-opus-5-6',
+      sonnet: 'claude-sonnet-5-6',
       haiku: 'claude-haiku-5-5',
     })
     expect(Object.keys(sq.aliases).sort()).toEqual([
@@ -169,21 +171,21 @@ describe('official 2.1.328 catalog contracts (Ips)', () => {
   })
 
   test('AHl aliases', () => {
-    expect(resolveCatalogAlias('opus')).toBe('claude-opus-5-5')
-    expect(resolveCatalogAlias('sonnet')).toBe('claude-sonnet-5-5')
+    expect(resolveCatalogAlias('opus')).toBe('claude-opus-5-6')
+    expect(resolveCatalogAlias('sonnet')).toBe('claude-sonnet-5-6')
     expect(resolveCatalogAlias('sonnet', 'anthropic_aws')).toBe(
-      'claude-sonnet-4-6',
+      'claude-sonnet-5-6',
     )
-    expect(resolveCatalogAlias('sonnet', 'gateway')).toBe('claude-sonnet-4-6')
+    expect(resolveCatalogAlias('sonnet', 'gateway')).toBe('claude-sonnet-5-5')
     expect(resolveCatalogAlias('haiku')).toBe('claude-haiku-5-5')
     expect(resolveCatalogAlias('haiku', 'bedrock')).toBe('claude-haiku-4-5')
     expect(resolveCatalogAlias('fable')).toBe('claude-fable-5-2')
     expect(resolveCatalogAlias('fable', 'gateway')).toBe('claude-fable-5')
-    expect(resolveCatalogAlias('opus', 'foundry')).toBe('claude-opus-5-5')
-    expect(resolveCatalogAlias('sonnet', 'foundry')).toBe('claude-sonnet-5-5')
-    expect(resolveCatalogAlias('sonnet', 'vertex')).toBe('claude-sonnet-5-5')
-    expect(resolveCatalogAlias('sonnet', 'mantle')).toBe('claude-sonnet-5')
-    expect(resolveCatalogAlias('sonnet', 'bedrock')).toBe('claude-sonnet-4-5')
+    expect(resolveCatalogAlias('opus', 'foundry')).toBe('claude-opus-5-6')
+    expect(resolveCatalogAlias('sonnet', 'foundry')).toBe('claude-sonnet-5-6')
+    expect(resolveCatalogAlias('sonnet', 'vertex')).toBe('claude-sonnet-5-6')
+    expect(resolveCatalogAlias('sonnet', 'mantle')).toBe('claude-sonnet-5-5')
+    expect(resolveCatalogAlias('sonnet', 'bedrock')).toBe('claude-sonnet-5-6')
     expect(resolveCatalogAlias('nope')).toBeUndefined()
   })
 

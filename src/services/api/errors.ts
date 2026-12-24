@@ -3354,6 +3354,41 @@ export function resolveCryptanalysisSafeguardFallback(
   }
 }
 
+export function isModelDoesNotSupportImageInputError(error: unknown): boolean {
+  if (!(error instanceof APIError)) {
+    return false
+  }
+  if (error.status !== 400 && error.status !== 422) {
+    return false
+  }
+  const msg = (error.message ?? '').toLowerCase()
+  return (
+    msg.includes('does not support image input') ||
+    msg.includes('does not support images') ||
+    msg.includes('image input is not supported') ||
+    msg.includes('vision is not supported')
+  )
+}
+
+export function isSchemaEnforcementFailedStopReason(
+  stopReason: string | null | undefined,
+): boolean {
+  return stopReason === 'schema_enforcement_failed'
+}
+
+export function getErrorMessageIfSchemaEnforcementFailed(
+  stopReason: string | null | undefined,
+): AssistantMessage | undefined {
+  if (!isSchemaEnforcementFailedStopReason(stopReason)) {
+    return undefined
+  }
+  logEvent('tengu_schema_enforcement_failed', {})
+  return createAssistantAPIErrorMessage({
+    content: `${API_ERROR_MESSAGE_PREFIX}: The model stopped because its output could not satisfy the required schema (schema_enforcement_failed).`,
+    error: 'invalid_request',
+  })
+}
+
 export function getErrorMessageIfRefusal(
   stopReason: BetaStopReason | null,
   model: string,

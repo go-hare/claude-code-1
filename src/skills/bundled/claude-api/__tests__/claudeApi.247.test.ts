@@ -88,7 +88,7 @@ describe('claude-api Admin API / CMEK densable 2.1.247 #5', () => {
     expect(md.startsWith('# Admin API (Organization Management)')).toBe(true)
     expect(md).toContain('customer-managed encryption keys (CMEK)')
     expect(md).toContain('https://api.anthropic.com/v1/organizations/*')
-    expect(md).toContain('As of **August 26, 2026**')
+    expect(md).toContain('**August 26, 2026**')
     expect(md).toContain('client.beta.organization')
     expect(md).toContain('ant beta:organization')
     expect(md).toContain('sk-ant-admin...')

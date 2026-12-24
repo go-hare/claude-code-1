@@ -437,6 +437,128 @@ export const DISK_FULL_ROLLBACK_CODES = new Set([
   'EDQUOT',
   'EFBIG',
 ])
+
+/**
+ * Official 2.1.354 (#31): storage/remote-filesystem write failure codes (such
+ * as sshfs / FUSE / NFS server rejections or disk-full errors) where falling
+ * back to an in-place truncating write (`O_TRUNC`) would empty or corrupt the
+ * existing destination file.
+ */
+export const STORAGE_WRITE_FAILURE_CODES = new Set([
+  'ENOSPC',
+  'EIO',
+  'EDQUOT',
+  'EFBIG',
+  'ESTALE',
+  'ETIMEDOUT',
+  'ECONNRESET',
+  'EPIPE',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'EROFS',
+])
+
+const FSYNC_UNSUPPORTED_CODES = new Set([
+  'EINVAL',
+  'EROFS',
+  'ENOTSUP',
+  'EOPNOTSUPP',
+])
+
+export type AtomicTempWriteDeps = {
+  openSync?: typeof openSync
+  writeSync?: typeof writeSync
+  fsyncSync?: typeof fsyncSync
+  fstatSync?: typeof fstatSync
+  closeSync?: typeof closeSync
+  statSync?: (path: string) => Pick<Stats, 'size'>
+}
+
+/**
+ * Official 2.1.354 (#31): write `content` to a sibling temp file, loop until
+ * all bytes are written, flush (`fsync`), verify byte size both before and
+ * after `close()` (since sshfs/FUSE/NFS often surface server storage errors on
+ * `fsync` or `close` or leave a 0-byte/truncated file). Throws on any failure
+ * so the caller cleans up the temp file and NEVER replaces or truncates the
+ * destination file.
+ */
+export function writeAndVerifyTempFileSync(
+  tempPath: string,
+  content: string,
+  encoding: BufferEncoding,
+  mode?: number,
+  deps?: AtomicTempWriteDeps,
+): void {
+  const openFn = deps?.openSync ?? openSync
+  const writeFn = deps?.writeSync ?? writeSync
+  const fsyncFn = deps?.fsyncSync ?? fsyncSync
+  const fstatFn = deps?.fstatSync ?? fstatSync
+  const closeFn = deps?.closeSync ?? closeSync
+  const statFn =
+    deps?.statSync ?? ((p: string) => getFsImplementation().statSync(p))
+
+  const encoded = Buffer.from(content, encoding)
+  const expectedBytes = encoded.byteLength
+  const flags =
+    fsConstants.O_WRONLY |
+    fsConstants.O_CREAT |
+    fsConstants.O_TRUNC |
+    (fsConstants.O_NOFOLLOW ?? 0)
+  const fd = openFn(tempPath, flags, mode ?? 0o666)
+  let closed = false
+  try {
+    let offset = 0
+    while (offset < expectedBytes) {
+      const written = writeFn(fd, encoded, offset, expectedBytes - offset)
+      if (written <= 0) {
+        const shortErr = new Error(
+          `Short write to temp file ${tempPath}: wrote ${offset} of ${expectedBytes} bytes`,
+        ) as NodeJS.ErrnoException
+        shortErr.code = 'EIO'
+        throw shortErr
+      }
+      offset += written
+    }
+    try {
+      fsyncFn(fd)
+    } catch (fsyncErr) {
+      const code = getErrnoCode(fsyncErr)
+      if (!code || !FSYNC_UNSUPPORTED_CODES.has(code)) {
+        throw fsyncErr
+      }
+    }
+    const fdStat = fstatFn(fd)
+    if (fdStat.size !== expectedBytes) {
+      const sizeErr = new Error(
+        `Temp file size mismatch before close for ${tempPath}: expected ${expectedBytes} bytes, got ${fdStat.size}`,
+      ) as NodeJS.ErrnoException
+      sizeErr.code = 'EIO'
+      throw sizeErr
+    }
+    closed = true
+    // On sshfs/FUSE/NFS, remote server write failures frequently surface on close().
+    closeFn(fd)
+  } catch (err) {
+    if (!closed) {
+      try {
+        closeFn(fd)
+      } catch {
+        // ignore secondary close error while propagating original write/fsync error
+      }
+    }
+    throw err
+  }
+
+  // Re-verify persisted size after close() to catch silent FUSE/sshfs truncation.
+  const postCloseStat = statFn(tempPath)
+  if (postCloseStat.size !== expectedBytes) {
+    const postErr = new Error(
+      `Temp file size mismatch after close for ${tempPath}: expected ${expectedBytes} bytes, got ${postCloseStat.size}`,
+    ) as NodeJS.ErrnoException
+    postErr.code = 'EIO'
+    throw postErr
+  }
+}
 const INPLACE_SNAPSHOT_MAX_BYTES = 64 * 1024 * 1024 // 64 MiB (`Qer`)
 
 function snapshotRegularFileForRollback(
@@ -579,35 +701,47 @@ export function writeFileSyncAndFlush_DEPRECATED(
     }
   }
 
+  let atomicStage: 'create_temp' | 'write_temp' | 'chmod_temp' | 'rename' =
+    'create_temp'
   try {
     logForDebugging(`Writing to temp file: ${tempPath}`)
 
-    // Write to temp file with flush and mode (if specified for new file)
-    const writeOptions: {
-      encoding: BufferEncoding
-      flush: boolean
-      mode?: number
-    } = {
-      encoding: options.encoding,
-      flush: true,
-    }
-    // Only set mode in writeFileSync for new files to ensure atomic permission setting
-    if (!targetExists && options.mode !== undefined) {
-      writeOptions.mode = options.mode
-    }
-
-    fsWriteFileSync(tempPath, content, writeOptions)
+    const createMode =
+      !targetExists && options.mode !== undefined ? options.mode : undefined
+    atomicStage = 'write_temp'
+    writeAndVerifyTempFileSync(tempPath, content, options.encoding, createMode)
     logForDebugging(
-      `Temp file written successfully, size: ${content.length} bytes`,
+      `Temp file written and verified successfully, size: ${Buffer.byteLength(content, options.encoding)} bytes`,
     )
 
     // For existing files or if mode was not set atomically, apply permissions
     if (targetExists && targetMode !== undefined) {
-      chmodSync(tempPath, targetMode)
-      logForDebugging(`Applied original permissions to temp file`)
+      atomicStage = 'chmod_temp'
+      try {
+        chmodSync(tempPath, targetMode)
+        logForDebugging(`Applied original permissions to temp file`)
+      } catch (chmodErr) {
+        const chmodCode = getErrnoCode(chmodErr)
+        // sshfs / FUSE / FAT mounts may refuse chmod on a newly created temp file
+        // even when write + rename succeed; keep going rather than falling back to
+        // truncating the target in place.
+        if (
+          chmodCode === 'EPERM' ||
+          chmodCode === 'ENOTSUP' ||
+          chmodCode === 'EOPNOTSUPP' ||
+          chmodCode === 'EINVAL'
+        ) {
+          logForDebugging(
+            `Could not chmod temp file ${tempPath} (${chmodCode}); proceeding with atomic rename`,
+          )
+        } else {
+          throw chmodErr
+        }
+      }
     }
 
     // densable 2.1.234 #51 + 2.1.319 #1792 (`yli`) — adaptive rename retry
+    atomicStage = 'rename'
     logForDebugging(`Renaming ${tempPath} to ${targetPath}`)
     renameSyncWithAdaptiveRetry(tempPath, targetPath, (from, to) =>
       fs.renameSync(from, to),
@@ -625,6 +759,33 @@ export function writeFileSyncAndFlush_DEPRECATED(
       fs.unlinkSync(tempPath)
     } catch (cleanupError) {
       logForDebugging(`Failed to clean up temp file: ${cleanupError}`)
+    }
+
+    // Official 2.1.354 (#31): NEVER fall back to truncating the destination
+    // in-place if writing/flushing/verifying the temp file failed due to a
+    // storage/server/I/O error (e.g. sshfs server refusing content, ENOSPC,
+    // EIO, EDQUOT, EFBIG). Rethrow so the original file stays intact.
+    // Only fall back to in-place write when creating the sibling temp file or
+    // renaming is blocked by directory permissions / cross-device rename
+    // (e.g. writable file inside a read-only directory on Linux sandbox).
+    const atomicCode = getErrnoCode(atomicError)
+    const isDirPermissionOrCrossDevice =
+      atomicCode === 'EACCES' ||
+      atomicCode === 'EPERM' ||
+      atomicCode === 'EXDEV' ||
+      atomicCode === 'ENOTSUP' ||
+      atomicCode === 'EOPNOTSUPP'
+    const canSafelyFallbackInPlace =
+      atomicCode !== undefined &&
+      !STORAGE_WRITE_FAILURE_CODES.has(atomicCode) &&
+      isDirPermissionOrCrossDevice &&
+      (atomicStage === 'create_temp' ||
+        atomicStage === 'rename' ||
+        (atomicStage === 'write_temp' &&
+          (atomicCode === 'EACCES' || atomicCode === 'EPERM') &&
+          !fs.existsSync(tempPath)))
+    if (!canSafelyFallbackInPlace) {
+      throw atomicError
     }
 
     // Fallback to non-atomic in-place write.

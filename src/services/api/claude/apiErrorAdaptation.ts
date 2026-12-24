@@ -82,6 +82,7 @@ import { handleClearToolUsesRefusalError } from '../../compact/apiMicrocompact.j
 import {
   decideContext1mBetaRetry,
   findRejectedBetaHeaders,
+  isModelDoesNotSupportImageInputError,
   isThinkingDisabledRefusedError,
   isUnprocessableMediaError,
   parseImageDimensionsTooLargeError,
@@ -153,6 +154,123 @@ export function clearAdvisorRefusalForTests(): void {
   const slot = advisorRefusalSlot.of(getBootstrapSessionHost())
   slot.hostRefused = false
   slot.refusedModels.clear()
+}
+
+const noImageInputModelsSlot = new HostSlot<Set<string>>(
+  () => new Set<string>(),
+)
+
+function normalizeModelKeyForNoImage(model: string): string {
+  return model
+    .replace(/\[1m\]$/i, '')
+    .trim()
+    .toLowerCase()
+}
+
+/**
+ * Official 2.1.354 (#63): remember models that rejected image input so
+ * subsequent turns and `/compact` strip image blocks before hitting HTTP 400.
+ */
+export function markModelDoesNotSupportImageInput(model: string): void {
+  const key = normalizeModelKeyForNoImage(model)
+  if (!key) return
+  noImageInputModelsSlot.of(getBootstrapSessionHost()).add(key)
+}
+
+export function isModelMarkedNoImageInput(model: string): boolean {
+  const key = normalizeModelKeyForNoImage(model)
+  if (!key) return false
+  return noImageInputModelsSlot.of(getBootstrapSessionHost()).has(key)
+}
+
+export function clearNoImageInputModelsForTests(): void {
+  noImageInputModelsSlot.of(getBootstrapSessionHost()).clear()
+}
+
+export const IMAGE_INPUT_UNSUPPORTED_PLACEHOLDER =
+  '[Image omitted: the current model does not support image input.]'
+
+/**
+ * Official 2.1.354 (#63): strip ALL image content blocks (including inside
+ * `tool_result.content` arrays) from every message, replacing each with a
+ * text placeholder so subsequent messages and `/compact` succeed without images.
+ */
+export function stripAllImageBlocksFromMessages(
+  messages: readonly NormalizedApiMessage[],
+): { messages: NormalizedApiMessage[]; removedCount: number } {
+  let removedCount = 0
+  const nextMessages = messages.map(msg => {
+    if (!msg || typeof msg !== 'object') return msg
+    const hasNestedMessage =
+      'message' in msg &&
+      msg.message !== null &&
+      typeof msg.message === 'object' &&
+      Array.isArray((msg.message as { content?: unknown }).content)
+    const content = hasNestedMessage
+      ? (msg.message as { content: unknown[] }).content
+      : 'content' in msg &&
+          Array.isArray((msg as unknown as { content?: unknown }).content)
+        ? (msg as unknown as { content: unknown[] }).content
+        : undefined
+    if (!content) return msg
+
+    let msgChanged = false
+    const nextContent = content.map(block => {
+      if (!block || typeof block !== 'object') return block
+      const b = block as Record<string, unknown>
+      if (b.type === 'image') {
+        msgChanged = true
+        removedCount++
+        return {
+          type: 'text' as const,
+          text: IMAGE_INPUT_UNSUPPORTED_PLACEHOLDER,
+        }
+      }
+      if (b.type === 'tool_result' && Array.isArray(b.content)) {
+        let trChanged = false
+        const nextTrContent = (b.content as unknown[]).map(nested => {
+          if (
+            nested &&
+            typeof nested === 'object' &&
+            (nested as { type?: unknown }).type === 'image'
+          ) {
+            trChanged = true
+            removedCount++
+            return {
+              type: 'text' as const,
+              text: IMAGE_INPUT_UNSUPPORTED_PLACEHOLDER,
+            }
+          }
+          return nested
+        })
+        if (trChanged) {
+          msgChanged = true
+          return { ...b, content: nextTrContent }
+        }
+      }
+      return block
+    })
+
+    if (!msgChanged) return msg
+    return (
+      hasNestedMessage
+        ? {
+            ...msg,
+            message: {
+              ...(msg as { message: Record<string, unknown> }).message,
+              content: nextContent,
+            },
+          }
+        : {
+            ...msg,
+            content: nextContent,
+          }
+    ) as NormalizedApiMessage
+  })
+  return {
+    messages: removedCount > 0 ? nextMessages : [...messages],
+    removedCount,
+  }
 }
 
 /**
@@ -700,6 +818,40 @@ export function createApiErrorAdapter(deps: {
         { level: 'warn' },
       )
       return 'retry:context-1m-beta'
+    }
+
+    // Official 2.1.354 (#63): when a model rejects image input ("does not
+    // support image input"), strip all image blocks and retry without images
+    // (instead of permanently breaking subsequent turns / `/compact` or
+    // falling back via `--fallback-model`).
+    if (isModelDoesNotSupportImageInputError(error)) {
+      markModelDoesNotSupportImageInput(options.model)
+      if (resolvedModel !== options.model) {
+        markModelDoesNotSupportImageInput(resolvedModel)
+      }
+      const stripped = stripAllImageBlocksFromMessages(state.messagesForAPI)
+      if (stripped.removedCount > 0) {
+        state.messagesForAPI = stripped.messages
+        if (state.midConvFallback) {
+          const prevFallback = state.midConvFallback
+          state.midConvFallback = () =>
+            stripAllImageBlocksFromMessages(prevFallback()).messages
+        }
+        const prevNotice = state.pendingMediaStrippedNotice ?? {
+          refusedImages: 0,
+          withdrawnImages: 0,
+          refusedDocuments: 0,
+        }
+        state.pendingMediaStrippedNotice = {
+          ...prevNotice,
+          refusedImages: prevNotice.refusedImages + stripped.removedCount,
+        }
+        logForDebugging(
+          `[media-strip] Model ${options.model} does not support image input; stripped ${stripped.removedCount} image block(s) and retrying without images`,
+          { level: 'warn' },
+        )
+        return 'retry:strip-unsupported-images'
+      }
     }
 
     // Official OLt (#13) — strip oldest images/documents on unprocessable

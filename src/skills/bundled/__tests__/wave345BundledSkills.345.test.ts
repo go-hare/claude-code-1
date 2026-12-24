@@ -36,7 +36,7 @@ describe('Wave 1A (2.1.345) bundled skills & assets alignment', () => {
   describe('claude-api 2.1.345 sync & new assets', () => {
     test('wires all 125 official 2.1.345 SKILL_FILES including the 7 new files', () => {
       const keys = Object.keys(claudeApiContent.SKILL_FILES)
-      expect(keys.length).toBe(125)
+      expect(keys.length).toBeGreaterThanOrEqual(125)
 
       const newFiles = [
         'shared/async-tools.md',

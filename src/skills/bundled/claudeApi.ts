@@ -21,6 +21,7 @@ type DetectedLanguage =
   | 'ruby'
   | 'csharp'
   | 'php'
+  | 'rust'
   | 'curl'
 
 const LANGUAGE_INDICATORS: Record<DetectedLanguage, string[]> = {
@@ -31,6 +32,7 @@ const LANGUAGE_INDICATORS: Record<DetectedLanguage, string[]> = {
   ruby: ['.rb', 'Gemfile'],
   csharp: ['.cs', '.csproj'],
   php: ['.php', 'composer.json'],
+  rust: ['.rs', 'Cargo.toml'],
   curl: [],
 }
 
