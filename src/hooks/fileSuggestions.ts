@@ -449,7 +449,11 @@ async function getFilesUsingGit(
       )
     }
 
-    // Cache tracked files for later merge with untracked
+    const generation = state.cacheGeneration
+    // Cache tracked files for later merge with untracked (skip if cleared mid-flight)
+    if (generation !== state.cacheGeneration) {
+      return null
+    }
     state.cachedTrackedFiles = normalizedTracked
 
     const duration = Date.now() - startTime
@@ -476,7 +480,6 @@ async function getFilesUsingGit(
           ]
         : ['-c', 'core.quotepath=false', 'ls-files', '--others']
 
-      const generation = state.cacheGeneration
       const captured = getActiveSessionFromAls()
       const untrackedPromise = runInCapturedSession(captured, () =>
         (async () => {
@@ -642,7 +645,14 @@ function collectDirectoryNames(
 async function getClaudeConfigFiles(cwd: string): Promise<string[]> {
   const markdownFileArrays = await Promise.all(
     CLAUDE_CONFIG_DIRECTORIES.map(subdir =>
-      loadMarkdownFilesForSubdir(subdir, cwd),
+      loadMarkdownFilesForSubdir(subdir, cwd).catch(error => {
+        // Official 2.1.353 (#206): an I/O error in a `.claude/<subdir>` folder
+        // must not abort project file indexing for `@` mentions.
+        logForDebugging(
+          `[FileIndex] failed to read .claude/${subdir}: ${errorMessage(error)}`,
+        )
+        return []
+      }),
     ),
   )
   return markdownFileArrays.flatMap(markdownFiles =>
@@ -721,6 +731,7 @@ async function getProjectFiles(
  */
 export async function getPathsForSuggestions(): Promise<FileIndex> {
   const state = getFileSuggestionsState()
+  const generation = state.cacheGeneration
   const signal = AbortSignal.timeout(10_000)
   const index = getFileIndex(state)
 
@@ -741,15 +752,25 @@ export async function getPathsForSuggestions(): Promise<FileIndex> {
       return index
     }
     const [projectFiles, configFiles] = await Promise.all([
-      getProjectFiles(signal, respectGitignore),
+      getProjectFiles(signal, respectGitignore, state),
       getClaudeConfigFiles(cwd),
     ])
+
+    // Official 2.1.353 (#206): if `/clear` invalidated caches while indexing was
+    // in flight, do not populate the orphaned index or poison
+    // `loadedTrackedSignature` for the fresh post-clear `FileIndex`.
+    if (generation !== state.cacheGeneration) {
+      return index
+    }
 
     // Cache for mergeUntrackedIntoNormalizedCache
     state.cachedConfigFiles = configFiles
 
     const allFiles = [...projectFiles, ...configFiles]
     const directories = await getDirectoryNamesAsync(allFiles)
+    if (generation !== state.cacheGeneration) {
+      return index
+    }
     state.cachedTrackedDirs = directories
     const allPathsList = [...directories, ...allFiles]
 
@@ -761,6 +782,9 @@ export async function getPathsForSuggestions(): Promise<FileIndex> {
       // build yields every ~4ms so the UI stays responsive — user can keep
       // typing during the ~120ms wait without input lag.
       await index.loadFromFileListAsync(allPathsList).done
+      if (generation !== state.cacheGeneration) {
+        return index
+      }
       state.loadedTrackedSignature = sig
       // We just replaced the merged index with tracked-only data. Force
       // the next untracked merge to rebuild even if its own sig matches.

@@ -257,13 +257,18 @@ export function ConfigSubmenus(props: ConfigSubmenusProps): React.ReactNode {
     [globalConfig.leftArrowOpensAgents, globalConfig.defaultToAgentsView],
   );
 
-  // Official 2.1.328 `Hs` (`chunk@336694628.js:10638`) — dedicated Notifications submenu rows & handlers.
+  // Official 2.1.328 `Hs` (`chunk@336694628.js:10638`) + 2.1.353 (#253) — dedicated Notifications submenu rows & handlers.
   const notificationsSubmenuItems = React.useMemo(
     () => [
       {
         value: 'channel' as const,
         label: 'Channel',
         facts: [formatShortNotifChannel(globalConfig.preferredNotifChannel)],
+      },
+      {
+        value: 'previews' as const,
+        label: 'Show previews in local notifications',
+        facts: [formatConfigOnOffValue(globalConfig.showNotificationPreviews ?? true)],
       },
       ...(feature('KAIROS') || feature('KAIROS_PUSH_NOTIFICATION')
         ? [
@@ -280,7 +285,12 @@ export function ConfigSubmenus(props: ConfigSubmenusProps): React.ReactNode {
           ]
         : []),
     ],
-    [globalConfig.preferredNotifChannel, globalConfig.inputNeededNotifEnabled, globalConfig.agentPushNotifEnabled],
+    [
+      globalConfig.preferredNotifChannel,
+      globalConfig.showNotificationPreviews,
+      globalConfig.inputNeededNotifEnabled,
+      globalConfig.agentPushNotifEnabled,
+    ],
   );
 
   const handleNotificationsSubmenuSelect = useCallback(
@@ -301,6 +311,19 @@ export function ConfigSubmenus(props: ConfigSubmenusProps): React.ReactNode {
         logEvent('tengu_config_changed', {
           setting: 'notifChannel' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
           value: nextChannel as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+        });
+      } else if (item.value === 'previews') {
+        const nextVal = !(globalConfig.showNotificationPreviews ?? true);
+        const res = B('showNotificationPreviews', nextVal);
+        if (res.error) {
+          showConfigChangeResult('showNotificationPreviews', { error: res.error });
+          return;
+        }
+        setSettingsData(prev => ({ ...prev, showNotificationPreviews: nextVal }));
+        setGlobalConfig(prev => ({ ...prev, showNotificationPreviews: nextVal }));
+        logEvent('tengu_config_changed', {
+          setting: 'showNotificationPreviews' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+          value: nextVal,
         });
       } else if (item.value === 'inputNeeded') {
         const nextVal = !(globalConfig.inputNeededNotifEnabled ?? false);
@@ -339,6 +362,7 @@ export function ConfigSubmenus(props: ConfigSubmenusProps): React.ReactNode {
     [
       notificationsSubmenuItems,
       globalConfig.preferredNotifChannel,
+      globalConfig.showNotificationPreviews,
       globalConfig.inputNeededNotifEnabled,
       globalConfig.agentPushNotifEnabled,
       B,

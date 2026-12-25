@@ -1998,12 +1998,25 @@ const THINKING_TRIGGER_DELIMITERS: Record<string, string> = {
   "'": "'",
 }
 
+/**
+ * Official 2.1.353 (#208): distinguish a leading slash command (`/review ...`)
+ * from a prompt starting with an absolute file path (`/Users/foo/bar.ts ...`
+ * or `/tmp/a.txt ...`). Only a single-segment `/<command>` token without
+ * another `/` is treated as a slash command that suppresses `ultrathink`.
+ */
+function startsWithSlashCommand(text: string): boolean {
+  if (!text.startsWith('/')) return false
+  const firstTokenEnd = text.search(/\s/)
+  const firstToken = firstTokenEnd === -1 ? text : text.slice(0, firstTokenEnd)
+  return firstToken.length > 1 && !firstToken.slice(1).includes('/')
+}
+
 function findKeywordTriggerPositions(
   text: string,
   keyword: string,
 ): Array<{ word: string; start: number; end: number }> {
   if (!new RegExp(keyword, 'i').test(text)) return []
-  if (text.startsWith('/')) return []
+  if (startsWithSlashCommand(text)) return []
   const excludedRanges: Array<{ start: number; end: number }> = []
   let activeDelimiter: string | null = null
   let rangeStart = 0

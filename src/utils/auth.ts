@@ -77,16 +77,27 @@ export {
 } from './auth/cloudCredentials.js'
 export {
   beginOAuthRefreshLockHold,
+  beginOAuthRefreshPost,
+  type CheckAndRefreshOAuthOptions,
   checkAndRefreshOAuthTokenIfNeeded,
   cleanupStaleOAuthRefreshLockTmpFiles,
   clearRemoteAuthFailExitTimer,
+  detectRecentSystemSleep,
+  detectWallClockJump,
   getHeldOAuthRefreshPromise,
   getOAuthRefreshExitWaitMs,
   handleOAuth401Error,
   inspectOAuthRefreshLock,
   isOAuthRefreshDead,
+  isOAuthRefreshPostInFlight,
+  isOAuthRefreshShuttingDown,
   isSameOAuthRefreshLockSnapshot,
+  isTransientOrAbortedOAuthRefreshError,
+  OAUTH_CLOCK_JUMP_THRESHOLD_MS,
+  OAUTH_POST_SLEEP_DEFER_WINDOW_MS,
   resetOAuthRefreshHoldForTesting,
+  setOAuthRefreshShuttingDown,
+  shouldMarkOAuthRefreshTokenDead,
   waitForHeldOAuthRefresh,
 } from './auth/oauthRefresh.js'
 export {

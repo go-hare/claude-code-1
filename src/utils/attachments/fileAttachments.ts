@@ -14,6 +14,7 @@ import { getCwd } from 'src/utils/cwd.js'
 import { getOriginalCwd } from 'src/bootstrap/state.js'
 import { getCurrentWorktreeSession } from '../worktree/constantsAndState.js'
 import {
+  type FileState,
   type FileStateCache,
   cacheKeys,
   fileStateContentMatches,
@@ -771,6 +772,64 @@ export async function tryGetPDFReference(
   return null
 }
 
+/**
+ * Official 2.1.353 (#164): when an `@`-mention requests only a subset of lines
+ * of a file (`offset > 1` or `limit` covering fewer than `totalLines`), do NOT
+ * let that partial read overwrite a prior full-file `readFileState` entry's
+ * mtime/content (which would hide edits the user saved to OTHER lines of a
+ * small file). When there was no prior full read, mark the entry
+ * `isPartialView: true` so Edit/Write require a full Read first.
+ */
+export function preserveReadFileStateAfterPartialAtMention(
+  readFileState: FileStateCache,
+  filename: string,
+  priorState: FileState | undefined,
+  readResult: {
+    type?: string
+    file?: unknown
+  },
+  requestedRange: { offset?: number; limit?: number },
+): void {
+  const requestedPartial =
+    (requestedRange.offset !== undefined && requestedRange.offset > 1) ||
+    requestedRange.limit !== undefined
+  if (!requestedPartial) return
+  const textFile =
+    readResult.type === 'text' &&
+    readResult.file !== null &&
+    typeof readResult.file === 'object'
+      ? (readResult.file as {
+          startLine?: number
+          numLines?: number
+          totalLines?: number
+        })
+      : undefined
+  const coveredFullFile =
+    textFile !== undefined &&
+    (textFile.startLine ?? 1) <= 1 &&
+    textFile.numLines !== undefined &&
+    textFile.totalLines !== undefined &&
+    textFile.numLines >= textFile.totalLines
+  if (coveredFullFile) return
+
+  if (
+    priorState &&
+    !priorState.isPartialView &&
+    isFullEnoughFileRead(priorState)
+  ) {
+    // Keep the prior full-file read entry (and its original timestamp/content)
+    // so any external edit made to lines outside the @-mention range still
+    // trips the stale-file guard on the next Edit/Write.
+    readFileState.set(filename, priorState)
+    return
+  }
+
+  const latest = readFileState.get(filename)
+  if (latest && !latest.isPartialView) {
+    readFileState.set(filename, { ...latest, isPartialView: true })
+  }
+}
+
 export async function generateFileAttachment(
   filename: string,
   toolUseContext: ToolUseContext,
@@ -989,7 +1048,20 @@ export async function generateFileAttachment(
     }
 
     try {
+      const priorAtMentionState =
+        mode === 'at-mention'
+          ? toolUseContext.readFileState.get(filename)
+          : undefined
       const result = await FileReadTool.call(fileInput, toolUseContext)
+      if (mode === 'at-mention') {
+        preserveReadFileStateAfterPartialAtMention(
+          toolUseContext.readFileState,
+          filename,
+          priorAtMentionState,
+          result.data,
+          { offset, limit },
+        )
+      }
       // #1595: file_unchanged stub removed; token-cap auto-page first page still routes through truncated path
       if (
         result.data.type === 'text' &&

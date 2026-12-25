@@ -1,6 +1,8 @@
 import { clearCACertsCache } from './caCerts.js'
 import { getGlobalConfig } from './config.js'
-import { isEnvTruthy } from './envUtils.js'
+import { getClaudeConfigHomeDir, isEnvTruthy } from './envUtils.js'
+import { invalidateKeychainPrefetchForConfigDirChange } from './secureStorage/keychainPrefetch.js'
+import { clearKeychainCache } from './secureStorage/macOsKeychainHelpers.js'
 import { logForDebugging } from './debug.js'
 import { HostSlot } from './hostSlot.js'
 import { getBootstrapSessionHost, hasActiveSessionAls } from './sessionRoot.js'
@@ -995,6 +997,7 @@ const TRUSTED_SETTING_SOURCES = [
 export function applySafeConfigEnvironmentVariables(): void {
   const state = getManagedEnvHostState()
   const isDefaultBootHost = !hasActiveSessionAls()
+  const prevConfigDir = process.env.CLAUDE_CONFIG_DIR
   // densable Put/VQr — freeze process.env before any settings.env Object.assign.
   const startupSnapshot = getFrozenStartupEnv()
   if (isDefaultBootHost && bootStartupEnvSnapshot === undefined) {
@@ -1070,6 +1073,15 @@ export function applySafeConfigEnvironmentVariables(): void {
     if (isSafeManagedEnv(key, value)) {
       process.env[key] = value
     }
+  }
+
+  // Official 2.1.353 (#198): if CLAUDE_CONFIG_DIR was applied from settings.env,
+  // refresh the config-dir cache and invalidate any startup macOS keychain
+  // prefetch/cache that ran under the default config dir before settings loaded.
+  if (process.env.CLAUDE_CONFIG_DIR !== prevConfigDir) {
+    getClaudeConfigHomeDir.cache?.clear?.()
+    clearKeychainCache()
+    invalidateKeychainPrefetchForConfigDirChange()
   }
 }
 

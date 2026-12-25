@@ -124,10 +124,10 @@ export function isMcpV1CompatMode(
 }
 
 /**
- * Official 325 `VT` (#1701, #1805) — enable MCP tasks in the terminal without
- * requiring GrowthBook feature-flag fetching (works on Bedrock, Vertex,
- * Foundry, LLM gateways, and `DISABLE_TELEMETRY`); set
- * `CLAUDE_CODE_DISABLE_MCP_TASKS=1` to disable.
+ * Official 325 `VT` (#1701, #1805) + 2.1.347 (#520) — enable MCP tasks
+ * (long-running tool calls) in forks, subagents, terminal, and on Bedrock,
+ * Vertex, and Foundry without requiring GrowthBook feature-flag fetching;
+ * honor `CLAUDE_CODE_DISABLE_MCP_TASKS=1` to disable.
  */
 export function isMcpTasksEnabled(
   env: NodeJS.ProcessEnv = process.env,
@@ -137,13 +137,16 @@ export function isMcpTasksEnabled(
   if (isEnvTruthy(env.CLAUDE_CODE_DISABLE_MCP_TASKS)) {
     return false
   }
-  const entrypoint = env.CLAUDE_CODE_ENTRYPOINT
-  const isTerminalEntrypoint = entrypoint === undefined || entrypoint === 'cli'
-  const terminalDefault =
-    isTerminalEntrypoint &&
-    !isEnvTruthy(env.CLAUDE_CODE_REMOTE) &&
-    !isDisklessLaunch()
-  return readFeature('tengu_glowing_lark', terminalDefault)
+  const isRemote = isEnvTruthy(env.CLAUDE_CODE_REMOTE)
+  const isDiskless = isDisklessLaunch()
+  // Official 2.1.347 (#520): enabled by default across local sessions, forks,
+  // subagents, and third-party cloud providers (Bedrock, Vertex, Foundry).
+  const isThirdPartyCloudProvider =
+    isEnvTruthy(env.CLAUDE_CODE_USE_BEDROCK) ||
+    isEnvTruthy(env.CLAUDE_CODE_USE_VERTEX) ||
+    isEnvTruthy(env.CLAUDE_CODE_USE_FOUNDRY)
+  const defaultEnabled = isThirdPartyCloudProvider || (!isRemote && !isDiskless)
+  return readFeature('tengu_glowing_lark', defaultEnabled)
 }
 
 /**

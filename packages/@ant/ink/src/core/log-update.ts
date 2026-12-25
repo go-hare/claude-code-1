@@ -112,6 +112,9 @@ export class LogUpdate {
       next.screen.cells.byteOffset,
     )
     const [firstDiffRow] = diffRowRangeFast(prev.screen, 0, next.screen, 0)
+    if (firstDiffRow >= scrollbackY) {
+      return scrollbackY
+    }
     const maxCandidate = Math.min(prevCutoff, next.screen.height)
     for (let row = maxCandidate; row >= firstDiffRow + vh; row--) {
       if (
@@ -128,7 +131,11 @@ export class LogUpdate {
         return Math.min(row, scrollbackY)
       }
     }
-    return scrollbackY
+    // Official 2.1.349 (#370): if no shifted scrollback window matched (for
+    // example when a reply was retried after an API error, or arrived while
+    // Ctrl+O or a tall panel like /status was open), only rows strictly before
+    // `firstDiffRow` are still valid in scrollback — never skip modified rows.
+    return Math.min(firstDiffRow, scrollbackY)
   }
 
   forceFullReset(): void {
@@ -465,8 +472,16 @@ export class LogUpdate {
 
       // If the cell outside the viewport range has changed, we need to reset
       // because we can't move the cursor there to draw.
+      // Official 2.1.349 (#370): also reset when a previously committed row
+      // above viewportY changed while growing (e.g. API error retry or reply
+      // arriving while Ctrl+O / tall panel was open) so lines are not dropped.
       if (y < viewportY) {
-        if (altScreen || shrinking || y >= nextViewportStartY) {
+        if (
+          altScreen ||
+          shrinking ||
+          y >= nextViewportStartY ||
+          y < prev.screen.height
+        ) {
           needsFullReset = true
           resetTriggerY = y
           return true // early exit

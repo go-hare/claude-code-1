@@ -14,7 +14,15 @@ import { useAppStateStore } from '../state/AppState.js';
 import { saveGlobalConfig } from '../utils/config.js';
 import { pdSessionEffort } from '../utils/effort.js';
 import { markFullscreenUpsellFullySeen, recordFullscreenUpsellImpression } from '../utils/fullscreenUpsellGate.js';
-import { ConfirmSelect } from './ConfirmSelect.js';
+import { CONFIRM_SELECT_ARM_MS, ConfirmSelect } from './ConfirmSelect.js';
+
+/**
+ * Official 2.1.347 (#546): default focus on cancel ("Not now") and guard
+ * startup Enter with CONFIRM_SELECT_ARM_MS so pressing Enter to send a message
+ * at startup never accidentally accepts the fullscreen upsell and restarts.
+ */
+export const FULLSCREEN_UPSELL_DEFAULT_FOCUS = 'cancel' as const;
+export const FULLSCREEN_UPSELL_ARM_MS = CONFIRM_SELECT_ARM_MS;
 
 export type FullscreenUpsellDialogProps = {
   onDone: (result: 'accepted' | 'declined') => void;
@@ -60,6 +68,7 @@ export function carryFromAppStore(store: {
 
 export function FullscreenUpsellDialog({ onDone }: FullscreenUpsellDialogProps): React.ReactNode {
   const store = useAppStateStore();
+  const openedAtRef = React.useRef<number>(Date.now());
 
   // Official udc: increment seen on show so an unanswered prompt still counts
   // toward M4r=3 (changelog #21). Decline still jfn-caps at max.
@@ -105,6 +114,10 @@ export function FullscreenUpsellDialog({ onDone }: FullscreenUpsellDialogProps):
         <ConfirmSelect
           confirmLabel="Yes, try it"
           cancelLabel="Not now"
+          focus={FULLSCREEN_UPSELL_DEFAULT_FOCUS}
+          openedAt={openedAtRef.current}
+          windowMs={FULLSCREEN_UPSELL_ARM_MS}
+          armAfterMs={FULLSCREEN_UPSELL_ARM_MS}
           onConfirm={() => handleSelect('accept')}
           onCancel={() => handleSelect('decline')}
         />

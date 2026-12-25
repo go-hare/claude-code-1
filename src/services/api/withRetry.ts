@@ -1732,7 +1732,8 @@ export async function defaultProbeModelAccess(
             model,
             maxRetries: 0,
           })
-      await client.messages.create(
+      const probeStart = Date.now()
+      const probeResp = await client.messages.create(
         {
           model,
           max_tokens: 1,
@@ -1744,6 +1745,37 @@ export async function defaultProbeModelAccess(
           signal: AbortSignal.timeout(MODEL_ACCESS_PROBE_TIMEOUT_MS),
         },
       )
+      // Official 2.1.349 (#397): emit OTel `api_request` for startup model
+      // access probe requests.
+      if (probeResp && typeof probeResp === 'object' && 'usage' in probeResp) {
+        const probeUsage = (
+          probeResp as {
+            usage?: {
+              input_tokens: number
+              output_tokens: number
+              cache_read_input_tokens?: number | null
+              cache_creation_input_tokens?: number | null
+            }
+            _request_id?: string | null
+          }
+        ).usage
+        const probeReqId = (probeResp as { _request_id?: string | null })
+          ._request_id
+        if (probeUsage) {
+          void import('./logging.js')
+            .then(({ emitOTelApiRequestEvent }) => {
+              emitOTelApiRequestEvent({
+                model,
+                usage: probeUsage,
+                costUSD: 0,
+                durationMs: Math.max(0, Date.now() - probeStart),
+                requestId: probeReqId ?? null,
+                querySource: 'startup_check',
+              })
+            })
+            .catch(() => {})
+        }
+      }
       return 'accessible'
     } catch (err) {
       const status =
@@ -3882,12 +3914,17 @@ export function shouldRetry(error: APIError): boolean {
   // Note this is not a standard header.
   const shouldRetryHeader = error.headers?.get('x-should-retry')
 
-  // If the server explicitly says whether or not to retry, obey.
+  // If the server explicitly says whether or not to retry, obey — except on
+  // unexplained HTTP 400/422 refusals (Official 2.1.348 #442), where a gateway
+  // echoing `x-should-retry: true` must not cause up to 10+ blind retries
+  // (handled 400s like max-tokens overflow/ceiling already returned true above).
   // For Max and Pro users, should-retry is true, but in several hours, so we shouldn't
   // UNLESS the 429 lacks unified rate-limit headers (transient non-quota 429, official Iso).
   // Enterprise users can retry because they typically use PAYG instead of rate limits.
   if (
     shouldRetryHeader === 'true' &&
+    error.status !== 400 &&
+    error.status !== 422 &&
     (!isClaudeAISubscriber() ||
       isEnterpriseSubscriber() ||
       isTransientNonUnified429(error))

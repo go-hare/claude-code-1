@@ -408,6 +408,9 @@ export const UGREP_SYSTEM_GREP_FALLBACK_PATTERNS = [
   '-*-view*',
   '-*-format-open*',
   '-*-config*',
+  '-*-hexdump=*',
+  '-*-fuzzy=*',
+  '-*-decompress',
   '---*',
   '-@*',
   '-*-save-config*',
@@ -416,6 +419,44 @@ export const UGREP_SYSTEM_GREP_FALLBACK_PATTERNS = [
   '--null',
   '--null-data',
 ] as const
+
+/**
+ * Official 2.1.354 (#82): ugrep compatibility pre-pass for the embedded `grep`
+ * wrapper so filters like `grep -vE '(^#|^\s*$)'` match empty lines via `-Y`,
+ * non-recursive calls preserve deterministic line order (`-J1`), and patterns/
+ * flags with divergent ugrep semantics (`-f`, mid-pattern BRE anchors, `-v`
+ * combined with `-q`/`-l`/`-L` or stdout->`/dev/null`) fall back to system
+ * `command grep`.
+ */
+export function buildUgrepCompatLines(): string[] {
+  return [
+    '  local _cc_w _cc_m _cc_o _cc_y || return 2',
+    '  \\builtin unset _cc_w _cc_m _cc_o _cc_y || return 2',
+    '  local +i _cc_w _cc_m _cc_o _cc_y',
+    '  _cc_m= _cc_o= _cc_y=',
+    '  for _cc_w in ${1+"$@"}; do',
+    '    if [[ -n $_cc_o ]]; then [[ $_cc_o == -- ]] || _cc_o=; else',
+    '      case "$_cc_w" in --) _cc_o=-- ;; -[ef]|-[!-]*[ef]|--file|--regexp) _cc_o=1 ;; esac',
+    '      case "$_cc_w" in --*recursive|-[rR]*|-[!-]*[rR]*|--dir*=rec*) _cc_m="$_cc_m w" ;; esac',
+    '      case "$_cc_w" in --*recursive|--dir*|-[dDrR]*|-[!-]*[rR]*) _cc_m="$_cc_m k" ;; esac',
+    '      case "$_cc_w" in --*ignore-files*|--*hidden|--perl*|-P*|-[!-]*P*) _cc_m="$_cc_m u" ;; esac',
+    '      case "$_cc_w" in --file|--file=*) _cc_m="$_cc_m f" ;; -f*|-[!-]*f*) [[ ${_cc_w%%f*} == *[eABCmdD]* ]] || _cc_m="$_cc_m f" ;; esac',
+    '      case "$_cc_w" in --inv*|-v*|-[!-]*v*) _cc_m="$_cc_m v" ;; esac',
+    '      case "$_cc_w" in --ext*|--fix*|-[EF]*|-[!-]*[EF]*) _cc_m="$_cc_m e" ;; esac',
+    '      case "$_cc_w" in --quiet|--silent|-q*|-[!-]*q*) _cc_m="$_cc_m q" ;; esac',
+    '      case "$_cc_w" in --files-with*|-[lL]*|-[!-]*[lL]*) _cc_m="$_cc_m l" ;; esac',
+    '    fi',
+    "    case \"$_cc_w\" in -P*|-[!-]*P*|--perl*|*$'\\r'*) _cc_y=n ;; *'^'*'$'*) _cc_y=${_cc_y:-y} ;; esac",
+    "    [[ $_cc_m == *a* ]] || case \"$_cc_w\" in '$'[!\\\\\\)\\|]*|*[!\\\\]'$'[!\\\\\\)\\|]*|*[!\\\\\\[\\(\\|]'^'*) _cc_m=\"$_cc_m a\" ;; esac",
+    '  done',
+    '  case "$_cc_m" in *e*) _cc_m="${_cc_m//a/}" ;; esac',
+    '  [[ $_cc_m != *v* || ! /dev/fd/1 -ef /dev/null ]] || _cc_m="$_cc_m q"',
+    '  case "$_cc_m" in *f*|*a*|*v*[ql]*|*[ql]*v*) command grep ${1+"$@"}; return ;; esac',
+    '  case "$_cc_m" in *w*) _cc_m=w ;; *[uk]*) _cc_m= ;; esac',
+    '  case "$_cc_m" in w) ;; *l*) set -- -J1 --directories=read ${1+"$@"} ;; *) set -- -J1 ${1+"$@"} ;; esac',
+    '  [[ $_cc_y != y ]] || set -- -Y ${1+"$@"}',
+  ]
+}
 
 /**
  * Official 2.1.334 `x5o` (#516): single-quote `hash` and `typeset` so a user's
@@ -572,7 +613,10 @@ export function createFindGrepShellIntegration(): string | null {
         ...VCS_DIRECTORIES_TO_EXCLUDE.map(d => `--exclude-dir=${d}`),
       ],
       [...UGREP_SYSTEM_GREP_FALLBACK_PATTERNS],
-      buildMacOsContainerExclusionLines('grep', containerExclusions),
+      [
+        ...buildUgrepCompatLines(),
+        ...buildMacOsContainerExclusionLines('grep', containerExclusions),
+      ],
     ),
   ].join('\n')
 }
@@ -879,7 +923,11 @@ PGREP_PIDWAIT_FUNC_END
 
       # Add PATH to the file, as this shell has it, plus missing plugin dirs
       __cc_path=$PATH${appendLoop}
-      builtin printf 'export PATH=%q\\n' "$__cc_path" >> "$SNAPSHOT_FILE"
+      if [ -n "\${BASH_VERSION-}\${ZSH_VERSION-}" ]; then
+        builtin printf 'export PATH=%q\\n' "$__cc_path" >> "$SNAPSHOT_FILE"
+      else
+        printf "export PATH='%s'\\n" "$(printf '%s' "$__cc_path" | sed "s/'/'\\\\''/g")" >> "$SNAPSHOT_FILE"
+      fi
       unset __cc_path __cc_dir
   `
   } else {
@@ -1035,11 +1083,11 @@ export function createKillSelfGuardShellIntegration(): string {
     '    done',
     '    if [ "$_cc_skipped" = 1 ]; then',
     '      if [ "${#_cc_args[@]}" -eq 0 ]; then return 1; fi',
-    '      builtin kill ${_cc_args[@]+"${_cc_args[@]}"}',
+    '      if [ -n "${BASH_VERSION-}${ZSH_VERSION-}" ]; then builtin kill ${_cc_args[@]+"${_cc_args[@]}"}; else command kill ${_cc_args[@]+"${_cc_args[@]}"}; fi',
     '      return $?',
     '    fi',
     '  fi',
-    '  builtin kill ${1+"$@"}',
+    '  if [ -n "${BASH_VERSION-}${ZSH_VERSION-}" ]; then builtin kill ${1+"$@"}; else command kill ${1+"$@"}; fi',
     '}',
   ].join('\n')
 }
@@ -1093,8 +1141,8 @@ export async function getSnapshotScript(
       # which can cause unexpected behavior when functions use commands that conflict with aliases
       echo "# Unset all aliases to avoid conflicts with functions" >> "$SNAPSHOT_FILE"
       echo "unalias -a 2>/dev/null || true" >> "$SNAPSHOT_FILE"
-      echo ${quote([CLEAR_WHICH_COMMAND])} >> "$SNAPSHOT_FILE"
-      echo ${quote([CLEAR_UNSETENV_COMMAND])} >> "$SNAPSHOT_FILE"
+      echo ${quote([`[ -z "\${BASH_VERSION-}\${ZSH_VERSION-}" ] || ${CLEAR_WHICH_COMMAND}`])} >> "$SNAPSHOT_FILE"
+      echo ${quote([`[ -z "\${BASH_VERSION-}\${ZSH_VERSION-}" ] || ${CLEAR_UNSETENV_COMMAND}`])} >> "$SNAPSHOT_FILE"
 
       ${userContent}
 

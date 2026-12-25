@@ -299,6 +299,12 @@ export type SessionCostAttribution = {
   messageId?: string
   /** Official 2.1.354 (#90): API request ID fallback for usage deduplication. */
   requestId?: string
+  /**
+   * Official 2.1.347 (#549): true when recording nested advisor tool usage so
+   * advisor sub-calls do not overwrite main-thread prompt cache hit/miss state
+   * in `/cost` and the status line.
+   */
+  isAdvisorSubCall?: boolean
 }
 
 type CountedResponseUsage = {
@@ -509,7 +515,12 @@ export function addToTotalSessionCost(
   addToTotalCostState(effectiveCost, modelUsage, model)
 
   // densable 2.1.251 D6e — live prompt-cache accumulate on main-thread credit
-  if (attribution?.querySource !== undefined) {
+  // Official 2.1.347 (#549): exclude advisor sub-calls so `/cost` and the
+  // status line do not report a false prompt cache miss after asking advisor.
+  if (
+    attribution?.querySource !== undefined &&
+    attribution.isAdvisorSubCall !== true
+  ) {
     try {
       const { recordPromptCacheFromUsage } =
         // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -626,13 +637,15 @@ export function addToTotalSessionCost(
       cost_usd_micros: Math.round(advisorCost * 1_000_000),
     })
     // densable: advisor recursion keeps same skill/mcp attribution bag (without parent responseId)
-    const advisorAttribution = attribution
+    // Official 2.1.347 (#549): mark as advisor sub-call so prompt cache tracker skips it.
+    const advisorAttribution: SessionCostAttribution = attribution
       ? {
           ...attribution,
           messageId: undefined,
           requestId: undefined,
+          isAdvisorSubCall: true,
         }
-      : undefined
+      : { isAdvisorSubCall: true }
     totalCost += addToTotalSessionCost(
       advisorCost,
       advisorUsage,

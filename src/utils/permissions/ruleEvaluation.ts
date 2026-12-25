@@ -21,6 +21,10 @@ function getShouldUseSandboxMod(): typeof import('src/tools/BashTool/shouldUseSa
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   return require('src/tools/BashTool/shouldUseSandbox.js') as typeof import('src/tools/BashTool/shouldUseSandbox.js')
 }
+function getSpawnHookRewriteMod(): typeof import('src/tools/AgentTool/spawnHookRewrite.js') {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  return require('src/tools/AgentTool/spawnHookRewrite.js') as typeof import('src/tools/AgentTool/spawnHookRewrite.js')
+}
 import {
   persistPermissionUpdates,
   applyPermissionUpdates,
@@ -409,14 +413,30 @@ export async function checkRuleBasedPermissions(
     input,
   )
   if (askRule) {
+    const isSandboxedMonitorCommand =
+      tool.name === 'Monitor' &&
+      typeof input.command === 'string' &&
+      input.command.length > 0 &&
+      input.ws === undefined
     const canSandboxAutoAllow =
-      tool.name === BASH_TOOL_NAME &&
+      (tool.name === BASH_TOOL_NAME || isSandboxedMonitorCommand) &&
       !isSandboxAutoAllowSuspended(toolPermissionContext, context) &&
       SandboxManager.isSandboxingEnabled() &&
       SandboxManager.isAutoAllowBashIfSandboxedEnabled() &&
       getShouldUseSandboxMod().shouldUseSandbox(input)
 
-    if (!canSandboxAutoAllow) {
+    const webFetchSubagentCovered =
+      !canSandboxAutoAllow &&
+      tool.name === AGENT_TOOL_NAME &&
+      !getSpawnHookRewriteMod().isExplicitWebFetchAgentRule(askRule) &&
+      (await getSpawnHookRewriteMod().isWebFetchSubagentAllowedByWebFetchRules({
+        prompt: input.prompt,
+        subagentType: input.subagent_type,
+        activeAgents: context.options?.agentDefinitions?.activeAgents,
+        context,
+      }))
+
+    if (!canSandboxAutoAllow && !webFetchSubagentCovered) {
       return {
         behavior: 'ask',
         decisionReason: {
@@ -606,17 +626,38 @@ export async function hasPermissionsToUseToolInner(
     input,
   )
   if (askRule) {
-    // When autoAllowBashIfSandboxed is on, sandboxed commands skip the ask rule and
-    // auto-allow via Bash's checkPermissions. Commands that won't be sandboxed (excluded
-    // commands, dangerouslyDisableSandbox) still need to respect the ask rule.
+    // When autoAllowBashIfSandboxed is on, sandboxed Bash and Monitor commands
+    // (Official 2.1.349 #389) skip the broad ask rule and auto-allow via tool
+    // checkPermissions. Commands that won't be sandboxed (excluded commands,
+    // dangerouslyDisableSandbox, or Monitor WebSocket `ws` sources) still need
+    // to respect the ask rule.
+    const isSandboxedMonitorCommand =
+      tool.name === 'Monitor' &&
+      typeof input.command === 'string' &&
+      input.command.length > 0 &&
+      input.ws === undefined
     const canSandboxAutoAllow =
-      tool.name === BASH_TOOL_NAME &&
+      (tool.name === BASH_TOOL_NAME || isSandboxedMonitorCommand) &&
       !isSandboxAutoAllowSuspended(toolPermissionContext, context) &&
       SandboxManager.isSandboxingEnabled() &&
       SandboxManager.isAutoAllowBashIfSandboxedEnabled() &&
       getShouldUseSandboxMod().shouldUseSandbox(input)
 
-    if (!canSandboxAutoAllow) {
+    // Official 2.1.347 (#528): a broad `ask` rule for `Agent` must not block
+    // built-in `web-fetch` subagent dispatches whose URLs are all covered by
+    // `WebFetch` allow rules (which otherwise asked or failed in `claude -p`).
+    const webFetchSubagentCovered =
+      !canSandboxAutoAllow &&
+      tool.name === AGENT_TOOL_NAME &&
+      !getSpawnHookRewriteMod().isExplicitWebFetchAgentRule(askRule) &&
+      (await getSpawnHookRewriteMod().isWebFetchSubagentAllowedByWebFetchRules({
+        prompt: input.prompt,
+        subagentType: input.subagent_type,
+        activeAgents: context.options?.agentDefinitions?.activeAgents,
+        context,
+      }))
+
+    if (!canSandboxAutoAllow && !webFetchSubagentCovered) {
       return {
         behavior: 'ask',
         decisionReason: {
@@ -626,7 +667,7 @@ export async function hasPermissionsToUseToolInner(
         message: createPermissionRequestMessage(tool.name),
       }
     }
-    // Fall through to let Bash's checkPermissions handle command-specific rules
+    // Fall through to let Bash/Monitor/Agent checkPermissions handle specifics
   }
 
   // 1c. Ask the tool implementation for a permission result

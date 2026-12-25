@@ -1,3 +1,4 @@
+import { statSync } from 'fs'
 import { feature } from 'bun:bundle'
 import type * as React from 'react'
 import { useCallback, useEffect, useRef } from 'react'
@@ -252,11 +253,20 @@ export function useReplIntegrations(params: {
       logForDebugging('No CLAUDE.md/rules files found')
     }
     for (const file of memoryFiles) {
+      // Official 2.1.347 (#535): stamp the actual file mtime (not Date.now())
+      // so concurrent edits added to MEMORY.md by another session right after
+      // startup are always detected by mtime + content checks.
+      let fileTimestamp = Date.now()
+      try {
+        fileTimestamp = Math.floor(statSync(file.path).mtimeMs)
+      } catch {
+        // file may not exist or be virtual; fall back to Date.now()
+      }
       readFileState.current.set(file.path, {
         content: file.contentDiffersFromDisk
           ? (file.rawContent ?? file.content)
           : file.content,
-        timestamp: Date.now(),
+        timestamp: fileTimestamp,
         offset: undefined,
         limit: undefined,
         isPartialView: file.contentDiffersFromDisk,

@@ -41,10 +41,41 @@ export function formatMcpErrorCode(errorCode: string): string {
 }
 
 /**
- * densable `vEe` (subset) — collapse whitespace, redact bearer/basic tokens,
+ * Official 2.1.354 (#68): detect raw HTML error pages returned by an MCP server
+ * (e.g. during OAuth dynamic client registration or connection) and format a
+ * concise, actionable message instead of dumping raw HTML into `/mcp`,
+ * `claude mcp list`, `claude mcp get`, or `claude mcp login`.
+ */
+const RAW_HTML_DOCUMENT_RE =
+  /<!doctype\s+html\b|<html[\s>]|<head[\s>]|<body[\s>]|<title[\s>]/i
+
+export function formatMcpHtmlErrorPage(raw: string): string | null {
+  if (!RAW_HTML_DOCUMENT_RE.test(raw)) {
+    return null
+  }
+  const statusMatch =
+    raw.match(/\bHTTP\s+(\d{3})\b/i) ?? raw.match(/\b(4\d{2}|5\d{2})\b/)
+  const titleMatch = raw.match(/<title[^>]*>([\s\S]*?)<\/title>/i)
+  const title = titleMatch?.[1]?.replace(/\s+/g, ' ').trim()
+  const statusPart = statusMatch ? `HTTP ${statusMatch[1]}` : undefined
+  const detailParts = [
+    statusPart,
+    title && title.length <= 80 ? title : undefined,
+  ].filter(Boolean)
+  const detail = detailParts.length > 0 ? ` (${detailParts.join(' — ')})` : ''
+  return `Server returned an HTML error page${detail}. Check your server URL, API key, or authentication settings.`
+}
+
+/**
+ * densable `vEe` (subset) — collapse whitespace, replace raw HTML error pages
+ * with a concise actionable message (#68), redact bearer/basic tokens, and
  * truncate long issue strings for terminal list/get output.
  */
 export function sanitizeMcpIssueText(raw: string): string {
+  const htmlFormatted = formatMcpHtmlErrorPage(raw)
+  if (htmlFormatted !== null) {
+    return htmlFormatted
+  }
   let text = raw.replaceAll(/\s+/g, ' ').trim()
   if (text.length > ISSUE_HARD_MAX) {
     text = `${text.slice(0, ISSUE_HARD_MAX)}…`

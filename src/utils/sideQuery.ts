@@ -285,11 +285,27 @@ export async function sideQuery(opts: SideQueryOptions): Promise<BetaMessage> {
       maxRetries,
       model,
       source: 'side_query',
-      // Official A$: `..._&&{fetchOverride:(q,Z)=>(_(),w$e(q,Z))}`
-      ...(onFetchAttempt && {
-        fetchOverride: (input, init) => {
-          onFetchAttempt()
-          return globalThis.fetch(input, init)
+      // Official A$ + 2.1.348 (#442): track fetch attempts and ensure gateway
+      // 400/422 responses carrying `x-should-retry: true` do not loop retries
+      // in auto_mode classifier calls.
+      ...((onFetchAttempt || opts.querySource === 'auto_mode') && {
+        fetchOverride: async (input, init) => {
+          if (onFetchAttempt) onFetchAttempt()
+          const res = await globalThis.fetch(input, init)
+          if (
+            opts.querySource === 'auto_mode' &&
+            (res.status === 400 || res.status === 422) &&
+            res.headers.get('x-should-retry') === 'true'
+          ) {
+            const headers = new Headers(res.headers)
+            headers.set('x-should-retry', 'false')
+            return new Response(res.body, {
+              status: res.status,
+              statusText: res.statusText,
+              headers,
+            })
+          }
+          return res
         },
       }),
     })
@@ -492,6 +508,28 @@ export async function sideQuery(opts: SideQueryOptions): Promise<BetaMessage> {
       lastCompletion !== null ? now - lastCompletion : undefined,
   })
   setLastApiCompletionTimestamp(now)
+
+  // Official 2.1.349 (#397): emit OTel `api_request` for side queries
+  // (billed auto-mode checks, background requests, startup checks).
+  void import('../services/api/logging.js')
+    .then(({ emitOTelApiRequestEvent, formatApiRequestStatus }) =>
+      import('./modelCost.js').then(({ calculateUSDCost }) => {
+        const costUSD = calculateUSDCost(normalizedModel, response.usage)
+        emitOTelApiRequestEvent({
+          model: normalizedModel,
+          usage: response.usage,
+          costUSD,
+          durationMs: Math.max(0, now - start),
+          requestId: requestId ?? null,
+          querySource: opts.querySource,
+          betas,
+          requestStatus: formatApiRequestStatus({
+            stopReason: response.stop_reason,
+          }),
+        })
+      }),
+    )
+    .catch(() => {})
 
   // Record LLM observation in Langfuse (no-op if not configured).
   // Wrap SDK types into the internal message format expected by converters.
@@ -768,6 +806,27 @@ async function sideQueryViaChatGPTResponses(
   })
   setLastApiCompletionTimestamp(now)
 
+  // Official 2.1.349 (#397): emit OTel `api_request` for side queries
+  // (billed auto-mode checks, background requests, startup checks).
+  void import('../services/api/logging.js')
+    .then(({ emitOTelApiRequestEvent, formatApiRequestStatus }) =>
+      import('./modelCost.js').then(({ calculateUSDCost }) => {
+        const costUSD = calculateUSDCost(openaiModel, betaMessage.usage)
+        emitOTelApiRequestEvent({
+          model: openaiModel,
+          usage: betaMessage.usage,
+          costUSD,
+          durationMs: Math.max(0, now - start),
+          requestId: betaMessage.id,
+          querySource: opts.querySource,
+          requestStatus: formatApiRequestStatus({
+            stopReason: betaMessage.stop_reason,
+          }),
+        })
+      }),
+    )
+    .catch(() => {})
+
   return betaMessage
 }
 
@@ -922,6 +981,36 @@ async function sideQueryViaOpenAICompatible(
       : choice?.finish_reason === 'length'
         ? 'max_tokens'
         : 'end_turn'
+
+  // Official 2.1.349 (#397): emit OTel `api_request` for OpenAI-compatible side queries.
+  const openaiUsage = {
+    input_tokens: response.usage?.prompt_tokens ?? 0,
+    output_tokens: response.usage?.completion_tokens ?? 0,
+    cache_read_input_tokens: 0,
+    cache_creation_input_tokens: 0,
+    cache_creation: null,
+    inference_geo: null,
+    iterations: null,
+    server_tool_use: null,
+    service_tier: null,
+    speed: null,
+  }
+  void import('../services/api/logging.js')
+    .then(({ emitOTelApiRequestEvent, formatApiRequestStatus }) =>
+      import('./modelCost.js').then(({ calculateUSDCost }) => {
+        const costUSD = calculateUSDCost(openaiModel, openaiUsage)
+        emitOTelApiRequestEvent({
+          model: openaiModel,
+          usage: openaiUsage,
+          costUSD,
+          durationMs: Math.max(0, now - start),
+          requestId: requestId ?? null,
+          querySource: opts.querySource,
+          requestStatus: formatApiRequestStatus({ stopReason }),
+        })
+      }),
+    )
+    .catch(() => {})
 
   return {
     id: response.id,
@@ -1120,6 +1209,36 @@ async function sideQueryViaGemini(
       : candidate?.finishReason === 'MAX_TOKENS'
         ? 'max_tokens'
         : 'end_turn'
+
+  // Official 2.1.349 (#397): emit OTel `api_request` for Gemini side queries.
+  const geminiUsage = {
+    input_tokens: geminiResponse.usageMetadata?.promptTokenCount ?? 0,
+    output_tokens: geminiResponse.usageMetadata?.candidatesTokenCount ?? 0,
+    cache_read_input_tokens: 0,
+    cache_creation_input_tokens: 0,
+    cache_creation: null,
+    inference_geo: null,
+    iterations: null,
+    server_tool_use: null,
+    service_tier: null,
+    speed: null,
+  }
+  void import('../services/api/logging.js')
+    .then(({ emitOTelApiRequestEvent, formatApiRequestStatus }) =>
+      import('./modelCost.js').then(({ calculateUSDCost }) => {
+        const costUSD = calculateUSDCost(geminiModel, geminiUsage)
+        emitOTelApiRequestEvent({
+          model: geminiModel,
+          usage: geminiUsage,
+          costUSD,
+          durationMs: Math.max(0, now - start),
+          requestId: geminiResponse.id ?? null,
+          querySource: opts.querySource,
+          requestStatus: formatApiRequestStatus({ stopReason }),
+        })
+      }),
+    )
+    .catch(() => {})
 
   return {
     id: geminiResponse.id ?? `gemini_${Date.now()}`,

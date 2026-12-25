@@ -11,7 +11,7 @@
 
 import { realpathSync } from 'fs'
 import { homedir } from 'os'
-import { basename, isAbsolute, join, normalize, resolve } from 'path'
+import { basename, extname, isAbsolute, join, normalize, resolve } from 'path'
 import { getCwd } from '../cwd.js'
 import { getPlatform } from '../platform.js'
 import {
@@ -70,8 +70,6 @@ const INTERPRETER_INLINE_CODE_FLAGS = new Set([
 
 const INTERPRETER_VALUE_FLAGS = new Set([
   '-o',
-  '-O',
-  '-I',
   '-r',
   '--require',
   '--import',
@@ -83,7 +81,73 @@ const INTERPRETER_VALUE_FLAGS = new Set([
   '-W',
   '-X',
   '-F',
-  '-v',
+])
+
+const POSIX_SHELL_INTERPRETERS = new Set([
+  'sh',
+  'bash',
+  'zsh',
+  'dash',
+  'ksh',
+  'mksh',
+  'ash',
+])
+
+const AWK_INTERPRETERS = new Set(['awk', 'gawk', 'mawk', 'nawk'])
+
+const BUN_DENO_NON_SCRIPT_SUBCOMMANDS = new Set([
+  'test',
+  'install',
+  'i',
+  'add',
+  'remove',
+  'rm',
+  'update',
+  'build',
+  'x',
+  'fmt',
+  'lint',
+  'check',
+  'compile',
+  'doc',
+  'info',
+  'init',
+  'create',
+  'pm',
+  'upgrade',
+  'completions',
+  'outdated',
+  'why',
+  'patch',
+  'audit',
+])
+
+const SCRIPT_FILE_EXTENSIONS = new Set([
+  '.sh',
+  '.bash',
+  '.zsh',
+  '.fish',
+  '.ksh',
+  '.js',
+  '.mjs',
+  '.cjs',
+  '.ts',
+  '.mts',
+  '.cts',
+  '.jsx',
+  '.tsx',
+  '.py',
+  '.pyw',
+  '.rb',
+  '.pl',
+  '.pm',
+  '.php',
+  '.lua',
+  '.awk',
+  '.ps1',
+  '.psm1',
+  '.cmd',
+  '.bat',
 ])
 
 const WRAPPER_COMMANDS = new Set([
@@ -98,8 +162,9 @@ const WRAPPER_COMMANDS = new Set([
 ])
 
 /**
- * Common non-script project/data filenames (2.1.348 fix: avoid false positives
- * when a hook mentions files like `package.json` rather than executing them).
+ * Common non-script project/data filenames (2.1.348 #439 fix: avoid false
+ * positives when a PreToolUse/PermissionRequest hook mentions files like
+ * `package.json` rather than executing them).
  */
 const NON_SCRIPT_DATA_FILENAMES = new Set([
   'package.json',
@@ -111,6 +176,10 @@ const NON_SCRIPT_DATA_FILENAMES = new Set([
   'pyproject.toml',
   'go.mod',
   'go.sum',
+  'gemfile',
+  'gemfile.lock',
+  'poetry.lock',
+  'uv.lock',
   'readme.md',
   'changelog.md',
   'license',
@@ -119,7 +188,54 @@ const NON_SCRIPT_DATA_FILENAMES = new Set([
   'pnpm-lock.yaml',
   'bun.lock',
   'bun.lockb',
+  '.gitignore',
+  '.npmrc',
+  '.env',
+  '.env.local',
+  '.editorconfig',
+  'dockerfile',
 ])
+
+const NON_SCRIPT_DATA_EXTENSIONS = new Set([
+  '.json',
+  '.jsonc',
+  '.json5',
+  '.yaml',
+  '.yml',
+  '.toml',
+  '.lock',
+  '.lockb',
+  '.md',
+  '.markdown',
+  '.txt',
+  '.csv',
+  '.tsv',
+  '.xml',
+  '.html',
+  '.htm',
+  '.css',
+  '.scss',
+  '.less',
+  '.svg',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.gif',
+  '.webp',
+  '.ico',
+  '.pdf',
+  '.wasm',
+  '.ini',
+  '.cfg',
+  '.conf',
+])
+
+function isNonScriptDataPath(filePath: string): boolean {
+  const baseName = basename(filePath).toLowerCase()
+  if (NON_SCRIPT_DATA_FILENAMES.has(baseName)) return true
+  const ext = extname(baseName).toLowerCase()
+  return ext.length > 0 && NON_SCRIPT_DATA_EXTENSIONS.has(ext)
+}
 
 const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*\+?=.*$/
 
@@ -225,8 +341,7 @@ function expandHookScriptCandidate(
     .replace(/\$HOME\b/g, homedir())
   // Skip tokens that still contain unresolved shell variables
   if (substituted.includes('$')) return null
-  const baseName = basename(substituted).toLowerCase()
-  if (NON_SCRIPT_DATA_FILENAMES.has(baseName)) return null
+  if (isNonScriptDataPath(substituted)) return null
   if (substituted === '~') return null
   if (substituted.startsWith('~/')) {
     return normalize(join(homedir(), substituted.slice(2)))
@@ -325,13 +440,20 @@ export function extractHookExecutedScriptPaths(
     // `python3 ./guard.py`, `bun run ./check.ts`, `pwsh -File ./hook.ps1`)
     if (SCRIPT_INTERPRETERS.has(headBase)) {
       let argIdx = idx + 1
-      // Handle `bun run <script>` or `deno run [flags] <script>`
-      if (
-        (headBase === 'bun' || headBase === 'deno') &&
-        tokens[argIdx] === 'run'
-      ) {
-        argIdx++
+      let isBunOrDenoRunSubcommand = false
+      // Handle `bun run <script>` or `deno run [flags] <script>`, and ignore
+      // non-script subcommands like `bun test`, `bun install`, `deno check`.
+      if (headBase === 'bun' || headBase === 'deno') {
+        const sub = tokens[argIdx]
+        if (sub === 'run') {
+          isBunOrDenoRunSubcommand = true
+          argIdx++
+        } else if (sub && BUN_DENO_NON_SCRIPT_SUBCOMMANDS.has(sub)) {
+          continue
+        }
       }
+      const isPosixShell = POSIX_SHELL_INTERPRETERS.has(headBase)
+      const isAwk = AWK_INTERPRETERS.has(headBase)
       let sawInlineCode = false
       while (argIdx < tokens.length) {
         const arg = tokens[argIdx]!
@@ -339,7 +461,13 @@ export function extractHookExecutedScriptPaths(
           argIdx++
           break
         }
-        if (INTERPRETER_INLINE_CODE_FLAGS.has(arg)) {
+        const eqIdx = arg.indexOf('=')
+        const flagName = eqIdx > 0 ? arg.slice(0, eqIdx) : arg
+        if (
+          INTERPRETER_INLINE_CODE_FLAGS.has(arg) ||
+          INTERPRETER_INLINE_CODE_FLAGS.has(flagName) ||
+          (isPosixShell && /^-[A-Za-z]*c[A-Za-z]*$/.test(arg))
+        ) {
           sawInlineCode = true
           break
         }
@@ -354,25 +482,56 @@ export function extractHookExecutedScriptPaths(
           sawInlineCode = true
           break
         }
-        if (
-          (headBase === 'awk' ||
-            headBase === 'gawk' ||
-            headBase === 'mawk' ||
-            headBase === 'nawk') &&
-          (arg === '-f' || arg === '--file') &&
-          argIdx + 1 < tokens.length
-        ) {
-          addCandidate(tokens[argIdx + 1]!)
+        if (isAwk) {
+          if (
+            (arg === '-f' || arg === '--file') &&
+            argIdx + 1 < tokens.length
+          ) {
+            addCandidate(tokens[argIdx + 1]!)
+            argIdx += 2
+            continue
+          }
+          if (arg.startsWith('--file=') && arg.length > '--file='.length) {
+            addCandidate(arg.slice('--file='.length))
+            argIdx++
+            continue
+          }
+          if (arg.startsWith('-f') && arg.length > 2) {
+            addCandidate(arg.slice(2))
+            argIdx++
+            continue
+          }
+          if (arg.startsWith('-')) {
+            argIdx += INTERPRETER_VALUE_FLAGS.has(arg) ? 2 : 1
+            continue
+          }
+          // Inline awk program followed by data input files (e.g. `awk '{print}' package.json`)
           sawInlineCode = true
           break
         }
+        if (isPosixShell && /^[+-][A-Za-z]*o$/.test(arg)) {
+          // e.g. `bash -euo pipefail ./hooks/guard.sh` -> skip `pipefail`
+          argIdx += 2
+          continue
+        }
         if (arg.startsWith('-')) {
-          if (INTERPRETER_VALUE_FLAGS.has(arg)) {
+          if (eqIdx < 0 && INTERPRETER_VALUE_FLAGS.has(arg)) {
             argIdx += 2
           } else {
             argIdx++
           }
           continue
+        }
+        // For `bun run <name>` / `deno run <name>`, a bare identifier without
+        // a path separator or script extension is a package.json/deno.json task
+        // name (e.g. `bun run lint`), not a script file on disk.
+        if (
+          isBunOrDenoRunSubcommand &&
+          !looksLikeExplicitPath(arg) &&
+          !SCRIPT_FILE_EXTENSIONS.has(extname(arg).toLowerCase())
+        ) {
+          sawInlineCode = true
+          break
         }
         // First non-flag positional is the script being executed
         addCandidate(arg)
@@ -487,6 +646,7 @@ export function isPathReferencedBySecurityHook(
   opts?: { settings?: SettingsJson | null; cwd?: string },
 ): boolean {
   if (!filePath || typeof filePath !== 'string') return false
+  if (isNonScriptDataPath(filePath)) return false
   const hookScripts = collectSecurityHookScriptPaths(opts)
   if (hookScripts.size === 0) return false
   const cwd = opts?.cwd ?? getCwd()
@@ -530,17 +690,354 @@ export function extractFileEditTargetPath(
 }
 
 /**
- * Official 2.1.352: detect whether a tool call performs a recursive delete
- * (e.g. `rm -r`/`rm -rf`/`rm --recursive`, `find ... -delete`, PowerShell
- * `Remove-Item ... -Recurse`). Used in auto mode so a recursive delete flagged
- * by the safety classifier is blocked even when an `ask` rule covers it.
+ * Official 2.1.352 + 2.1.348 (#440): detect whether a tool call genuinely
+ * performs a recursive delete (`rm -r`/`rm -rf`/`rm --recursive` with target
+ * operands, `find ... -delete`, PowerShell `Remove-Item ... -Recurse` without
+ * `-WhatIf`). Strips comments, heredoc bodies, and non-command positions so
+ * commands that delete nothing (such as `echo "rm -rf /"`, `grep "rm -rf"`,
+ * `# rm -rf`, `rm --help`, `rm -rf` with no targets, or `Remove-Item -WhatIf`)
+ * are NEVER misclassified as dangerous removals.
  */
-const RECURSIVE_RM_SEGMENT_RE =
-  /(?:^|\s)(?:\/[^\s]*\/)?rm\s+(?:[^\n;|&]*\s)?(?:-[A-Za-z]*[rR][A-Za-z]*|--recursive)(?:\s|$)/
-const FIND_DELETE_SEGMENT_RE =
-  /(?:^|\s)(?:\/[^\s]*\/)?g?find\s+[^\n;|&]*\s-delete(?:\s|$)/
-const POWERSHELL_RECURSE_DELETE_RE =
-  /\b(?:Remove-Item|ri|rm|del|erase|rd|rmdir)\b[^\n;|&]*(?:-Recurse|-r\b)/i
+const RECURSIVE_DELETE_SHELL_KEYWORDS = new Set([
+  'if',
+  'then',
+  'elif',
+  'else',
+  'do',
+  'while',
+  'until',
+  '!',
+  'coproc',
+])
+
+const RECURSIVE_DELETE_WRAPPERS = new Set([
+  'env',
+  'exec',
+  'command',
+  'nohup',
+  'nice',
+  'time',
+  'sudo',
+  'doas',
+  'stdbuf',
+  'setsid',
+  'ionice',
+])
+
+const POWERSHELL_DELETE_COMMANDS = new Set([
+  'remove-item',
+  'ri',
+  'rm',
+  'del',
+  'erase',
+  'rd',
+  'rmdir',
+])
+
+function stripCommentsAndHeredocs(command: string): string {
+  // Blank heredoc bodies first (outside quotes)
+  let text = command
+  const lines = text.split('\n')
+  const outLines: string[] = []
+  let activeHeredocDelim: string | null = null
+  for (const line of lines) {
+    if (activeHeredocDelim !== null) {
+      if (line.replace(/^\t+/, '').trimEnd() === activeHeredocDelim) {
+        activeHeredocDelim = null
+      }
+      continue
+    }
+    // Strip unquoted `#` comments on this line
+    let quote: "'" | '"' | null = null
+    let cleaned = ''
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i]!
+      if (quote === "'") {
+        if (ch === "'") quote = null
+        cleaned += ch
+        continue
+      }
+      if (ch === '\\' && i + 1 < line.length) {
+        cleaned += ch + line[++i]!
+        continue
+      }
+      if (quote === '"') {
+        if (ch === '"') quote = null
+        cleaned += ch
+        continue
+      }
+      if (ch === "'" || ch === '"') {
+        quote = ch
+        cleaned += ch
+        continue
+      }
+      if (ch === '#' && (i === 0 || /[\s;&|()]/.test(line[i - 1]!))) {
+        break
+      }
+      cleaned += ch
+    }
+    const heredocMatch =
+      /(?:^|[^<$(])<<-?\s*\\?["']?([A-Za-z_][A-Za-z0-9_]*)["']?/.exec(cleaned)
+    if (heredocMatch?.[1]) {
+      activeHeredocDelim = heredocMatch[1]
+    }
+    outLines.push(cleaned)
+  }
+  return outLines.join('\n')
+}
+
+function splitBashDeleteSegments(command: string): string[] {
+  const cleaned = stripCommentsAndHeredocs(command)
+  const segments: string[] = []
+  let start = 0
+  let quote: "'" | '"' | null = null
+  for (let i = 0; i < cleaned.length; i++) {
+    const ch = cleaned[i]!
+    if (quote === "'") {
+      if (ch === "'") quote = null
+      continue
+    }
+    if (ch === '\\') {
+      i++
+      continue
+    }
+    if (quote === '"') {
+      if (ch === '"') quote = null
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch
+      continue
+    }
+    if (ch === ';' || ch === '\n' || ch === '|') {
+      segments.push(cleaned.slice(start, i))
+      if (ch === '|' && cleaned[i + 1] === '|') i++
+      start = i + 1
+      continue
+    }
+    if (ch === '&') {
+      const prev = cleaned[i - 1]
+      const next = cleaned[i + 1]
+      if (prev === '>' || prev === '<' || next === '>') {
+        continue
+      }
+      segments.push(cleaned.slice(start, i))
+      if (next === '&') i++
+      start = i + 1
+    }
+  }
+  segments.push(cleaned.slice(start))
+  return segments.map(s => s.trim()).filter(Boolean)
+}
+
+function isBashSegmentRecursiveDelete(segment: string, depth = 0): boolean {
+  let trimmed = segment.trim()
+  while (trimmed.startsWith('(') || trimmed.startsWith('{')) {
+    trimmed = trimmed.slice(1).trim()
+  }
+  const tokens = tokenizeSimpleShellSegment(trimmed)
+  let idx = 0
+  let viaXargs = false
+
+  while (idx < tokens.length) {
+    const tok = tokens[idx]!
+    if (ENV_ASSIGN_RE.test(tok) || RECURSIVE_DELETE_SHELL_KEYWORDS.has(tok)) {
+      idx++
+      continue
+    }
+    const base = basename(tok.replace(/^\\/, '')).toLowerCase()
+    if (base === 'timeout') {
+      idx++
+      while (idx < tokens.length && tokens[idx]!.startsWith('-')) idx++
+      if (idx < tokens.length) idx++
+      continue
+    }
+    if (base === 'xargs') {
+      viaXargs = true
+      idx++
+      while (idx < tokens.length) {
+        const xTok = tokens[idx]!
+        if (xTok === '--') {
+          idx++
+          break
+        }
+        if (!xTok.startsWith('-')) break
+        if (
+          xTok === '-I' ||
+          xTok === '-L' ||
+          xTok === '-n' ||
+          xTok === '-P' ||
+          xTok === '-d' ||
+          xTok === '-s' ||
+          xTok === '-E'
+        ) {
+          idx += 2
+        } else {
+          idx++
+        }
+      }
+      continue
+    }
+    if (RECURSIVE_DELETE_WRAPPERS.has(base)) {
+      idx++
+      while (idx < tokens.length) {
+        const wTok = tokens[idx]!
+        if (ENV_ASSIGN_RE.test(wTok)) {
+          idx++
+          continue
+        }
+        if (wTok === '--') {
+          idx++
+          break
+        }
+        if (!wTok.startsWith('-')) break
+        if (
+          (base === 'env' && (wTok === '-u' || wTok === '-C')) ||
+          (base === 'sudo' && (wTok === '-u' || wTok === '-g'))
+        ) {
+          idx += 2
+        } else {
+          idx++
+        }
+      }
+      continue
+    }
+    break
+  }
+
+  if (idx >= tokens.length) return false
+  const cmdWord = basename(tokens[idx]!.replace(/^\\/, '')).toLowerCase()
+  const args = tokens.slice(idx + 1)
+
+  if (cmdWord === 'rm') {
+    let hasRecursive = false
+    let hasHelpOrVersion = false
+    let hasTarget = viaXargs
+    let afterDoubleDash = false
+    for (const arg of args) {
+      if (!afterDoubleDash && arg === '--') {
+        afterDoubleDash = true
+        continue
+      }
+      if (!afterDoubleDash && arg.startsWith('-') && arg !== '-') {
+        if (arg === '--help' || arg === '--version') {
+          hasHelpOrVersion = true
+        } else if (
+          arg === '--recursive' ||
+          /^-[A-Za-z]*[rR][A-Za-z]*$/.test(arg)
+        ) {
+          hasRecursive = true
+        }
+        continue
+      }
+      if (arg.length > 0) {
+        hasTarget = true
+      }
+    }
+    return hasRecursive && hasTarget && !hasHelpOrVersion
+  }
+
+  if (cmdWord === 'find' || cmdWord === 'gfind') {
+    let hasDelete = false
+    let hasHelpOrVersion = false
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i]!
+      if (arg === '--help' || arg === '--version') {
+        hasHelpOrVersion = true
+      } else if (arg === '-delete') {
+        hasDelete = true
+      } else if (
+        (arg === '-exec' ||
+          arg === '-execdir' ||
+          arg === '-ok' ||
+          arg === '-okdir') &&
+        i + 1 < args.length
+      ) {
+        // Check if `-exec rm -rf {} +` is invoked
+        const execCmd = basename(args[i + 1]!.replace(/^\\/, '')).toLowerCase()
+        if (execCmd === 'rm') {
+          const execArgs: string[] = []
+          for (let j = i + 2; j < args.length; j++) {
+            const ea = args[j]!
+            if (ea === ';' || ea === '\\;' || ea === '+') break
+            execArgs.push(ea)
+          }
+          if (
+            isBashSegmentRecursiveDelete(`rm ${execArgs.join(' ')}`, depth + 1)
+          ) {
+            return true
+          }
+        }
+      }
+    }
+    return hasDelete && !hasHelpOrVersion
+  }
+
+  // Inline `sh -c "..."` / `bash -c "..."`
+  if (depth < 2 && POSIX_SHELL_INTERPRETERS.has(cmdWord)) {
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i]!
+      if (arg === '--') break
+      if (/^-[A-Za-z]*c[A-Za-z]*$/.test(arg) && i + 1 < args.length) {
+        const inlineScript =
+          args[i + 1] === '--' && i + 2 < args.length
+            ? args[i + 2]!
+            : args[i + 1]!
+        return splitBashDeleteSegments(inlineScript).some(sub =>
+          isBashSegmentRecursiveDelete(sub, depth + 1),
+        )
+      }
+    }
+  }
+
+  return false
+}
+
+function isPowerShellRecursiveDelete(command: string): boolean {
+  const cleaned = stripCommentsAndHeredocs(command)
+  const segments = splitBashDeleteSegments(cleaned)
+  for (let i = 0; i < segments.length; i++) {
+    const tokens = tokenizeSimpleShellSegment(segments[i]!)
+    if (tokens.length === 0) continue
+    const cmd = tokens[0]!.toLowerCase()
+    if (!POWERSHELL_DELETE_COMMANDS.has(cmd)) continue
+    const args = tokens.slice(1)
+    let hasRecurse = false
+    let hasWhatIf = false
+    let hasTarget = i > 0 // may receive piped targets
+    for (let j = 0; j < args.length; j++) {
+      const a = args[j]!
+      const lower = a.toLowerCase()
+      if (lower === '-whatif' || lower === '-wi') {
+        hasWhatIf = true
+        continue
+      }
+      if (lower === '-recurse' || lower === '-r') {
+        hasRecurse = true
+        continue
+      }
+      if (
+        (lower === '-path' || lower === '-literalpath') &&
+        j + 1 < args.length
+      ) {
+        hasTarget = true
+        j++
+        continue
+      }
+      if (lower.startsWith('-path:') || lower.startsWith('-literalpath:')) {
+        hasTarget = true
+        continue
+      }
+      if (!a.startsWith('-')) {
+        hasTarget = true
+      }
+    }
+    if (hasRecurse && hasTarget && !hasWhatIf) {
+      return true
+    }
+  }
+  return false
+}
 
 export function isRecursiveDeleteToolCall(
   toolName: string,
@@ -554,10 +1051,9 @@ export function isRecursiveDeleteToolCall(
     return false
   }
   if (toolName === 'PowerShell') {
-    return POWERSHELL_RECURSE_DELETE_RE.test(command)
+    return isPowerShellRecursiveDelete(command)
   }
-  return (
-    RECURSIVE_RM_SEGMENT_RE.test(command) ||
-    FIND_DELETE_SEGMENT_RE.test(command)
+  return splitBashDeleteSegments(command).some(seg =>
+    isBashSegmentRecursiveDelete(seg),
   )
 }

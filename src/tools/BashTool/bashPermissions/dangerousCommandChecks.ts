@@ -14,7 +14,10 @@ import {
   checkWindowsGitBashDirectHomeRm,
   evaluateWindowsGitBashAutoModeImplicitRm,
 } from 'src/utils/shell/rmGuard.js'
-import { detectDangerousVariableRm } from '../dangerousRmGuard.js'
+import {
+  detectDangerousVariableRm,
+  maskShellCommentsAndQuotes,
+} from '../dangerousRmGuard.js'
 import {
   ENV_VAR_ASSIGN_RE,
   SHELL_INLINE_NAMES,
@@ -47,13 +50,35 @@ export function detectPossiblyEmptyVariableRm(
   if (!command.includes('$') || !/\brm(?:dir)?\b/.test(command)) {
     return null
   }
-  // Lightweight segment split mirroring densable DDs (not a full shell parse).
-  const segments = command
-    .replace(/\\\r?\n/g, ' ')
-    .replace(/(?<![<>&])&(?![<>&])/g, ';')
-    .split(/[;|\n\r]|&&/)
+  // Official 2.1.348 (#440): mask comments and quoted text before splitting on
+  // `;|&\n` so `echo "foo; rm -rf $DIR/"` or `# rm -rf $DIR/` is not misclassified.
+  const maskedForSplit = maskShellCommentsAndQuotes(command, true)
+  const segments: string[] = []
+  let segStart = 0
+  for (let i = 0; i < maskedForSplit.length; i++) {
+    const ch = maskedForSplit[i]!
+    if (ch === ';' || ch === '|' || ch === '\n' || ch === '\r') {
+      segments.push(command.slice(segStart, i))
+      if (ch === '|' && maskedForSplit[i + 1] === '|') i++
+      segStart = i + 1
+    } else if (
+      ch === '&' &&
+      maskedForSplit[i - 1] !== '<' &&
+      maskedForSplit[i - 1] !== '>' &&
+      maskedForSplit[i + 1] !== '>'
+    ) {
+      segments.push(command.slice(segStart, i))
+      if (maskedForSplit[i + 1] === '&') i++
+      segStart = i + 1
+    }
+  }
+  segments.push(command.slice(segStart))
+
   for (const segment of segments) {
-    let text = segment.trimStart()
+    let text = maskShellCommentsAndQuotes(
+      segment.replace(/\\\r?\n/g, ' '),
+      false,
+    ).trimStart()
     while (text.startsWith('(') || text.startsWith('{')) {
       text = text.slice(1).trimStart()
     }
@@ -61,6 +86,9 @@ export function detectPossiblyEmptyVariableRm(
     if (match === null) continue
     const cmd = match[1] === 'rmdir' ? 'rmdir' : 'rm'
     const rest = text.slice(match[0].length).split(/\s+/)
+    if (rest.includes('--help') || rest.includes('--version')) {
+      continue
+    }
     for (let i = 0; i < rest.length; i++) {
       let token = rest[i] ?? ''
       token = token.replace(/[)\]}]+$/, '')

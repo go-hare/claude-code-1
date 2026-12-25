@@ -116,7 +116,9 @@ describe('Wave 319-322 Batch B cross-group wiring', () => {
   test('7 (#1725): fileSuggestions awaits shouldSkipStartupFileIndexing before full indexing', () => {
     const src = readFileSync(join(ROOT, 'src/hooks/fileSuggestions.ts'), 'utf8')
     const skipIdx = src.indexOf('await shouldSkipStartupFileIndexing(cwd)')
-    const projIdx = src.indexOf('getProjectFiles(signal, respectGitignore)')
+    const projIdx = src.indexOf(
+      'getProjectFiles(signal, respectGitignore, state)',
+    )
     expect(skipIdx).toBeGreaterThan(-1)
     expect(projIdx).toBeGreaterThan(skipIdx)
   })

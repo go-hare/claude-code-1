@@ -133,19 +133,28 @@ export function isBashTaskGetDeliveryEnabled(): boolean {
   }
 }
 
-/** densable `sX` / `cX` — killed snapshot copy by stopCause. */
-export type BashTaskStopCause = 'memory_pressure' | 'deadline'
+/** densable `sX` / `cX` + Official 2.1.349 (#407, #408) — killed snapshot copy by stopCause. */
+export type BashTaskStopCause =
+  | 'memory_pressure'
+  | 'oom'
+  | 'deadline'
+  | 'deadline_max'
 
 export const STOP_CAUSE_SHORT: Record<BashTaskStopCause, string> = {
   memory_pressure: 'stopped because the system is running low on memory',
+  oom: 'stopped because the system ran out of memory (OOM / SIGKILL)',
   deadline: 'stopped after reaching its background time limit',
+  deadline_max: 'stopped after reaching its two-hour background time limit',
 }
 
 export const STOP_CAUSE_LONG: Record<BashTaskStopCause, string> = {
   memory_pressure:
-    'This is not a failure of the command. Claude Code stopped it because the system was critically low on memory while the session was idle, which says nothing about the command or its own memory use, so there is nothing in it to debug. Do not start it again on your own, even if the work seems to need it: memory may still be short. Report what was stopped and why, and start it again only when asked. The user can turn this behavior off by starting Claude Code with CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP=1 in its environment; setting it from a shell command has no effect.',
+    'This is not a failure of the command. Claude Code stopped it because the system was critically low on memory while the session was idle, which says nothing about the command or its own memory use, so there is nothing in it to debug. Memory may still be short, so do not restart it if it uses a lot of memory or never ends by itself, like a server or a queue worker. Otherwise, restart it only to keep waiting for something that is still making progress or to carry on from where it stopped. Either way, report what was stopped and why. The user can turn this behavior off by starting Claude Code with CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP=1 in its environment; setting it from a shell command has no effect.',
+  oom: 'The command was stopped because memory ran low (OOM / SIGKILL). Memory may still be short, so do not restart it if it uses a lot of memory or never ends by itself, like a server or a queue worker. Otherwise, restart it only to keep waiting for something that is still making progress or to carry on from where it stopped. Either way, report what was stopped and why.',
   deadline:
-    'If the work in progress still needs it, start it again with `run_in_background` and a longer `timeout`. If it already had the longest `timeout` allowed, do not restart it. Either way, report that it was stopped.',
+    'If the work in progress still needs it, start it again with `run_in_background` and a longer `timeout`. If it already had the longest `timeout` allowed, do not restart it if it never ends by itself, like a server or a queue worker. Otherwise, restart it only to keep waiting for something that is still making progress or to carry on from where it stopped. Either way, report that it was stopped.',
+  deadline_max:
+    'It already had the longest `timeout` allowed, so do not restart it if it never ends by itself, like a server or a queue worker. Otherwise, restart it only to keep waiting for something that is still making progress or to carry on from where it stopped. Either way, report that it was stopped.',
 }
 
 /** densable `qZe` / `X6n` — snapshot tail. */
@@ -216,13 +225,39 @@ function gUr(): boolean {
   }
 }
 
-/** densable `L6o` / `boe` / `hUr`. */
-function hUr(timeoutMs?: number): number {
-  const L6o = Math.max(BG_DEADLINE_DEFAULT_MS, getDefaultBashTimeoutMs())
-  const boe = Math.min(
+/**
+ * Official 2.1.349 (#407): return the maximum background deadline in ms
+ * (at least 2 hours / 7,200,000 ms, or `BASH_MAX_TIMEOUT_MS` if higher).
+ */
+export function getBackgroundShellMaxDeadlineMs(): number {
+  return Math.min(
     Math.max(BG_DEADLINE_FLOOR_MS, getMaxBashTimeoutMs()),
     2147483647,
   )
+}
+
+/**
+ * Official 2.1.349 (#407): distinguish a background command that hit an
+ * extendable shorter timeout (`deadline`) from one that already reached the
+ * maximum two-hour limit (`deadline_max`) so Claude receives actionable
+ * keep-waiting / resume guidance.
+ */
+export function resolveDeadlineStopCause(
+  deadlineMs: number | undefined,
+): 'deadline' | 'deadline_max' {
+  if (
+    deadlineMs !== undefined &&
+    deadlineMs >= getBackgroundShellMaxDeadlineMs()
+  ) {
+    return 'deadline_max'
+  }
+  return 'deadline'
+}
+
+/** densable `L6o` / `boe` / `hUr`. */
+function hUr(timeoutMs?: number): number {
+  const L6o = Math.max(BG_DEADLINE_DEFAULT_MS, getDefaultBashTimeoutMs())
+  const boe = getBackgroundShellMaxDeadlineMs()
   return Math.min(timeoutMs ?? L6o, boe)
 }
 

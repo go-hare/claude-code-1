@@ -18,6 +18,8 @@ import {
   getAskRules,
   getDenyRuleForTool,
   getDenyRules,
+  shouldWebFetchAllowRulesSkipAsk,
+  toolAlwaysAllowedRule,
 } from 'src/utils/permissions/permissions.js'
 import { autoModeHasDenyRules } from 'src/utils/permissions/nhoGates.js'
 import { getBootstrapSession, RootSessionSlot } from 'src/utils/sessionHost.js'
@@ -263,6 +265,89 @@ export function httpUrlsInPrompt(prompt: string): string[] {
     if (out.length > 8) return out
   }
   return out
+}
+
+/**
+ * Official 2.1.347 (#528): returns true when an `Agent` ask rule explicitly
+ * targets `web-fetch` (e.g. `Agent(web-fetch)`), as opposed to a broad `Agent`
+ * or `Agent(*)` ask rule that should defer to `WebFetch` allow rules.
+ */
+export function isExplicitWebFetchAgentRule(rule: PermissionRule): boolean {
+  const content = rule.ruleValue.ruleContent?.trim().toLowerCase()
+  if (!content) return false
+  return content === 'web-fetch' || content.startsWith('web-fetch:')
+}
+
+/**
+ * Official 2.1.347 (#528): returns true when a built-in `web-fetch` subagent
+ * dispatch only requests 1..8 HTTP(S) URLs and every URL is allowed by the
+ * session's `WebFetch` allow rules (with no matching `WebFetch` deny/ask rule).
+ * Used so:
+ * - auto mode does not send pre-allowed `web-fetch` dispatches to the classifier,
+ * - a broad `ask` rule for `Agent` does not make pre-allowed `web-fetch`
+ *   dispatches ask interactively or fail in `claude -p`.
+ */
+export async function isWebFetchSubagentAllowedByWebFetchRules(input: {
+  prompt: unknown
+  subagentType: unknown
+  activeAgents?: Array<{ agentType: string; source?: string }>
+  context: ToolUseContext
+}): Promise<boolean> {
+  if (
+    typeof input.prompt !== 'string' ||
+    typeof input.subagentType !== 'string'
+  ) {
+    return false
+  }
+  const isBuiltInWebFetch =
+    input.activeAgents !== undefined
+      ? shouldSkipTeammateSpawnForWebFetch(
+          input.subagentType,
+          input.activeAgents,
+        )
+      : input.subagentType === 'web-fetch'
+  if (!isBuiltInWebFetch) {
+    return false
+  }
+  const urls = httpUrlsInPrompt(input.prompt)
+  if (urls.length < 1 || urls.length > 8) {
+    return false
+  }
+  try {
+    const { WebFetchTool } = await import('../WebFetchTool/WebFetchTool.js')
+    const perms = input.context.getAppState().toolPermissionContext
+    if (getDenyRuleForTool(perms, WebFetchTool)) {
+      return false
+    }
+    const wholeToolAsk = getAskRuleForTool(perms, WebFetchTool)
+    if (wholeToolAsk && !shouldWebFetchAllowRulesSkipAsk()) {
+      return false
+    }
+    const wholeToolAllow = toolAlwaysAllowedRule(perms, WebFetchTool) !== null
+    for (const url of urls) {
+      const parsed = WebFetchTool.inputSchema.safeParse({
+        url,
+        prompt: '',
+      })
+      if (!parsed.success) return false
+      const decision = await WebFetchTool.checkPermissions(
+        parsed.data,
+        input.context,
+      )
+      if (decision.behavior === 'deny' || decision.behavior === 'ask') {
+        return false
+      }
+      if (decision.behavior === 'allow') {
+        continue
+      }
+      if (!wholeToolAllow) {
+        return false
+      }
+    }
+    return true
+  } catch {
+    return false
+  }
 }
 
 /**

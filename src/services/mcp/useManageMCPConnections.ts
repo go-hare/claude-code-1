@@ -122,6 +122,9 @@ import {
   CHANNEL_PERMISSION_METHOD,
   ChannelMessageParamsSchema,
   ChannelPermissionParamsSchema,
+  discardEarlyChannelBuffer,
+  drainEarlyChannelMessages,
+  drainEarlyChannelPermissions,
   findChannelEntry,
   gateChannelServer,
   isChannelGateHardRevocation,
@@ -1316,34 +1319,44 @@ export function useManageMCPConnections(
           const registerInboundHandlers = () => {
             // densable N(): add to g.current then bind handlers.
             channelRegisteredServersRef.current.add(client.name)
+            const handleChannelMessage = async (params: {
+              content: string
+              meta?: Record<string, string>
+            }) => {
+              const { content, meta } = params
+              logMCPDebug(
+                client.name,
+                `notifications/claude/channel: ${content.slice(0, 80)}`,
+              )
+              logEvent('tengu_mcp_channel_message', {
+                content_length: content.length,
+                meta_key_count: Object.keys(meta ?? {}).length,
+                entry_kind:
+                  entry?.kind as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+                is_dev: entry?.dev ?? false,
+                plugin: pluginId,
+              })
+              enqueue({
+                mode: 'prompt',
+                value: wrapChannelMessage(client.name, content, meta),
+                priority: 'next',
+                isMeta: true,
+                origin: { kind: 'channel', server: client.name },
+                skipSlashCommands: true,
+                skipAttachments: true,
+              })
+            }
             client.client.setNotificationHandler(
               CHANNEL_MESSAGE_METHOD,
               { params: ChannelMessageParamsSchema() },
-              async params => {
-                const { content, meta } = params
-                logMCPDebug(
-                  client.name,
-                  `notifications/claude/channel: ${content.slice(0, 80)}`,
-                )
-                logEvent('tengu_mcp_channel_message', {
-                  content_length: content.length,
-                  meta_key_count: Object.keys(meta ?? {}).length,
-                  entry_kind:
-                    entry?.kind as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-                  is_dev: entry?.dev ?? false,
-                  plugin: pluginId,
-                })
-                enqueue({
-                  mode: 'prompt',
-                  value: wrapChannelMessage(client.name, content, meta),
-                  priority: 'next',
-                  isMeta: true,
-                  origin: { kind: 'channel', server: client.name },
-                  skipSlashCommands: true,
-                  skipAttachments: true,
-                })
-              },
+              handleChannelMessage,
             )
+            // Official 2.1.347 (#532): drain any channel messages that arrived
+            // before tools/list finished and handlers were attached.
+            const earlyMessages = drainEarlyChannelMessages(client.client)
+            for (const msg of earlyMessages) {
+              void handleChannelMessage(msg)
+            }
             // Permission-reply handler — separate event, separate
             // capability. densable s3r (truthy). Server parses the
             // user's reply and emits {request_id, behavior}.
@@ -1353,23 +1366,33 @@ export function useManageMCPConnections(
                 'claude/channel/permission',
               )
             ) {
+              const handleChannelPermission = async (params: {
+                request_id: string
+                behavior: 'allow' | 'deny'
+              }) => {
+                const { request_id, behavior } = params
+                const resolved =
+                  channelPermCallbacksRef.current?.resolve(
+                    request_id,
+                    behavior,
+                    client.name,
+                  ) ?? false
+                logMCPDebug(
+                  client.name,
+                  `notifications/claude/channel/permission: ${request_id} → ${behavior} (${resolved ? 'matched pending' : 'no pending entry — stale or unknown ID'})`,
+                )
+              }
               client.client.setNotificationHandler(
                 CHANNEL_PERMISSION_METHOD,
                 { params: ChannelPermissionParamsSchema() },
-                async params => {
-                  const { request_id, behavior } = params
-                  const resolved =
-                    channelPermCallbacksRef.current?.resolve(
-                      request_id,
-                      behavior,
-                      client.name,
-                    ) ?? false
-                  logMCPDebug(
-                    client.name,
-                    `notifications/claude/channel/permission: ${request_id} → ${behavior} (${resolved ? 'matched pending' : 'no pending entry — stale or unknown ID'})`,
-                  )
-                },
+                handleChannelPermission,
               )
+              const earlyPerms = drainEarlyChannelPermissions(client.client)
+              for (const perm of earlyPerms) {
+                void handleChannelPermission(perm)
+              }
+            } else {
+              discardEarlyChannelBuffer(client.client)
             }
           }
           switch (gate.action) {
@@ -1387,6 +1410,7 @@ export function useManageMCPConnections(
               )
               if (hard) {
                 channelRegisteredServersRef.current.delete(client.name)
+                discardEarlyChannelBuffer(client.client)
                 client.client.removeNotificationHandler(
                   'notifications/claude/channel',
                 )
@@ -1401,6 +1425,14 @@ export function useManageMCPConnections(
                 registerInboundHandlers()
                 inboundRegistered = true
                 break
+              } else {
+                discardEarlyChannelBuffer(client.client)
+                client.client.removeNotificationHandler(
+                  'notifications/claude/channel',
+                )
+                client.client.removeNotificationHandler(
+                  CHANNEL_PERMISSION_METHOD,
+                )
               }
               logMCPDebug(
                 client.name,

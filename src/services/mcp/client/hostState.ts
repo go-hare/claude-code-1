@@ -790,7 +790,7 @@ export function clearRemovedMcpServersTracking(): void {
 }
 
 export async function ensureConnectedClient(
-  client: ConnectedMCPServer | CachedMCPServer,
+  client: MCPServerConnection,
   opts?: EnsureConnectedClientOpts,
 ): Promise<ConnectedMCPServer> {
   // Official 2.1.326 #80: Never reconnect or report needs-auth for a server
@@ -817,7 +817,13 @@ export async function ensureConnectedClient(
     | undefined
 
   // #2052: Never reuse a superseded dial left behind by a remove + re-add.
-  if (isSupersededMcpDial(cachedDial)) {
+  // #69 (2.1.354): Also evict stale/failed cached dials on explicit
+  // `forceReconnect` or when recovering from a `failed` client state.
+  if (
+    opts?.forceReconnect ||
+    client.type === 'failed' ||
+    isSupersededMcpDial(cachedDial)
+  ) {
     evictMcpMemoCaches(key, client.name)
   }
 

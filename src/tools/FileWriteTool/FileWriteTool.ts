@@ -54,6 +54,7 @@ import { lazySchema } from 'src/utils/lazySchema.js'
 import { logError } from 'src/utils/log.js'
 import { stampNewMemoryContent } from 'src/memdir/stampNewMemoryContent.js'
 import {
+  isAutoMemPath,
   isAutoMemoryWriteBlocked,
   MEMORY_PAUSED_THIS_SESSION_MESSAGE,
 } from 'src/memdir/paths.js'
@@ -643,10 +644,29 @@ export const FileWriteTool = buildTool({
           })
         }
 
+        if (readTimestamp.refreshedBehindModel === true) {
+          return {
+            result: false,
+            message:
+              'File has been modified since read, either by the user or by a linter. Read it again before attempting to write it.',
+            errorCode: 3,
+          }
+        }
+
         // Reuse mtime from the stat above — avoids a redundant statSync via
         // getFileModificationTime.
+        // Official 2.1.347 (#535): for auto-memory files (e.g. MEMORY.md), also
+        // check content equality even when mtime did not advance (same-ms write
+        // from another session) so lines added concurrently are never overwritten.
         const lastWriteTime = Math.floor(fileMtimeMs)
-        if (lastWriteTime > readTimestamp.timestamp) {
+        const shouldCheckSameMsMemoryConflict =
+          lastWriteTime <= readTimestamp.timestamp &&
+          isAutoMemPath(fullFilePath) &&
+          isFullEnoughFileRead(readTimestamp)
+        if (
+          lastWriteTime > readTimestamp.timestamp ||
+          shouldCheckSameMsMemoryConflict
+        ) {
           let contentUnchanged = false
           if (isFullEnoughFileRead(readTimestamp)) {
             try {

@@ -1,16 +1,51 @@
 import { LRUCache } from 'lru-cache'
+import { getIsNonInteractiveSession } from '../bootstrap/state.js'
 import type { Command } from '../commands.js'
 import { normalizeNameForMCP } from '../services/mcp/normalization.js'
 import type { MCPServerConnection } from '../services/mcp/types.js'
 import { errorMessage } from '../utils/errors.js'
 import { parseFrontmatter } from '../utils/frontmatterParser.js'
 import { logMCPDebug, logMCPError } from '../utils/log.js'
+import { type APIProvider, getAPIProvider } from '../utils/model/providers.js'
 import { recursivelySanitizeUnicode } from '../utils/sanitization.js'
 import { getBootstrapSessionHost, HostSlot } from '../utils/sessionHost.js'
+import { getSettingsForSource } from '../utils/settings/settings.js'
 import { getMCPSkillBuilders } from './mcpSkillBuilders.js'
 
 const SKILL_URI_PREFIX = 'skill://'
 const MCP_FETCH_CACHE_SIZE = 20
+
+/**
+ * Official 2.1.347 (#519) & 2.1.353 (#147): Skills from MCP servers are GA by
+ * default on first-party Anthropic, and enabled on Bedrock, Vertex, Foundry,
+ * and other third-party clouds (not in `claude -p` / non-interactive mode) when
+ * `disableDirectMcpSkills` is explicitly `false` in managed (`policySettings`)
+ * settings. Setting `disableDirectMcpSkills: true` in managed settings turns
+ * them off everywhere.
+ */
+export function isMcpSkillsEnabled(options?: {
+  provider?: APIProvider
+  isNonInteractive?: boolean
+  managedDisableDirectMcpSkills?: boolean
+}): boolean {
+  const managedDisable =
+    options && 'managedDisableDirectMcpSkills' in options
+      ? options.managedDisableDirectMcpSkills
+      : getSettingsForSource('policySettings')?.disableDirectMcpSkills
+  if (managedDisable === true) {
+    return false
+  }
+  const provider = options?.provider ?? getAPIProvider()
+  if (provider === 'firstParty') {
+    return true
+  }
+  const isNonInteractive =
+    options?.isNonInteractive ?? getIsNonInteractiveSession()
+  if (isNonInteractive) {
+    return false
+  }
+  return managedDisable === false
+}
 
 export type McpSkillsCache = {
   get: (key: string) => Promise<Command[]> | undefined
@@ -166,6 +201,9 @@ async function fetchMcpSkillsForClientImpl(
   signal: AbortSignal | undefined,
   cache: HostMcpSkillsBackingCache,
 ): Promise<Command[]> {
+  if (!isMcpSkillsEnabled()) {
+    return []
+  }
   if (client.type !== 'connected') {
     getHostMcpSkillsState().lastGoodSkills.delete(client.name)
     return []

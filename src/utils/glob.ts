@@ -3,7 +3,10 @@ import { availableParallelism } from 'os'
 import { basename, dirname, isAbsolute, join, sep } from 'path'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from 'src/services/analytics/growthbook.js'
 import type { ToolPermissionContext } from '../Tool.js'
+import { isInterruptAbortReason } from './abortController.js'
 import { isEnvTruthy } from './envUtils.js'
+import { isENOENT } from './errors.js'
+import { getFsImplementation } from './fsOperations.js'
 import { takeApprovedFileToolPath } from './fileToolApprovedOpen.js'
 import { isUncOrNtObjectPath } from './path.js'
 import { getPlatform } from './platform.js'
@@ -365,7 +368,12 @@ export async function glob(
   { limit, offset }: { limit: number; offset: number },
   abortSignal: AbortSignal,
   toolPermissionContext: ToolPermissionContext,
-): Promise<{ files: string[]; truncated: boolean; timedOut?: boolean }> {
+): Promise<{
+  files: string[]
+  truncated: boolean
+  timedOut?: boolean
+  stoppedByMessage?: boolean
+}> {
   let searchDir = cwd
   let searchPattern = filePattern
   let maxDepth: number | undefined
@@ -403,7 +411,32 @@ export async function glob(
 
   const approved = takeApprovedFileToolPath(searchDir)
   const root = await openSearchRoot(searchDir, approved)
-  if (!root) return { files: [], truncated: false }
+  if (!root) {
+    // Official 2.1.353 (#203): if the session folder or target path does not
+    // exist on disk (e.g. deleted CWD or missing directory), report an error
+    // instead of silently returning "No files found".
+    if (searchDir === cwd) {
+      throw new Error(`Directory does not exist: ${searchDir}`)
+    }
+    return { files: [], truncated: false }
+  }
+  // Official 2.1.353 (#203): validateInput skips stat on UNC/network/WSL paths
+  // before permission approval to avoid NTLM leaks. After approval, check that
+  // the path exists so non-existent network/WSL folders error instead of
+  // returning "No files found".
+  if (searchDir.startsWith('\\\\') || searchDir.startsWith('//')) {
+    try {
+      const stats = await getFsImplementation().stat(searchDir)
+      if (!stats.isDirectory()) {
+        throw new Error(`Path is not a directory: ${searchDir}`)
+      }
+    } catch (e: unknown) {
+      if (isENOENT(e)) {
+        throw new Error(`Directory does not exist: ${searchDir}`)
+      }
+      throw e
+    }
+  }
 
   // Official 2.1.334 (#514): strip leading `./` from relative glob patterns.
   const normalizedPattern = normalizeLeadingDotSlashGlob(searchPattern, root)
@@ -513,6 +546,13 @@ export async function glob(
 
   const truncated = absolutePaths.length > offset + limit
   const files = absolutePaths.slice(offset, offset + limit)
+  const stoppedByMessage =
+    abortSignal.aborted && isInterruptAbortReason(abortSignal.reason)
 
-  return { files, truncated, ...(timedOut ? { timedOut: true } : {}) }
+  return {
+    files,
+    truncated,
+    ...(timedOut ? { timedOut: true } : {}),
+    ...(stoppedByMessage ? { stoppedByMessage: true } : {}),
+  }
 }

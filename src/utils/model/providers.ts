@@ -197,18 +197,47 @@ export function classifyClassifierProviderKind(
 
 const AWS_REGION_RE = '[a-z]{2,4}(?:-[a-z]{2,5})?-[a-z]+-\\d+'
 const BEDROCK_DOMAINS_RE =
-  'amazonaws\\.com|api\\.aws|amazonaws\\.com\\.cn|amazonaws\\.eu|c2s\\.ic\\.gov|sc2s\\.sgov\\.gov|cloud\\.adc-e\\.uk|csp\\.hci\\.ic\\.gov'
+  'amazonaws\\.com|amazonaws-us-gov\\.com|api\\.aws|amazonaws\\.com\\.cn|amazonaws\\.eu|c2s\\.ic\\.gov|sc2s\\.sgov\\.gov|cloud\\.adc-e\\.uk|csp\\.hci\\.ic\\.gov'
 const BEDROCK_OWN_HOST_RE = new RegExp(
   `^(?:vpce-[a-z0-9-]+\\.)?bedrock(?:-runtime)?(?:-fips)?\\.${AWS_REGION_RE}\\.(?:vpce\\.)?(?:${BEDROCK_DOMAINS_RE})$`,
 )
 const BEDROCK_COMMERCIAL_HOST_RE = new RegExp(
   `\\.(?!us-gov-)${AWS_REGION_RE}\\.(?:vpce\\.)?(?:amazonaws\\.com|api\\.aws)$`,
 )
+const BEDROCK_GOVCLOUD_HOST_RE =
+  /^(?:vpce-[a-z0-9-]+\.)?bedrock(?:-runtime)?(?:-fips)?\.us-gov-[a-z]+-\d+\.(?:vpce\.)?(?:amazonaws\.com|amazonaws-us-gov\.com|api\.aws)$|(?:^|\.)amazonaws-us-gov\.com$/
 
 /**
- * Official z5r() (2.1.309 #1154) — true when ANTHROPIC_BEDROCK_BASE_URL is unset
- * or points to a commercial HTTPS AWS Bedrock endpoint (e.g.
- * https://bedrock-runtime.<region>.amazonaws.com).
+ * Official 2.1.346 (#658): true when `ANTHROPIC_BEDROCK_BASE_URL` names an AWS
+ * GovCloud host (e.g. `*.amazonaws-us-gov.com` or `bedrock-runtime.us-gov-*.amazonaws.com`),
+ * or when no custom base URL is set and the AWS region is a `us-gov-*` GovCloud region.
+ */
+export function isGovCloudBedrockEndpoint(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const url = env.ANTHROPIC_BEDROCK_BASE_URL?.trim()
+  if (!url) {
+    const region = (env.AWS_REGION || env.AWS_DEFAULT_REGION || '')
+      .trim()
+      .toLowerCase()
+    return region.startsWith('us-gov-')
+  }
+  let parsed: URL
+  try {
+    parsed = new URL(url)
+  } catch {
+    return false
+  }
+  if (parsed.protocol !== 'https:') return false
+  const hostname = parsed.hostname.toLowerCase().replace(/\.$/, '')
+  return BEDROCK_GOVCLOUD_HOST_RE.test(hostname)
+}
+
+/**
+ * Official z5r() (2.1.309 #1154) + 2.1.346 (#658) — true when
+ * ANTHROPIC_BEDROCK_BASE_URL is unset or points to a commercial or AWS GovCloud
+ * HTTPS Bedrock endpoint (e.g. https://bedrock-runtime.<region>.amazonaws.com
+ * or https://bedrock-runtime.us-gov-west-1.amazonaws-us-gov.com).
  */
 export function isGenuineBedrockEndpoint(
   env: NodeJS.ProcessEnv = process.env,
@@ -224,8 +253,9 @@ export function isGenuineBedrockEndpoint(
   const hostname = parsed.hostname.toLowerCase().replace(/\.$/, '')
   return (
     parsed.protocol === 'https:' &&
-    BEDROCK_OWN_HOST_RE.test(hostname) &&
-    BEDROCK_COMMERCIAL_HOST_RE.test(hostname)
+    ((BEDROCK_OWN_HOST_RE.test(hostname) &&
+      BEDROCK_COMMERCIAL_HOST_RE.test(hostname)) ||
+      BEDROCK_GOVCLOUD_HOST_RE.test(hostname))
   )
 }
 

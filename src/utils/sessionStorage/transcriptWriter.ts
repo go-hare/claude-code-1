@@ -210,7 +210,12 @@ export function warnTranscriptWriteFailureInPrint(
   warnedPrintTranscriptWriteFailure = true
   const writeStderr =
     opts?.writeStderr ?? ((s: string) => process.stderr.write(s))
-  const pathPart = opts?.filePath ? ` (${opts.filePath})` : ''
+  const folder = opts?.filePath ? dirname(opts.filePath) : undefined
+  const pathPart = opts?.filePath
+    ? folder && folder !== '.'
+      ? ` in ${folder} (${opts.filePath})`
+      : ` (${opts.filePath})`
+    : ''
   writeStderr(
     `Warning: Could not save session transcript${pathPart}: ${errMsg}\n`,
   )

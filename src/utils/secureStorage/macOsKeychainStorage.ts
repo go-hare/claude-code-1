@@ -40,7 +40,22 @@ const SECURITY_STDIN_LINE_LIMIT = 4096 - 64
 export const macOsKeychainStorage = {
   name: 'keychain',
   read(): SecureStorageData | null {
-    const prev = keychainCacheState.cache
+    const storageServiceName = getMacOsKeychainStorageServiceName(
+      CREDENTIALS_SERVICE_SUFFIX,
+    )
+    const rawPrev = keychainCacheState.cache
+    // Official 2.1.353 (#198): if CLAUDE_CONFIG_DIR changed (e.g. applied from
+    // settings.env after startup keychain prefetch), invalidate the stale entry.
+    const serviceChanged =
+      rawPrev.serviceName !== undefined &&
+      rawPrev.serviceName !== null &&
+      rawPrev.serviceName !== storageServiceName
+    if (serviceChanged) {
+      clearKeychainCache()
+    }
+    const prev = serviceChanged
+      ? { data: null, cachedAt: 0, serviceName: null }
+      : rawPrev
     if (Date.now() - prev.cachedAt < KEYCHAIN_CACHE_TTL_MS) {
       return prev.data
     }
@@ -54,9 +69,6 @@ export const macOsKeychainStorage = {
     }
 
     try {
-      const storageServiceName = getMacOsKeychainStorageServiceName(
-        CREDENTIALS_SERVICE_SUFFIX,
-      )
       const username = getUsername()
       const result = execSyncWithDefaults_DEPRECATED(
         `security find-generic-password -a "${username}" -w -s "${storageServiceName}"`,
@@ -65,7 +77,11 @@ export const macOsKeychainStorage = {
       if (result) {
         const data = jsonParse(result)
         keychainCacheState.keychainHoldsItem = true
-        keychainCacheState.cache = { data, cachedAt: Date.now() }
+        keychainCacheState.cache = {
+          data,
+          cachedAt: Date.now(),
+          serviceName: storageServiceName,
+        }
         return data
       }
     } catch (_e) {
@@ -82,14 +98,35 @@ export const macOsKeychainStorage = {
       logForDebugging('[keychain] read failed; serving stale cache', {
         level: 'warn',
       })
-      keychainCacheState.cache = { data: prev.data, cachedAt: Date.now() }
+      keychainCacheState.cache = {
+        data: prev.data,
+        cachedAt: Date.now(),
+        serviceName: storageServiceName,
+      }
       return prev.data
     }
-    keychainCacheState.cache = { data: null, cachedAt: Date.now() }
+    keychainCacheState.cache = {
+      data: null,
+      cachedAt: Date.now(),
+      serviceName: storageServiceName,
+    }
     return null
   },
   async readAsync(): Promise<SecureStorageData | null> {
-    const prev = keychainCacheState.cache
+    const storageServiceName = getMacOsKeychainStorageServiceName(
+      CREDENTIALS_SERVICE_SUFFIX,
+    )
+    const rawPrev = keychainCacheState.cache
+    const serviceChanged =
+      rawPrev.serviceName !== undefined &&
+      rawPrev.serviceName !== null &&
+      rawPrev.serviceName !== storageServiceName
+    if (serviceChanged) {
+      clearKeychainCache()
+    }
+    const prev = serviceChanged
+      ? { data: null, cachedAt: 0, serviceName: null }
+      : rawPrev
     if (Date.now() - prev.cachedAt < KEYCHAIN_CACHE_TTL_MS) {
       return prev.data
     }
@@ -125,12 +162,17 @@ export const macOsKeychainStorage = {
           keychainCacheState.cache = {
             data: prev.data,
             cachedAt: Date.now(),
+            serviceName: storageServiceName,
           }
         }
         return prev.data
       }
       const next = data ?? prev.data
-      keychainCacheState.cache = { data: next, cachedAt: Date.now() }
+      keychainCacheState.cache = {
+        data: next,
+        cachedAt: Date.now(),
+        serviceName: storageServiceName,
+      }
       keychainCacheState.lastReadFailure = null
       return next
     })

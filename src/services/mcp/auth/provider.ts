@@ -66,6 +66,8 @@ import {
   oauthErrorCodeOf,
   parseWwwAuthenticateBearer,
   redactSensitiveUrlParams,
+  stripSyntheticTrailingSlashFromAuthUrl,
+  wrapFetchStripTrailingSlashResource,
 } from './errorsAndKeys.js'
 import {
   assertSafeOAuthMetadataEndpoints,
@@ -772,8 +774,16 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
         return
       }
 
+      // Official 2.1.354 (#66): strip synthetic trailing slash from `resource`
+      // parameter so Microsoft Entra ID resource/audience matching succeeds
+      // when the configured MCP server URL has no trailing slash.
+      const effectiveAuthUrl = stripSyntheticTrailingSlashFromAuthUrl(
+        authorizationUrl,
+        this.serverConfig.url,
+      )
+
       // Validate URL scheme for security
-      const urlString = authorizationUrl.toString()
+      const urlString = effectiveAuthUrl.toString()
       if (
         !urlString.startsWith('http://') &&
         !urlString.startsWith('https://')
@@ -1220,6 +1230,10 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
           return undefined
         }
 
+        const refreshFetch = wrapFetchStripTrailingSlashResource(
+          authFetch,
+          this.serverConfig.url,
+        )
         const newTokens = await sdkRefreshAuthorization(
           new URL(this.serverConfig.url),
           {
@@ -1227,7 +1241,7 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
             clientInformation: refreshClientInfo,
             refreshToken,
             resource: new URL(this.serverConfig.url),
-            fetchFn: authFetch,
+            fetchFn: refreshFetch,
           },
         )
 

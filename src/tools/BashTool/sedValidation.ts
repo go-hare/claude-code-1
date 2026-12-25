@@ -240,6 +240,88 @@ function isSubstitutionCommand(
 }
 
 /**
+ * Official 2.1.346 (#629): returns true when a `sed` invocation only READS its
+ * file operands (prints transformed output to stdout) rather than editing files
+ * in-place (`-i` / `--in-place`) or writing/executing via dangerous sed
+ * commands (`w`/`W`/`e`/`E`) or loading an uninspected external `-f` script.
+ * Used by `pathValidation.ts` so `sed` reading from skill/agent/command or
+ * `--plugin-dir` folders does not trigger an edit/write permission prompt.
+ */
+export function isSedReadOnlyFileOperation(command: string): boolean {
+  const normalized = normalizeSedSubcommand(command)
+  if (normalized === null) return false
+
+  const sedMatch = normalized.match(/^\s*sed\s+/)
+  if (!sedMatch) return false
+
+  const withoutSed = normalized.slice(sedMatch[0].length)
+  const parseResult = tryParseShellCommand(withoutSed)
+  if (!parseResult.success) return false
+
+  let sawDoubleDash = false
+  for (let i = 0; i < parseResult.tokens.length; i++) {
+    const tok = parseResult.tokens[i]
+    if (typeof tok !== 'string') continue
+    if (!sawDoubleDash && tok === '--') {
+      sawDoubleDash = true
+      continue
+    }
+    if (sawDoubleDash || !tok.startsWith('-') || tok === '-') {
+      continue
+    }
+    if (
+      tok === '-i' ||
+      tok === '--in-place' ||
+      tok.startsWith('--in-place=') ||
+      tok.startsWith('-i')
+    ) {
+      return false
+    }
+    if (
+      tok === '-f' ||
+      tok === '--file' ||
+      tok.startsWith('--file=') ||
+      tok.startsWith('-f')
+    ) {
+      return false
+    }
+    if (
+      (tok === '-e' || tok === '--expression') &&
+      i + 1 < parseResult.tokens.length
+    ) {
+      i++
+      continue
+    }
+    if (!tok.startsWith('--') && tok.length > 2) {
+      // Combined short flags like -ni, -Ei, -nf
+      const flagChars = tok.slice(1)
+      if (flagChars.includes('i') || flagChars.includes('f')) {
+        return false
+      }
+      if (flagChars.endsWith('e') && i + 1 < parseResult.tokens.length) {
+        i++
+      }
+    }
+  }
+
+  let expressions: string[]
+  try {
+    expressions = extractSedExpressions(normalized)
+  } catch {
+    return false
+  }
+  if (expressions.length === 0) return false
+  for (const expr of expressions) {
+    for (const part of expr.split(';')) {
+      if (containsDangerousOperations(part.trim())) {
+        return false
+      }
+    }
+  }
+  return true
+}
+
+/**
  * Checks if a sed command is allowed by the allowlist.
  * The allowlist patterns themselves are strict enough to reject dangerous operations.
  * @param command The sed command to check

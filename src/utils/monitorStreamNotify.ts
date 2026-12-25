@@ -18,6 +18,7 @@ import {
   type SubconversationAlsContext,
 } from './sessionRoot.js'
 import { plural } from './stringUtils.js'
+import type { BashTaskStopCause } from './bashTaskDelivery.js'
 
 /** densable `pnt` */
 export const MONITOR_EVENT_LABEL = 'Monitor event:'
@@ -390,7 +391,7 @@ export type MonitorTerminalNotification = {
   status: string
   summary: string
   outputFile?: string
-  stopCause?: 'memory_pressure' | 'deadline'
+  stopCause?: BashTaskStopCause
   snapshot?: unknown
 }
 

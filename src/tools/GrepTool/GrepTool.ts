@@ -8,6 +8,7 @@ import {
   type ToolResult,
   type ValidationResult,
 } from 'src/Tool.js'
+import { isInterruptAbortReason } from 'src/utils/abortController.js'
 import { getCwd } from 'src/utils/cwd.js'
 import { isENOENT } from 'src/utils/errors.js'
 import { FILE_NOT_FOUND_CWD_NOTE, suggestPathUnderCwd } from 'src/utils/file.js'
@@ -170,6 +171,11 @@ function formatLimitInfo(
   return parts.join(', ')
 }
 
+export const GREP_STOPPED_BY_MESSAGE_EMPTY =
+  'The search stopped before it finished, because a new message interrupted it. It is incomplete: no results are shown, but matches may exist.'
+export const GREP_STOPPED_BY_MESSAGE_PARTIAL =
+  'The search stopped before it finished, because a new message interrupted it. Results are partial; more matches may exist.'
+
 const outputSchema = lazySchema(() =>
   z.object({
     mode: z.enum(['content', 'files_with_matches', 'count']).optional(),
@@ -180,6 +186,7 @@ const outputSchema = lazySchema(() =>
     numMatches: z.number().optional(), // For count mode
     appliedLimit: z.number().optional(), // The limit that was applied (if any)
     appliedOffset: z.number().optional(), // The offset that was applied
+    stoppedByMessage: z.boolean().optional(), // Official 2.1.354 (#85): interrupted by Send now
   }),
 )
 type OutputSchema = ReturnType<typeof outputSchema>
@@ -328,15 +335,26 @@ export const GrepTool = buildTool({
       numMatches,
       appliedLimit,
       appliedOffset,
+      stoppedByMessage,
     },
     toolUseID,
   ) {
     if (mode === 'content') {
       const limitInfo = formatLimitInfo(appliedLimit, appliedOffset)
+      if (!content && stoppedByMessage) {
+        return {
+          tool_use_id: toolUseID,
+          type: 'tool_result',
+          content: GREP_STOPPED_BY_MESSAGE_EMPTY,
+        }
+      }
       const resultContent = content || 'No matches found'
-      const finalContent = limitInfo
+      const withLimit = limitInfo
         ? `${resultContent}\n\n[Showing results with pagination = ${limitInfo}]`
         : resultContent
+      const finalContent = stoppedByMessage
+        ? `${GREP_STOPPED_BY_MESSAGE_PARTIAL}\n\n${withLimit}`
+        : withLimit
       return {
         tool_use_id: toolUseID,
         type: 'tool_result',
@@ -346,14 +364,24 @@ export const GrepTool = buildTool({
 
     if (mode === 'count') {
       const limitInfo = formatLimitInfo(appliedLimit, appliedOffset)
+      if (!content && stoppedByMessage) {
+        return {
+          tool_use_id: toolUseID,
+          type: 'tool_result',
+          content: GREP_STOPPED_BY_MESSAGE_EMPTY,
+        }
+      }
       const rawContent = content || 'No matches found'
       const matches = numMatches ?? 0
       const files = numFiles ?? 0
       const summary = `\n\nFound ${matches} total ${matches === 1 ? 'occurrence' : 'occurrences'} across ${files} ${files === 1 ? 'file' : 'files'}.${limitInfo ? ` with pagination = ${limitInfo}` : ''}`
+      const prefix = stoppedByMessage
+        ? `${GREP_STOPPED_BY_MESSAGE_PARTIAL}\n\n`
+        : ''
       return {
         tool_use_id: toolUseID,
         type: 'tool_result',
-        content: rawContent + summary,
+        content: prefix + rawContent + summary,
       }
     }
 
@@ -363,7 +391,9 @@ export const GrepTool = buildTool({
       return {
         tool_use_id: toolUseID,
         type: 'tool_result',
-        content: 'No files found',
+        content: stoppedByMessage
+          ? GREP_STOPPED_BY_MESSAGE_EMPTY
+          : 'No files found',
       }
     }
     // head_limit has already been applied in call() method, so just show all filenames
@@ -371,7 +401,9 @@ export const GrepTool = buildTool({
     return {
       tool_use_id: toolUseID,
       type: 'tool_result',
-      content: result,
+      content: stoppedByMessage
+        ? `${GREP_STOPPED_BY_MESSAGE_PARTIAL}\n\n${result}`
+        : result,
     }
   },
   create(deps: ToolDeps) {
@@ -402,10 +434,12 @@ export const GrepTool = buildTool({
           }
         }
         const { path } = input
-        // If path is provided, validate that it exists
+        const fs = getFsImplementation()
+        const effectiveCwd = getEffectiveCwd()
+        // If path is provided, validate that it exists; otherwise also validate
+        // the session's working folder (#203) so deleted CWDs report an error
+        // instead of silently returning "No files found".
         if (path) {
-          const fs = getFsImplementation()
-          const effectiveCwd = getEffectiveCwd()
           const absolutePath = expandPath(path, deps.cwd?.())
 
           // SECURITY: Skip filesystem operations for UNC paths to prevent NTLM credential leaks.
@@ -435,6 +469,22 @@ export const GrepTool = buildTool({
               }
             }
             throw e
+          }
+        } else if (
+          effectiveCwd &&
+          !effectiveCwd.startsWith('\\\\') &&
+          !effectiveCwd.startsWith('//')
+        ) {
+          try {
+            await fs.stat(effectiveCwd)
+          } catch (e: unknown) {
+            if (isENOENT(e)) {
+              return {
+                result: false,
+                message: `Directory does not exist: ${effectiveCwd}.`,
+                errorCode: 1,
+              }
+            }
           }
         }
 
@@ -486,6 +536,23 @@ export const GrepTool = buildTool({
           'read',
         )
         const root = await openSearchRoot(absolutePath, approved)
+        // Official 2.1.353 (#203): report missing session folder or non-existent
+        // network/WSL path instead of silently answering "No files found".
+        if (!root) {
+          throw new Error(`Path does not exist: ${path ?? effectiveCwd}`)
+        }
+        if (absolutePath.startsWith('\\\\') || absolutePath.startsWith('//')) {
+          try {
+            await getFsImplementation().stat(absolutePath)
+          } catch (e: unknown) {
+            if (isENOENT(e)) {
+              await root.close()
+              throw new Error(`Path does not exist: ${path ?? effectiveCwd}`)
+            }
+            await root.close()
+            throw e
+          }
+        }
 
         const args = [
           '--hidden',
@@ -698,6 +765,10 @@ export const GrepTool = buildTool({
           }
         }
 
+        const stoppedByMessage =
+          callCtx.signal.aborted &&
+          isInterruptAbortReason(callCtx.signal.reason)
+
         if (output_mode === 'content') {
           // Official 2.1.327 (#414, SEA `zns`/`mHn`): sort content results by file
           // path before paging with head_limit & offset so pages never repeat or
@@ -751,6 +822,7 @@ export const GrepTool = buildTool({
             numLines: finalLines.length,
             ...(appliedLimit !== undefined && { appliedLimit }),
             ...(offset > 0 && { appliedOffset: offset }),
+            ...(stoppedByMessage ? { stoppedByMessage: true } : {}),
           }
           return { data: output }
         }
@@ -801,6 +873,7 @@ export const GrepTool = buildTool({
             numMatches: totalMatches,
             ...(appliedLimit !== undefined && { appliedLimit }),
             ...(offset > 0 && { appliedOffset: offset }),
+            ...(stoppedByMessage ? { stoppedByMessage: true } : {}),
           }
           return { data: output }
         }
@@ -852,6 +925,7 @@ export const GrepTool = buildTool({
           numFiles: relativeMatches.length,
           ...(appliedLimit !== undefined && { appliedLimit }),
           ...(offset > 0 && { appliedOffset: offset }),
+          ...(stoppedByMessage ? { stoppedByMessage: true } : {}),
         }
 
         return {

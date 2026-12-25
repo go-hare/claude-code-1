@@ -80,6 +80,7 @@ const CONFIG_ROW_ID_TO_SETTINGS_KEY: Record<string, keyof SettingsJson> = {
   language: 'language',
   model: 'model',
   notifChannel: 'preferredNotifChannel',
+  showNotificationPreviews: 'showNotificationPreviews',
   outputStyle: 'outputStyle',
   permissionMode: 'permissions',
   precomputeCompactionEnabled: 'precomputeCompactionEnabled',

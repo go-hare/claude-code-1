@@ -31,7 +31,10 @@ import {
 import { getPlatform } from 'src/utils/platform.js'
 import { posixPathToWindowsPath } from 'src/utils/windowsPaths.js'
 import { stripSafeWrappers } from './bashPermissions/wrapperStripping.js'
-import { sedCommandIsAllowedByAllowlist } from './sedValidation.js'
+import {
+  isSedReadOnlyFileOperation,
+  sedCommandIsAllowedByAllowlist,
+} from './sedValidation.js'
 import type { BashToolInput } from './types.js'
 
 export type PathCommand =
@@ -1245,6 +1248,9 @@ function* validateCommandPathsGen(
   const cpMvOpts =
     command === 'cp' || command === 'mv' ? parseCpMvOptions(args) : []
   const targetDirectoryGiven = cpMvOpts.some(o => o.name === 't')
+  const explicitTargetDirs = cpMvOpts
+    .filter(o => o.name === 't' && o.value)
+    .map(o => o.value!)
   const cpSources =
     command === 'cp'
       ? targetDirectoryGiven
@@ -1257,57 +1263,26 @@ function* validateCommandPathsGen(
     command === 'cp'
       ? new Set(
           targetDirectoryGiven
-            ? extraCpMvTargets
+            ? [...explicitTargetDirs, ...extraCpMvTargets]
             : [...paths.slice(-1), ...extraCpMvTargets],
         )
       : null
 
-  // Official 2.1.326 #11 (`dn` / `gn` @295712100):
-  // Simple literal `cp` whose source path is covered ONLY by an `Edit` deny
-  // rule (and not a `Read` deny rule) must NOT be refused because `cp` only
-  // reads its source.
-  const isSimpleLiteralCp =
-    command === 'cp' &&
-    !compoundCommandHasCd &&
-    !targetDirectoryGiven &&
-    (astCmd === undefined ||
-      (normalizePathCommandName(astCmd.argv[0] ?? '') === 'cp' &&
-        astCmd.envVars.length === 0)) &&
-    args
-      .slice(0, Math.max(0, args.length - paths.length))
-      .every(f => /^(?:-[pfinv]+|--)$/.test(f)) &&
-    paths.every(p => /^(?!\d+$)[\w./][^*?[#^=]*$/.test(p))
-
+  // Official 2.1.326 #11 + 2.1.346 #629:
+  // `cp` only READS its source operands and only WRITES its destination
+  // operands. Validate `cp` source operands as `'read'` so reading from skill,
+  // agent, command, or `--plugin-dir` folders (or paths covered only by an
+  // `Edit` deny rule) never triggers an edit/write permission prompt, while
+  // `Read` deny rules on sources and all write/edit checks on destinations
+  // continue to apply.
   const validateSingleTarget = (
     p: string,
     isCpSource: boolean,
   ): ReturnType<typeof validatePath> => {
-    const writeCheck = validatePath(
-      p,
-      cwd,
-      toolPermissionContext,
-      operationType,
-    )
-    if (
-      !isSimpleLiteralCp ||
-      !isCpSource ||
-      writeCheck.allowed ||
-      writeCheck.decisionReason?.type !== 'rule'
-    ) {
-      return writeCheck
+    if (isCpSource) {
+      return validatePath(p, cwd, toolPermissionContext, 'read')
     }
-    // Check if the path passes write validation once deny rules are cleared;
-    // if so, the deny was an Edit deny rule — evaluate as a read instead so
-    // Read deny rules still block while Edit deny rules do not block cp source.
-    const withoutDeny = validatePath(
-      p,
-      cwd,
-      { ...toolPermissionContext, alwaysDenyRules: {} },
-      operationType,
-    )
-    return withoutDeny.allowed
-      ? validatePath(p, cwd, toolPermissionContext, 'read')
-      : withoutDeny
+    return validatePath(p, cwd, toolPermissionContext, operationType)
   }
 
   // Official #1850 + #11: explicit deny rules on any cp/mv destination target
@@ -1743,12 +1718,14 @@ function* validateSinglePathCommandGen(
     }
   }
 
-  // For read-only sed commands (e.g., sed -n '1,10p' file.txt),
-  // validate file paths as read operations instead of write operations.
-  // sed is normally classified as 'write' for path validation, but when the
-  // command is purely reading (line printing with -n), file args are read-only.
+  // For read-only sed commands (e.g., sed -n '1,10p' file.txt, or
+  // Official 2.1.346 #629: any non-in-place sed without dangerous w/e ops),
+  // validate file paths as read operations instead of write operations so
+  // reading skill/agent/command/--plugin-dir files never prompts to edit them.
   const operationTypeOverride =
-    baseCmd === 'sed' && sedCommandIsAllowedByAllowlist(strippedCmd)
+    baseCmd === 'sed' &&
+    (sedCommandIsAllowedByAllowlist(strippedCmd) ||
+      isSedReadOnlyFileOperation(strippedCmd))
       ? ('read' as FileOperationType)
       : undefined
 
@@ -1801,13 +1778,15 @@ function* validateSinglePathCommandArgvGen(
       message: `Command '${baseCmd}' is not a path-restricted command`,
     }
   }
-  // sed read-only override: use .text for the allowlist check since
-  // sedCommandIsAllowedByAllowlist takes a string. argv is already
-  // wrapper-stripped but .text is raw tree-sitter span (includes
+  // sed read-only override: use .text for the allowlist / read-only check since
+  // sedCommandIsAllowedByAllowlist & isSedReadOnlyFileOperation take a string.
+  // argv is already wrapper-stripped but .text is raw tree-sitter span (includes
   // `timeout 5 ` prefix), so strip here too.
+  const strippedSedText = baseCmd === 'sed' ? stripSafeWrappers(cmd.text) : ''
   const operationTypeOverride =
     baseCmd === 'sed' &&
-    sedCommandIsAllowedByAllowlist(stripSafeWrappers(cmd.text))
+    (sedCommandIsAllowedByAllowlist(strippedSedText) ||
+      isSedReadOnlyFileOperation(strippedSedText))
       ? ('read' as FileOperationType)
       : undefined
   const pathChecker = createPathCheckerGen(

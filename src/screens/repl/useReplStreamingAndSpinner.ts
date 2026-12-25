@@ -28,7 +28,12 @@ import type { DialogStore } from '../../dialog/index.js'
 import { isTipsModLoaded } from '../../plugins/bundled/tips.js'
 import type { RemoteSessionConfig } from '../../remote/RemoteSessionManager.js'
 import type { getElicitationCueBehindDraft } from '../../services/mcp/elicitationHandler.js'
-import { sendNotification } from '../../services/notifier.js'
+import { getCurrentSessionTitle } from '../../utils/sessionStorage.js'
+import { getSessionId } from '../../bootstrap/state.js'
+import {
+  extractReplyPreview,
+  sendNotification,
+} from '../../services/notifier.js'
 import { isQuotaAutoResumeArmed } from '../../services/quotaAutoResume.js'
 import type { AppState } from '../../state/AppStateStore.js'
 import {
@@ -425,10 +430,34 @@ export function useReplStreamingAndSpinner(params: {
       getIdleNotifThresholdMs: () =>
         getGlobalConfig().messageIdleNotifThresholdMs,
       sendIdleNotification: () => {
+        const sessionName = getCurrentSessionTitle(getSessionId())
+        const lastAssistant = [...messagesRef.current]
+          .reverse()
+          .find(m => m.type === 'assistant')
+        let rawReply: string | undefined
+        if (
+          lastAssistant &&
+          lastAssistant.type === 'assistant' &&
+          Array.isArray(lastAssistant.message?.content)
+        ) {
+          for (const block of lastAssistant.message.content) {
+            if (
+              block.type === 'text' &&
+              typeof block.text === 'string' &&
+              block.text.trim()
+            ) {
+              rawReply = block.text
+              break
+            }
+          }
+        }
+        const replyPreview = extractReplyPreview(rawReply)
         void sendNotification(
           {
             message: 'Claude is waiting for your input',
             notificationType: 'idle_prompt',
+            ...(sessionName ? { sessionName } : {}),
+            ...(replyPreview ? { replyPreview } : {}),
           },
           terminal,
         )

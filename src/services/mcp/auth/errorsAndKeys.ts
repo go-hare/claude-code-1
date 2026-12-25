@@ -316,6 +316,77 @@ export function isEntraLoginUrl(url: string | URL): boolean {
   }
 }
 
+/**
+ * Official 2.1.354 (#66): `new URL("https://host").toString()` appends a
+ * synthetic trailing slash (`"https://host/"`), which breaks Microsoft Entra ID
+ * resource/audience matching when the server URL has no trailing slash.
+ * Preserve explicit trailing slashes from `serverUrl`, and strip only a
+ * trailing slash that was not present on `serverUrl`.
+ */
+export function normalizeOAuthResourceUrl(
+  resourceUrl: string,
+  serverUrl?: string,
+): string {
+  if (!resourceUrl) return resourceUrl
+  if (serverUrl && serverUrl.endsWith('/')) {
+    return resourceUrl
+  }
+  return resourceUrl.endsWith('/') ? resourceUrl.slice(0, -1) : resourceUrl
+}
+
+/**
+ * Official 2.1.354 (#66): strip a synthetic trailing slash from the `resource`
+ * query parameter on an authorization URL when the configured MCP server URL
+ * did not end with `/` (e.g. Microsoft Entra ID).
+ */
+export function stripSyntheticTrailingSlashFromAuthUrl(
+  authorizationUrl: URL,
+  serverUrl: string,
+): URL {
+  const resource = authorizationUrl.searchParams.get('resource')
+  if (!resource) return authorizationUrl
+  const normalized = normalizeOAuthResourceUrl(resource, serverUrl)
+  if (normalized === resource) return authorizationUrl
+  const next = new URL(authorizationUrl.toString())
+  next.searchParams.set('resource', normalized)
+  return next
+}
+
+/**
+ * Official 2.1.354 (#66): wrap an OAuth fetch function so form-encoded token /
+ * refresh requests do not send a synthetic trailing slash in `resource` (added
+ * by `new URL(serverUrl).toString()`) when `serverUrl` has no trailing slash.
+ */
+export function wrapFetchStripTrailingSlashResource<
+  TFetch extends (input: string | URL, init?: RequestInit) => Promise<Response>,
+>(fetchFn: TFetch, serverUrl: string): TFetch {
+  if (serverUrl.endsWith('/')) return fetchFn
+  return (async (input: string | URL, init?: RequestInit) => {
+    if (init?.body instanceof URLSearchParams) {
+      const resource = init.body.get('resource')
+      if (resource && resource.endsWith('/')) {
+        const nextParams = new URLSearchParams(init.body)
+        nextParams.set(
+          'resource',
+          normalizeOAuthResourceUrl(resource, serverUrl),
+        )
+        return fetchFn(input, { ...init, body: nextParams })
+      }
+    } else if (
+      typeof init?.body === 'string' &&
+      init.body.includes('resource=')
+    ) {
+      const parsed = new URLSearchParams(init.body)
+      const resource = parsed.get('resource')
+      if (resource && resource.endsWith('/')) {
+        parsed.set('resource', normalizeOAuthResourceUrl(resource, serverUrl))
+        return fetchFn(input, { ...init, body: parsed.toString() })
+      }
+    }
+    return fetchFn(input, init)
+  }) as TFetch
+}
+
 export function hasStaticAuthHeader(
   config: McpSSEServerConfig | McpHTTPServerConfig,
 ): boolean {

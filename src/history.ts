@@ -1099,6 +1099,20 @@ async function logEntryToHistoryEntry(entry: LogEntry): Promise<HistoryEntry> {
     }
   }
 
+  // Official 2.1.348 (#453): restore in-session image pastes so pressing ↑ on
+  // a stopped or recently submitted prompt brings back its pasted image(s).
+  const preservedImages = getHistorySessionState().sessionImagePastes.get(
+    historySkipKey(entry),
+  )
+  if (preservedImages) {
+    for (const [id, img] of Object.entries(preservedImages)) {
+      const numId = Number(id)
+      if (!pastedContents[numId]) {
+        pastedContents[numId] = img
+      }
+    }
+  }
+
   return {
     display: entry.display,
     pastedContents,
@@ -1133,7 +1147,15 @@ type HistorySessionState = {
    * still marks skip so the soon-to-land disk line is filtered.
    */
   inFlightFlushEntries: Set<LogEntry> | null
+  /**
+   * Official 2.1.348 (#453): in-memory map retaining image PastedContents for
+   * current-session history entries (not written to history.jsonl) so ↑ recalls
+   * a stopped prompt together with its pasted image(s).
+   */
+  sessionImagePastes: Map<string, Record<number, PastedContent>>
 }
+
+const MAX_SESSION_IMAGE_HISTORY_ENTRIES = 50
 
 const historySessionStateSlot = new RootSessionSlot<HistorySessionState>(
   () => ({
@@ -1147,6 +1169,7 @@ const historySessionStateSlot = new RootSessionSlot<HistorySessionState>(
     lastAddWasDeduped: false,
     skippedHistoryKeys: new Set<string>(),
     inFlightFlushEntries: null,
+    sessionImagePastes: new Map<string, Record<number, PastedContent>>(),
   }),
 )
 
@@ -1364,10 +1387,16 @@ async function addToPromptHistory(
   }
 
   const storedPastedContents: Record<number, StoredPastedContent> = {}
+  const sessionImages: Record<number, PastedContent> = {}
+  let hasSessionImages = false
   if (entry.pastedContents) {
     for (const [id, content] of Object.entries(entry.pastedContents)) {
-      // Filter out images (they're stored separately in image-cache)
+      // Official 2.1.348 (#453): keep images out of history.jsonl on disk, but
+      // retain them in memory for the current session so ↑ recalls stopped
+      // prompts with their pasted image(s) intact.
       if (content.type === 'image') {
+        sessionImages[Number(id)] = content
+        hasSessionImages = true
         continue
       }
 
@@ -1403,6 +1432,16 @@ async function addToPromptHistory(
     timestamp: Date.now(),
     project,
     sessionId,
+  }
+
+  if (hasSessionImages) {
+    const imgKey = historySkipKey(logEntry)
+    state.sessionImagePastes.set(imgKey, sessionImages)
+    while (state.sessionImagePastes.size > MAX_SESSION_IMAGE_HISTORY_ENTRIES) {
+      const oldestKey = state.sessionImagePastes.keys().next().value
+      if (oldestKey === undefined) break
+      state.sessionImagePastes.delete(oldestKey)
+    }
   }
 
   state.pendingEntries.push(logEntry)
@@ -1745,6 +1784,7 @@ export function clearPendingHistoryEntries(): void {
   state.lastAddWasDeduped = false
   state.skippedHistoryKeys.clear()
   state.inFlightFlushEntries = null
+  state.sessionImagePastes.clear()
 }
 
 /**

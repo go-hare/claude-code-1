@@ -56,9 +56,11 @@ import { remoteHostSchemaProperty } from '../services/tools/remoteToolHost.js'
 import { createUserMessage } from './messages.js'
 import { getModelEagerInputStreamingSupport } from './model/modelCatalogCapabilities.js'
 import {
+  type APIProvider,
   getAPIProvider,
   isFirstPartyAnthropicBaseUrl,
   isGenuineBedrockEndpoint,
+  isGovCloudBedrockEndpoint,
 } from './model/providers.js'
 import {
   getFileReadIgnorePatterns,
@@ -106,6 +108,47 @@ export type CacheScope = 'global' | 'org'
 export type SystemPromptBlock = {
   text: string
   cacheScope: CacheScope | null
+}
+
+/**
+ * Official 2.1.309 (#1154) + 2.1.346 (#658): decide whether fine-grained tool
+ * streaming (`eager_input_streaming`) is enabled for the active provider/model.
+ * - `CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING=0` explicitly turns it off.
+ * - AWS GovCloud Bedrock (`ANTHROPIC_BEDROCK_BASE_URL` on `*.amazonaws-us-gov.com`
+ *   or `us-gov-*`, or `AWS_REGION=us-gov-*`) enables it by default for long file writes.
+ * - Commercial Bedrock / Vertex enable it when model catalog declares support.
+ */
+export function shouldEnableFineGrainedToolStreaming(options: {
+  model?: string
+  provider?: APIProvider
+  env?: NodeJS.ProcessEnv
+  tenguFgts?: boolean
+}): boolean {
+  const env = options.env ?? process.env
+  if (isEnvDefinedFalsy(env.CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING)) {
+    return false
+  }
+  if (isFineGrainedToolStreamingEnvEnabled(env)) {
+    return true
+  }
+  const provider = options.provider ?? getAPIProvider()
+  if (provider === 'firstParty') {
+    const fgtsFlag =
+      options.tenguFgts ??
+      getFeatureValue_CACHED_MAY_BE_STALE('tengu_fgts', false)
+    return isFirstPartyAnthropicBaseUrl(env) && Boolean(fgtsFlag)
+  }
+  const eagerSupport = getModelEagerInputStreamingSupport(options.model)
+  if (provider === 'vertex') {
+    return !env.ANTHROPIC_VERTEX_BASE_URL && Boolean(eagerSupport?.vertex)
+  }
+  if (provider === 'bedrock') {
+    if (isGovCloudBedrockEndpoint(env)) {
+      return true
+    }
+    return isGenuineBedrockEndpoint(env) && Boolean(eagerSupport?.bedrock)
+  }
+  return false
 }
 
 // Fields to filter from tool schemas when swarms are not enabled.
@@ -302,30 +345,18 @@ export async function toolToAPISchema(
     // Gated to direct api.anthropic.com: proxies (LiteLLM etc.) and Bedrock/Vertex
     // with Claude 4.5 reject this field with 400. See GH#32742, PR #21729.
     // Official ENABLE_FINE_GRAINED_TOOL_STREAMING densable.
-    // Official _bn(provider, eagerSupport) (2.1.309 #1154):
-    // - explicit falsy env disables
+    // Official _bn(provider, eagerSupport) (2.1.309 #1154) + 2.1.346 (#658):
+    // - explicit falsy env (CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING=0) disables
     // - firstParty + firstPartyBaseUrl + tengu_fgts
     // - vertex + !ANTHROPIC_VERTEX_BASE_URL + model.eager_input_streaming.vertex
-    // - bedrock + isGenuineBedrockEndpoint() + model.eager_input_streaming.bedrock
+    // - bedrock + GovCloud endpoint OR (isGenuineBedrockEndpoint() + model.eager_input_streaming.bedrock)
     // - explicit truthy env enables
-    const fgtsExplicitOff = isEnvDefinedFalsy(
-      process.env.CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING,
-    )
-    let fineGrainedToolStreaming = isFineGrainedToolStreamingEnvEnabled()
-    const provider = getAPIProvider()
-    const eagerSupport = getModelEagerInputStreamingSupport(options.model)
     if (
-      !fgtsExplicitOff &&
-      ((provider === 'firstParty' &&
-        isFirstPartyAnthropicBaseUrl() &&
-        getFeatureValue_CACHED_MAY_BE_STALE('tengu_fgts', false)) ||
-        (provider === 'vertex' &&
-          !process.env.ANTHROPIC_VERTEX_BASE_URL &&
-          eagerSupport?.vertex) ||
-        (provider === 'bedrock' &&
-          isGenuineBedrockEndpoint() &&
-          eagerSupport?.bedrock) ||
-        fineGrainedToolStreaming)
+      shouldEnableFineGrainedToolStreaming({
+        model: options.model,
+        provider: getAPIProvider(),
+        env: process.env,
+      })
     ) {
       base.eager_input_streaming = true
     }

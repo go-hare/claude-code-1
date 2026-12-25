@@ -44,6 +44,7 @@ import {
   isBackgroundShellDeadlineEnabled,
   isBashTaskGetDeliveryEnabled,
   readBashTaskSnapshotOutput,
+  resolveDeadlineStopCause,
   STOP_CAUSE_LONG,
   STOP_CAUSE_SHORT,
   type BashTaskStopCause,
@@ -826,7 +827,8 @@ export function installBackgroundDeadline(
           ) {
             return;
           }
-          bag.cause = 'deadline';
+          const deadlineCause = resolveDeadlineStopCause(deadlineMs);
+          bag.cause = deadlineCause;
           // densable Cvr → Rmn: try notify, finally kill.
           try {
             void enqueueShellNotification(
@@ -838,7 +840,7 @@ export function installBackgroundDeadline(
               toolUseId,
               kind ?? 'bash',
               agentId,
-              'deadline',
+              deadlineCause,
               undefined,
               capturedAls,
             );
@@ -908,6 +910,46 @@ function getShellCommandInterpreter(shell: LocalShellFlavor): CommandSemanticFn 
 /** densable `Zxn(exitCode, exitNote)` @179437571. */
 function formatCompletedExitCodeSuffix(exitCode: number, exitNote?: string): string {
   return ` (exit code ${exitCode}${exitNote ? `: ${exitNote}` : ''})`;
+}
+
+/**
+ * Official 2.1.349 (#408): detect when a background command was terminated
+ * because memory ran low (explicit `oomKilled` flag, or external `SIGKILL` /
+ * exit code 137 with OOM/memory-pressure indicators and not self-interrupted).
+ */
+const OOM_OUTPUT_INDICATOR_RE =
+  /\b(?:out of memory|oom[-_ ]?kill(?:ed|er)?|cannot allocate memory|memory_pressure|killed by oom|fatal error:.*out of memory|javascript heap out of memory)\b/i;
+
+export function detectBackgroundShellOomStopCause(
+  result: {
+    code?: number;
+    interrupted?: boolean;
+    signal?: string | null;
+    oomKilled?: boolean;
+    killedByBackgroundCap?: boolean;
+    stderr?: string;
+    stdout?: string;
+  },
+  wasKilledByTaskStop: boolean,
+): 'oom' | undefined {
+  if (wasKilledByTaskStop || result.killedByBackgroundCap) {
+    return undefined;
+  }
+  if (result.oomKilled === true) {
+    return 'oom';
+  }
+  if (result.interrupted) {
+    return undefined;
+  }
+  const isSigkillExit = result.code === 137 || result.signal === 'SIGKILL';
+  if (!isSigkillExit) {
+    return undefined;
+  }
+  const combinedOutput = `${result.stderr ?? ''}\n${result.stdout ?? ''}`;
+  if (OOM_OUTPUT_INDICATOR_RE.test(combinedOutput)) {
+    return 'oom';
+  }
+  return undefined;
 }
 
 /** densable `jhe(result, task)` @191205950 — semantic exit interpretation. */
@@ -1325,7 +1367,10 @@ export async function spawnShellTask(
             };
           });
 
-          finalStatus = wasKilled ? 'killed' : settledExit.status;
+          const oomStopCause = detectBackgroundShellOomStopCause(result, wasKilled);
+          finalStatus = wasKilled || oomStopCause !== undefined ? 'killed' : settledExit.status;
+          const settledStopCause: BashTaskStopCause | undefined =
+            wasKilled && result.killedByBackgroundCap ? resolveDeadlineStopCause(timeout) : oomStopCause;
           const terminalNotification = await enqueueShellNotification(
             taskId,
             description,
@@ -1335,8 +1380,8 @@ export async function spawnShellTask(
             toolUseId,
             kind,
             agentId,
-            wasKilled && result.killedByBackgroundCap ? 'deadline' : undefined,
-            wasKilled ? undefined : settledExit.exitNote,
+            settledStopCause,
+            wasKilled || oomStopCause !== undefined ? undefined : settledExit.exitNote,
             capturedAls,
           );
           return { terminalNotification };
@@ -1567,7 +1612,10 @@ export function backgroundTask(
               cleanupFn?.();
               cleanupFn = undefined;
 
-              finalStatus = wasKilled ? 'killed' : settledExit.status;
+              const oomStopCause = detectBackgroundShellOomStopCause(result, wasKilled);
+              finalStatus = wasKilled || oomStopCause !== undefined ? 'killed' : settledExit.status;
+              const settledStopCause: BashTaskStopCause | undefined =
+                wasKilled && result.killedByBackgroundCap ? 'deadline' : oomStopCause;
               await enqueueShellNotification(
                 taskId,
                 description,
@@ -1577,8 +1625,8 @@ export function backgroundTask(
                 toolUseId,
                 kind,
                 agentId,
-                wasKilled && result.killedByBackgroundCap ? 'deadline' : undefined,
-                wasKilled ? undefined : settledExit.exitNote,
+                settledStopCause,
+                wasKilled || oomStopCause !== undefined ? undefined : settledExit.exitNote,
                 capturedAls,
               );
             } catch (err) {
@@ -1850,7 +1898,10 @@ export function backgroundExistingForegroundTask(
               cleanupFn?.();
               cleanupFn = undefined;
 
-              finalStatus = wasKilled ? 'killed' : settledExit.status;
+              const oomStopCause = detectBackgroundShellOomStopCause(result, wasKilled);
+              finalStatus = wasKilled || oomStopCause !== undefined ? 'killed' : settledExit.status;
+              const settledStopCause: BashTaskStopCause | undefined =
+                wasKilled && result.killedByBackgroundCap ? 'deadline' : oomStopCause;
               await enqueueShellNotification(
                 taskId,
                 description,
@@ -1860,8 +1911,8 @@ export function backgroundExistingForegroundTask(
                 toolUseId,
                 undefined,
                 agentId,
-                wasKilled && result.killedByBackgroundCap ? 'deadline' : undefined,
-                wasKilled ? undefined : settledExit.exitNote,
+                settledStopCause,
+                wasKilled || oomStopCause !== undefined ? undefined : settledExit.exitNote,
                 capturedAls,
               );
             } catch (err) {

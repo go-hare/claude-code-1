@@ -174,7 +174,9 @@ describe('densable 2.1.289 plugin_dev_mods', () => {
     )
     expect(health).toContain("| 'dev_mods'")
     expect(health).toContain("| 'append'")
-    expect(health).toContain("'drain',\n  'materialize',\n  'adopt',\n]")
+    expect(health).toContain(
+      "'drain',\n  'materialize',\n  'adopt',\n  'append',\n]",
+    )
     expect(health).not.toContain("'append',\n  'dev_mods'")
 
     const tulipSrc = [

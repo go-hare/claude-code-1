@@ -100,9 +100,14 @@ export async function persistLargeOutputFile(
 ): Promise<{
   persistedOutputPath: string | undefined
   persistedOutputSize: number | undefined
+  persistFailed: boolean
 }> {
   if (!result.outputFilePath || !result.outputTaskId) {
-    return { persistedOutputPath: undefined, persistedOutputSize: undefined }
+    return {
+      persistedOutputPath: undefined,
+      persistedOutputSize: undefined,
+      persistFailed: false,
+    }
   }
   let dirErr: unknown
   try {
@@ -124,9 +129,17 @@ export async function persistLargeOutputFile(
     } catch {
       await copyFile(result.outputFilePath, dest)
     }
-    return { persistedOutputPath: dest, persistedOutputSize }
+    return {
+      persistedOutputPath: dest,
+      persistedOutputSize,
+      persistFailed: false,
+    }
   } catch (err) {
     cleanup?.copyFailed(err, dirErr)
-    return { persistedOutputPath: undefined, persistedOutputSize: undefined }
+    return {
+      persistedOutputPath: undefined,
+      persistedOutputSize: undefined,
+      persistFailed: true,
+    }
   }
 }

@@ -761,29 +761,36 @@ export function writeFileSyncAndFlush_DEPRECATED(
       logForDebugging(`Failed to clean up temp file: ${cleanupError}`)
     }
 
-    // Official 2.1.354 (#31): NEVER fall back to truncating the destination
-    // in-place if writing/flushing/verifying the temp file failed due to a
-    // storage/server/I/O error (e.g. sshfs server refusing content, ENOSPC,
-    // EIO, EDQUOT, EFBIG). Rethrow so the original file stays intact.
-    // Only fall back to in-place write when creating the sibling temp file or
-    // renaming is blocked by directory permissions / cross-device rename
-    // (e.g. writable file inside a read-only directory on Linux sandbox).
+    // Official 2.1.354 (#31) & 2.1.348 (#485): NEVER fall back to truncating
+    // the destination in-place if writing/flushing/verifying an already-created
+    // temp file failed due to a storage/server/I/O error (e.g. sshfs server
+    // refusing content, ENOSPC, EIO, EDQUOT, EFBIG). Rethrow so the original
+    // file stays intact.
+    // DO fall back to direct in-place write when creating the sibling temp file
+    // in a read-only parent directory is blocked (EACCES/EPERM/EROFS before the
+    // temp file exists — e.g. Linux sandbox where ~/.claude.json is writable
+    // inside a read-only parent folder), or when rename hits a permission /
+    // cross-device error.
     const atomicCode = getErrnoCode(atomicError)
-    const isDirPermissionOrCrossDevice =
-      atomicCode === 'EACCES' ||
-      atomicCode === 'EPERM' ||
-      atomicCode === 'EXDEV' ||
-      atomicCode === 'ENOTSUP' ||
-      atomicCode === 'EOPNOTSUPP'
+    const isParentDirBlocked =
+      (atomicCode === 'EACCES' ||
+        atomicCode === 'EPERM' ||
+        atomicCode === 'EROFS') &&
+      (atomicStage === 'create_temp' ||
+        (atomicStage === 'write_temp' && !fs.existsSync(tempPath)))
+    const isRenamePermissionOrCrossDevice =
+      atomicStage === 'rename' &&
+      (atomicCode === 'EACCES' ||
+        atomicCode === 'EPERM' ||
+        atomicCode === 'EROFS' ||
+        atomicCode === 'EXDEV' ||
+        atomicCode === 'ENOTSUP' ||
+        atomicCode === 'EOPNOTSUPP')
     const canSafelyFallbackInPlace =
       atomicCode !== undefined &&
-      !STORAGE_WRITE_FAILURE_CODES.has(atomicCode) &&
-      isDirPermissionOrCrossDevice &&
-      (atomicStage === 'create_temp' ||
-        atomicStage === 'rename' ||
-        (atomicStage === 'write_temp' &&
-          (atomicCode === 'EACCES' || atomicCode === 'EPERM') &&
-          !fs.existsSync(tempPath)))
+      (isParentDirBlocked ||
+        (!STORAGE_WRITE_FAILURE_CODES.has(atomicCode) &&
+          isRenamePermissionOrCrossDevice))
     if (!canSafelyFallbackInPlace) {
       throw atomicError
     }

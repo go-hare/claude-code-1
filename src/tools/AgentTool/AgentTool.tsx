@@ -102,7 +102,7 @@ import {
 import { recordSubagentSpawn, webFetchSavedFilesForAgent } from 'src/utils/subagentSpawnLedger.js';
 import { isInterruptAbortReason } from 'src/utils/abortController.js';
 import {
-  assertAndTakeConcurrencySlot,
+  acquireConcurrencySlotOrQueue,
   assertCanSpawnSubagent,
   assertSubagentDepthAllowed,
 } from 'src/utils/sessionSpawnCaps.js';
@@ -168,6 +168,7 @@ import {
 import { AGENT_TOOL_NAME, LEGACY_AGENT_TOOL_NAME, ONE_SHOT_BUILTIN_AGENT_TYPES } from './constants.js';
 import {
   consumeUnreviewedWebFetch,
+  isWebFetchSubagentAllowedByWebFetchRules,
   maybeStampUnreviewedWebFetch,
   spawnRewriteRuling,
   type SpawnPermissionSnap,
@@ -1620,16 +1621,17 @@ async function executeAgentCall(
     }
   }
 
-  // densable 2.1.217 B()/P() — live concurrent slot after startup abort gate.
-  // Je = await B(); pt wraps observer paths to release on throw; Oze finally / sync
-  // completion also call Je(). ultracode + tengu_amber_kestrel bypass the deny.
+  // Official 2.1.354 (#43): queue excess subagents FIFO and automatically
+  // start them as earlier ones release their concurrency slot instead of
+  // failing partway and asking the user what to do.
   let releaseConcurrencySlot: (() => void) | undefined;
   try {
     const slotAppState = toolUseContext.getAppState();
-    releaseConcurrencySlot = assertAndTakeConcurrencySlot({
+    releaseConcurrencySlot = await acquireConcurrencySlotOrQueue({
       mainLoopModel: toolUseContext.options.mainLoopModel,
       effortValue: pdSessionEffort(slotAppState, toolUseContext.options.mainLoopModel),
       ultracode: slotAppState.ultracode,
+      abortSignal: toolUseContext.abortController.signal,
       taskRegistry: toolUseContext.taskRegistry,
       getAppState: toolUseContext.getAppState,
       setAppState: rootSetAppState,
@@ -2860,7 +2862,30 @@ export const AgentTool = buildTool({
   },
   create(deps: ToolDeps) {
     return {
-      async checkPermissions(input): Promise<PermissionResult> {
+      async checkPermissions(input, callCtx): Promise<PermissionResult> {
+        // Official 2.1.347 (#528): WebFetch allow rules cover built-in
+        // `web-fetch` subagent dispatches whose URLs are all pre-allowed, so
+        // auto mode does not review each one and broad `Agent` ask rules do not
+        // make them prompt or fail in `claude -p`.
+        const toolUseCtx = resolveToolUseContext(deps, callCtx);
+        if (
+          await isWebFetchSubagentAllowedByWebFetchRules({
+            prompt: input.prompt,
+            subagentType: input.subagent_type,
+            activeAgents: toolUseCtx.options?.agentDefinitions?.activeAgents,
+            context: toolUseCtx,
+          })
+        ) {
+          return {
+            behavior: 'allow',
+            updatedInput: input,
+            decisionReason: {
+              type: 'other',
+              reason: 'WebFetch allow rules cover all URLs for web-fetch subagent',
+            },
+          };
+        }
+
         // Only route through auto mode classifier when in auto mode
         // In all other modes, auto-approve sub-agent generation
         // Note: process.env.USER_TYPE === 'ant' guard enables dead code elimination for external builds

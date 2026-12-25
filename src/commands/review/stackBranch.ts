@@ -177,3 +177,142 @@ export async function detectStackedBranchParent(
     defaultBase,
   })
 }
+
+export type ShallowCloneBranchIssue = {
+  isShallow: boolean
+  hasMergeBase: boolean
+  baseRef: string
+  targetRef: string
+}
+
+/**
+ * Pure helper for official 2.1.346 (#624): classify whether reviewing a branch
+ * in a shallow clone lacks a common merge-base (which would otherwise cause a
+ * two-dot diff or empty-tree fallback to report unrelated commits that the
+ * branch never made).
+ */
+export function resolveShallowCloneBranchIssue(params: {
+  isShallow: boolean
+  hasMergeBase: boolean
+  baseRef: string
+  targetRef: string
+}): ShallowCloneBranchIssue | null {
+  if (!params.isShallow || params.hasMergeBase) {
+    return null
+  }
+  return {
+    isShallow: true,
+    hasMergeBase: false,
+    baseRef: params.baseRef,
+    targetRef: params.targetRef,
+  }
+}
+
+/**
+ * Official 2.1.346 (#624): prompt instructions when `/code-review` targets a
+ * branch in a shallow clone whose merge-base with the base branch is missing.
+ */
+export function formatShallowCloneReviewInstructions(
+  issue: ShallowCloneBranchIssue,
+): string {
+  return [
+    `This repository is a shallow clone and \`git merge-base ${issue.baseRef} ${issue.targetRef}\` found no common ancestor.`,
+    `Do NOT fall back to a two-dot diff (\`git diff ${issue.baseRef} ${issue.targetRef}\`) or diff against the empty tree — that includes commits on \`${issue.baseRef}\` and unrelated history that \`${issue.targetRef}\` never made.`,
+    `Instead, inspect only the commits introduced on \`${issue.targetRef}\` itself (e.g. \`git log --first-parent --no-merges ${issue.targetRef}\` up to the shallow boundary plus any uncommitted changes via \`git diff HEAD\`), and note in one short line that this is a shallow clone without a shared merge-base (suggesting \`git fetch --unshallow\` or \`git fetch --deepen=50\` for a full branch comparison).`,
+  ].join('\n')
+}
+
+/**
+ * Official 2.1.346 (#624): detect when `/code-review` is reviewing a branch
+ * in a shallow git clone without a merge-base against the base ref.
+ */
+export async function detectShallowCloneBranchIssue(
+  params: {
+    target?: string
+    base?: string
+    stackedParent?: string
+    cwd?: string
+  } = {},
+): Promise<ShallowCloneBranchIssue | null> {
+  const cwd = params.cwd ?? getCwd()
+  const git = gitExe()
+  const shallowRes = await execFileNoThrowWithCwd(
+    git,
+    ['rev-parse', '--is-shallow-repository'],
+    { cwd, timeout: 3000 },
+  )
+  if (shallowRes.code !== 0 || shallowRes.stdout.trim() !== 'true') {
+    return null
+  }
+
+  let baseRef = params.base?.trim() || params.stackedParent?.trim()
+  let targetRef = 'HEAD'
+  const rawTarget = params.target?.trim() ?? ''
+
+  if (rawTarget) {
+    // Skip URLs, PR numbers, or obvious file paths
+    if (
+      /^https?:\/\//i.test(rawTarget) ||
+      /^#?\d+$/.test(rawTarget) ||
+      /^!\d+$/.test(rawTarget)
+    ) {
+      return null
+    }
+    const threeDot = rawTarget.split('...')
+    if (threeDot.length === 2 && threeDot[0] && threeDot[1]) {
+      baseRef = threeDot[0].trim()
+      targetRef = threeDot[1].trim()
+    } else if (!rawTarget.includes(' ')) {
+      // Check if rawTarget is a branch/ref rather than a file path
+      const refCheck = await execFileNoThrowWithCwd(
+        git,
+        ['rev-parse', '--verify', '--quiet', `${rawTarget}^{commit}`],
+        { cwd, timeout: 3000 },
+      )
+      if (refCheck.code !== 0) {
+        return null
+      }
+      targetRef = rawTarget
+    } else {
+      return null
+    }
+  }
+
+  if (!baseRef) {
+    const defaultHeadRes = await execFileNoThrowWithCwd(
+      git,
+      ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'],
+      { cwd, timeout: 3000 },
+    )
+    baseRef =
+      defaultHeadRes.code === 0 && defaultHeadRes.stdout.trim()
+        ? defaultHeadRes.stdout.trim()
+        : 'origin/main'
+  }
+
+  const baseExists = await execFileNoThrowWithCwd(
+    git,
+    ['rev-parse', '--verify', '--quiet', `${baseRef}^{commit}`],
+    { cwd, timeout: 3000 },
+  )
+  if (baseExists.code !== 0) {
+    return resolveShallowCloneBranchIssue({
+      isShallow: true,
+      hasMergeBase: false,
+      baseRef,
+      targetRef,
+    })
+  }
+
+  const mergeBaseRes = await execFileNoThrowWithCwd(
+    git,
+    ['merge-base', baseRef, targetRef],
+    { cwd, timeout: 3000 },
+  )
+  return resolveShallowCloneBranchIssue({
+    isShallow: true,
+    hasMergeBase: mergeBaseRes.code === 0 && mergeBaseRes.stdout.trim() !== '',
+    baseRef,
+    targetRef,
+  })
+}

@@ -52,12 +52,19 @@ export type PurgeSharedFileNotice = {
   collidingProjects: string[]
 }
 
+export type PurgeUnreadableDir = {
+  path: string
+  reason: string
+}
+
 export type PurgePlan = {
   items: PurgePlanItem[]
   warnings: string[]
   projectPath: string | null
   /** Official 2.1.353 (#165): files/folders left untouched because they are shared with similarly-named projects. */
   sharedFiles?: PurgeSharedFileNotice[]
+  /** Official 2.1.346 (#631): transcript folders that could not be read during plan discovery. */
+  unreadableDirs?: PurgeUnreadableDir[]
 }
 
 function historyPath(): string {
@@ -391,6 +398,21 @@ export async function buildPurgePlanForProject(
       }
     }
   }
+  const unreadableDirs: PurgeUnreadableDir[] = []
+  const recordUnreadableDir = (dirPath: string, err: unknown): void => {
+    const code =
+      typeof err === 'object' &&
+      err !== null &&
+      'code' in err &&
+      typeof (err as { code?: unknown }).code === 'string'
+        ? (err as { code: string }).code
+        : undefined
+    if (code === 'ENOENT') return
+    const reason = err instanceof Error ? err.message : String(err)
+    if (!unreadableDirs.some(u => u.path === dirPath)) {
+      unreadableDirs.push({ path: dirPath, reason })
+    }
+  }
   if (!(await isSymlinkPath(projectsRoot))) {
     try {
       const projectDirEntries = await readdir(projectsRoot, {
@@ -402,8 +424,10 @@ export async function buildPurgePlanForProject(
           candidateProjectDirs.add(join(projectsRoot, ent.name))
         }
       }
-    } catch {
-      // projectsRoot may not exist yet
+    } catch (err) {
+      // Official 2.1.346 (#631): ENOENT means projectsRoot doesn't exist yet;
+      // any other read error (e.g. EACCES/EPERM) must be reported and fail exit 1.
+      recordUnreadableDir(projectsRoot, err)
     }
   }
 
@@ -439,7 +463,10 @@ export async function buildPurgePlanForProject(
     let dirEntries: string[] = []
     try {
       dirEntries = await readdir(dirPath)
-    } catch {
+    } catch (err) {
+      // Official 2.1.346 (#631): do not silently ignore unreadable transcript
+      // folders; record them so `claude purge` lists them and exits with status 1.
+      recordUnreadableDir(dirPath, err)
       continue
     }
 
@@ -581,6 +608,7 @@ export async function buildPurgePlanForProject(
     warnings,
     projectPath: normalizedTarget,
     ...(sharedFiles.length > 0 ? { sharedFiles } : {}),
+    ...(unreadableDirs.length > 0 ? { unreadableDirs } : {}),
   }
 }
 
@@ -588,6 +616,30 @@ export async function buildPurgePlanForAll(): Promise<PurgePlan> {
   const home = getClaudeConfigHomeDir()
   const items: PurgePlanItem[] = []
   const warnings: string[] = []
+  const unreadableDirs: PurgeUnreadableDir[] = []
+  const projectsRoot = getProjectsDir()
+  if (
+    (await pathExists(projectsRoot)) &&
+    !(await isSymlinkPath(projectsRoot))
+  ) {
+    try {
+      await readdir(projectsRoot)
+    } catch (err) {
+      const code =
+        typeof err === 'object' &&
+        err !== null &&
+        'code' in err &&
+        typeof (err as { code?: unknown }).code === 'string'
+          ? (err as { code: string }).code
+          : undefined
+      if (code !== 'ENOENT') {
+        unreadableDirs.push({
+          path: projectsRoot,
+          reason: err instanceof Error ? err.message : String(err),
+        })
+      }
+    }
+  }
   const dirs: Array<[string, string]> = [
     [getProjectsDir(), 'all project transcripts (.jsonl) and memory/'],
     [join(home, 'tasks'), 'all session task lists'],
@@ -620,7 +672,12 @@ export async function buildPurgePlanForAll(): Promise<PurgePlan> {
   warnings.push(
     'backups/ may still contain project entries in old .claude.json snapshots',
   )
-  return { items, warnings, projectPath: null }
+  return {
+    items,
+    warnings,
+    projectPath: null,
+    ...(unreadableDirs.length > 0 ? { unreadableDirs } : {}),
+  }
 }
 
 function printPlan(plan: PurgePlan, mirrorOutput?: Writable): void {
@@ -636,6 +693,13 @@ function printPlan(plan: PurgePlan, mirrorOutput?: Writable): void {
   writeLine(title)
   for (const item of plan.items) {
     writeLine(`  ${item.label}`)
+  }
+  if (plan.unreadableDirs?.length) {
+    writeLine()
+    writeLine('Unreadable transcript folders:')
+    for (const u of plan.unreadableDirs) {
+      writeLine(`  ${u.path} (${u.reason})`)
+    }
   }
   if (plan.warnings.length) {
     writeLine()
@@ -1164,7 +1228,20 @@ export async function purgeProjectHandler(
       ? await buildPurgePlanForAll()
       : await buildPurgePlanForProject(targetPath!)
 
+    // Official 2.1.346 (#631): unreadable transcript folders must NEVER be
+    // treated as success — list each unreadable folder and exit with status 1.
+    const unreadableFailures: PurgeFailure[] = (plan.unreadableDirs ?? []).map(
+      u => ({
+        message: `Could not read transcript folder ${u.path} — ${u.reason}`,
+        code: 'unreadable_transcript_dir',
+      }),
+    )
+
     if (plan.items.length === 0) {
+      if (unreadableFailures.length > 0) {
+        finishPurge(unreadableFailures, '', mirrorOutput)
+        return
+      }
       if (options.all) {
         process.stderr.write(
           'No Claude Code project state found under all projects.\n',
@@ -1191,6 +1268,9 @@ export async function purgeProjectHandler(
         count: plan.items
           .length as unknown as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
       })
+      if (unreadableFailures.length > 0) {
+        finishPurge(unreadableFailures, '', mirrorOutput)
+      }
       return
     }
 
@@ -1255,7 +1335,8 @@ export async function purgeProjectHandler(
           deleted++
         }
         const summary = `Purged ${deleted}/${plan.items.length} item(s)${plan.projectPath ? ` for ${plan.projectPath}` : ''}.`
-        if (deleted === 0 && failures.length === 0) {
+        const allFailures = [...unreadableFailures, ...failures]
+        if (deleted === 0 && allFailures.length === 0) {
           process.stdout.write(`${summary}\n`)
           mirrorOutput?.write(`${summary}\n`)
           logEvent('cli_purge_project', {
@@ -1264,7 +1345,7 @@ export async function purgeProjectHandler(
           })
           return
         }
-        finishPurge(failures, summary, mirrorOutput)
+        finishPurge(allFailures, summary, mirrorOutput)
         return
       } finally {
         if (terminal.kind !== 'unavailable') {
@@ -1319,7 +1400,7 @@ export async function purgeProjectHandler(
       }
     }
 
-    const failures: PurgeFailure[] = []
+    const failures: PurgeFailure[] = [...unreadableFailures]
     for (const item of plan.items) {
       const failure = await deleteItem(item, plan.projectPath, symlinkDeps)
       if (failure) {

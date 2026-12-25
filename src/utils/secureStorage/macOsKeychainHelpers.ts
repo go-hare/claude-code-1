@@ -80,7 +80,12 @@ export const KEYCHAIN_READ_FAILED = Symbol('secureStorage.READ_FAILED')
 export type KeychainReadFailed = typeof KEYCHAIN_READ_FAILED
 
 type KeychainCacheHostState = {
-  cache: { data: SecureStorageData | null; cachedAt: number } // cachedAt 0 = invalid
+  cache: {
+    data: SecureStorageData | null
+    cachedAt: number
+    /** Official 2.1.353 (#198): keychain service name this entry belongs to (varies with CLAUDE_CONFIG_DIR). */
+    serviceName?: string | null
+  } // cachedAt 0 = invalid
   // Incremented on every cache invalidation. readAsync() captures this before
   // spawning and skips its cache write if a newer generation exists, preventing
   // a stale subprocess result from overwriting fresh data written by update().
@@ -104,7 +109,7 @@ type KeychainCacheHostState = {
 }
 
 const keychainCacheStateByHost = new HostSlot<KeychainCacheHostState>(() => ({
-  cache: { data: null, cachedAt: 0 },
+  cache: { data: null, cachedAt: 0, serviceName: null },
   generation: 0,
   readInFlight: null,
   lastReadFailure: null,
@@ -150,7 +155,7 @@ export const keychainCacheState: KeychainCacheHostState = {
 
 export function clearKeychainCache(): void {
   const hostState = getKeychainCacheHostState()
-  hostState.cache = { data: null, cachedAt: 0 }
+  hostState.cache = { data: null, cachedAt: 0, serviceName: null }
   hostState.generation++
   hostState.readInFlight = null
   hostState.lastReadFailure = null
@@ -161,12 +166,21 @@ export function clearKeychainCache(): void {
  * Skip if the cache was already written (`cachedAt !== 0`) **or** the
  * generation snapshot from `startKeychainPrefetch` no longer matches
  * (sync `read()` / `update()` / `clearKeychainCache()` won the race).
+ * Official 2.1.353 (#198): also skip if `CLAUDE_CONFIG_DIR` changed after
+ * prefetch started so a stale default-dir lookup never shadows the new dir's login.
  */
 export function primeKeychainCacheFromPrefetch(
   stdout: string | null,
   generation: number,
+  serviceName?: string,
 ): void {
   const hostState = getKeychainCacheHostState()
+  const currentServiceName = getMacOsKeychainStorageServiceName(
+    CREDENTIALS_SERVICE_SUFFIX,
+  )
+  if (serviceName !== undefined && serviceName !== currentServiceName) {
+    return
+  }
   if (hostState.cache.cachedAt !== 0 || hostState.generation !== generation) {
     return
   }
@@ -180,5 +194,9 @@ export function primeKeychainCacheFromPrefetch(
       return
     }
   }
-  hostState.cache = { data, cachedAt: Date.now() }
+  hostState.cache = {
+    data,
+    cachedAt: Date.now(),
+    serviceName: serviceName ?? currentServiceName,
+  }
 }

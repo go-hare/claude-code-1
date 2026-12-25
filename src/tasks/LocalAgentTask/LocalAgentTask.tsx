@@ -2187,6 +2187,17 @@ export function killAllRunningAgentTasks(
   registry: TaskRegistry,
   killedBy: 'user' | 'parent' | 'system' = 'user',
 ): void {
+  // Official 2.1.354 (#44): clear any pending subagent launch queue BEFORE
+  // killing running agents so releasing their concurrency slots never
+  // immediately launches the next queued batch after Ctrl+X Ctrl+K.
+  try {
+    const { clearPendingSubagentQueue } =
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      require('../../utils/sessionSpawnCaps.js') as typeof import('../../utils/sessionSpawnCaps.js');
+    clearPendingSubagentQueue('All agents were stopped');
+  } catch {
+    // Best-effort in isolated unit test harnesses
+  }
   for (const [taskId, task] of Object.entries(tasks)) {
     if (task.type === 'local_agent' && isParkedKeepaliveAgent(task)) {
       killAsyncAgent(taskId, registry, killedBy);

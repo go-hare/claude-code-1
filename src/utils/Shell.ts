@@ -109,8 +109,14 @@ import {
   attachPidToToolMemoryCgroup,
   resolveToolMemoryCgroupForSpawn,
 } from './shell/toolMemoryCgroup.js'
-import { getShellOptionHardeningCommand } from './shell/hardening.js'
-export { getShellOptionHardeningCommand } from './shell/hardening.js'
+import {
+  getShellOptionHardeningCommand,
+  guardBuiltinForPosixSh,
+} from './shell/hardening.js'
+export {
+  getShellOptionHardeningCommand,
+  guardBuiltinForPosixSh,
+} from './shell/hardening.js'
 import { subprocessEnv } from './subprocessEnv.js'
 import { posixPathToWindowsPath } from './windowsPaths.js'
 
@@ -1056,15 +1062,15 @@ export async function exec(
       shellPath: provider.shellPath,
     })
     if (bgNiceCmd !== null && !commandString.includes(bgNiceCmd)) {
-      commandString = `${bgNiceCmd} && ${commandString}`
+      commandString = `${guardBuiltinForPosixSh(bgNiceCmd)} && ${commandString}`
     }
   }
   if (shellType === 'bash' && !process.env.CLAUDE_CODE_SHELL_PREFIX) {
     const preludeParts: string[] = []
     if (getFeatureValue_CACHED_MAY_BE_STALE('tengu_swirling_koala', true)) {
-      preludeParts.push(CLEAR_WHICH_COMMAND)
+      preludeParts.push(guardBuiltinForPosixSh(CLEAR_WHICH_COMMAND))
     }
-    preludeParts.push(CLEAR_UNSETENV_COMMAND)
+    preludeParts.push(guardBuiltinForPosixSh(CLEAR_UNSETENV_COMMAND))
     const gitGrepWrapper = await buildMacOsGitGrepCLocaleWrapper(command)
     if (gitGrepWrapper !== null) {
       preludeParts.push(gitGrepWrapper)

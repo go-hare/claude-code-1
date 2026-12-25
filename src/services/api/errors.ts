@@ -1,5 +1,6 @@
 import { homedir } from 'os'
 import { basename, isAbsolute, sep } from 'path'
+import { isBase64ImageBlockLocallyDamaged } from 'src/utils/imageResizer.js'
 import {
   APIConnectionError,
   APIConnectionTimeoutError,
@@ -573,12 +574,25 @@ export function stripTargetedMediaBlock<T extends Message>(
         }
       }
     } else {
+      // Official 2.1.354 (#64): when a tool_result holds multiple images and
+      // the API didn't pinpoint `nestedContentIdx`, strip ONLY locally damaged
+      // image(s) if any are detected so valid sibling images are kept.
+      const hasLocallyDamagedImage =
+        loc.kind === 'image' &&
+        block.content.some(
+          item =>
+            typeof item === 'object' &&
+            item !== null &&
+            item.type === 'image' &&
+            isBase64ImageBlockLocallyDamaged(item),
+        )
       let changed = false
       const nextNested = block.content.map(item => {
         if (
           typeof item === 'object' &&
           item !== null &&
-          item.type === loc.kind
+          item.type === loc.kind &&
+          (!hasLocallyDamagedImage || isBase64ImageBlockLocallyDamaged(item))
         ) {
           changed = true
           return replacement
@@ -588,7 +602,9 @@ export function stripTargetedMediaBlock<T extends Message>(
       if (changed) {
         nextBlock = { ...block, content: nextNested }
         removed = true
-        toolUseId = block.tool_use_id
+        if (!hasLocallyDamagedImage) {
+          toolUseId = block.tool_use_id
+        }
       }
     }
   }

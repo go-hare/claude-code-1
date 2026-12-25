@@ -42,7 +42,7 @@ export function optionForPermissionSaveDestination(saveDestination: EditableSett
 }
 
 type Props = {
-  onAddRules: (rules: PermissionRule[], unreachable?: UnreachableRule[]) => void;
+  onAddRules: (rules: PermissionRule[], unreachable?: UnreachableRule[], persisted?: boolean) => void;
   onCancel: () => void;
   /** Official 2.1.326 #16: surface settings persistence failures without dropping the session update. */
   onNotSaved?: (warning: string) => void;
@@ -79,8 +79,8 @@ export function AddPermissionRules({
         };
         const updatedContext = applyPermissionUpdate(initialContext, update);
 
-        // Persist to settings and report any persistence error (#16)
-        persistPermissionUpdates([update], { onPersistError: onNotSaved });
+        // Persist to settings and report any persistence error (#16, #475)
+        const persistResult = persistPermissionUpdates([update], { onPersistError: onNotSaved });
 
         setToolPermissionContext(updatedContext);
 
@@ -104,7 +104,7 @@ export function AddPermissionRules({
           ),
         );
 
-        onAddRules(rules, newUnreachable.length > 0 ? newUnreachable : undefined);
+        onAddRules(rules, newUnreachable.length > 0 ? newUnreachable : undefined, persistResult.persisted);
       }
     },
     [onAddRules, onCancel, onNotSaved, ruleValues, ruleBehavior, initialContext, setToolPermissionContext],

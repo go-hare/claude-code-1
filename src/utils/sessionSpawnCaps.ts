@@ -49,6 +49,15 @@ export const HAZEL_TRELLIS_FEATURE = 'tengu_hazel_trellis'
 /** densable tengu_amber_kestrel — concurrent cap kill-switch */
 export const AMBER_KESTREL_FEATURE = 'tengu_amber_kestrel'
 
+type ConcurrencySlotWaiter = {
+  resolve: (release: () => void) => void
+  reject: (err: Error) => void
+  take: () => () => void
+  canTake: () => boolean
+  abortSignal?: AbortSignal
+  onAbort?: () => void
+}
+
 type SessionSpawnCapState = {
   totalAgentSpawns: number
   webSearchCalls: number
@@ -59,6 +68,8 @@ type SessionSpawnCapState = {
   concurrentSubagents: number
   /** densable Hts — cache GB hazel once resolved per root session */
   hazelTrellisCache: number | null
+  /** Official 2.1.354 (#43/#44): FIFO waiter queue for excess concurrent subagents */
+  concurrencyWaiters: ConcurrencySlotWaiter[]
 }
 
 const sessionSpawnCapSlot = new RootSessionSlot<SessionSpawnCapState>(() => ({
@@ -66,6 +77,7 @@ const sessionSpawnCapSlot = new RootSessionSlot<SessionSpawnCapState>(() => ({
   webSearchCalls: 0,
   concurrentSubagents: 0,
   hazelTrellisCache: null,
+  concurrencyWaiters: [],
 }))
 
 function getSessionSpawnCapState(): SessionSpawnCapState {
@@ -249,7 +261,80 @@ export function takeConcurrencySlot(
 }
 
 export function resetConcurrentSubagents(): void {
-  getSessionSpawnCapState().concurrentSubagents = 0
+  const state = getSessionSpawnCapState()
+  state.concurrentSubagents = 0
+  clearPendingSubagentQueue('Session reset')
+}
+
+function makeSubagentQueueAbortError(message: string): Error {
+  const err = new Error(message)
+  err.name = 'AbortError'
+  return err
+}
+
+function wrapReleaseWithQueueDrain(release: () => void): () => void {
+  let released = false
+  return () => {
+    if (released) return
+    released = true
+    release()
+    drainNextSubagentConcurrencyWaiter()
+  }
+}
+
+/**
+ * Official 2.1.354 (#43): wake the next non-aborted queued subagent waiter
+ * whenever a running subagent releases its concurrency slot.
+ */
+function drainNextSubagentConcurrencyWaiter(): void {
+  const state = getSessionSpawnCapState()
+  while (state.concurrencyWaiters.length > 0) {
+    const next = state.concurrencyWaiters[0]!
+    if (next.abortSignal?.aborted) {
+      state.concurrencyWaiters.shift()
+      if (next.onAbort) {
+        next.abortSignal.removeEventListener('abort', next.onAbort)
+      }
+      next.reject(
+        makeSubagentQueueAbortError('Aborted while queued for subagent slot'),
+      )
+      continue
+    }
+    if (!next.canTake()) {
+      break
+    }
+    state.concurrencyWaiters.shift()
+    if (next.abortSignal && next.onAbort) {
+      next.abortSignal.removeEventListener('abort', next.onAbort)
+    }
+    const rawRelease = next.take()
+    next.resolve(wrapReleaseWithQueueDrain(rawRelease))
+    break
+  }
+}
+
+/**
+ * Official 2.1.354 (#44): clear all pending queued subagent launches when the
+ * user stops all agents (`Ctrl+X Ctrl+K` / `killAllRunningAgentTasks`) so
+ * releasing stopped agents' slots never launches the next batch immediately.
+ */
+export function clearPendingSubagentQueue(
+  reason = 'All agents were stopped',
+): number {
+  const state = getSessionSpawnCapState()
+  const waiters = state.concurrencyWaiters.splice(0)
+  for (const waiter of waiters) {
+    if (waiter.abortSignal && waiter.onAbort) {
+      waiter.abortSignal.removeEventListener('abort', waiter.onAbort)
+    }
+    waiter.reject(makeSubagentQueueAbortError(reason))
+  }
+  return waiters.length
+}
+
+/** Number of subagents currently waiting in the concurrency launch queue. */
+export function getPendingSubagentQueueLength(): number {
+  return getSessionSpawnCapState().concurrencyWaiters.length
 }
 
 /** densable /clear — all budgets */
@@ -364,6 +449,87 @@ export function assertAndTakeConcurrencySlot(options?: {
   }
   recordSubagentSpawnRefused('concurrency_limit')
   throw new Error(formatSubagentConcurrencyCapMessage(max))
+}
+
+/**
+ * Official 2.1.354 (#43): take a subagent concurrency slot immediately if
+ * capacity is available, or queue FIFO until an earlier subagent finishes and
+ * releases its slot (instead of stopping Claude partway with an error).
+ * Clears cleanly on `abortSignal` or `clearPendingSubagentQueue()` (#44).
+ */
+export async function acquireConcurrencySlotOrQueue(options?: {
+  env?: NodeJS.ProcessEnv
+  mainLoopModel?: string
+  effortValue?: EffortValue
+  ultracode?: boolean
+  abortSignal?: AbortSignal
+  taskRegistry?: {
+    getConcurrentSubagents(): number
+    takeConcurrencySlot(): () => void
+  }
+  getAppState?: () => AppState
+  setAppState?: (updater: (prev: AppState) => AppState) => void
+}): Promise<() => void> {
+  if (options?.abortSignal?.aborted) {
+    throw makeSubagentQueueAbortError('Aborted before taking subagent slot')
+  }
+  const max = resolveMaxConcurrentSubagents(options?.env)
+  const xm =
+    options?.taskRegistry ??
+    (options?.getAppState && options?.setAppState
+      ? createTaskRegistry(options.getAppState, options.setAppState)
+      : undefined)
+  const concurrent = xm ? () => xm.getConcurrentSubagents() : () => 0
+  const take = xm
+    ? () => xm.takeConcurrencySlot()
+    : () =>
+        takeConcurrencySlot({
+          taskRegistry: options?.taskRegistry,
+          getAppState: options?.getAppState,
+          setAppState: options?.setAppState,
+        })
+  const canTakeNow = (): boolean =>
+    concurrent() < max ||
+    getFeatureValue_CACHED_MAY_BE_STALE(AMBER_KESTREL_FEATURE, false) ||
+    Boolean(
+      options?.mainLoopModel &&
+        isUltracodeModeActive(
+          options.mainLoopModel,
+          options?.effortValue,
+          options?.ultracode,
+        ),
+    )
+
+  if (canTakeNow()) {
+    return wrapReleaseWithQueueDrain(take())
+  }
+
+  const state = getSessionSpawnCapState()
+  return await new Promise<() => void>((resolve, reject) => {
+    const waiter: ConcurrencySlotWaiter = {
+      resolve,
+      reject,
+      take,
+      canTake: canTakeNow,
+      abortSignal: options?.abortSignal,
+    }
+    if (options?.abortSignal) {
+      const onAbort = () => {
+        const idx = state.concurrencyWaiters.indexOf(waiter)
+        if (idx >= 0) {
+          state.concurrencyWaiters.splice(idx, 1)
+          reject(
+            makeSubagentQueueAbortError(
+              'Aborted while queued for subagent slot',
+            ),
+          )
+        }
+      }
+      waiter.onAbort = onAbort
+      options.abortSignal.addEventListener('abort', onAbort, { once: true })
+    }
+    state.concurrencyWaiters.push(waiter)
+  })
 }
 
 /**

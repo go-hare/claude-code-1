@@ -926,7 +926,7 @@ function MarkdownBody({
     for (const [index, token] of tokens.entries()) {
       if (token.type === 'table') {
         const tableToken = normalizeMarkdownTableAlignment(token as Tokens.Table);
-        pushStructuredBlock(<MarkdownTable token={tableToken} highlight={highlight} />, 'block');
+        pushStructuredBlock(<MarkdownTable token={tableToken} highlight={highlight} streamed={streamed} />, 'block');
       } else if (token.type === 'blockquote') {
         pushStructuredBlock(
           <MarkdownBlockquote

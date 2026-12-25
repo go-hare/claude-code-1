@@ -61,6 +61,8 @@ type KeychainPrefetchHostState = {
    *   { stdout }      — completed with a spawn result (stdout may still be null)
    */
   legacyApiKeyPrefetch: PrefetchSpawnResult | 'pending' | null
+  /** Official 2.1.353 (#198): keychain service name used by legacyApiKeyPrefetch. */
+  legacyServiceName: string | null
   /** Distinguishes explicit per-host clearLegacyApiKeyPrefetch() from unset fallback. */
   legacyApiKeyCleared: boolean
   prefetchPromise: Promise<void> | null
@@ -70,6 +72,7 @@ const keychainPrefetchHostSlot = new HostSlot<KeychainPrefetchHostState>(
   () => ({
     execFileImpl: execFile as SpawnExecFile,
     legacyApiKeyPrefetch: null,
+    legacyServiceName: null,
     legacyApiKeyCleared: false,
     prefetchPromise: null,
   }),
@@ -117,26 +120,44 @@ export function startKeychainPrefetch(): void {
 
   const captured = getActiveSessionFromAls()
   const generation = keychainCacheState.generation
+  const oauthServiceName = getMacOsKeychainStorageServiceName(
+    CREDENTIALS_SERVICE_SUFFIX,
+  )
+  const legacyServiceName = getMacOsKeychainStorageServiceName()
   hostState.legacyApiKeyCleared = false
   hostState.legacyApiKeyPrefetch = 'pending'
+  hostState.legacyServiceName = legacyServiceName
   const oauthSpawn = spawnSecurity(
-    getMacOsKeychainStorageServiceName(CREDENTIALS_SERVICE_SUFFIX),
+    oauthServiceName,
     hostState.execFileImpl,
   ).then(result => {
     if (!result) return
     if (captured !== undefined && getActiveSessionFromAls() !== captured) {
       runWithSession(captured, () =>
-        primeKeychainCacheFromPrefetch(result.stdout, generation),
+        primeKeychainCacheFromPrefetch(
+          result.stdout,
+          generation,
+          oauthServiceName,
+        ),
       )
     } else {
-      primeKeychainCacheFromPrefetch(result.stdout, generation)
+      primeKeychainCacheFromPrefetch(
+        result.stdout,
+        generation,
+        oauthServiceName,
+      )
     }
   })
   const legacySpawn = spawnSecurity(
-    getMacOsKeychainStorageServiceName(),
+    legacyServiceName,
     hostState.execFileImpl,
   ).then(result => {
-    if (result && hostState.legacyApiKeyPrefetch === 'pending') {
+    if (
+      result &&
+      hostState.legacyApiKeyPrefetch === 'pending' &&
+      hostState.legacyServiceName === legacyServiceName &&
+      getMacOsKeychainStorageServiceName() === legacyServiceName
+    ) {
       hostState.legacyApiKeyPrefetch = result
     }
   })
@@ -170,10 +191,17 @@ export function getLegacyApiKeyPrefetchResult(): {
   stdout: string | null
 } | null {
   const own = keychainPrefetchHostSlot.peek(getBootstrapSessionHost())
-  const legacyApiKeyPrefetch =
+  const source =
     own && (own.legacyApiKeyPrefetch !== null || own.legacyApiKeyCleared)
-      ? own.legacyApiKeyPrefetch
-      : ofDefaultHost(keychainPrefetchHostSlot).legacyApiKeyPrefetch
+      ? own
+      : ofDefaultHost(keychainPrefetchHostSlot)
+  const legacyApiKeyPrefetch = source.legacyApiKeyPrefetch
+  if (
+    source.legacyServiceName !== null &&
+    source.legacyServiceName !== getMacOsKeychainStorageServiceName()
+  ) {
+    return null
+  }
   return legacyApiKeyPrefetch === 'pending' ? null : legacyApiKeyPrefetch
 }
 
@@ -185,6 +213,20 @@ export function getLegacyApiKeyPrefetchResult(): {
 export function clearLegacyApiKeyPrefetch(): void {
   const hostState = getKeychainPrefetchHostState()
   hostState.legacyApiKeyPrefetch = null
+  hostState.legacyServiceName = null
+  hostState.legacyApiKeyCleared = true
+}
+
+/**
+ * Official 2.1.353 (#198): reset startup keychain prefetch state when
+ * `CLAUDE_CONFIG_DIR` changes after settings load so macOS re-reads credentials
+ * from the new config dir's keychain entry.
+ */
+export function invalidateKeychainPrefetchForConfigDirChange(): void {
+  const hostState = getKeychainPrefetchHostState()
+  hostState.prefetchPromise = null
+  hostState.legacyApiKeyPrefetch = null
+  hostState.legacyServiceName = null
   hostState.legacyApiKeyCleared = true
 }
 
@@ -193,6 +235,7 @@ export function _resetKeychainPrefetchForTesting(): void {
   const hostState = getKeychainPrefetchHostState()
   hostState.prefetchPromise = null
   hostState.legacyApiKeyPrefetch = null
+  hostState.legacyServiceName = null
   hostState.legacyApiKeyCleared = false
   hostState.execFileImpl = execFile as SpawnExecFile
 }

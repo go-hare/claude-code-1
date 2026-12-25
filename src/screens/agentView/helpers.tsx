@@ -35,6 +35,36 @@ export const REFRESH_INTERVAL_MS = 3000;
 /** Official `Oy` when `Z` is false — `nt=Z?xe:Oy`. */
 export const EMPTY_REMOTE_JOBS: FleetRemoteJob[] = [];
 
+/**
+ * Official 2.1.354 (#47): locate a pinned reply-box target session in
+ * `flatRows` (or fall back to `sessions`) after the session list re-sorts so
+ * the reply box stays open and delivers input to the originally selected
+ * session instead of closing or targeting a different row.
+ */
+export function resolvePinnedReplySession(
+  pinnedSessionId: string | null,
+  flatRows: readonly FleetFlatRow[],
+  sessions: readonly SessionEntry[],
+  fallbackSession: SessionEntry | undefined,
+): { session: SessionEntry | undefined; rowIndex: number } {
+  if (!pinnedSessionId) {
+    return { session: fallbackSession, rowIndex: -1 };
+  }
+  const rowIndex = flatRows.findIndex(
+    r =>
+      (r.kind === 'job' || r.kind === 'earlier') &&
+      (r.session.sessionId === pinnedSessionId || r.session.short === pinnedSessionId),
+  );
+  if (rowIndex >= 0) {
+    const row = flatRows[rowIndex];
+    if (row && (row.kind === 'job' || row.kind === 'earlier')) {
+      return { session: row.session, rowIndex };
+    }
+  }
+  const bySessions = sessions.find(s => s.sessionId === pinnedSessionId || s.short === pinnedSessionId);
+  return { session: bySessions, rowIndex: -1 };
+}
+
 const agentViewStateBySession = new RootSessionSlot<AgentViewSessionState>(() => ({
   forceFreshNextShort: null,
   restartOfferedJobId: null,

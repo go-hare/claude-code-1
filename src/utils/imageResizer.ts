@@ -343,6 +343,224 @@ export function computeTargetDimensions(
 const PNG_IHDR = 0x49484452 // 'IHDR'
 const PNG_TRNS = 0x74524e53 // 'tRNS'
 const PNG_IDAT = 0x49444154 // 'IDAT'
+const PNG_IEND = 0x49454e44 // 'IEND'
+
+const PNG_SIGNATURE = Buffer.from([
+  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+])
+
+const PNG_CRC32_TABLE = (() => {
+  const table = new Uint32Array(256)
+  for (let n = 0; n < 256; n++) {
+    let c = n
+    for (let k = 0; k < 8; k++) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1
+    }
+    table[n] = c >>> 0
+  }
+  return table
+})()
+
+export function computePngCrc32(
+  buf: Buffer,
+  start: number,
+  length: number,
+): number {
+  let crc = 0xffffffff
+  const end = start + length
+  for (let i = start; i < end; i++) {
+    crc = PNG_CRC32_TABLE[(crc ^ buf[i]!) & 0xff]! ^ (crc >>> 8)
+  }
+  return (crc ^ 0xffffffff) >>> 0
+}
+
+export function hasPngSignaturePrefix(buf: Buffer): boolean {
+  return (
+    buf.length >= 4 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47
+  )
+}
+
+function isKnownNonPngMagic(buf: Buffer): boolean {
+  if (buf.length < 4) return false
+  // JPEG: FF D8 FF
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return true
+  // GIF: GIF8
+  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38)
+    return true
+  // WebP: RIFF....WEBP
+  if (
+    buf.length >= 12 &&
+    buf[0] === 0x52 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x46 &&
+    buf[8] === 0x57 &&
+    buf[9] === 0x45 &&
+    buf[10] === 0x42 &&
+    buf[11] === 0x50
+  ) {
+    return true
+  }
+  return false
+}
+
+function isValidPngBitDepth(colorType: number, bitDepth: number): boolean {
+  switch (colorType) {
+    case 0:
+      return (
+        bitDepth === 1 ||
+        bitDepth === 2 ||
+        bitDepth === 4 ||
+        bitDepth === 8 ||
+        bitDepth === 16
+      )
+    case 2:
+    case 4:
+    case 6:
+      return bitDepth === 8 || bitDepth === 16
+    case 3:
+      return (
+        bitDepth === 1 || bitDepth === 2 || bitDepth === 4 || bitDepth === 8
+      )
+    default:
+      return false
+  }
+}
+
+export type PngValidationResult =
+  | { valid: true }
+  | { valid: false; reason: string }
+
+/**
+ * Official 2.1.354 (#64): validate PNG signature, IHDR fields, chunk bounds,
+ * IEEE CRC-32 checksums on every chunk, presence of IDAT, and IEND terminator
+ * locally before sending to the Claude API.
+ */
+export function validatePngBuffer(buf: Buffer): PngValidationResult {
+  if (buf.length < 33) {
+    return { valid: false, reason: 'PNG file is truncated (too short)' }
+  }
+  for (let i = 0; i < 8; i++) {
+    if (buf[i] !== PNG_SIGNATURE[i]) {
+      return { valid: false, reason: 'invalid PNG signature' }
+    }
+  }
+
+  let offset = 8
+  let chunkIndex = 0
+  let sawIdat = false
+  let sawIend = false
+  const MAX_CHUNKS = 100_000
+
+  while (offset < buf.length && chunkIndex < MAX_CHUNKS) {
+    if (offset + 12 > buf.length) {
+      return { valid: false, reason: 'truncated PNG chunk header' }
+    }
+    const chunkLength = buf.readUInt32BE(offset)
+    if (chunkLength > 0x7fffffff || offset + 12 + chunkLength > buf.length) {
+      return { valid: false, reason: 'truncated PNG chunk data' }
+    }
+    const chunkType = buf.readUInt32BE(offset + 4)
+    for (let i = 0; i < 4; i++) {
+      const ch = buf[offset + 4 + i]!
+      const isAsciiLetter = (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)
+      if (!isAsciiLetter) {
+        return { valid: false, reason: 'invalid PNG chunk type' }
+      }
+    }
+    const typeName = buf.toString('ascii', offset + 4, offset + 8)
+    const expectedCrc = buf.readUInt32BE(offset + 8 + chunkLength)
+    const actualCrc = computePngCrc32(buf, offset + 4, 4 + chunkLength)
+    if (actualCrc !== expectedCrc) {
+      return { valid: false, reason: `corrupted CRC in ${typeName} chunk` }
+    }
+
+    if (chunkIndex === 0) {
+      if (chunkType !== PNG_IHDR || chunkLength !== 13) {
+        return { valid: false, reason: 'missing or malformed IHDR chunk' }
+      }
+      const width = buf.readUInt32BE(offset + 8)
+      const height = buf.readUInt32BE(offset + 12)
+      const bitDepth = buf[offset + 16]!
+      const colorType = buf[offset + 17]!
+      const compression = buf[offset + 18]!
+      const filter = buf[offset + 19]!
+      const interlace = buf[offset + 20]!
+      if (width === 0 || height === 0) {
+        return { valid: false, reason: 'invalid IHDR dimensions (0px)' }
+      }
+      if (!isValidPngBitDepth(colorType, bitDepth)) {
+        return {
+          valid: false,
+          reason: `invalid IHDR colorType/bitDepth (${colorType}/${bitDepth})`,
+        }
+      }
+      if (
+        compression !== 0 ||
+        filter !== 0 ||
+        (interlace !== 0 && interlace !== 1)
+      ) {
+        return {
+          valid: false,
+          reason: 'invalid IHDR compression/filter/interlace',
+        }
+      }
+    }
+
+    if (chunkType === PNG_IDAT) {
+      sawIdat = true
+    } else if (chunkType === PNG_IEND) {
+      if (chunkLength !== 0) {
+        return { valid: false, reason: 'invalid non-empty IEND chunk' }
+      }
+      sawIend = true
+      break
+    }
+
+    offset += 12 + chunkLength
+    chunkIndex++
+  }
+
+  if (!sawIdat) {
+    return { valid: false, reason: 'missing IDAT image data chunk' }
+  }
+  if (!sawIend) {
+    return { valid: false, reason: 'missing IEND terminator chunk' }
+  }
+  return { valid: true }
+}
+
+/**
+ * Official 2.1.354 (#64): inspect a serialized API content block and return
+ * `true` if it is a base64 image block that is empty or a locally damaged PNG.
+ */
+export function isBase64ImageBlockLocallyDamaged(block: unknown): boolean {
+  if (!block || typeof block !== 'object') return false
+  const b = block as {
+    type?: unknown
+    source?: { type?: unknown; media_type?: unknown; data?: unknown }
+  }
+  if (b.type !== 'image' || !b.source || b.source.type !== 'base64') {
+    return false
+  }
+  if (typeof b.source.data !== 'string' || b.source.data.trim().length === 0) {
+    return true
+  }
+  const buf = Buffer.from(b.source.data, 'base64')
+  if (buf.length === 0) return true
+  const isDeclaredPng = b.source.media_type === 'image/png'
+  if (
+    hasPngSignaturePrefix(buf) ||
+    (isDeclaredPng && !isKnownNonPngMagic(buf))
+  ) {
+    return !validatePngBuffer(buf).valid
+  }
+  return false
+}
 
 /**
  * Official 2.1.327 #491 (`aor`): inspect PNG IHDR color type + tRNS chunk to
@@ -460,6 +678,20 @@ export async function maybeResizeAndDownsampleImageBuffer(
     // `0 ≤ 5MB` would pass it through, yielding an empty base64 string
     // that the API rejects with `image cannot be empty`.
     throw new ImageResizeError('Image file is empty (0 bytes)')
+  }
+  // Official 2.1.354 (#64): validate PNG chunk structure, IHDR, CRC-32, IDAT,
+  // and IEND locally BEFORE sharp metadata/fallback so a damaged PNG is never
+  // passed through uncompressed to trigger an API 400 error.
+  if (
+    hasPngSignaturePrefix(imageBuffer) ||
+    (ext.toLowerCase() === 'png' && !isKnownNonPngMagic(imageBuffer))
+  ) {
+    const pngCheck = validatePngBuffer(imageBuffer)
+    if (!pngCheck.valid) {
+      throw new ImageResizeError(
+        `Damaged or invalid PNG image: ${pngCheck.reason}`,
+      )
+    }
   }
   try {
     const sharp = await getQueuedImageProcessor()
@@ -670,6 +902,9 @@ export async function maybeResizeAndDownsampleImageBuffer(
       },
     }
   } catch (error) {
+    if (error instanceof ImageResizeError) {
+      throw error
+    }
     // Log the error and emit analytics event
     logError(error as Error)
     const errorType = classifyImageError(error)
@@ -679,6 +914,18 @@ export async function maybeResizeAndDownsampleImageBuffer(
       error_type: errorType,
       error_message_hash: hashString(errorMsg),
     })
+
+    // Official 2.1.354 (#64): NEVER pass a corrupt/damaged image through the
+    // uncompressed fallback when image decoding failed with a vips/corrupt
+    // error or PNG validation fails.
+    if (
+      errorType === ERROR_TYPE_VIPS ||
+      /corrupt|damaged|invalid|truncated|eof|bad/i.test(errorMsg)
+    ) {
+      throw new ImageResizeError(
+        `Unable to process image because it appears damaged or invalid (${errorMsg}).`,
+      )
+    }
 
     // Detect actual format from magic bytes instead of trusting extension
     const detected = detectImageFormatFromBuffer(imageBuffer)

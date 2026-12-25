@@ -78,6 +78,10 @@ export function collectConfigExitSummaryLines(params: {
   touchedSettings: Iterable<TouchedConfigEntry>;
   settingsItems: readonly Setting[];
   mapleSundial: boolean;
+  /** Official 2.1.348 (#475): settings whose disk write failed; never claim them as saved. */
+  failedSettingIds?: ReadonlySet<string>;
+  /** Official 2.1.348 (#475): surface write failure in exit summary instead of claiming success. */
+  saveFailedError?: string | null;
 }): string[] {
   const {
     changes,
@@ -94,11 +98,17 @@ export function collectConfigExitSummaryLines(params: {
     touchedSettings,
     settingsItems,
     mapleSundial,
+    failedSettingIds,
+    saveFailedError,
   } = params;
+
+  const isFailed = (id: string): boolean => failedSettingIds?.has(id) === true;
 
   // Log any changes that were made
   const coveredIds = new Set<string>(['apiKey']);
-  const formattedChanges: string[] = Object.entries(changes).map(([key, value]) => {
+  const formattedChanges: string[] = [];
+  for (const [key, value] of Object.entries(changes)) {
+    if (isFailed(key)) continue;
     coveredIds.add(key);
     if (key === 'Fast mode') coveredIds.add('fast');
     if (key === 'ultracodeKeywordTrigger') coveredIds.add('workflowKeywordTriggerEnabled');
@@ -106,8 +116,8 @@ export function collectConfigExitSummaryLines(params: {
       key: key as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
       value: value as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
     });
-    return `Set ${key} to ${chalk.bold(value)}`;
-  });
+    formattedChanges.push(`Set ${key} to ${chalk.bold(value)}`);
+  }
   // Check for API key changes
   // On homespace, ANTHROPIC_API_KEY is preserved in process.env for child
   // processes but ignored by Claude Code itself (see auth.ts).
@@ -134,6 +144,12 @@ export function collectConfigExitSummaryLines(params: {
   if (globalConfig.preferredNotifChannel !== initialConfig.preferredNotifChannel) {
     coveredIds.add('notifChannel');
     formattedChanges.push(`Set notifications to ${chalk.bold(globalConfig.preferredNotifChannel)}`);
+  }
+  if ((globalConfig.showNotificationPreviews ?? true) !== (initialConfig.showNotificationPreviews ?? true)) {
+    coveredIds.add('showNotificationPreviews');
+    formattedChanges.push(
+      `${(globalConfig.showNotificationPreviews ?? true) ? 'Enabled' : 'Disabled'} previews in local notifications`,
+    );
   }
   if (currentOutputStyle !== initialOutputStyle) {
     coveredIds.add('outputStyle');
@@ -250,7 +266,7 @@ export function collectConfigExitSummaryLines(params: {
         : `${globalConfig.remoteControlAtStartup ? 'Enabled' : 'Disabled'} Remote Control for all sessions`;
     formattedChanges.push(remoteLabel);
   }
-  if (settingsData?.autoUpdatesChannel !== initialSettingsData?.autoUpdatesChannel) {
+  if (!isFailed('autoUpdatesChannel') && settingsData?.autoUpdatesChannel !== initialSettingsData?.autoUpdatesChannel) {
     coveredIds.add('autoUpdatesChannel');
     formattedChanges.push(
       `Set auto-update channel to ${chalk.bold(
@@ -260,7 +276,21 @@ export function collectConfigExitSummaryLines(params: {
       )}`,
     );
   }
-  return buildConfigExitSummaryLines(touchedSettings, settingsItems, formattedChanges, coveredIds, mapleSundial);
+  const filteredTouched = failedSettingIds?.size
+    ? Array.from(touchedSettings).filter(entry => !failedSettingIds.has(entry.id))
+    : touchedSettings;
+  const lines = buildConfigExitSummaryLines(filteredTouched, settingsItems, formattedChanges, coveredIds, mapleSundial);
+  if (saveFailedError) {
+    // Official 2.1.348 (#475): if every attempted save failed (or write failed
+    // with no confirmed writes), surface the error instead of claiming changes
+    // were made.
+    const errorLine = `Couldn't save settings: ${saveFailedError}`;
+    if (failedSettingIds && failedSettingIds.size > 0 && Array.from(filteredTouched).length === 0) {
+      return [errorLine];
+    }
+    return [...lines, errorLine];
+  }
+  return lines;
 }
 
 export function revertConfigChangesToSnapshot(params: {

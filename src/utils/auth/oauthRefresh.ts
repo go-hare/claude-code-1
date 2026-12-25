@@ -1,3 +1,4 @@
+import axios from 'axios'
 import * as nodeFs from 'fs'
 import { rmSync } from 'fs'
 import { mkdir, readdir, rm, stat, unlink } from 'fs/promises'
@@ -338,13 +339,193 @@ async function handleOAuth401ErrorImpl(
   return refreshed
 }
 
+export const OAUTH_CLOCK_JUMP_THRESHOLD_MS = 10_000
+export const OAUTH_POST_SLEEP_DEFER_WINDOW_MS = 5_000
+
+export type WallClockJumpResult = {
+  jumped: boolean
+  driftMs: number
+}
+
+/**
+ * Official 2.1.354 (#87): compare wall-clock elapsed time against monotonic
+ * `performance.now()` elapsed time to detect system sleep / clock jumps during
+ * an OAuth refresh.
+ */
+export function detectWallClockJump(
+  wallStartMs: number,
+  monoStartMs: number,
+  wallEndMs: number = Date.now(),
+  monoEndMs: number = performance.now(),
+  thresholdMs: number = OAUTH_CLOCK_JUMP_THRESHOLD_MS,
+): WallClockJumpResult {
+  const wallElapsed = wallEndMs - wallStartMs
+  const monoElapsed = monoEndMs - monoStartMs
+  const driftMs = wallElapsed - monoElapsed
+  return {
+    jumped: Math.abs(driftMs) >= thresholdMs,
+    driftMs,
+  }
+}
+
+type OAuthClockMonitorState = {
+  lastWallMs: number
+  lastMonoMs: number
+  lastSleepDetectedAtMonoMs: number | null
+}
+
+const oauthClockMonitorStates = new WeakOwnerCache<OAuthClockMonitorState>(
+  () => ({
+    lastWallMs: Date.now(),
+    lastMonoMs: performance.now(),
+    lastSleepDetectedAtMonoMs: null,
+  }),
+)
+
+/**
+ * Official 2.1.354 (#87): detect whether the host recently woke from sleep
+ * (sudden wall-clock jump relative to monotonic clock) so idle sessions defer
+ * single-use refresh token rotation during a brief DarkWake / Power Nap window.
+ */
+export function detectRecentSystemSleep(
+  nowWallMs: number = Date.now(),
+  nowMonoMs: number = performance.now(),
+  thresholdMs: number = OAUTH_CLOCK_JUMP_THRESHOLD_MS,
+  deferWindowMs: number = OAUTH_POST_SLEEP_DEFER_WINDOW_MS,
+): { sleepDetected: boolean; driftMs: number } {
+  const state = oauthClockMonitorStates.of(getBootstrapSessionHost())
+  const jump = detectWallClockJump(
+    state.lastWallMs,
+    state.lastMonoMs,
+    nowWallMs,
+    nowMonoMs,
+    thresholdMs,
+  )
+  state.lastWallMs = nowWallMs
+  state.lastMonoMs = nowMonoMs
+  if (jump.jumped) {
+    state.lastSleepDetectedAtMonoMs = nowMonoMs
+    return { sleepDetected: true, driftMs: jump.driftMs }
+  }
+  const withinDeferWindow =
+    state.lastSleepDetectedAtMonoMs !== null &&
+    nowMonoMs - state.lastSleepDetectedAtMonoMs < deferWindowMs
+  return { sleepDetected: withinDeferWindow, driftMs: jump.driftMs }
+}
+
+/**
+ * Official 2.1.354 (#87) & 2.1.353 (#197): identify transient network, timeout,
+ * or abort/cancellation errors during OAuth refresh that must NEVER invalidate
+ * or clear stored credentials.
+ */
+export function isTransientOrAbortedOAuthRefreshError(error: unknown): boolean {
+  if (!error) return false
+  if (axios.isCancel(error)) return true
+  if (typeof error === 'object') {
+    const e = error as {
+      name?: unknown
+      code?: unknown
+      message?: unknown
+      cause?: { code?: unknown; name?: unknown }
+    }
+    const name = typeof e.name === 'string' ? e.name : ''
+    if (
+      name === 'AbortError' ||
+      name === 'CanceledError' ||
+      name === 'TimeoutError'
+    ) {
+      return true
+    }
+    const code =
+      typeof e.code === 'string'
+        ? e.code
+        : typeof e.cause?.code === 'string'
+          ? e.cause.code
+          : ''
+    if (
+      code === 'ERR_CANCELED' ||
+      code === 'ECONNABORTED' ||
+      code === 'ETIMEDOUT' ||
+      code === 'ENOTFOUND' ||
+      code === 'EAI_AGAIN' ||
+      code === 'ECONNREFUSED' ||
+      code === 'ECONNRESET' ||
+      code === 'ENETUNREACH' ||
+      code === 'EHOSTUNREACH' ||
+      code === 'EPIPE' ||
+      code === 'UND_ERR_CONNECT_TIMEOUT' ||
+      code === 'UND_ERR_SOCKET'
+    ) {
+      return true
+    }
+    const msg = typeof e.message === 'string' ? e.message : ''
+    if (/\b(?:aborted|canceled|cancelled|timed out)\b/i.test(msg)) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Official 2.1.352 (#291), 2.1.353 (#197), 2.1.354 (#87): decide whether an
+ * OAuth refresh failure truly represents a dead refresh token that should be
+ * cleared on disk. Returns `false` if the process is shutting down, the request
+ * was aborted/transient, or a sleep/wall-clock jump occurred during the refresh.
+ */
+export function shouldMarkOAuthRefreshTokenDead(params: {
+  error: unknown
+  wallStartMs: number
+  monoStartMs: number
+  wallEndMs?: number
+  monoEndMs?: number
+  shuttingDown?: boolean
+  aborted?: boolean
+}): boolean {
+  if (params.shuttingDown || params.aborted) return false
+  if (isTransientOrAbortedOAuthRefreshError(params.error)) return false
+  const jump = detectWallClockJump(
+    params.wallStartMs,
+    params.monoStartMs,
+    params.wallEndMs,
+    params.monoEndMs,
+  )
+  if (jump.jumped) return false
+  return isOAuthRefreshDeadInvalidGrant(params.error)
+}
+
+export type CheckAndRefreshOAuthOptions = {
+  /** True for idle / background proactive refreshes (deferred right after sleep wake). */
+  idle?: boolean
+  signal?: AbortSignal
+}
+
 export function checkAndRefreshOAuthTokenIfNeeded(
   retryCount = 0,
   force = false,
   // densable `aO({credentials, storageV5})` / fk `Op({credentials:i,storageV5:a})`
   credentials?: unknown,
   storageV5?: unknown,
+  options?: CheckAndRefreshOAuthOptions,
 ): Promise<boolean> {
+  // Official 2.1.352 (#291) & 2.1.353 (#197): never initiate a new token
+  // refresh once process shutdown has started (burning a single-use refresh token).
+  if (isOAuthRefreshShuttingDown() || options?.signal?.aborted) {
+    return Promise.resolve(false)
+  }
+  // Official 2.1.354 (#87): defer idle proactive refreshes right after a
+  // detected system sleep / wall-clock jump (e.g. macOS DarkWake).
+  if (options?.idle && !force) {
+    const sleepCheck = detectRecentSystemSleep()
+    if (sleepCheck.sleepDetected) {
+      logEvent('tengu_oauth_refresh_deferred_after_sleep', {
+        drift_ms: Math.round(sleepCheck.driftMs),
+      })
+      logForDebugging(
+        `OAuth idle refresh deferred after detected sleep/clock jump (${Math.round(sleepCheck.driftMs)}ms)`,
+      )
+      return Promise.resolve(false)
+    }
+  }
   // Deduplicate concurrent non-retry, non-force calls
   if (retryCount === 0 && !force) {
     const slot = claudeAiOauthHostCache()
@@ -357,6 +538,10 @@ export function checkAndRefreshOAuthTokenIfNeeded(
       force,
       credentials,
       storageV5,
+      0,
+      undefined,
+      false,
+      options,
     )
     slot.pendingRefreshCheck = promise.finally(() => {
       slot.pendingRefreshCheck = null
@@ -369,6 +554,10 @@ export function checkAndRefreshOAuthTokenIfNeeded(
     force,
     credentials,
     storageV5,
+    0,
+    undefined,
+    false,
+    options,
   )
 }
 
@@ -594,6 +783,7 @@ async function checkAndRefreshOAuthTokenIfNeededImpl(
   totalWaitMs = 0,
   firstObservedLock?: OAuthRefreshLockSnapshot,
   takenOver = false,
+  options?: CheckAndRefreshOAuthOptions,
 ): Promise<boolean> {
   void storageV5
   const MAX_RETRIES = 5
@@ -804,6 +994,8 @@ async function checkAndRefreshOAuthTokenIfNeededImpl(
     }
   }
   let refreshToken: string | undefined
+  let refreshWallStartMs = Date.now()
+  let refreshMonoStartMs = performance.now()
   try {
     // Check one more time after acquiring lock
     getClaudeAIOAuthTokens.cache?.clear?.()
@@ -832,27 +1024,49 @@ async function checkAndRefreshOAuthTokenIfNeededImpl(
       return false
     }
 
+    // Official 2.1.352 (#291) & 2.1.353 (#197): do NOT send the single-use
+    // refresh_token over the network if process shutdown or abort has started
+    // while we were waiting on the lock.
+    if (isOAuthRefreshShuttingDown() || options?.signal?.aborted) {
+      logEvent('tengu_oauth_refresh_skipped_shutting_down', {})
+      logForDebugging(
+        'OAuth refresh skipped before POST because process is shutting down or aborted',
+      )
+      return false
+    }
+
     logEvent('tengu_oauth_token_refresh_starting', {})
     const lockedRefreshToken = lockedTokens.refreshToken
     refreshToken = lockedRefreshToken
     const initialAccessToken = lockedTokens.accessToken
     const postedRefreshToken = lockedRefreshToken
-    const refreshedTokens = await refreshOAuthToken(postedRefreshToken, {
-      // For Claude.ai subscribers, omit scopes so the default
-      // CLAUDE_AI_OAUTH_SCOPES applies — this allows scope expansion
-      // (e.g. adding user:file_upload) on refresh without re-login.
-      scopes: shouldUseClaudeAIAuth(lockedTokens.scopes)
-        ? undefined
-        : lockedTokens.scopes,
-    })
-    // Official 2.1.337 (#332 `bOi`): compare-and-swap write guarded by
-    // `postedRefreshToken` and `isCompromised` so a slow token renewal never
-    // overwrites a newer `claude auth login`.
-    saveOAuthTokensWithCas({
-      isCompromised,
-      postedRefreshToken,
-      refreshedTokens,
-    })
+    refreshWallStartMs = Date.now()
+    refreshMonoStartMs = performance.now()
+    // Official 2.1.352 (#291) & 2.1.353 (#197): mark the HTTP POST + CAS write
+    // window as in-flight so gracefulShutdown / Ctrl+C waits for the rotated
+    // refresh token to be persisted instead of signing the user out.
+    const releasePost = beginOAuthRefreshPost()
+    try {
+      const refreshedTokens = await refreshOAuthToken(postedRefreshToken, {
+        // For Claude.ai subscribers, omit scopes so the default
+        // CLAUDE_AI_OAUTH_SCOPES applies — this allows scope expansion
+        // (e.g. adding user:file_upload) on refresh without re-login.
+        scopes: shouldUseClaudeAIAuth(lockedTokens.scopes)
+          ? undefined
+          : lockedTokens.scopes,
+        signal: options?.signal,
+      })
+      // Official 2.1.337 (#332 `bOi`): compare-and-swap write guarded by
+      // `postedRefreshToken` and `isCompromised` so a slow token renewal never
+      // overwrites a newer `claude auth login`.
+      saveOAuthTokensWithCas({
+        isCompromised,
+        postedRefreshToken,
+        refreshedTokens,
+      })
+    } finally {
+      releasePost()
+    }
 
     // Clear the cache after refreshing token
     getClaudeAIOAuthTokens.cache?.clear?.()
@@ -894,8 +1108,27 @@ async function checkAndRefreshOAuthTokenIfNeededImpl(
     }
 
     // densable `if (Ms(m) && g) await Vk(g, r)`
-    if (isOAuthRefreshDeadInvalidGrant(error) && refreshToken) {
-      await markDeadOAuthRefreshToken(refreshToken)
+    // Official 2.1.352 (#291), 2.1.353 (#197), 2.1.354 (#87): NEVER mark/clear
+    // stored credentials when a refresh failed during shutdown, Ctrl+C/abort,
+    // transient network error, or a laptop sleep/clock jump.
+    if (refreshToken && isOAuthRefreshDeadInvalidGrant(error)) {
+      if (
+        shouldMarkOAuthRefreshTokenDead({
+          error,
+          wallStartMs: refreshWallStartMs,
+          monoStartMs: refreshMonoStartMs,
+          shuttingDown: isOAuthRefreshShuttingDown(),
+          aborted: options?.signal?.aborted === true,
+        })
+      ) {
+        await markDeadOAuthRefreshToken(refreshToken)
+      } else {
+        logEvent('tengu_oauth_refresh_dead_mark_suppressed', {})
+        logForDebugging(
+          'OAuth refresh: suppressed clearing credentials because refresh failed during shutdown, abort, transient network error, or clock jump',
+          { level: 'warn' },
+        )
+      }
     }
 
     // densable `if (Xl(m) && g) return Hs.set(g, uT(m)), E(...), "account_on_hold"`
@@ -930,12 +1163,37 @@ async function checkAndRefreshOAuthTokenIfNeededImpl(
  */
 type OAuthRefreshHoldState = {
   held: number
+  postInFlight: number
+  shuttingDown: boolean
   released: PromiseWithResolvers<void> | null
 }
 
 const oauthRefreshHoldStates = new WeakOwnerCache<OAuthRefreshHoldState>(
-  () => ({ held: 0, released: null }),
+  () => ({ held: 0, postInFlight: 0, shuttingDown: false, released: null }),
 )
+
+export function setOAuthRefreshShuttingDown(active: boolean): void {
+  oauthRefreshHoldStates.of(getBootstrapSessionHost()).shuttingDown = active
+}
+
+export function isOAuthRefreshShuttingDown(): boolean {
+  return oauthRefreshHoldStates.of(getBootstrapSessionHost()).shuttingDown
+}
+
+export function beginOAuthRefreshPost(): () => void {
+  const state = oauthRefreshHoldStates.of(getBootstrapSessionHost())
+  state.postInFlight++
+  let active = true
+  return () => {
+    if (!active) return
+    active = false
+    state.postInFlight = Math.max(0, state.postInFlight - 1)
+  }
+}
+
+export function isOAuthRefreshPostInFlight(): boolean {
+  return oauthRefreshHoldStates.of(getBootstrapSessionHost()).postInFlight > 0
+}
 
 const OAUTH_REFRESH_EXIT_WAIT_BASE_MS = 2000
 const OAUTH_REFRESH_EXIT_WAIT_DEADLINE_MS = 8500
@@ -999,6 +1257,12 @@ export async function waitForHeldOAuthRefresh(
 export function resetOAuthRefreshHoldForTesting(): void {
   const state = oauthRefreshHoldStates.of(getBootstrapSessionHost())
   state.held = 0
+  state.postInFlight = 0
+  state.shuttingDown = false
   state.released?.resolve()
   state.released = null
+  const clock = oauthClockMonitorStates.of(getBootstrapSessionHost())
+  clock.lastWallMs = Date.now()
+  clock.lastMonoMs = performance.now()
+  clock.lastSleepDetectedAtMonoMs = null
 }

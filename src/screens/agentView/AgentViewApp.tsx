@@ -79,6 +79,7 @@ import {
   filterAgentViewSessions,
   findNonHeaderRowIndex,
   getAgentViewSessionState,
+  resolvePinnedReplySession,
   shouldAnimateAgentViewVoiceCursor,
 } from './helpers.js';
 import { AgentsSelectionChrome } from './SessionRow.js';
@@ -243,6 +244,12 @@ export function AgentViewApp({
     () => getGlobalConfig().agentLastUsed ?? {},
   );
   const [replyInput, setReplyInput] = useState('');
+  /**
+   * Official 2.1.354 (#47): pin the target session ID while the reply box
+   * (`previewOpen` or `viewMode === 'reply'`) is open so list re-sorts keep
+   * the box open and deliver replies to the original session.
+   */
+  const [pinnedReplySessionId, setPinnedReplySessionId] = useState<string | null>(null);
   const [deleteConfirmSessionId, setDeleteConfirmSessionId] = useState<string | null>(null);
   /**
    * Second Ctrl+X confirmation:
@@ -717,7 +724,17 @@ export function AgentViewApp({
   );
 
   const currentRow = flatRows[selectedIndex] as FleetFlatRow | undefined;
-  const selectedSession = currentRow?.kind === 'job' || currentRow?.kind === 'earlier' ? currentRow.session : undefined;
+  const rawSelectedSession =
+    currentRow?.kind === 'job' || currentRow?.kind === 'earlier' ? currentRow.session : undefined;
+  const replyBoxActive = previewOpen || viewMode === 'reply';
+  const pinnedResolution = useMemo(
+    () =>
+      replyBoxActive && pinnedReplySessionId
+        ? resolvePinnedReplySession(pinnedReplySessionId, flatRows, sessions, rawSelectedSession)
+        : { session: rawSelectedSession, rowIndex: -1 },
+    [replyBoxActive, pinnedReplySessionId, flatRows, sessions, rawSelectedSession],
+  );
+  const selectedSession = pinnedResolution.session;
   // densable Wa/LUt: hxe(path, max(Ys-11-(model?width+3:0), 10))
   const launcherCwd = getCwd();
   const targetCwd = selectedSession?.cwd || launcherCwd;
@@ -859,7 +876,32 @@ export function AgentViewApp({
     scrollRef.current?.scrollToElement(focusedRowRef.current, offset, { block: 'nearest' });
   }, [selectedIndex, mouseSelectedIndex, termRows, currentRow?.kind]);
 
-  // Close preview if focused row is no longer a job
+  // Official 2.1.354 (#47): capture the target session ID when opening the
+  // reply box (`previewOpen` or `viewMode === 'reply'`), and follow its new
+  // row index across list re-sorts instead of closing the box or targeting
+  // a different session.
+  useEffect(() => {
+    if (replyBoxActive) {
+      if (!pinnedReplySessionId && rawSelectedSession) {
+        setPinnedReplySessionId(rawSelectedSession.sessionId ?? rawSelectedSession.short ?? null);
+      }
+    } else if (pinnedReplySessionId !== null) {
+      setPinnedReplySessionId(null);
+    }
+  }, [replyBoxActive, pinnedReplySessionId, rawSelectedSession]);
+
+  useEffect(() => {
+    if (
+      replyBoxActive &&
+      pinnedReplySessionId &&
+      pinnedResolution.rowIndex >= 0 &&
+      pinnedResolution.rowIndex !== selectedIndex
+    ) {
+      setSelectedIndex(pinnedResolution.rowIndex);
+    }
+  }, [replyBoxActive, pinnedReplySessionId, pinnedResolution.rowIndex, selectedIndex]);
+
+  // Close preview only if the pinned session itself disappeared completely
   useEffect(() => {
     if (previewOpen && !selectedSession) {
       setPreviewOpen(false);

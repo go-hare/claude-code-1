@@ -200,11 +200,14 @@ export function saveConfig<A extends object>(
     logDisklessWriteSkipped('saveConfig', file)
     return
   }
-  // Ensure the directory exists before writing the config file
+  // Ensure the directory exists before writing the config file.
+  // Official 2.1.348 (#485): skip mkdir when the parent folder already exists
+  // (e.g. read-only parent dir on Linux sandbox with writable ~/.claude.json).
   const dir = dirname(file)
   const fs = getFsImplementation()
-  // mkdirSync is already recursive in FsOperations implementation
-  fs.mkdirSync(dir)
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir)
+  }
 
   // Filter out any values that match the defaults
   const filteredConfig = pickBy(
@@ -253,8 +256,11 @@ export function saveConfigWithLock<A extends object>(
   const dir = dirname(file)
   const fs = getFsImplementation()
 
-  // Ensure directory exists (mkdirSync is already recursive in FsOperations)
-  fs.mkdirSync(dir)
+  // Ensure directory exists; skip when already present so read-only parent
+  // dirs on Linux sandboxes (#485) don't fail before lock/in-place fallback.
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir)
+  }
 
   let release
   try {

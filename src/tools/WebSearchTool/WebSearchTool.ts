@@ -90,9 +90,34 @@ export type { WebSearchProgress } from 'src/types/tools.js'
 import type { WebSearchProgress } from 'src/types/tools.js'
 
 /**
- * Official 2.1.332 (#76): strip empty `allowed_domains`/`blocked_domains`
- * arrays and deduplicate repeated entries before schema validation and API
- * dispatch so Anthropic's web_search tool never rejects empty/duplicate lists.
+ * Official 2.1.353 (#204): normalize `allowed_domains`/`blocked_domains` entries
+ * written as full URLs (e.g. `https://docs.example.com/guide`) or with leading
+ * wildcards (e.g. `*.example.com`) down to bare lowercased hostnames.
+ */
+export function normalizeWebSearchDomain(raw: string): string {
+  let value = raw.trim()
+  if (!value) return ''
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(value)) {
+    // Strip scheme first so leading wildcards in URLs (e.g. `https://*.example.com/a`)
+    // don't fail `new URL()` parsing.
+    value = value.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//, '')
+  }
+  // Drop userinfo, path, query, fragment, and port.
+  value = value.replace(/[/?#].*$/, '')
+  const atIdx = value.lastIndexOf('@')
+  if (atIdx >= 0) {
+    value = value.slice(atIdx + 1)
+  }
+  value = value.replace(/:\d+$/, '')
+  // Strip leading wildcard(s) like `*.` or `*` and surrounding dots.
+  value = value.replace(/^(?:\*\.)+/, '').replace(/^\.+|\.+$/g, '')
+  return value.toLowerCase()
+}
+
+/**
+ * Official 2.1.332 (#76) + 2.1.353 (#204): strip empty `allowed_domains`/
+ * `blocked_domains` arrays, normalize URL/wildcard entries to bare hostnames,
+ * and deduplicate repeated entries before schema validation and API dispatch.
  */
 export function coerceWebSearchInput(
   input: unknown,
@@ -110,10 +135,30 @@ export function coerceWebSearchInput(
       delete out[key]
       reasons.push(`${key}_empty`)
     } else {
-      const deduped = Array.from(new Set(val))
-      if (deduped.length < val.length) {
-        out[key] = deduped
-        reasons.push(`${key}_repeated`)
+      let normalizedAny = false
+      const normalized: unknown[] = []
+      for (const entry of val) {
+        if (typeof entry === 'string') {
+          const norm = normalizeWebSearchDomain(entry)
+          if (norm !== entry) normalizedAny = true
+          if (norm) normalized.push(norm)
+          else normalizedAny = true
+        } else {
+          normalized.push(entry)
+        }
+      }
+      if (normalized.length === 0) {
+        delete out[key]
+        reasons.push(`${key}_empty`)
+      } else {
+        const deduped = Array.from(new Set(normalized))
+        if (normalizedAny) {
+          out[key] = deduped
+          reasons.push(`${key}_normalized`)
+        } else if (deduped.length < val.length) {
+          out[key] = deduped
+          reasons.push(`${key}_repeated`)
+        }
       }
     }
   }
@@ -124,7 +169,11 @@ export function coerceWebSearchInput(
 
 function sanitizeDomains(domains?: string[]): string[] | undefined {
   if (!domains || domains.length === 0) return undefined
-  return Array.from(new Set(domains))
+  const normalized = domains
+    .map(normalizeWebSearchDomain)
+    .filter((d): d is string => d.length > 0)
+  if (normalized.length === 0) return undefined
+  return Array.from(new Set(normalized))
 }
 
 export const WebSearchTool = buildTool({

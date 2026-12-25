@@ -1212,6 +1212,38 @@ export function trimBashActivityDescription(raw: string, maxWidth: number = TOOL
   return truncate(cleaned.trim(), maxWidth);
 }
 
+/**
+ * Official 2.1.354 (#85): notice appended to Bash stdout when long command
+ * output was truncated in memory and could not be saved to disk.
+ */
+export const BASH_TRUNCATED_NOT_SAVED_NOTICE = '[The portion truncated above was not kept: it could not be saved.]';
+
+/**
+ * Official 2.1.353 (#176): detect standalone or leading `sleep` wait commands
+ * (including short/fractional waits like `sleep 0.5`, `sleep 1`, `sleep 2 && ...`)
+ * so BashTool marks them non-concurrency-safe and later tool calls in the same
+ * assistant turn wait for the sleep to complete before running.
+ */
+export function isSleepWaitBashCommand(command: string): boolean {
+  const trimmed = command.trim();
+  if (!trimmed) return false;
+  // Strip optional leading env assignments (e.g. `LC_ALL=C sleep 1`) and
+  // command wrappers (`command`, `exec`, `builtin`, `/bin/sleep`).
+  const firstSegment = trimmed.split(/(?:&&|\|\||;|\n)/)[0]?.trim() ?? '';
+  if (!firstSegment) return false;
+  const tokens = firstSegment.split(/\s+/).filter(Boolean);
+  let i = 0;
+  while (i < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i]!)) {
+    i++;
+  }
+  while (i < tokens.length && (tokens[i] === 'command' || tokens[i] === 'exec' || tokens[i] === 'builtin')) {
+    i++;
+  }
+  const cmdToken = tokens[i];
+  if (!cmdToken) return false;
+  return /(?:^|[/\\])sleep(?:\.exe)?$/i.test(cmdToken);
+}
+
 export const BashTool = Object.assign(
   buildTool({
     name: BASH_TOOL_NAME,
@@ -1235,6 +1267,9 @@ export const BashTool = Object.assign(
       return getSimplePrompt();
     },
     isConcurrencySafe(input) {
+      if (isSleepWaitBashCommand(input.command)) {
+        return false;
+      }
       return this.isReadOnly?.(input) ?? false;
     },
     isReadOnly(input) {
@@ -1351,6 +1386,7 @@ export const BashTool = Object.assign(
         structuredContent,
         persistedOutputPath,
         persistedOutputSize,
+        outputTruncatedNotSaved,
         bashEditDiff,
       },
       toolUseID,
@@ -1399,6 +1435,10 @@ export const BashTool = Object.assign(
           hasMore: preview.hasMore,
           truncatedAtBytes: (persistedOutputSize ?? 0) >= MAX_PERSISTED_SIZE ? MAX_PERSISTED_SIZE : undefined,
         });
+      } else if (outputTruncatedNotSaved) {
+        processedStdout = processedStdout
+          ? `${processedStdout}\n${BASH_TRUNCATED_NOT_SAVED_NOTICE}`
+          : BASH_TRUNCATED_NOT_SAVED_NOTICE;
       }
 
       let errorMessage = stderr.trim();
@@ -1613,6 +1653,7 @@ export const BashTool = Object.assign(
 
             let persistedOutputPath: string | undefined;
             let persistedOutputSize: number | undefined;
+            let outputTruncatedNotSaved = false;
             let isImage = false;
             let compressedStdout = '';
             let strippedStdout = '';
@@ -1815,6 +1856,7 @@ export const BashTool = Object.assign(
               const persisted = await persistLargeOutputFile(result, outputCleanup);
               persistedOutputPath = persisted.persistedOutputPath;
               persistedOutputSize = persisted.persistedOutputSize;
+              outputTruncatedNotSaved = persisted.persistFailed;
 
               const commandType = input.command.split(' ')[0];
 
@@ -1944,6 +1986,7 @@ export const BashTool = Object.assign(
                   : undefined,
               persistedOutputPath,
               persistedOutputSize,
+              ...(outputTruncatedNotSaved ? { outputTruncatedNotSaved: true } : {}),
               bashEditDiff,
             };
 

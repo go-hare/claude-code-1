@@ -132,10 +132,19 @@ export function saveOAuthTokensWithCas(opts: {
     logEvent('tengu_oauth_token_refresh_lock_compromised_post_post', {})
   }
   if (
-    !shouldUseClaudeAIAuth(refreshedTokens.scopes) ||
+    !refreshedTokens.accessToken ||
     !refreshedTokens.refreshToken ||
     !refreshedTokens.expiresAt
   ) {
+    // Official 2.1.352 (#291): never overwrite stored credentials with empty
+    // tokens from an aborted or partial refresh.
+    if (!refreshedTokens.accessToken) {
+      return 'save_failed'
+    }
+    const res = saveOAuthTokensIfNeeded(refreshedTokens)
+    return res.success ? 'saved' : 'save_failed'
+  }
+  if (!shouldUseClaudeAIAuth(refreshedTokens.scopes)) {
     const res = saveOAuthTokensIfNeeded(refreshedTokens)
     return res.success ? 'saved' : 'save_failed'
   }
@@ -316,6 +325,8 @@ export type Pending401HandlerEntry = {
 class ClaudeAiOauthHostCache {
   value: OAuthTokens | null | undefined = undefined
   promise: Promise<OAuthTokens | null> | null = null
+  /** Official 2.1.353 (#198): track configDir so CLAUDE_CONFIG_DIR from settings invalidates cache. */
+  configDir: string | undefined = undefined
   lastCredentialsMtimeMs = 0
   /** Same-token 401 dedup. Per host, matching gold `Yk`. */
   pending401Handlers = new Map<string, Pending401HandlerEntry>()
@@ -324,6 +335,7 @@ class ClaudeAiOauthHostCache {
   clear(): void {
     this.value = undefined
     this.promise = null
+    this.configDir = undefined
   }
 }
 
@@ -445,9 +457,15 @@ function readClaudeAIOAuthTokens(): OAuthTokens | null {
   // densable `mn`: `oW()` returns before the host cache.
   if (isBareMode()) return null
   const slot = claudeAiOauthHostCache()
+  const currentConfigDir = getClaudeConfigHomeDir()
+  if (slot.configDir !== undefined && slot.configDir !== currentConfigDir) {
+    slot.clear()
+    clearKeychainCache()
+  }
   if (slot.value !== undefined) return slot.value
   const value = readClaudeAIOAuthTokensUncached()
   slot.value = value
+  slot.configDir = currentConfigDir
   return value
 }
 
@@ -729,7 +747,13 @@ export async function getClaudeAIOAuthTokensAsync(
 ): Promise<OAuthTokens | null> {
   if (isBareMode()) return null
   const slot = claudeAiOauthHostCache()
+  const currentConfigDir = getClaudeConfigHomeDir()
+  if (slot.configDir !== undefined && slot.configDir !== currentConfigDir) {
+    slot.clear()
+    clearKeychainCache()
+  }
   if (slot.promise) return slot.promise
+  slot.configDir = currentConfigDir
   const pending = readClaudeAIOAuthTokensAsyncUncached(credentials)
   slot.promise = pending
   void pending.catch(() => {

@@ -144,6 +144,125 @@ export const ChannelPermissionRequestNotificationSchema: () => AnyObjectSchema =
     }),
   )
 
+/** Official 2.1.347 (#532): max early channel messages buffered before tools/list completes. */
+export const EARLY_CHANNEL_BUFFER_MAX = 100
+
+export type EarlyChannelMessage = {
+  content: string
+  meta?: Record<string, string>
+}
+
+export type EarlyChannelPermissionReply = {
+  request_id: string
+  behavior: 'allow' | 'deny'
+}
+
+type EarlyChannelBufferEntry = {
+  messages: EarlyChannelMessage[]
+  permissions: EarlyChannelPermissionReply[]
+}
+
+type ChannelNotificationClientLike = {
+  setNotificationHandler: (
+    method: string,
+    schema: { params: AnyObjectSchema },
+    handler: (params: Record<string, unknown>) => Promise<void> | void,
+  ) => void
+}
+
+const earlyChannelBuffers = new WeakMap<object, EarlyChannelBufferEntry>()
+
+/**
+ * Official 2.1.347 (#532): attach temporary channel notification handlers on a
+ * freshly created MCP SDK client BEFORE `connect()` / `tools/list` completes,
+ * buffering any early `notifications/claude/channel` (and permission reply)
+ * messages so they are drained once the real inbound handlers register.
+ */
+export function attachEarlyChannelBuffer(
+  mcpClient: ChannelNotificationClientLike,
+  serverName: string,
+  maxBuffered: number = EARLY_CHANNEL_BUFFER_MAX,
+): void {
+  const entry: EarlyChannelBufferEntry = {
+    messages: [],
+    permissions: [],
+  }
+  earlyChannelBuffers.set(mcpClient, entry)
+
+  mcpClient.setNotificationHandler(
+    CHANNEL_MESSAGE_METHOD,
+    { params: ChannelMessageParamsSchema() },
+    async params => {
+      const content =
+        typeof params.content === 'string' ? params.content : undefined
+      if (content === undefined) return
+      const meta =
+        params.meta && typeof params.meta === 'object'
+          ? (params.meta as Record<string, string>)
+          : undefined
+      if (entry.messages.length >= maxBuffered) {
+        entry.messages.shift()
+      }
+      entry.messages.push({ content, meta })
+      logForDebugging(
+        `[channel] ${serverName}: buffered early notifications/claude/channel before tool listing (${entry.messages.length} queued)`,
+      )
+    },
+  )
+
+  mcpClient.setNotificationHandler(
+    CHANNEL_PERMISSION_METHOD,
+    { params: ChannelPermissionParamsSchema() },
+    async params => {
+      const requestId =
+        typeof params.request_id === 'string' ? params.request_id : undefined
+      const behavior =
+        params.behavior === 'allow' || params.behavior === 'deny'
+          ? params.behavior
+          : undefined
+      if (!requestId || !behavior) return
+      if (entry.permissions.length >= maxBuffered) {
+        entry.permissions.shift()
+      }
+      entry.permissions.push({ request_id: requestId, behavior })
+    },
+  )
+}
+
+/**
+ * Official 2.1.347 (#532): drain and clear buffered early channel messages in FIFO order.
+ */
+export function drainEarlyChannelMessages(
+  mcpClient: object,
+): EarlyChannelMessage[] {
+  const entry = earlyChannelBuffers.get(mcpClient)
+  if (!entry || entry.messages.length === 0) return []
+  const drained = entry.messages.slice()
+  entry.messages.length = 0
+  return drained
+}
+
+/**
+ * Official 2.1.347 (#532): drain and clear buffered early channel permission replies.
+ */
+export function drainEarlyChannelPermissions(
+  mcpClient: object,
+): EarlyChannelPermissionReply[] {
+  const entry = earlyChannelBuffers.get(mcpClient)
+  if (!entry || entry.permissions.length === 0) return []
+  const drained = entry.permissions.slice()
+  entry.permissions.length = 0
+  return drained
+}
+
+/**
+ * Official 2.1.347 (#532): discard buffered early channel notifications (e.g.
+ * when a server fails the channel gate after connecting).
+ */
+export function discardEarlyChannelBuffer(mcpClient: object): void {
+  earlyChannelBuffers.delete(mcpClient)
+}
+
 /**
  * Meta keys become XML attribute NAMES — a crafted key like
  * `x="" injected="y` would break out of the attribute structure. Only

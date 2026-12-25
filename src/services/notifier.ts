@@ -10,6 +10,7 @@ import { env } from '../utils/env.js'
 import { execFileNoThrow } from '../utils/execFileNoThrow.js'
 import { executeNotificationHooks } from '../utils/hooks.js'
 import { logError } from '../utils/log.js'
+import { getInitialSettings } from '../utils/settings/settings.js'
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
@@ -19,6 +20,78 @@ export type NotificationOptions = {
   message: string
   title?: string
   notificationType: string
+  /** Official 2.1.353 (#253): optional session name included when local notification previews are enabled. */
+  sessionName?: string
+  /** Official 2.1.353 (#253): optional start of Claude's reply included when local notification previews are enabled. */
+  replyPreview?: string
+}
+
+const DEFAULT_NOTIFICATION_PREVIEW_MAX_CHARS = 120
+
+/**
+ * Official 2.1.353 (#253): extract a clean single-line preview of the start of
+ * Claude's reply for desktop notifications.
+ */
+export function extractReplyPreview(
+  rawText: string | undefined,
+  maxChars: number = DEFAULT_NOTIFICATION_PREVIEW_MAX_CHARS,
+): string | undefined {
+  if (!rawText) return undefined
+  const collapsed = rawText
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: strip ANSI / control characters from desktop notification previews
+    .replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '')
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: strip C0 control characters
+    .replace(/[\x00-\x1f\x7f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!collapsed) return undefined
+  if (collapsed.length <= maxChars) return collapsed
+  return `${collapsed.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`
+}
+
+/**
+ * Official 2.1.353 (#253): format a local desktop notification with the session
+ * name and the start of Claude's reply when `showNotificationPreviews` is on,
+ * or hide both previews when the `/config` toggle is turned off.
+ */
+export function formatDesktopNotificationPayload(
+  notif: NotificationOptions,
+  options?: {
+    showPreviews?: boolean
+    sessionName?: string
+    replyPreview?: string
+  },
+): NotificationOptions {
+  const showPreviews = options?.showPreviews ?? true
+  const baseTitle = notif.title || DEFAULT_TITLE
+  if (!showPreviews) {
+    return {
+      message: notif.message,
+      title: notif.title,
+      notificationType: notif.notificationType,
+    }
+  }
+  const sessionName = (options?.sessionName ?? notif.sessionName)?.trim()
+  const replyPreview = extractReplyPreview(
+    options?.replyPreview ?? notif.replyPreview,
+  )
+  const title = sessionName
+    ? baseTitle.includes(sessionName)
+      ? baseTitle
+      : `${baseTitle} · ${sessionName}`
+    : notif.title
+  const message = replyPreview
+    ? notif.message && !notif.message.includes(replyPreview)
+      ? `${replyPreview}\n${notif.message}`
+      : replyPreview
+    : notif.message
+  return {
+    message,
+    ...(title !== undefined ? { title } : {}),
+    notificationType: notif.notificationType,
+    ...(sessionName ? { sessionName } : {}),
+    ...(replyPreview ? { replyPreview } : {}),
+  }
 }
 
 export async function sendNotification(
@@ -27,10 +100,17 @@ export async function sendNotification(
 ): Promise<void> {
   const config = getGlobalConfig()
   const channel = config.preferredNotifChannel
+  const showPreviews =
+    getInitialSettings().showNotificationPreviews ??
+    config.showNotificationPreviews ??
+    true
 
   await executeNotificationHooks(notif)
 
-  const methodUsed = await sendToChannel(channel, notif, terminal)
+  const formattedNotif = formatDesktopNotificationPayload(notif, {
+    showPreviews,
+  })
+  const methodUsed = await sendToChannel(channel, formattedNotif, terminal)
 
   logEvent('tengu_notification_method_used', {
     configured_channel:

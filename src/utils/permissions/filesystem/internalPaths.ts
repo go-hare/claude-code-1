@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'crypto'
 import { realpathSync } from 'fs'
 import { tmpdir } from 'os'
-import { basename, dirname, join, normalize, sep } from 'path'
+import { basename, dirname, join, normalize, resolve, sep } from 'path'
 import {
   hasAutoMemPathOverride,
   isAutoMemoryEnabled,
@@ -9,6 +9,8 @@ import {
 } from 'src/memdir/paths.js'
 import { isAgentMemoryPath } from 'src/tools/AgentTool/agentMemory.js'
 import {
+  getInlinePlugins,
+  getInlinePluginsNoMcp,
   getOriginalCwd,
   getSessionId,
   memoryToggledOff,
@@ -916,6 +918,51 @@ function checkReadableInternalPathSingle(
         type: 'other',
         reason: 'Team files are allowed for reading',
       },
+    }
+  }
+
+  // Official 2.1.346 (#629): allow reading from user skill/agent/command/plugin
+  // folders and active `--plugin-dir` roots without asking for edit/read
+  // permission (symlinks escaping these roots are still rejected by
+  // `checkAllSpellingsForInternalPath`).
+  if (!remoteOrRestricted) {
+    const home = getClaudeConfigHomeDir()
+    const normalizedCmp = normalizeCaseForComparison(normalizedPath)
+    for (const dir of ['skills', 'agents', 'commands'] as const) {
+      const baseDir = normalize(join(home, dir))
+      const baseCmp = normalizeCaseForComparison(baseDir)
+      if (
+        normalizedCmp === baseCmp ||
+        normalizedCmp.startsWith(baseCmp + sep)
+      ) {
+        return {
+          behavior: 'allow',
+          updatedInput: input,
+          decisionReason: {
+            type: 'other',
+            reason: `User ${dir} files are allowed for reading`,
+          },
+        }
+      }
+    }
+    const inlinePluginDirs = [...getInlinePlugins(), ...getInlinePluginsNoMcp()]
+    for (const rawPluginDir of inlinePluginDirs) {
+      if (!rawPluginDir) continue
+      const pluginDir = normalize(resolve(rawPluginDir))
+      const pluginCmp = normalizeCaseForComparison(pluginDir)
+      if (
+        normalizedCmp === pluginCmp ||
+        normalizedCmp.startsWith(pluginCmp + sep)
+      ) {
+        return {
+          behavior: 'allow',
+          updatedInput: input,
+          decisionReason: {
+            type: 'other',
+            reason: 'Session --plugin-dir files are allowed for reading',
+          },
+        }
+      }
     }
   }
 

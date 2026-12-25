@@ -187,6 +187,98 @@ export function validateNpmInstallSpec(
 export const NPM_REGISTRY_LOOKUP_TIMEOUT_MS = 5_000
 
 /**
+ * Official 2.1.354 (#131): minimum npm major version required for installing
+ * plugins from npm (npm 7+ on Node.js with `NODE_OPTIONS` forwarded in cwd).
+ */
+export const MIN_NPM_PLUGIN_MAJOR_VERSION = 7
+
+/**
+ * Official 2.1.354 (#131): parse the major version number from `npm --version`
+ * output (e.g. `"10.8.2"`, `"v7.24.0"`). Returns `null` if unparseable.
+ */
+export function parseNpmMajorVersion(rawVersion: string): number | null {
+  const firstLine = rawVersion.trim().split(/\r?\n/, 1)[0]?.trim() ?? ''
+  const match = /^v?(\d+)\.\d+\.\d+/.exec(firstLine)
+  if (!match?.[1]) return null
+  const major = Number(match[1])
+  return Number.isSafeInteger(major) ? major : null
+}
+
+/**
+ * Official 2.1.354 (#131): build the environment passed to `npm` (or a wrapper
+ * around `npm`) so `NODE_OPTIONS` is always preserved and forwarded.
+ */
+export function buildNpmPluginExecEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  extraNodeOptions?: string,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...baseEnv }
+  const existing = (env.NODE_OPTIONS ?? '').trim()
+  const extra = (extraNodeOptions ?? '').trim()
+  if (extra) {
+    env.NODE_OPTIONS = existing ? `${existing} ${extra}` : extra
+  } else if (baseEnv.NODE_OPTIONS !== undefined) {
+    env.NODE_OPTIONS = baseEnv.NODE_OPTIONS
+  }
+  return env
+}
+
+export type NpmExecRunner = (
+  args: string[],
+  opts: {
+    cwd: string
+    env: NodeJS.ProcessEnv
+    timeout: number
+    abortSignal?: AbortSignal
+  },
+) => Promise<{ code: number; stdout: string; stderr: string }>
+
+/**
+ * Official 2.1.354 (#131): validate that `npm` is version 7 or later, running
+ * in `cwd` with `NODE_OPTIONS` passed through so wrappers around `npm` observe
+ * the exact same folder and Node options.
+ */
+export async function ensureSupportedNpmVersion(options: {
+  cwd: string
+  env?: NodeJS.ProcessEnv
+  timeoutMs?: number
+  signal?: AbortSignal
+  execNpm?: NpmExecRunner
+}): Promise<string> {
+  const env = buildNpmPluginExecEnv(options.env)
+  const timeout = options.timeoutMs ?? NPM_REGISTRY_LOOKUP_TIMEOUT_MS
+  const runner: NpmExecRunner =
+    options.execNpm ??
+    (async (args, opts) =>
+      execFileNoThrowWithCwd('npm', args, {
+        cwd: opts.cwd,
+        env: opts.env,
+        timeout: opts.timeout,
+        stdin: 'ignore',
+        ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
+      }))
+  const res = await runner(['--version'], {
+    cwd: options.cwd,
+    env,
+    timeout,
+    abortSignal: options.signal,
+  })
+  if (res.code !== 0) {
+    throw new Error(
+      `Plugins from npm require npm ${MIN_NPM_PLUGIN_MAJOR_VERSION} or later on Node.js, and NODE_OPTIONS must reach it (failed to run \`npm --version\`: ${res.stderr.trim() || `exit code ${res.code}`}).`,
+    )
+  }
+  const versionStr = res.stdout.trim().split(/\r?\n/, 1)[0]?.trim() ?? ''
+  const major = parseNpmMajorVersion(versionStr)
+  if (major === null || major < MIN_NPM_PLUGIN_MAJOR_VERSION) {
+    throw new Error(
+      `Plugins from npm require npm ${MIN_NPM_PLUGIN_MAJOR_VERSION} or later on Node.js (found ${versionStr || 'unknown'}). Update npm to ${MIN_NPM_PLUGIN_MAJOR_VERSION}+ and ensure any wrapper around \`npm\` passes on NODE_OPTIONS and runs in the same folder.`,
+    )
+  }
+  return versionStr
+}
+
+/**
  * Install a plugin from npm using a cache keyed by (packageName, version, registry).
  */
 export async function installFromNpm(
@@ -221,6 +313,13 @@ export async function installFromNpm(
     logForDebugging(`Installing npm package ${packageSpec} to cache`)
     const effectiveTimeout =
       options.timeoutMs ?? Math.min(getPluginGitTimeoutMs(), 15_000)
+    const npmEnv = buildNpmPluginExecEnv(process.env)
+    await ensureSupportedNpmVersion({
+      cwd: npmCachePath,
+      env: npmEnv,
+      timeoutMs: Math.min(effectiveTimeout, NPM_REGISTRY_LOOKUP_TIMEOUT_MS),
+      signal: options.signal,
+    })
     const args = [
       'install',
       '--ignore-scripts',
@@ -233,8 +332,9 @@ export async function installFromNpm(
       args.push(`--registry=${registry}`)
     }
     args.push('--', packageSpec)
-    const result = await execFileNoThrow('npm', args, {
-      useCwd: false,
+    const result = await execFileNoThrowWithCwd('npm', args, {
+      cwd: npmCachePath,
+      env: npmEnv,
       timeout: effectiveTimeout,
       stdin: 'ignore',
       ...(options.signal ? { abortSignal: options.signal } : {}),

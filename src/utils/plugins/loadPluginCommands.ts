@@ -1,3 +1,4 @@
+import { realpath } from 'fs/promises'
 import { basename, dirname, join } from 'path'
 import { getBootstrapSessionHost, HostSlot } from '../sessionHost.js'
 import {
@@ -65,17 +66,74 @@ type CachedPluginCommandListFn = (() => Promise<Command[]>) & {
   cache: Map<unknown, Promise<Command[]>>
 }
 
+type ParsedPluginSkillCacheEntry = {
+  raw: string
+  parsed: ReturnType<typeof parseFrontmatter>
+}
+
 type HostPluginCommandsState = {
   commandsCache: Map<unknown, Promise<Command[]>>
   skillsCache: Map<unknown, Promise<Command[]>>
   contentIntern: Map<string, string>
+  /** Official 2.1.348 (#492): parsed frontmatter cache keyed by skill file path. */
+  skillFrontmatterCache: Map<string, ParsedPluginSkillCacheEntry>
 }
 
 const hostPluginCommandsSlot = new HostSlot<HostPluginCommandsState>(() => ({
   commandsCache: new Map(),
   skillsCache: new Map(),
   contentIntern: new Map(),
+  skillFrontmatterCache: new Map(),
 }))
+
+/** Official 2.1.348 (#492): bounded concurrency for reading many plugin skill files on slow disks. */
+export const PLUGIN_SKILL_READ_CONCURRENCY = 32
+
+export async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return []
+  const limit = Math.max(1, Math.min(concurrency, items.length))
+  const results = new Array<R>(items.length)
+  let nextIndex = 0
+  const runWorker = async (): Promise<void> => {
+    for (;;) {
+      const idx = nextIndex++
+      if (idx >= items.length) return
+      results[idx] = await worker(items[idx]!, idx)
+    }
+  }
+  await Promise.all(Array.from({ length: limit }, runWorker))
+  return results
+}
+
+function parsePluginSkillFrontmatterCached(
+  filePath: string,
+  raw: string,
+): ReturnType<typeof parseFrontmatter> {
+  const cache = hostPluginCommandsState().skillFrontmatterCache
+  const existing = cache.get(filePath)
+  if (existing && existing.raw === raw) {
+    return existing.parsed
+  }
+  const parsed = parseFrontmatter(raw, filePath)
+  cache.set(filePath, { raw, parsed })
+  return parsed
+}
+
+function normalizeSkillDedupPath(filePath: string): string {
+  return process.platform === 'win32' ? filePath.toLowerCase() : filePath
+}
+
+async function resolveCanonicalPathAsync(targetPath: string): Promise<string> {
+  try {
+    return await realpath(targetPath)
+  } catch {
+    return targetPath
+  }
+}
 
 function hostPluginCommandsState(): HostPluginCommandsState {
   return hostPluginCommandsSlot.of(getBootstrapSessionHost())
@@ -899,9 +957,13 @@ export async function loadSkillsFromDirectory(
 
   if (directSkillContent !== null) {
     // This is a direct skill directory, load the skill from here
-    if (isDuplicatePath(fs, directSkillPath, loadedPaths)) {
+    const canonicalDirectPath = normalizeSkillDedupPath(
+      await resolveCanonicalPathAsync(directSkillPath),
+    )
+    if (loadedPaths.has(canonicalDirectPath)) {
       return skills
     }
+    loadedPaths.add(canonicalDirectPath)
     try {
       const {
         frontmatter,
@@ -909,7 +971,7 @@ export async function loadSkillsFromDirectory(
         asWrittenProblem,
         frontmatterTooLarge,
         content: markdownContent,
-      } = parseFrontmatter(directSkillContent, directSkillPath)
+      } = parsePluginSkillFrontmatterCached(directSkillPath, directSkillContent)
       if (frontmatterTooLarge) {
         recordFrontmatterTooLargeFile(directSkillPath, asWrittenProblem)
         return []
@@ -923,7 +985,7 @@ export async function loadSkillsFromDirectory(
         frontmatter,
         frontmatterAsWritten,
         asWrittenProblem,
-        content: markdownContent,
+        content: internPluginContent(directSkillPath, markdownContent),
       }
 
       const skill = createPluginCommand(
@@ -950,10 +1012,19 @@ export async function loadSkillsFromDirectory(
     return skills
   }
 
-  // Otherwise, scan for subdirectories containing SKILL.md files
+  // Otherwise, scan for subdirectories containing SKILL.md files.
+  // Official 2.1.348 (#492): resolve canonical `skillsPath` ONCE asynchronously
+  // in parallel with `readdir` so regular skill subdirectories never invoke
+  // synchronous per-file `realpathSync` syscalls on slow disks.
   let entries
+  let canonicalSkillsPath = skillsPath
   try {
-    entries = await fs.readdir(skillsPath)
+    const [dirEntries, resolvedDir] = await Promise.all([
+      fs.readdir(skillsPath),
+      resolveCanonicalPathAsync(skillsPath),
+    ])
+    entries = dirEntries
+    canonicalSkillsPath = resolvedDir
   } catch (e: unknown) {
     if (!isENOENT(e)) {
       logForDebugging(
@@ -971,13 +1042,14 @@ export async function loadSkillsFromDirectory(
     a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
   )
 
-  const loadedResults = await Promise.all(
-    sortedEntries.map(async entry => {
-      // Accept both directories and symlinks (symlinks may point to skill directories)
-      if (!entry.isDirectory() && !entry.isSymbolicLink()) {
-        return null
-      }
+  const candidateEntries = sortedEntries.filter(
+    entry => entry.isDirectory() || entry.isSymbolicLink(),
+  )
 
+  const loadedResults = await mapWithConcurrency(
+    candidateEntries,
+    PLUGIN_SKILL_READ_CONCURRENCY,
+    async entry => {
       const skillDirPath = join(skillsPath, entry.name)
       const skillFilePath = join(skillDirPath, 'SKILL.md')
 
@@ -994,9 +1066,17 @@ export async function loadSkillsFromDirectory(
         return null
       }
 
-      if (isDuplicatePath(fs, skillFilePath, loadedPaths)) {
+      // Official 2.1.348 (#492): avoid per-skill sync realpathSync; only resolve
+      // symlinks asynchronously and compute canonical path in memory for dirs.
+      const canonicalSkillPath = normalizeSkillDedupPath(
+        entry.isSymbolicLink()
+          ? await resolveCanonicalPathAsync(skillFilePath)
+          : join(canonicalSkillsPath, entry.name, 'SKILL.md'),
+      )
+      if (loadedPaths.has(canonicalSkillPath)) {
         return null
       }
+      loadedPaths.add(canonicalSkillPath)
 
       try {
         const {
@@ -1005,7 +1085,7 @@ export async function loadSkillsFromDirectory(
           asWrittenProblem,
           frontmatterTooLarge,
           content: markdownContent,
-        } = parseFrontmatter(content, skillFilePath)
+        } = parsePluginSkillFrontmatterCached(skillFilePath, content)
         if (frontmatterTooLarge) {
           recordFrontmatterTooLargeFile(skillFilePath, asWrittenProblem)
           return null
@@ -1027,7 +1107,7 @@ export async function loadSkillsFromDirectory(
           frontmatter,
           frontmatterAsWritten,
           asWrittenProblem,
-          content: markdownContent,
+          content: internPluginContent(skillFilePath, markdownContent),
         }
 
         const skill = createPluginCommand(
@@ -1048,7 +1128,7 @@ export async function loadSkillsFromDirectory(
         )
         return null
       }
-    }),
+    },
   )
 
   const seenBySkillName = new Map<string, string>()
@@ -1240,4 +1320,5 @@ export const getPluginSkills = createHostCachedCommandListFn(
 export function clearPluginSkillsCache(): void {
   getPluginSkills.cache?.clear?.()
   hostPluginCommandsState().contentIntern.clear()
+  hostPluginCommandsState().skillFrontmatterCache.clear()
 }

@@ -93,6 +93,7 @@ import {
   joinOrStartAuthReconnect,
 } from '../authReconnect.js'
 import { headersHaveAuthorization } from '../connectAuthClassify.js'
+import { emitMcpNeedsReauth } from '../mcpReauthSignal.js'
 import {
   extractToolUseId,
   filterMcpToolsByNameLength,
@@ -152,6 +153,17 @@ const computerUseWrapper = feature('CHICAGO_MCP')
   ? (): typeof import('../../../utils/computerUse/wrapper.js') =>
       require('../../../utils/computerUse/wrapper.js')
   : undefined
+
+/**
+ * Official 2.1.353 (#176): MCP wait tools such as Playwright's
+ * `browser_wait_for` must not run concurrently with subsequent tool calls even
+ * when their server annotates them with `readOnlyHint: true`.
+ */
+const MCP_WAIT_BARRIER_TOOL_RE = /(?:^|__)browser_wait_for$/
+
+export function isMcpWaitBarrierTool(toolName: string): boolean {
+  return MCP_WAIT_BARRIER_TOOL_RE.test(toolName)
+}
 
 /**
  * Compose Claude Code `Tool` wrappers from raw MCP wire tool entries for either
@@ -357,6 +369,14 @@ export function composeMcpToolsFromRawListing(
           return desc.length > cap ? desc.slice(0, cap) + '… [truncated]' : desc
         },
         isConcurrencySafe() {
+          // Official 2.1.353 (#176): Playwright's `browser_wait_for` must act
+          // as a sequential barrier so later tool calls wait for it to finish.
+          if (
+            isMcpWaitBarrierTool(tool.name) ||
+            isMcpWaitBarrierTool(fullyQualifiedName)
+          ) {
+            return false
+          }
           return tool.annotations?.readOnlyHint ?? false
         },
         isReadOnly() {
@@ -976,6 +996,29 @@ export function composeMcpToolsFromRawListing(
                     `Auth reconnect returned '${reconnected.type}'; falling through to needs-auth`,
                   )
                 }
+              }
+
+              // Official 2.1.349 (#359): when an MCP server or connector asks
+              // for authentication during a tool call (mid-call 401/403
+              // insufficient_scope/auth-required) and silent refresh did not
+              // resolve it, trigger the interactive sign-in prompt and guide
+              // the user to authenticate instead of returning a plain failure.
+              if (error instanceof McpAuthError) {
+                try {
+                  emitMcpNeedsReauth(client.name)
+                } catch {
+                  // Never mask the auth error if a UI listener throws
+                }
+                const authPromptHint = error.message.includes('/mcp')
+                  ? error.message
+                  : `${error.message}. A sign-in prompt has been opened — authenticate via /mcp and retry.`
+                throw new McpAuthError(
+                  error.serverName,
+                  authPromptHint,
+                  error.authErrorKind,
+                  error.firstPartyBearer,
+                  error.requestedScope,
+                )
               }
 
               // Emit progress when tool fails

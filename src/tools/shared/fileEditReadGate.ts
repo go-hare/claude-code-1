@@ -17,6 +17,7 @@ import {
   getMainLoopModelFromLayers,
   getToolPermissionContextFromLayers,
 } from 'src/engine/permissionLayerReaders.js'
+import { isAutoMemPath } from 'src/memdir/paths.js'
 import type { Tool, ToolPermissionContext, ToolUseContext } from 'src/Tool.js'
 import { toolMatchesName } from 'src/Tool.js'
 import { getPathsForPermissionCheck } from 'src/utils/fsOperations.js'
@@ -236,6 +237,10 @@ export function shouldSkipWriteUnreadGate(
   // densable: only completely unread (!c), never partial
   if (hasReadState || isPartialView) return false
   if (isNotebookPath(fullFilePath)) return false
+  // Official 2.1.347 (#535): NEVER skip read-before-write on MEMORY.md or
+  // saved auto-memory files so Claude cannot overwrite unread memories or
+  // lines added by another session.
+  if (isAutoMemPath(fullFilePath)) return false
   const model = getMainLoopModelFromLayers(toolUseContext)
   if (isLegacyWriteReadGateModel(model)) return false
   const permCtx = getToolPermissionContextFromLayers(toolUseContext)
@@ -250,11 +255,13 @@ export function shouldSkipWriteUnreadGate(
 /**
  * densable Edit guardSkipped:
  *   !legacyModel && MCt(Edit, ...)  — partial views may skip too
+ * Official 2.1.347 (#535): auto-memory files (including MEMORY.md) never skip.
  */
 export function shouldSkipEditUnreadGate(
   fullFilePath: string,
   toolUseContext: ToolUseContext,
 ): boolean {
+  if (isAutoMemPath(fullFilePath)) return false
   const model = getMainLoopModelFromLayers(toolUseContext)
   if (isLegacyWriteReadGateModel(model)) return false
   const permCtx = getToolPermissionContextFromLayers(toolUseContext)

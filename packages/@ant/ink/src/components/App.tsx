@@ -397,6 +397,25 @@ const MULTI_CLICK_DISTANCE = 1;
 export const WINDOW_ACTIVATION_GRACE_MS = 400;
 
 /**
+ * Official 2.1.352 (#334): transient POSIX/macOS TTY read errors that can occur
+ * during large terminal paste bursts on recent macOS versions. Treating them as
+ * recoverable prevents an unhandled stdin 'error' event from ending the session.
+ */
+export function isRecoverableStdinError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === 'EAGAIN' || code === 'EWOULDBLOCK' || code === 'EINTR';
+}
+
+/**
+ * Official 2.1.352 (#334): never trigger Ctrl+C session exit while processing
+ * an active bracketed paste payload.
+ */
+export function shouldSuppressExitOnInput(input: string | undefined, inPaste: boolean): boolean {
+  return inPaste && input === '\x03';
+}
+
+/**
  * densable `macCmdClickArrivesWithoutSgrModifierBit` @209579069.
  * Ghostty/Warp on Darwin drop the Cmd SGR modifier bit.
  */
@@ -807,6 +826,7 @@ export default class App extends PureComponent<Props, State> {
 
         stdin.ref();
         setStdinRawMode(stdin, true);
+        stdin.addListener('error', this.handleStdinError);
         stdin.addListener('readable', this.handleReadable);
         this.querier?.setInputAttached(true);
         if (O() === 'windows') {
@@ -870,6 +890,7 @@ export default class App extends PureComponent<Props, State> {
       }
       this.querier?.setInputAttached(false);
       stdin.removeListener('readable', this.handleReadable);
+      stdin.removeListener('error', this.handleStdinError);
       stdin.unref();
     }
   };
@@ -913,6 +934,17 @@ export default class App extends PureComponent<Props, State> {
     }
   };
 
+  handleStdinError = (error: unknown): void => {
+    if (isRecoverableStdinError(error)) {
+      defaultCallbacks.logForDebugging(
+        `stdin transient error during paste/read (${(error as NodeJS.ErrnoException).code}); ignoring`,
+        { level: 'warn' },
+      );
+      return;
+    }
+    defaultCallbacks.logError(ot(Y(error), 'stdin stream error'));
+  };
+
   handleReadable = (): void => {
     const now = performance.now();
     if (now - this.lastStdinTime > STDIN_RESUME_GAP_MS) {
@@ -920,8 +952,17 @@ export default class App extends PureComponent<Props, State> {
     }
     this.lastStdinTime = now;
     try {
-      let chunk;
-      while ((chunk = this.props.stdin.read() as string | null) !== null) {
+      let chunk: string | Buffer | null;
+      for (;;) {
+        try {
+          chunk = this.props.stdin.read() as string | Buffer | null;
+        } catch (readErr) {
+          if (isRecoverableStdinError(readErr)) {
+            break;
+          }
+          throw readErr;
+        }
+        if (chunk === null) break;
         this.processInput(chunk, now);
       }
     } catch (error) {
@@ -931,8 +972,8 @@ export default class App extends PureComponent<Props, State> {
       // densable: if count>0 && listener missing, t(warn) then addListener.
       const { stdin } = this.props;
       try {
-        let leftover;
-        while ((leftover = stdin.read() as string | null) !== null) {
+        let leftover: string | Buffer | null;
+        while ((leftover = stdin.read() as string | Buffer | null) !== null) {
           this.processInput(leftover, now);
         }
       } catch {
@@ -948,8 +989,12 @@ export default class App extends PureComponent<Props, State> {
   };
 
   handleInput = (input: string | undefined): void => {
-    // Exit on Ctrl+C
-    if (input === '\x03' && this.props.exitOnCtrlC) {
+    // Exit on Ctrl+C (never when inside an active bracketed paste)
+    if (
+      input === '\x03' &&
+      this.props.exitOnCtrlC &&
+      !shouldSuppressExitOnInput(input, this.keyReader.parse.mode === 'IN_PASTE')
+    ) {
       this.handleExit();
     }
 

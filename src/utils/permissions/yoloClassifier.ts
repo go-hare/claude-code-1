@@ -20,7 +20,10 @@ import {
 } from '../../bootstrap/state.js'
 import { logEvent } from '../../services/analytics/index.js'
 import type { AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS } from '../../services/analytics/metadata.js'
-import { isLocalAutoModeClassifierSwitchedOff } from '../../services/api/autoModeClassifierTransport.js'
+import {
+  isFirstPartyBehindLlmGateway,
+  isLocalAutoModeClassifierSwitchedOff,
+} from '../../services/api/autoModeClassifierTransport.js'
 import { getCacheControl } from '../../services/api/claude.js'
 import { parsePromptTooLongTokenCounts } from '../../services/api/errors.js'
 import { getDefaultMaxRetries } from '../../services/api/withRetry.js'
@@ -37,6 +40,12 @@ import {
   extractTextContent,
   formatClassifierWaitDuration,
 } from '../messages.js'
+import {
+  PLAN_REJECTION_PREFIX,
+  REJECT_MESSAGE_WITH_REASON_PREFIX,
+  SUBAGENT_REJECT_MESSAGE_WITH_REASON_PREFIX,
+} from '../messages/constants.js'
+import { getAPIProvider, type APIProvider } from '../model/providers.js'
 import { resolveAntModel } from '../model/antModels.js'
 import {
   getCanonicalName,
@@ -149,6 +158,29 @@ export function isTransientClassifierErrorKind(
     return status === 429 || (status >= 500 && status < 600)
   }
   return false
+}
+
+/**
+ * Official 2.1.348 (#442): bound classifier retries behind gateways and never
+ * retry unexplained HTTP 400 or 422 refusals (which otherwise looped up to 13
+ * times later in a session).
+ */
+export const CLASSIFIER_GATEWAY_MAX_RETRIES = 2
+
+export function isNonRetryableGatewayClassifierError(error: unknown): boolean {
+  return (
+    error instanceof APIError && (error.status === 400 || error.status === 422)
+  )
+}
+
+export function resolveClassifierMaxRetries(
+  provider: APIProvider = getAPIProvider(),
+): number {
+  const defaultMax = getDefaultMaxRetries()
+  if (provider === 'gateway' || isFirstPartyBehindLlmGateway()) {
+    return Math.min(defaultMax, CLASSIFIER_GATEWAY_MAX_RETRIES)
+  }
+  return defaultMax
 }
 
 /**
@@ -440,6 +472,83 @@ export type TranscriptEntry = {
   content: TranscriptBlock[]
 }
 
+const ASK_USER_QUESTION_RESULT_PREFIX = 'User has answered your questions:'
+const PLAN_REJECTED_TAG_PREFIX = '[Plan Rejected]'
+
+function extractToolResultPlainText(content: unknown): string {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  const parts: string[] = []
+  for (const item of content) {
+    if (
+      typeof item === 'object' &&
+      item !== null &&
+      (item as { type?: unknown }).type === 'text' &&
+      typeof (item as { text?: unknown }).text === 'string'
+    ) {
+      parts.push((item as { text: string }).text)
+    }
+  }
+  return parts.join('\n')
+}
+
+/**
+ * Official 2.1.347 (#527): extract genuine user statements carried inside a
+ * `tool_result` block so auto mode never ignores:
+ *  - feedback typed in the terminal when declining a permission prompt or plan,
+ *  - answers to Claude's `AskUserQuestion` prompts (including behind gateways
+ *    where `hostClassifierContext` may not be attached).
+ */
+export function extractUserIntentFromToolResult(
+  block: { tool_use_id?: string; content?: unknown },
+  call: { name: string; input: unknown } | undefined,
+  opts?: { hasHostClassifierContext?: boolean },
+): string | null {
+  const raw = extractToolResultPlainText(block.content).trim()
+  if (!raw) return null
+
+  if (raw.startsWith(REJECT_MESSAGE_WITH_REASON_PREFIX)) {
+    const feedback = raw.slice(REJECT_MESSAGE_WITH_REASON_PREFIX.length).trim()
+    return feedback.length > 0 ? feedback : null
+  }
+  if (raw.startsWith(SUBAGENT_REJECT_MESSAGE_WITH_REASON_PREFIX)) {
+    const feedback = raw
+      .slice(SUBAGENT_REJECT_MESSAGE_WITH_REASON_PREFIX.length)
+      .trim()
+    return feedback.length > 0 ? feedback : null
+  }
+  if (raw.startsWith(PLAN_REJECTED_TAG_PREFIX)) {
+    const feedback = raw
+      .slice(PLAN_REJECTED_TAG_PREFIX.length)
+      .replace(/\s*\(request_id=[^)]+\)\s*$/, '')
+      .trim()
+    return feedback.length > 0 ? feedback : null
+  }
+  if (raw.startsWith(PLAN_REJECTION_PREFIX)) {
+    const afterPrefix = raw.slice(PLAN_REJECTION_PREFIX.length)
+    const feedbackMarker = '\n\nUser feedback:\n'
+    const markerIdx = afterPrefix.indexOf(feedbackMarker)
+    if (markerIdx !== -1) {
+      const feedback = afterPrefix
+        .slice(markerIdx + feedbackMarker.length)
+        .trim()
+      return feedback.length > 0 ? feedback : null
+    }
+    return null
+  }
+
+  // AskUserQuestion answers: include when hostClassifierContext did not already
+  // relay this tool_result (e.g. behind gateways or local classifier path).
+  const isAskUserQuestion =
+    call?.name === 'AskUserQuestion' ||
+    raw.startsWith(ASK_USER_QUESTION_RESULT_PREFIX)
+  if (isAskUserQuestion && !opts?.hasHostClassifierContext) {
+    return raw
+  }
+
+  return null
+}
+
 /**
  * Build transcript entries from messages.
  * Includes user text messages and assistant tool_use blocks (excluding assistant text).
@@ -450,6 +559,9 @@ export type TranscriptEntry = {
  * human turns — they otherwise surface as false prompt-injection warnings in the
  * auto-mode classifier. Match: `if (d.isMeta && !origin) continue` for users, and
  * `if (!origin && attachment.isMeta) continue` for queued_command.
+ * Official 2.1.347 (#527): preserve user feedback from declined prompts/plans,
+ * `AskUserQuestion` answers (including behind gateways), and messages sent to
+ * a running subagent.
  */
 export function buildTranscriptEntries(messages: Message[]): TranscriptEntry[] {
   const transcript: TranscriptEntry[] = []
@@ -463,10 +575,15 @@ export function buildTranscriptEntries(messages: Message[]): TranscriptEntry[] {
     }
   }
   for (const msg of messages) {
-    if (
+    const hostClassifierContext =
       msg.type === 'user' &&
       typeof msg.hostClassifierContext === 'string' &&
-      msg.hostClassifierContext.length > 0 &&
+      msg.hostClassifierContext.length > 0
+        ? msg.hostClassifierContext
+        : undefined
+    const hasHostClassifierContext = hostClassifierContext !== undefined
+    if (
+      hostClassifierContext !== undefined &&
       Array.isArray(msg.message?.content)
     ) {
       const results = msg.message.content.filter(
@@ -483,7 +600,7 @@ export function buildTranscriptEntries(messages: Message[]): TranscriptEntry[] {
                 type: 'host_context',
                 ...call,
                 id: result.tool_use_id,
-                context: capHostClassifierContext(msg.hostClassifierContext),
+                context: capHostClassifierContext(hostClassifierContext),
                 live: isLiveHostClassifierContext(msg),
               },
             ],
@@ -502,11 +619,16 @@ export function buildTranscriptEntries(messages: Message[]): TranscriptEntry[] {
         commandMode?: string
       }
       // Official: origin ?? (commandMode === 'task-notification' ? {kind:...} : void 0)
+      // Official 2.1.347 (#527): messages sent to a running subagent arrive as
+      // queued prompts (`commandMode === 'prompt'` or human/user origin); never
+      // drop them as system chatter.
       const origin =
         attachment.origin ??
         (attachment.commandMode === 'task-notification'
           ? { kind: 'task-notification' }
-          : undefined)
+          : attachment.commandMode === 'prompt'
+            ? { kind: 'human' }
+            : undefined)
       // Meta queued system chatter without origin is not human intent.
       if (!origin && attachment.isMeta) {
         continue
@@ -537,7 +659,10 @@ export function buildTranscriptEntries(messages: Message[]): TranscriptEntry[] {
       // Official QPu: system conversation updates set isMeta without origin.
       // Including them trains the classifier to treat harness text as user intent.
       const origin = (msg as { origin?: unknown }).origin
-      if (msg.isMeta && !origin) {
+      const isHumanSubagentMsg =
+        (msg as { isSubagentUserMessage?: boolean }).isSubagentUserMessage ===
+        true
+      if (msg.isMeta && !origin && !isHumanSubagentMsg) {
         continue
       }
       const content = msg.message!.content
@@ -548,6 +673,17 @@ export function buildTranscriptEntries(messages: Message[]): TranscriptEntry[] {
         for (const block of content) {
           if (block.type === 'text') {
             textBlocks.push({ type: 'text', text: block.text })
+          } else if (block.type === 'tool_result') {
+            const call =
+              typeof block.tool_use_id === 'string'
+                ? calls.get(block.tool_use_id)
+                : undefined
+            const intent = extractUserIntentFromToolResult(block, call, {
+              hasHostClassifierContext,
+            })
+            if (intent !== null) {
+              textBlocks.push({ type: 'text', text: intent })
+            }
           }
         }
       }
@@ -721,33 +857,68 @@ export function extractRecentUserMessagesForSubagentClassifier(
   let totalChars = 0
   for (let i = parentMessages.length - 1; i >= 0; i--) {
     const msg = parentMessages[i]
-    if (!msg || msg.type !== 'user') continue
-    if (msg.isMeta) continue
+    if (!msg) continue
+    // Official 2.1.347 (#527): include queued human messages sent to a running
+    // subagent / session as well as user feedback carried in tool_result blocks.
+    if (
+      msg.type === 'attachment' &&
+      msg.attachment?.type === 'queued_command'
+    ) {
+      const att = msg.attachment as {
+        origin?: { kind?: string }
+        commandMode?: string
+        isMeta?: boolean
+        prompt?: unknown
+      }
+      const isHumanQueued =
+        att.commandMode === 'prompt' ||
+        att.origin?.kind === 'human' ||
+        att.origin?.kind === 'user'
+      if (!isHumanQueued) continue
+      const qText =
+        typeof att.prompt === 'string'
+          ? att.prompt.trim()
+          : extractToolResultPlainText(att.prompt).trim()
+      if (!qText) continue
+      if (
+        picked.length > 0 &&
+        totalChars + qText.length > MAX_SUBAGENT_PARENT_USER_CHARS
+      ) {
+        break
+      }
+      picked.push(msg)
+      totalChars += qText.length
+      if (picked.length >= MAX_SUBAGENT_PARENT_USER_MESSAGES) break
+      continue
+    }
+    if (msg.type !== 'user') continue
+    const origin = (msg as { origin?: { kind?: string } }).origin
+    const hasHumanOrigin = origin?.kind === 'human' || origin?.kind === 'user'
+    if (msg.isMeta && !hasHumanOrigin) continue
     const content = msg.message?.content
     let text = ''
     if (typeof content === 'string') {
       text = content.trim()
     } else if (Array.isArray(content)) {
-      const hasOnlyToolResults =
-        content.length > 0 &&
-        content.every(
-          b =>
-            typeof b === 'object' &&
-            b !== null &&
-            (b as { type?: unknown }).type === 'tool_result',
-        )
-      if (hasOnlyToolResults) continue
-      text = content
-        .filter(
-          (b): b is { type: 'text'; text: string } =>
-            typeof b === 'object' &&
-            b !== null &&
-            (b as { type?: unknown }).type === 'text' &&
-            typeof (b as { text?: unknown }).text === 'string',
-        )
-        .map(b => b.text)
-        .join('\n')
-        .trim()
+      const textParts: string[] = []
+      for (const b of content) {
+        if (typeof b !== 'object' || b === null) continue
+        const rec = b as {
+          type?: unknown
+          text?: unknown
+          content?: unknown
+          tool_use_id?: string
+        }
+        if (rec.type === 'text' && typeof rec.text === 'string') {
+          textParts.push(rec.text)
+        } else if (rec.type === 'tool_result') {
+          const extracted = extractUserIntentFromToolResult(rec, undefined)
+          if (extracted !== null) {
+            textParts.push(extracted)
+          }
+        }
+      }
+      text = textParts.join('\n').trim()
     }
     if (!text) continue
     if (
@@ -1349,9 +1520,10 @@ async function classifyYoloActionXml(
       dumpContextInfo.mainLoopTokens,
     ),
   )
+  const classifierMaxRetries = resolveClassifierMaxRetries()
   const stage1CeilingMs = Math.max(
     scaledDeadlineMs,
-    (getDefaultMaxRetries() + 1) * CLASSIFIER_XML_S1_WALL_CLOCK_MS,
+    (classifierMaxRetries + 1) * CLASSIFIER_XML_S1_WALL_CLOCK_MS,
   )
 
   // Wrap transcript entries in <transcript> tags for the XML classifier.
@@ -1393,7 +1565,7 @@ async function classifyYoloActionXml(
           ...prefixMessages,
           { role: 'user' as const, content: stage1Content },
         ],
-        maxRetries: getDefaultMaxRetries(),
+        maxRetries: classifierMaxRetries,
         signal,
         ...(mode !== 'fast' && {
           stop_sequences: [severityMode ? '</severity>' : '</block>'],
@@ -1514,7 +1686,7 @@ async function classifyYoloActionXml(
         ...prefixMessages,
         { role: 'user' as const, content: stage2Content },
       ],
-      maxRetries: getDefaultMaxRetries(),
+      maxRetries: classifierMaxRetries,
       signal,
       querySource: 'auto_mode' as const,
       parentSpan,

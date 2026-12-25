@@ -193,6 +193,8 @@ export type EnsureConnectedClientOpts = {
   signal?: AbortSignal
   timeoutMs?: number
   context?: string
+  /** Official 2.1.354 (#69): evict cached/failed connection and dial fresh. */
+  forceReconnect?: boolean
 }
 
 /**

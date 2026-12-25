@@ -97,6 +97,12 @@ export const outputSchema = lazySchema(() =>
       .describe(
         'Total size of the output in bytes (set when output is too large for inline)',
       ),
+    outputTruncatedNotSaved: z
+      .boolean()
+      .optional()
+      .describe(
+        'True when long command output was truncated and could not be persisted to disk',
+      ),
     bashEditDiff: z
       .object({
         files: z.array(

@@ -500,10 +500,11 @@ export async function hasImageInClipboard(): Promise<boolean> {
       logError(e as Error)
     }
   }
-  const result = await execFileNoThrowWithCwd('osascript', [
-    '-e',
-    'the clipboard as «class PNGf»',
-  ])
+  const result = await execFileNoThrowWithCwd(
+    'osascript',
+    ['-e', 'the clipboard as «class PNGf»'],
+    { timeout: CLIPBOARD_COMMAND_TIMEOUT_MS },
+  )
   return result.code === 0
 }
 

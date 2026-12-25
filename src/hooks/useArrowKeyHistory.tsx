@@ -95,6 +95,37 @@ async function loadHistoryEntries(minCount: number, modeFilter?: HistoryMode): P
   }
 }
 
+type ArrowHistoryPersistedBrowseState = {
+  historyIndex: number;
+  lastShownHistoryEntry: (HistoryEntry & { mode?: HistoryMode }) | undefined;
+  initialModeFilter: HistoryMode | undefined;
+  lastRecalledValue: string | null;
+};
+
+/**
+ * Official 2.1.348 (#453): persist active arrow-history browse state (including
+ * the user's half-written draft saved on first ↑) per root session so opening a
+ * dialog or Ctrl+O (which unmounts PromptInput) never discards the draft.
+ */
+const arrowHistoryBrowseStateBySession = new RootSessionSlot<ArrowHistoryPersistedBrowseState>(() => ({
+  historyIndex: 0,
+  lastShownHistoryEntry: undefined,
+  initialModeFilter: undefined,
+  lastRecalledValue: null,
+}));
+
+export function getArrowHistoryBrowseState(): ArrowHistoryPersistedBrowseState {
+  return arrowHistoryBrowseStateBySession.of(getBootstrapSession());
+}
+
+export function resetArrowHistoryBrowseState(): void {
+  const s = getArrowHistoryBrowseState();
+  s.historyIndex = 0;
+  s.lastShownHistoryEntry = undefined;
+  s.initialModeFilter = undefined;
+  s.lastRecalledValue = null;
+}
+
 export function useArrowKeyHistory(
   onSetInput: (value: string, mode: HistoryMode, pastedContents: Record<number, PastedContent>) => void,
   currentInput: string,
@@ -111,11 +142,20 @@ export function useArrowKeyHistory(
   resetHistory: () => void;
   dismissSearchHint: () => void;
 } {
-  const [historyIndex, setHistoryIndex] = useState(0);
+  const persistedBrowseState = getArrowHistoryBrowseState();
+  const [historyIndex, setHistoryIndexState] = useState(() => persistedBrowseState.historyIndex);
   const [historyTotal, setHistoryTotal] = useState<number | null>(null);
-  const [lastShownHistoryEntry, setLastShownHistoryEntry] = useState<
+  const [lastShownHistoryEntry, setLastShownHistoryEntryState] = useState<
     (HistoryEntry & { mode?: HistoryMode }) | undefined
-  >(undefined);
+  >(() => persistedBrowseState.lastShownHistoryEntry);
+  const setHistoryIndex = useCallback((index: number): void => {
+    getArrowHistoryBrowseState().historyIndex = index;
+    setHistoryIndexState(index);
+  }, []);
+  const setLastShownHistoryEntry = useCallback((entry: (HistoryEntry & { mode?: HistoryMode }) | undefined): void => {
+    getArrowHistoryBrowseState().lastShownHistoryEntry = entry;
+    setLastShownHistoryEntryState(entry);
+  }, []);
   const hasShownSearchHintRef = useRef(false);
   const { addNotification, removeNotification } = useNotifications();
 
@@ -126,15 +166,15 @@ export function useArrowKeyHistory(
 
   // Synchronous tracker for history index to avoid stale closure issues
   // React state updates are async, so rapid keypresses can see stale values
-  const historyIndexRef = useRef(0);
+  const historyIndexRef = useRef(persistedBrowseState.historyIndex);
   // Generation bumped on resetHistory so stale async loads cannot apply after reset
   const resetGenRef = useRef(0);
 
   // Track the mode filter that was active when history navigation started
   // This is set on the first arrow press and stays fixed until reset
-  const initialModeFilterRef = useRef<HistoryMode | undefined>(undefined);
+  const initialModeFilterRef = useRef<HistoryMode | undefined>(persistedBrowseState.initialModeFilter);
   // densable Kt — last recalled input; he!==Kt → historyEdited hides Gie.
-  const lastRecalledValueRef = useRef<string | null>(null);
+  const lastRecalledValueRef = useRef<string | null>(persistedBrowseState.lastRecalledValue);
   const historyCountGenRef = useRef(0);
 
   // Refs to track current input values for draft preservation
@@ -153,6 +193,7 @@ export function useArrowKeyHistory(
       // densable ro: tab-normalize then Kt = last recalled/set value.
       const normalized = value.replaceAll('\t', '    ');
       lastRecalledValueRef.current = normalized;
+      getArrowHistoryBrowseState().lastRecalledValue = normalized;
       onSetInput(normalized, mode, contents);
       setCursorOffset?.(cursorToStart ? 0 : normalized.length);
     },
@@ -205,6 +246,7 @@ export function useArrowKeyHistory(
 
     if (targetIndex === 0) {
       initialModeFilterRef.current = modeAtPress === 'bash' ? modeAtPress : undefined;
+      getArrowHistoryBrowseState().initialModeFilter = initialModeFilterRef.current;
 
       // Save draft synchronously using refs for the latest values
       // This ensures we capture the draft before any async operations or re-renders
@@ -292,13 +334,16 @@ export function useArrowKeyHistory(
     } else if (currentIndex === 1) {
       historyIndexRef.current = 0;
       setHistoryIndex(0);
-      if (lastShownHistoryEntry) {
+      const draftToRestore = lastShownHistoryEntry ?? getArrowHistoryBrowseState().lastShownHistoryEntry;
+      setLastShownHistoryEntry(undefined);
+      getArrowHistoryBrowseState().initialModeFilter = undefined;
+      if (draftToRestore) {
         // Restore the draft with its saved mode if available
-        const savedMode = lastShownHistoryEntry.mode;
+        const savedMode = draftToRestore.mode;
         if (savedMode) {
-          setInputWithCursor(lastShownHistoryEntry.display, savedMode, lastShownHistoryEntry.pastedContents ?? {});
+          setInputWithCursor(draftToRestore.display, savedMode, draftToRestore.pastedContents ?? {});
         } else {
-          updateInput(lastShownHistoryEntry);
+          updateInput(draftToRestore);
         }
       } else {
         // When in filtered mode, stay in that mode when clearing input
@@ -306,9 +351,10 @@ export function useArrowKeyHistory(
       }
     }
     return currentIndex <= 0;
-  }, [lastShownHistoryEntry, updateInput, setInputWithCursor]);
+  }, [lastShownHistoryEntry, setHistoryIndex, setLastShownHistoryEntry, updateInput, setInputWithCursor]);
 
   const resetHistory = useCallback((): void => {
+    resetArrowHistoryBrowseState();
     setLastShownHistoryEntry(undefined);
     setHistoryIndex(0);
     historyIndexRef.current = 0;
@@ -320,7 +366,7 @@ export function useArrowKeyHistory(
     removeNotification('search-history-hint');
     historyCache.current = [];
     historyCacheModeFilter.current = undefined;
-  }, [removeNotification]);
+  }, [removeNotification, setHistoryIndex, setLastShownHistoryEntry]);
 
   const dismissSearchHint = useCallback((): void => {
     removeNotification('search-history-hint');

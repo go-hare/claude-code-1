@@ -1,4 +1,9 @@
 import { feature } from 'bun:bundle'
+import { getAllowedChannels } from '../../../bootstrap/state.js'
+import {
+  attachEarlyChannelBuffer,
+  findChannelEntry,
+} from '../channelNotification.js'
 import {
   Client,
   SdkHttpError,
@@ -424,6 +429,20 @@ export async function connectToServerImpl(
         logMCPDebug(name, `Received ListRoots request from server`)
         return buildMcpRootsList()
       })
+      // Official 2.1.347 (#532): buffer early channel messages sent after
+      // initialize and before tools/list completes so none are lost.
+      if (feature('KAIROS') || feature('KAIROS_CHANNELS')) {
+        const allowedChannels = getAllowedChannels()
+        if (
+          allowedChannels.length > 0 &&
+          findChannelEntry(name, allowedChannels) !== undefined
+        ) {
+          attachEarlyChannelBuffer(
+            c as unknown as Parameters<typeof attachEarlyChannelBuffer>[0],
+            name,
+          )
+        }
+      }
       return c
     }
 

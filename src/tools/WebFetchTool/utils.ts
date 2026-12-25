@@ -144,6 +144,30 @@ export function formatWebFetchAxiosErrorMessage(error: {
   )
 }
 
+/**
+ * Official 2.1.353 (#205): note appended when an `http://` URL was upgraded to
+ * HTTPS and the fetch failed (e.g. connection refused / TLS error).
+ */
+export const WEBFETCH_HTTP_UPGRADED_NOTE =
+  'The URL was upgraded to HTTPS. The site may be down or blocked, or may serve only plain HTTP, which this tool does not fetch.'
+
+export function annotateHttpUpgradedWebFetchError(
+  error: unknown,
+  wasUpgradedFromHttp: boolean,
+): unknown {
+  if (!wasUpgradedFromHttp) return error
+  if (error instanceof WebFetchRequestError) {
+    if (error.message.includes('The URL was upgraded to HTTPS.')) {
+      return error
+    }
+    return new WebFetchRequestError(
+      `${error.message}. ${WEBFETCH_HTTP_UPGRADED_NOTE}`,
+      error.code,
+    )
+  }
+  return error
+}
+
 export class WebFetchRequestError extends Error {
   constructor(
     message: string,
@@ -1013,6 +1037,7 @@ export async function getURLMarkdownContent(
 
   let parsedUrl: URL | undefined
   let upgradedUrl = url
+  let wasUpgradedFromHttp = false
 
   try {
     parsedUrl = new URL(url)
@@ -1021,6 +1046,7 @@ export async function getURLMarkdownContent(
     if (parsedUrl.protocol === 'http:') {
       parsedUrl.protocol = 'https:'
       upgradedUrl = parsedUrl.toString()
+      wasUpgradedFromHttp = true
     }
 
     const hostname = parsedUrl.hostname
@@ -1064,11 +1090,16 @@ export async function getURLMarkdownContent(
     }
   }
 
-  const response = await getWithPermittedRedirects(
-    upgradedUrl,
-    abortController.signal,
-    isPermittedRedirect,
-  )
+  let response: AxiosResponse<ArrayBuffer> | RedirectInfo
+  try {
+    response = await getWithPermittedRedirects(
+      upgradedUrl,
+      abortController.signal,
+      isPermittedRedirect,
+    )
+  } catch (err) {
+    throw annotateHttpUpgradedWebFetchError(err, wasUpgradedFromHttp)
+  }
 
   // Check if we got a redirect response
   if (isRedirectInfo(response)) {

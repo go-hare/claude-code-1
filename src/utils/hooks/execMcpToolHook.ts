@@ -229,6 +229,48 @@ export async function execMcpToolHook(
         signal,
       )) ?? client
   }
+  // Official 2.1.354 (#69): if the server is in `failed` state (e.g. a remote
+  // HTTPS server previously refused connections), attempt a forced reconnect
+  // instead of leaving `mcp_tool` hooks permanently skipped/off.
+  if (client?.type !== 'connected') {
+    const ensureConnectedForRecovery =
+      getBootstrapSession().host.mcpProcessWiring.ensureConnectedClient() as
+        | ((
+            client: MCPServerConnection,
+            options?: {
+              signal?: AbortSignal
+              timeoutMs: number
+              context: string
+              forceReconnect?: boolean
+            },
+          ) => Promise<ConnectedMCPServer>)
+        | undefined
+    if (
+      client?.type === 'failed' &&
+      ensureConnectedForRecovery &&
+      !NON_BLOCKING_EVENTS.has(hookEvent)
+    ) {
+      const remainingBeforeRecovery = deadline - Date.now()
+      if (remainingBeforeRecovery > 0 && !signal?.aborted) {
+        try {
+          const recovered = await ensureConnectedForRecovery(client, {
+            signal,
+            timeoutMs: Math.min(remainingBeforeRecovery, getMcpTimeoutMs()),
+            context: 'mcp_tool hook recovery',
+            forceReconnect: true,
+          })
+          if (recovered?.type === 'connected') {
+            client = recovered
+          }
+        } catch (recoveryErr) {
+          logForDebugging(
+            `Hooks: mcp_tool hook recovery reconnect failed for '${hook.server}': ${errorMessage(recoveryErr)}`,
+            { level: 'warn' },
+          )
+        }
+      }
+    }
+  }
   if (signal?.aborted) return { ok: false, body: '', aborted: true }
   if (client?.type !== 'connected') {
     const error = `MCP server '${hook.server}' not connected`
@@ -252,6 +294,7 @@ export async function execMcpToolHook(
               signal?: AbortSignal
               timeoutMs: number
               context: string
+              forceReconnect?: boolean
             },
           ) => Promise<ConnectedMCPServer>)
         | undefined
@@ -314,6 +357,10 @@ export async function execMcpToolHook(
               signal: connection.signal,
               timeoutMs: Math.min(attemptRemaining, getMcpTimeoutMs()),
               context: 'mcp_tool hook',
+              // Official 2.1.354 (#69): force a fresh reconnect on retry after
+              // session expiry or connection drop (crucial in `claude -p`/SDK
+              // where no UI loop replaces the stale client entry).
+              ...(attempt > 1 ? { forceReconnect: true } : {}),
             }),
             aborted,
           ])

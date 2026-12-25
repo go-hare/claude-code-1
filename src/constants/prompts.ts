@@ -730,6 +730,19 @@ export type GetSystemPromptOptions = {
   permissionMode?: string
 }
 
+/**
+ * Official 2.1.353 (#174): Explicit instruction when all tools are disabled
+ * (e.g. `--tools ""`) so Claude does not fabricate tool calls or test results.
+ */
+export const NO_TOOLS_SYSTEM_INSTRUCTION =
+  'You have no tools that can run commands or read or write files. The only exception is a tool that your instructions describe together with the text to write to call it.'
+
+export function getNoToolsSection(
+  tools: readonly { name: string }[],
+): string | null {
+  return tools.length === 0 ? NO_TOOLS_SYSTEM_INSTRUCTION : null
+}
+
 export async function getSystemPrompt(
   tools: Tools,
   model: string,
@@ -776,8 +789,11 @@ export async function getSystemPrompt(
       return flattenComposedSections(sections, null)
     }
     const bareSection = `CWD: ${getCwd()}\nDate: ${getSessionStartDate()}`
+    const noToolsSection = getNoToolsSection(tools)
     if (!hasComposeHook || promptHooks === null) {
-      return [bareSection]
+      return [bareSection, noToolsSection].filter(
+        (s): s is string => s !== null,
+      )
     }
     const bareSectionText = promptHooks.hasMatchingFunctionHook(
       'prompt.section',
@@ -832,6 +848,7 @@ ${CYBER_RISK_INSTRUCTION}`,
       memorySectionForWire(await loadMemoryPrompt(), tools),
       chromeSectionForWire(),
       envInfo,
+      getNoToolsSection(tools),
       getLanguageSection(settings.language),
       // When delta enabled, instructions are announced via persisted
       // mcp_instructions_delta attachments (attachments.ts) instead.
@@ -1210,6 +1227,7 @@ ${CYBER_RISK_INSTRUCTION}`,
         cyberRiskInstruction: CYBER_RISK_INSTRUCTION,
       }),
       staticMemorySection,
+      getNoToolsSection(tools),
       ...(shouldUseGlobalCacheScope() ? [SYSTEM_PROMPT_DYNAMIC_BOUNDARY] : []),
       ...resolvedDynamicSections,
     ].filter(s => s !== null)
@@ -1225,6 +1243,7 @@ ${CYBER_RISK_INSTRUCTION}`,
       : null,
     getActionsSection(),
     getUsingYourToolsSection(enabledTools, options?.permissionMode),
+    getNoToolsSection(tools),
     getOutputEfficiencySection(),
     staticMemorySection,
     // === BOUNDARY MARKER - DO NOT MOVE OR REMOVE ===

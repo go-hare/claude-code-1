@@ -33,8 +33,11 @@ import {
   formatCodeReviewForegroundForkResult,
 } from '../utils/codeReviewFormat.js'
 import {
+  detectShallowCloneBranchIssue,
   detectStackedBranchParent,
+  formatShallowCloneReviewInstructions,
   formatStackedBranchReviewInstructions,
+  type ShallowCloneBranchIssue,
   type StackedBranchInfo,
 } from './review/stackBranch.js'
 import { getGlobalConfig, saveGlobalConfig } from '../utils/config.js'
@@ -508,6 +511,56 @@ export function codeReviewEffortCell(
   return CODE_REVIEW_CELLS[codeReviewModelFamily(model)][level]
 }
 
+/**
+ * Official 2.1.348 / 2.1.352 (#341 / #495): On Fable and on Opus 5.5 or later,
+ * at every effort level below `max`, `/code-review` actively checks for missed
+ * bugs and hides minor findings (`nit` and `pre_existing`, except `security`
+ * and `review-md`) by default unless `--include-nits` or `--include-pre-existing`
+ * is passed.
+ */
+export function shouldHideMinorFindingsByDefault(
+  model: string | undefined,
+  level: EffortLevel,
+): boolean {
+  if (level === 'max' || !model) return false
+  const lower = model.toLowerCase()
+  if (lower.includes('fable')) return true
+  const opusMatch = /opus[-_ ]?(\d+)[._-](\d+)/.exec(lower)
+  if (opusMatch) {
+    const major = Number(opusMatch[1])
+    const minor = Number(opusMatch[2])
+    return major > 5 || (major === 5 && minor >= 5)
+  }
+  const opusMajorOnly = /opus[-_ ]?(\d+)(?![._-\d])/.exec(lower)
+  if (opusMajorOnly) {
+    return Number(opusMajorOnly[1]) >= 6
+  }
+  return false
+}
+
+/**
+ * Official 2.1.348 / 2.1.352 (#341 / #495): compute which finding severities
+ * are hidden from the user for the given model, effort level, and flags.
+ */
+export function getCodeReviewHiddenSeverities(options: {
+  model?: string
+  level: EffortLevel
+  includeNits?: boolean
+  includePreExisting?: boolean
+}): CodeReviewSeverity[] {
+  if (!shouldHideMinorFindingsByDefault(options.model, options.level)) {
+    return []
+  }
+  const hidden: CodeReviewSeverity[] = []
+  if (!options.includeNits) {
+    hidden.push('nit')
+  }
+  if (!options.includePreExisting) {
+    hidden.push('pre_existing')
+  }
+  return hidden
+}
+
 /** densable `tt` — modelEffort for a family/level (`claude-sonnet-5` low -> `medium`, else `level`). */
 export function codeReviewModelEffort(
   model: string | undefined,
@@ -691,10 +744,22 @@ export function buildPrompt(
     includeNits?: boolean
     includePreExisting?: boolean
     stackedBranch?: StackedBranchInfo | null
+    shallowClone?: ShallowCloneBranchIssue | null
+    model?: string
   },
 ): string {
   const isBugsOnlyCell = (cell ?? '').startsWith('bugs-')
   const header = `You are performing a thorough code review at **${level}** effort level.`
+  const hideMinorByDefault = shouldHideMinorFindingsByDefault(
+    extraFlags?.model,
+    level,
+  )
+  const hiddenSeverities = getCodeReviewHiddenSeverities({
+    model: extraFlags?.model,
+    level,
+    includeNits: extraFlags?.includeNits,
+    includePreExisting: extraFlags?.includePreExisting,
+  })
 
   const stackInstr = extraFlags?.stack
     ? '\n\n## Branch Stack Review (--stack)\nThe `--stack` flag was passed. Review the entire branch stack from the base branch (e.g. `origin/main...HEAD`) plus any uncommitted changes, rather than only the current branch in a Graphite or git-town stack.'
@@ -708,12 +773,27 @@ export function buildPrompt(
       ? `\n\n## Current Stack Layer\n${formatStackedBranchReviewInstructions(extraFlags.stackedBranch)}`
       : ''
 
+  const shallowCloneInstr = extraFlags?.shallowClone
+    ? `\n\n## Shallow Clone Branch Guard\n${formatShallowCloneReviewInstructions(extraFlags.shallowClone)}`
+    : ''
+
   const baseBranch = extraFlags?.base
   const baseInstr = baseBranch
     ? `\n\n## Base Branch Comparison (--base ${baseBranch})\nThe \`--base ${baseBranch}\` flag specifies the base branch to compare YOUR OWN changes against. Review the diff of your current branch and uncommitted changes relative to \`${baseBranch}\` by running \`git diff ${baseBranch}...HEAD\` (merge-base of \`${baseBranch}\` and \`HEAD\` to \`HEAD\`, i.e. \`git merge-base ${baseBranch} HEAD\`) plus any uncommitted working tree changes (\`git diff HEAD\`). Do NOT review commits on \`${baseBranch}\` itself and do NOT invert the diff direction to \`HEAD...${baseBranch}\`.`
     : ''
 
   const severityFilterNotes: string[] = []
+  if (hideMinorByDefault) {
+    severityFilterNotes.push(
+      'Before finalizing, run an explicit missed-bugs check over every changed hunk, caller, and edge case so no real correctness bug is missed.',
+    )
+  }
+  if (hiddenSeverities.length > 0) {
+    const gradedList = hiddenSeverities.map(s => `\`${s}\``).join(' or ')
+    severityFilterNotes.push(
+      `The user is not shown the findings graded ${gradedList}, other than those whose category is \`security\` or \`review-md\`. Act only on the findings that are shown. Do not post, fix, count or mention the others beside the list, not even as skipped.`,
+    )
+  }
   if (extraFlags?.includeNits) {
     severityFilterNotes.push(
       'The `--include-nits` flag was passed: include minor/nit findings in your report.',
@@ -728,12 +808,12 @@ export function buildPrompt(
     severityFilterNotes.length > 0 ? severityFilterNotes.join('\n') : ''
 
   const targetInstr = target
-    ? `Review target: \`${target}\`\n\nIf this is a PR number, run \`gh pr diff ${target}\` to get the diff. If it's a file path, read the file. If empty, review the current git diff (\`git diff HEAD\`).${baseInstr}${stackInstr}`
+    ? `Review target: \`${target}\`\n\nIf this is a PR number, run \`gh pr diff ${target}\` to get the diff. If it's a file path, read the file. If empty, review the current git diff (\`git diff HEAD\`).${baseInstr}${stackInstr}${shallowCloneInstr}`
     : baseBranch
-      ? `Review your changes against base branch \`${baseBranch}\`: run \`git diff ${baseBranch}...HEAD\` (plus any uncommitted changes via \`git diff HEAD\`).${baseInstr}${stackInstr}`
+      ? `Review your changes against base branch \`${baseBranch}\`: run \`git diff ${baseBranch}...HEAD\` (plus any uncommitted changes via \`git diff HEAD\`).${baseInstr}${stackInstr}${shallowCloneInstr}`
       : extraFlags?.stackedBranch && !extraFlags?.stack
-        ? `Review the current branch layer of the stack: run \`git diff ${extraFlags.stackedBranch.parentBranch}...HEAD\` plus any uncommitted working tree changes (\`git diff HEAD\`).${stackedLayerInstr}`
-        : `Review the current changes: run \`git diff HEAD\` (or \`git diff --cached\` if staged).${stackInstr}`
+        ? `Review the current branch layer of the stack: run \`git diff ${extraFlags.stackedBranch.parentBranch}...HEAD\` plus any uncommitted working tree changes (\`git diff HEAD\`).${stackedLayerInstr}${shallowCloneInstr}`
+        : `Review the current changes: run \`git diff HEAD\` (or \`git diff --cached\` if staged).${stackInstr}${shallowCloneInstr}`
 
   const cap =
     maxFindingsCap === 'all'
@@ -967,7 +1047,7 @@ function codeReviewCommandDescription(): string {
   const postTail = ultra
     ? ' For ultra on a GitHub.com PR target, --post asks to post the finished review’s findings to the PR as a single comment from the user’s GitHub account (not a review; the launch dialog still confirms in interactive sessions, while non-interactive mode posts on the flag alone) and --no-post hides that option.'
     : ''
-  return `Review the current diff, or a PR number/branch/path target, for correctness bugs (plus broken CLAUDE.md rules and cleanups where the model's recipe covers them; see /simplify) at the effort level given first, before any target (${EFFORT_LEVELS.join('|')}: from few high-confidence findings to many, some uncertain${effortTail}); with no level given, it reuses the level you typed last. Pass --comment to post findings as inline PR comments, or --fix to apply them to the working tree after the review. Pass --max-findings <n> to report up to n findings, or --max-findings all for every finding. The choice stays until you pass --max-findings default.${postTail}`
+  return `Review the current diff, or a PR number/branch/path target, for correctness bugs (plus broken CLAUDE.md rules and cleanups where the model's recipe covers them; see /simplify) at the effort level given first, before any target (${EFFORT_LEVELS.join('|')}: from few high-confidence findings to many, some uncertain${effortTail}); with no level given, it reuses the level you typed last. On Fable and on Opus 5.5 or later, at every level but max, nits and bugs that predate the change are left out unless you pass --include-nits or --include-pre-existing. Pass --comment to post findings as inline PR comments, or --fix to apply them to the working tree after the review. Pass --max-findings <n> to report up to n findings, or --max-findings all for every finding. The choice stays until you pass --max-findings default.${postTail}`
 }
 
 /** Official `Vs` (#1293) — only use max/ultra when explicitly requested. */
@@ -1146,6 +1226,16 @@ const codeReview = {
         ? await detectStackedBranchParent().catch(() => null)
         : null
 
+    // Official 2.1.346 (#624): detect shallow clones lacking a merge-base so
+    // reviewing a branch never reports unrelated commits that it never made.
+    const shallowClone = !context.options?.isSkillPreload
+      ? await detectShallowCloneBranchIssue({
+          target,
+          base,
+          stackedParent: stackedBranch?.parentBranch,
+        }).catch(() => null)
+      : null
+
     const prompt = buildPrompt(
       level,
       target,
@@ -1162,7 +1252,15 @@ const codeReview = {
       cell,
       usesReportFindings,
       reviewMdText,
-      { stack, base, includeNits, includePreExisting, stackedBranch },
+      {
+        stack,
+        base,
+        includeNits,
+        includePreExisting,
+        stackedBranch,
+        shallowClone,
+        model: context.options.mainLoopModel,
+      },
     )
     return [{ type: 'text', text: prompt }]
   },

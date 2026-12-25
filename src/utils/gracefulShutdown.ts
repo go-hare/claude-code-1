@@ -75,7 +75,9 @@ import {
 import {
   beginOAuthRefreshLockHold,
   getHeldOAuthRefreshPromise as getAuthHeldOAuthRefreshPromise,
+  isOAuthRefreshPostInFlight,
   resetOAuthRefreshHoldForTesting,
+  setOAuthRefreshShuttingDown,
   waitForHeldOAuthRefresh as waitForAuthHeldOAuthRefresh,
 } from './auth.js'
 
@@ -1399,14 +1401,19 @@ export function getHeldOAuthRefreshPromise(): Promise<void> | null {
   return getAuthHeldOAuthRefreshPromise()
 }
 
-/** Official 325 `Sjo()` — short non-interactive commands get up to 8.5s minus uptime (#860). */
+/** Official 325 `Sjo()` — short non-interactive commands get up to 8.5s minus uptime (#860).
+ * Official 2.1.352 (#291) & 2.1.353 (#197): also grant the extended window when
+ * an OAuth refresh HTTP POST + credential save is actively in flight (e.g.
+ * Ctrl+C at startup or external host stopping Claude right after its first answer).
+ */
 export function getHeldOAuthRefreshTimeoutMs(): number {
-  return getIsNonInteractiveSession()
-    ? Math.max(
-        OAUTH_REFRESH_WAIT_MS,
-        OAUTH_REFRESH_SHORT_CMD_CAP_MS - process.uptime() * 1000,
-      )
-    : OAUTH_REFRESH_WAIT_MS
+  if (getIsNonInteractiveSession() || isOAuthRefreshPostInFlight()) {
+    return Math.max(
+      OAUTH_REFRESH_WAIT_MS,
+      OAUTH_REFRESH_SHORT_CMD_CAP_MS - process.uptime() * 1000,
+    )
+  }
+  return OAUTH_REFRESH_WAIT_MS
 }
 
 /** Official 325 `I4t(e)` — await held OAuth refresh release up to `timeoutMs` (#860). */
@@ -1446,13 +1453,17 @@ function armShutdownFailsafe(budgetMs: number, exitCode: number): void {
   failsafeTimer.unref()
 }
 
-/** Official 325 `waitForHeldOAuthRefresh(e)` (#860). */
+/** Official 325 `waitForHeldOAuthRefresh(e)` (#860), 2.1.352 (#291), 2.1.353 (#197). */
 export async function waitForHeldOAuthRefresh(
   exitCode: number,
 ): Promise<boolean> {
   if (getHeldOAuthRefreshPromise() === null) return true
+  const isSignalOrCleanExit =
+    exitCode === 0 || exitCode === 130 || exitCode === 143
   const timeoutMs =
-    exitCode === 0 ? getHeldOAuthRefreshTimeoutMs() : OAUTH_REFRESH_WAIT_MS
+    isSignalOrCleanExit || isOAuthRefreshPostInFlight()
+      ? getHeldOAuthRefreshTimeoutMs()
+      : OAUTH_REFRESH_WAIT_MS
   if (failsafeFiresAtMs !== undefined) {
     armShutdownFailsafe(
       Math.max(0, failsafeFiresAtMs - Date.now()) + timeoutMs,
@@ -1465,6 +1476,9 @@ export async function waitForHeldOAuthRefresh(
   const { promise, resolve } = Promise.withResolvers<boolean>()
   let shortenTimer: ReturnType<typeof setTimeout> | undefined
   const onShorten = () => {
+    // Official 2.1.353 (#197): while holding Ctrl+C on macOS, do not cut short
+    // an already-posted OAuth refresh before its rotated token is persisted.
+    if (isOAuthRefreshPostInFlight()) return
     if (shortenTimer !== undefined) return
     shortenTimer = setTimeout(
       resolve,
@@ -1495,6 +1509,7 @@ export function isShuttingDown(): boolean {
 /** Official qje — tb().claimShutdown() on leftover `_G`. */
 export function claimShutdown(): void {
   shutdownInProgress = true
+  setOAuthRefreshShuttingDown(true)
   if (orphanCheckInterval !== undefined) {
     clearInterval(orphanCheckInterval)
     orphanCheckInterval = undefined
@@ -1504,6 +1519,7 @@ export function claimShutdown(): void {
 /** Official tb().releaseShutdownClaim() — undo tentative claim before commit. */
 export function releaseShutdownClaim(): void {
   shutdownInProgress = false
+  setOAuthRefreshShuttingDown(false)
 }
 
 function widenFailsafeBy(extraMs: number, exitCode: number): void {
@@ -1643,6 +1659,7 @@ export async function gracefulShutdown(
     return
   }
   shutdownInProgress = true
+  setOAuthRefreshShuttingDown(true)
   markShutdownCommitted()
 
   // densable nst/WFl: Q6e(..., "process_exit") before oc(0, "prompt_input_exit").

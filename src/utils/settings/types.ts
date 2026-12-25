@@ -2641,6 +2641,18 @@ export const SettingsSchema = lazySchema(() =>
         .optional()
         .catch(undefined)
         .describe('Preferred OS notification channel'),
+      showNotificationPreviews: z
+        .boolean()
+        .optional()
+        .describe(
+          'Include session name and reply preview in local desktop notifications',
+        ),
+      disableDirectMcpSkills: z
+        .boolean()
+        .optional()
+        .describe(
+          'Managed setting controlling Skills from MCP servers on third-party clouds (set false to enable on Bedrock/Vertex/Foundry)',
+        ),
       fileCheckpointingEnabled: z
         .boolean()
         .optional()

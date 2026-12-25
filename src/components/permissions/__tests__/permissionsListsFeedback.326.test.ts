@@ -54,8 +54,8 @@ describe('Wave 326 Group 4C — Permissions, Lists, Questions & Sub-Wave 326-I W
       'persistPermissionUpdates([update], { onPersistError: onNotSaved })',
     )
     expect(ruleListSrc).toContain('onNotSaved={handlePersistNotSaved}')
-    expect(ruleListSrc).toContain(
-      'persistPermissionUpdates([permissionUpdate], { onPersistError: handlePersistNotSaved })',
+    expect(ruleListSrc.replace(/\s+/g, ' ')).toContain(
+      'persistPermissionUpdates([permissionUpdate], { onPersistError: handlePersistNotSaved, })',
     )
   })
 

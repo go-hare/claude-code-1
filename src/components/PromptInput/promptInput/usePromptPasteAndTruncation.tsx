@@ -49,7 +49,7 @@ import {
   TRUNCATE_INPUT_THRESHOLD,
   useMaybeTruncateInput,
 } from '../useMaybeTruncateInput.js';
-import { computeNfcInsertResult, isNonSpacePrintable } from '../utils.js';
+import { computeNfcInsertResult, shouldInsertLazySpaceAfterImagePill } from '../utils.js';
 import { getInitialPasteId, inlinePasteVariants, isTrackablePaste, matchesWithCombiningMarks } from './helpers.js';
 import type { PromptAddNotification, PromptSetAppState, TrackAndSetInput } from './types.js';
 
@@ -255,6 +255,11 @@ export function usePromptPasteAndTruncation({
       // and never erases preceding typed text.
       pushToBuffer(currentInput, currentOffset, pastedContentsRef.current, { immediate: true });
 
+      // Official 2.1.348 (#455): inserting a newline or whitespace after a pasted
+      // image disarms the pending lazy space so the next line never gains a stray space.
+      if (/^\s/.test(text)) {
+        pendingSpaceAfterPillRef.current = false;
+      }
       const { newInput, newOffset } = computeNfcInsertResult(currentInput, currentOffset, text);
       // Official 2.1.328 (`OX.insertText` @583150..583550): mark keepsFullText
       // synchronously BEFORE useMaybeTruncateInput runs when cursor insert >10k.
@@ -623,10 +628,13 @@ export function usePromptPasteAndTruncation({
       }
       if (!pendingSpaceAfterPillRef.current) return input;
       pendingSpaceAfterPillRef.current = false;
-      if (isNonSpacePrintable(input, key)) return ' ' + input;
+      const textBeforeCursor = liveInputRef.current.slice(0, cursorOffsetRef.current);
+      if (shouldInsertLazySpaceAfterImagePill(input, key, textBeforeCursor)) {
+        return ' ' + input;
+      }
       return input;
     },
-    [vimEnabled, vimMode, setHelpOpen, liveInputRef],
+    [vimEnabled, vimMode, setHelpOpen, liveInputRef, cursorOffsetRef],
   );
 
   // Handler for chat:imagePaste - paste image from clipboard

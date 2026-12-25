@@ -37,8 +37,10 @@ import {
   IssuerEchoCrossOriginError,
   type MCPOAuthFlowErrorReason,
   oauthErrorCodeOf,
+  wrapFetchStripTrailingSlashResource,
   type WWWAuthenticateParams,
 } from './errorsAndKeys.js'
+import { formatMcpHtmlErrorPage } from '../mcpConnectionIssue.js'
 import {
   createAuthFetch,
   fetchAuthServerMetadata,
@@ -183,11 +185,16 @@ export async function performMCPOAuthFlow(
     }
 
     // Fetch and store OAuth metadata for scope information
-    const authFetch = wrapAuthFetchWithHeaders(
-      serverName,
-      serverConfig,
-      createAuthFetch({ allowLoopback }),
-      { allowLoopback },
+    // Official 2.1.354 (#66): strip synthetic trailing slash on `resource`
+    // form fields in token requests when `serverConfig.url` has no trailing slash.
+    const authFetch = wrapFetchStripTrailingSlashResource(
+      wrapAuthFetchWithHeaders(
+        serverName,
+        serverConfig,
+        createAuthFetch({ allowLoopback }),
+        { allowLoopback },
+      ),
+      serverConfig.url,
     )
     try {
       const metadata = await fetchAuthServerMetadata(
@@ -377,8 +384,10 @@ export async function performMCPOAuthFlow(
           if (error instanceof IssuerEchoCrossOriginError) {
             rejectOnce(error)
           } else {
+            const rawMsg = errorMessage(error)
+            const htmlFormatted = formatMcpHtmlErrorPage(rawMsg)
             rejectOnce(
-              new Error(`SDK auth failed: ${errorMessage(error)}`, {
+              new Error(htmlFormatted ?? `SDK auth failed: ${rawMsg}`, {
                 cause: error,
               }),
             )

@@ -1,4 +1,5 @@
 import { APIError } from '@anthropic-ai/sdk/error'
+import { isBase64ImageBlockLocallyDamaged } from 'src/utils/imageResizer.js'
 import {
   clearRejectedMediaBlocksForTests,
   computeMediaBlockFingerprint,
@@ -301,9 +302,12 @@ export function stripLatestRejectedMediaBlock(
     return t === kind
   }
 
-  for (let mi = messages.length - 1; mi >= 0; mi--) {
-    const msg = messages[mi]
-    if (!msg || typeof msg !== 'object') continue
+  const getMessageContent = (
+    msg: NormalizedApiMessage,
+  ): {
+    content: unknown[] | undefined
+    replace: (nextContent: unknown[]) => NormalizedApiMessage
+  } => {
     const hasNestedMessage =
       'message' in msg &&
       msg.message !== null &&
@@ -315,23 +319,98 @@ export function stripLatestRejectedMediaBlock(
           Array.isArray((msg as unknown as { content?: unknown }).content)
         ? (msg as unknown as { content: unknown[] }).content
         : undefined
-    if (!content) continue
-
-    const withReplacedContent = (
-      nextContent: unknown[],
-    ): NormalizedApiMessage =>
-      (hasNestedMessage
-        ? {
-            ...msg,
-            message: {
-              ...(msg as { message: Record<string, unknown> }).message,
+    return {
+      content,
+      replace: (nextContent: unknown[]): NormalizedApiMessage =>
+        (hasNestedMessage
+          ? {
+              ...msg,
+              message: {
+                ...(msg as { message: Record<string, unknown> }).message,
+                content: nextContent,
+              },
+            }
+          : {
+              ...msg,
               content: nextContent,
-            },
+            }) as NormalizedApiMessage,
+    }
+  }
+
+  // Official 2.1.354 (#64): when stripping an image error without an explicit
+  // API block index, first strip ONLY locally damaged image blocks (e.g. a
+  // damaged PNG beside valid sibling images) so good images stay in the
+  // conversation instead of being dropped.
+  if (kind === 'image' || kind === 'both') {
+    let removedDamaged = false
+    const nextMessages = messages.map(msg => {
+      if (!msg || typeof msg !== 'object') return msg
+      const { content, replace } = getMessageContent(msg)
+      if (!content) return msg
+
+      const damagedTopLevel = new Set<number>()
+      let nestedChanged = false
+      const workingContent = content.map((block, ci) => {
+        if (matchesKind(block) && isBase64ImageBlockLocallyDamaged(block)) {
+          recordRejectedMediaBlock(block)
+          damagedTopLevel.add(ci)
+          return block
+        }
+        if (
+          block &&
+          typeof block === 'object' &&
+          (block as { type?: unknown }).type === 'tool_result' &&
+          Array.isArray((block as { content?: unknown }).content)
+        ) {
+          const trContent = (block as { content: unknown[] }).content
+          const damagedNested = new Set<number>()
+          for (let ni = 0; ni < trContent.length; ni++) {
+            const nested = trContent[ni]
+            if (
+              matchesKind(nested) &&
+              isBase64ImageBlockLocallyDamaged(nested)
+            ) {
+              recordRejectedMediaBlock(nested)
+              damagedNested.add(ni)
+            }
           }
-        : {
-            ...msg,
-            content: nextContent,
-          }) as NormalizedApiMessage
+          if (damagedNested.size > 0) {
+            nestedChanged = true
+            const nextTrContent = preserveValidImagesWhenStripping(
+              trContent as ReadonlyArray<{ type?: string; source?: unknown }>,
+              damagedNested,
+            )
+            return { ...block, content: nextTrContent }
+          }
+        }
+        return block
+      })
+
+      if (damagedTopLevel.size === 0 && !nestedChanged) return msg
+      removedDamaged = true
+      const finalContent =
+        damagedTopLevel.size > 0
+          ? preserveValidImagesWhenStripping(
+              workingContent as ReadonlyArray<{
+                type?: string
+                source?: unknown
+              }>,
+              damagedTopLevel,
+            )
+          : workingContent
+      return replace(finalContent)
+    })
+
+    if (removedDamaged) {
+      return { messages: nextMessages, removed: true }
+    }
+  }
+
+  for (let mi = messages.length - 1; mi >= 0; mi--) {
+    const msg = messages[mi]
+    if (!msg || typeof msg !== 'object') continue
+    const { content, replace: withReplacedContent } = getMessageContent(msg)
+    if (!content) continue
 
     for (let ci = content.length - 1; ci >= 0; ci--) {
       const block = content[ci]
@@ -1285,6 +1364,8 @@ export function createApiErrorAdapter(deps: {
     return undefined
   }
 
+  let unexplained400Or422RetryCount = 0
+
   return (error: unknown): string | undefined => {
     if (replayedThinkingProbe.isRefusedToo(error)) {
       restoreReplayedThinkingIfUnchanged()
@@ -1305,6 +1386,14 @@ export function createApiErrorAdapter(deps: {
       return earlierToken
     }
 
+    // Official 2.1.348 (#442): cap total unexplained 400/422 gateway recovery
+    // retries per request so stacked probes (replayed-thinking repeat/strip +
+    // unexplained-400 repeat/disable-optional-features) cannot send a message
+    // up to 13 times later in a session.
+    if (unexplained400Or422RetryCount >= MAX_UNEXPLAINED_400_422_RETRIES) {
+      return undefined
+    }
+
     // Official 2.1.334 #433 (`a8t` / `Mxt`): when a gateway rewrites an
     // unexplained 400 or 422 on a request carrying earlier thinking blocks,
     // silently resend once, then resend without earlier thinking blocks.
@@ -1317,6 +1406,14 @@ export function createApiErrorAdapter(deps: {
           { level: 'warn' },
         )
         replayedThinkingProbe.take('repeat', error)
+        unexplained400Or422RetryCount++
+        // Prevent decideUnexplained400Recovery from issuing a second blind repeat
+        if (
+          !state.unexplained400RetryPhase ||
+          state.unexplained400RetryPhase === 'none'
+        ) {
+          state.unexplained400RetryPhase = 'retried_once'
+        }
         return 'retry:replayed-thinking-probe-repeat'
       }
       if (step === 'strip') {
@@ -1339,6 +1436,7 @@ export function createApiErrorAdapter(deps: {
           { level: 'warn' },
         )
         replayedThinkingProbe.take('strip', error)
+        unexplained400Or422RetryCount++
         return 'retry:replayed-thinking-probe'
       }
     }
@@ -1363,6 +1461,7 @@ export function createApiErrorAdapter(deps: {
     })
     if (unexplainedDecision === 'retry_once') {
       state.unexplained400RetryPhase = 'retried_once'
+      unexplained400Or422RetryCount++
       logForDebugging(
         '[api-400] unexplained HTTP 400 behind gateway or on Bedrock/Vertex/Foundry; retrying once.',
         { level: 'warn' },
@@ -1371,6 +1470,7 @@ export function createApiErrorAdapter(deps: {
     }
     if (unexplainedDecision === 'disable_optional_features') {
       state.unexplained400RetryPhase = 'disabled_optional_features'
+      unexplained400Or422RetryCount++
       markOptionalApiFeaturesDisabledUntilClear()
       state.betas = []
       state.effort = undefined
@@ -1386,6 +1486,13 @@ export function createApiErrorAdapter(deps: {
     return undefined
   }
 }
+
+/**
+ * Official 2.1.348 (#442): maximum unexplained HTTP 400/422 gateway recovery
+ * retries allowed per request (shared across replayed-thinking probe and
+ * unexplained-400 optional-feature stripping).
+ */
+export const MAX_UNEXPLAINED_400_422_RETRIES = 2
 
 /**
  * Official 2.1.347 (#585): providers eligible for unexplained 400 recovery

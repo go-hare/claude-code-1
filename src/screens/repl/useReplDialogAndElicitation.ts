@@ -424,6 +424,10 @@ export function useReplDialogAndElicitation(params: {
       return undefined
     }
     if (allowDialogsWithAnimation && showFullscreenUpsell) {
+      // Official 2.1.347 (#546): never steal focus from an in-progress prompt
+      // draft at startup so pressing Enter sends the message instead of
+      // accidentally accepting the fullscreen upsell and restarting Claude Code.
+      if (hasDraft) return undefined
       return 'fullscreen-upsell'
     }
     if (allowDialogsWithAnimation && showRemoteCallout) {

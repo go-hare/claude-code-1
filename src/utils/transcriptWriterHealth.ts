@@ -11,6 +11,7 @@
  * - events: tengu_transcript_write_failed / tengu_transcript_writer_recovered
  */
 
+import { dirname } from 'path'
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
@@ -36,12 +37,20 @@ const ALWAYS_DEGRADE_CODES = new Set([
   'EROFS',
   'EDQUOT',
   'ENAMETOOLONG',
+  // Official 2.1.354 (#32): broken symlink or regular file blocking
+  // `~/.claude/projects` (or a project subfolder) causes ENOTDIR / EEXIST /
+  // ELOOP / ENOENT — warn on the FIRST failed save instead of waiting 60s.
+  'ENOTDIR',
+  'EEXIST',
+  'ELOOP',
+  'ENOENT',
 ])
 const PERM_DEGRADE_CODES = new Set(['EACCES', 'EPERM'])
 const TRACKED_SOURCES = new Set<TranscriptWriteSource>([
   'drain',
   'materialize',
   'adopt',
+  'append',
 ])
 
 const CONSECUTIVE_THRESHOLD = 3
@@ -240,16 +249,28 @@ export const TRANSCRIPT_ERRNO_LABELS: Record<string, string> = {
   ENAMETOOLONG: 'path too long',
   EACCES: 'permission denied',
   EPERM: 'permission denied',
+  ENOTDIR: 'not a directory (a file or broken symlink is in the way)',
+  EEXIST: 'file or broken symlink in path',
+  ELOOP: 'broken or cyclic symlink',
+  ENOENT: 'missing folder or broken symlink',
+}
+
+export function getTranscriptFailureFolder(filePath: string): string | null {
+  if (!filePath || filePath === '<no-file>') return null
+  const dir = dirname(filePath)
+  return dir && dir !== '.' ? dir : filePath
 }
 
 export function formatTranscriptWriterDegradedPrimary(
   state: TranscriptWriterDegraded,
 ): string {
   const label = TRANSCRIPT_ERRNO_LABELS[state.code]
+  const folder = getTranscriptFailureFolder(state.filePath)
+  const folderPart = folder ? ` in ${folder}` : ''
   if (label) {
-    return `Transcript writes are failing (${label} — ${state.code})`
+    return `Transcript writes are failing${folderPart} (${label} — ${state.code})`
   }
-  return `Transcript writes are failing (${state.code})`
+  return `Transcript writes are failing${folderPart} (${state.code})`
 }
 
 export function formatTranscriptWriterDegradedHint(): string {

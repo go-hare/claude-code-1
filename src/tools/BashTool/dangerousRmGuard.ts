@@ -962,6 +962,18 @@ function inspectRmTokens(
   ctx: DetectionContext,
 ): DangerousVariableRmMatch | null {
   const { command, tokens } = cmdInfo
+  // Official 2.1.348 (#440): `rm --help` / `rm --version` delete nothing.
+  let seenDoubleDash = false
+  for (const tok of tokens) {
+    const clean = stripQuotesAndUnmask(tok)
+    if (!seenDoubleDash && clean === '--') {
+      seenDoubleDash = true
+      continue
+    }
+    if (!seenDoubleDash && (clean === '--help' || clean === '--version')) {
+      return null
+    }
+  }
   for (let i = 0; i < tokens.length; i++) {
     const raw = tokens[i]!.replace(/[)\]}]+$/, '')
     if (
@@ -1286,16 +1298,33 @@ export function detectDangerousVariableRm(
   const allowPositional =
     !FUNC_DEF_RE.test(maskShellCommentsAndQuotes(cleaned, true)) &&
     !SET_POSITIONAL_RE.test(maskShellCommentsAndQuotes(cleaned, false))
+  // Official 2.1.348 (#440): strip comments and heredoc bodies before scanning
+  // so `rm` inside `# ...` comments or `cat <<EOF` data blocks never triggers
+  // a false dangerous-removal refusal.
+  const sanitized = maskShellCommentsAndQuotes(
+    blankHeredocBodies(cleaned),
+    false,
+  )
   // Official `Uw(e)` returns raw quote-preserving slices (never strips quotes);
   // `scanShellFragment` itself splits top-level `;|&\n\r` with `maskQuotedDelimiters`.
-  const commands = [cleaned]
+  const commands = [sanitized]
   for (const part of commands) {
     const hit = scanShellFragment(part, allowPositional, 0, true, false, ctx)
     if (hit !== null) return hit
   }
-  for (const part of commands) {
-    const hit = scanShellFragment(part, false, 0, false, false, ctx)
-    if (hit !== null) return hit
+  // Only run quote-ignoring pass 2 when quotes are unbalanced or an eval/trap
+  // construct is present — prevents balanced-quote non-deleting commands like
+  // `echo "foo; rm -rf $DIR/"` or `grep "a; rm -rf $DIR/" file` from firing.
+  const hasBalancedQuotes =
+    quoteStateAtIndex(sanitized, sanitized.length) === null
+  const hasEvalOrTrap = /(?:^|[\s;&|({])(?:eval|trap)\b/.test(
+    maskShellCommentsAndQuotes(sanitized, true),
+  )
+  if (!hasBalancedQuotes || hasEvalOrTrap) {
+    for (const part of commands) {
+      const hit = scanShellFragment(part, false, 0, false, false, ctx)
+      if (hit !== null) return hit
+    }
   }
   return null
 }

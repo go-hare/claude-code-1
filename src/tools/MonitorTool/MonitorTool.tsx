@@ -32,7 +32,7 @@ import {
   shouldUseSandbox,
 } from '../BashTool/shouldUseSandbox.js';
 import type { PermissionResult } from 'src/utils/permissions/PermissionResult.js';
-import { getAskRules, getDenyRules } from 'src/utils/permissions/permissions.js';
+import { getAskRules, getDenyRules, isSandboxAutoAllowSuspended } from 'src/utils/permissions/permissions.js';
 import type { PermissionRule } from 'src/utils/permissions/PermissionRule.js';
 import type { ToolPermissionContext } from 'src/Tool.js';
 import { lazySchema } from 'src/utils/lazySchema.js';
@@ -603,20 +603,18 @@ export const MonitorTool = buildTool({
           if (bashRule?.verdict.behavior === 'deny') {
             return bashRule.verdict;
           }
-          // densable 2.1.289 @194307650 `Dzn({ ...n, command: n.command }, r.shellPermission)` —
-          // preserve `description`, `timeout_ms`, and `persistent` in `updatedInput` so toolExecution
-          // never overwrites MonitorInput with `{ command }` alone (`Monitor event: "undefined"`).
-          // 2.1.290 `Ne` (@297418221): suspend sandbox auto-allow so Monitor doesn't silently bypass rules.
+          // Official 2.1.349 (#389): sandboxed Monitor commands follow Bash's
+          // `sandbox.autoAllowBashIfSandboxed` permission rules rather than
+          // unconditionally suspending sandbox auto-allow, while still asking
+          // in exceptional cases (e.g., `sandbox.filesystem.ask`, dangerous
+          // removals, unsafe env prefixes, excluded/unsandboxed commands,
+          // explicit command-specific ask rules, or caller-suspended layers).
           const bashInput = {
             ...input,
             command: input.command ?? '',
           } as unknown as Parameters<typeof bashToolHasPermission>[0];
           const baseContext = resolveToolUseContext(deps, callCtx);
-          const suspendedContext: ToolUseContext = {
-            ...baseContext,
-            permissionLayers: [...(baseContext.permissionLayers ?? []), { kind: 'sandbox_auto_allow_suspended' }],
-          };
-          const perm = await bashToolHasPermission(bashInput, suspendedContext);
+          const perm = await bashToolHasPermission(bashInput, baseContext);
           const mergedPerm: PermissionResult =
             (perm.behavior === 'allow' || perm.behavior === 'ask') && perm.updatedInput !== undefined
               ? {
@@ -630,6 +628,15 @@ export const MonitorTool = buildTool({
           if (mergedPerm.behavior === 'ask') {
             const { suggestions: _suggestions, ...rest } = mergedPerm;
             return { ...rest, matchedAskRule: bashRule.rule };
+          }
+          const autoAllowedBySandbox =
+            mergedPerm.behavior === 'allow' &&
+            sandboxAtStart &&
+            !isSandboxAutoAllowSuspended(deps.permissions(), baseContext) &&
+            SandboxManager.isSandboxingEnabled() &&
+            SandboxManager.isAutoAllowBashIfSandboxedEnabled();
+          if (autoAllowedBySandbox) {
+            return mergedPerm;
           }
           return bashRule.verdict;
         } finally {

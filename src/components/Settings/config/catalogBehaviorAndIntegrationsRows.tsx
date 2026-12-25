@@ -528,6 +528,21 @@ export function buildBehaviorAndIntegrationsRows(n: ConfigHkeBag, agentsState: A
               });
             },
           } satisfies Setting,
+          {
+            id: 'showNotificationPreviews',
+            label: 'Show previews in local notifications',
+            value: globalConfig.showNotificationPreviews ?? true,
+            type: 'boolean' as const,
+            onChange(showNotificationPreviews: boolean) {
+              const res = B('showNotificationPreviews', showNotificationPreviews);
+              if (res.error) return { error: res.error };
+              setSettingsData(prev => ({ ...prev, showNotificationPreviews }));
+              setGlobalConfig({
+                ...globalConfig,
+                showNotificationPreviews,
+              });
+            },
+          } satisfies Setting,
           ...(feature('KAIROS') || feature('KAIROS_PUSH_NOTIFICATION')
             ? [
                 {

@@ -586,28 +586,35 @@ export function PermissionRuleList({ onExit, initialTab, onRetryDenials }: Props
     setAddingRuleToTab(null);
   }, []);
 
-  const handleAddRulesSuccess = useCallback((rules: PermissionRule[], unreachable?: UnreachableRule[]) => {
-    setValidatedRule(null);
-    for (const rule of rules) {
-      setChanges(prev => [
-        ...prev,
-        `Added ${rule.ruleBehavior} rule ${chalk.bold(permissionRuleValueToString(rule.ruleValue))}`,
-      ]);
-    }
-
-    // Show warnings for any unreachable rules we just added
-    if (unreachable && unreachable.length > 0) {
-      for (const u of unreachable) {
-        const severity = u.shadowType === 'deny' ? 'blocked' : 'shadowed';
-        setChanges(prev => [
-          ...prev,
-          chalk.yellow(`${figures.warning} Warning: ${permissionRuleValueToString(u.rule.ruleValue)} is ${severity}`),
-          chalk.dim(`  ${u.reason}`),
-          chalk.dim(`  Fix: ${u.fix}`),
-        ]);
+  const handleAddRulesSuccess = useCallback(
+    (rules: PermissionRule[], unreachable?: UnreachableRule[], persisted = true) => {
+      setValidatedRule(null);
+      // Official 2.1.348 (#475): do NOT claim the rule was added/saved when the
+      // settings file couldn't be written (onNotSaved already recorded the error).
+      if (persisted) {
+        for (const rule of rules) {
+          setChanges(prev => [
+            ...prev,
+            `Added ${rule.ruleBehavior} rule ${chalk.bold(permissionRuleValueToString(rule.ruleValue))}`,
+          ]);
+        }
       }
-    }
-  }, []);
+
+      // Show warnings for any unreachable rules we just added
+      if (persisted && unreachable && unreachable.length > 0) {
+        for (const u of unreachable) {
+          const severity = u.shadowType === 'deny' ? 'blocked' : 'shadowed';
+          setChanges(prev => [
+            ...prev,
+            chalk.yellow(`${figures.warning} Warning: ${permissionRuleValueToString(u.rule.ruleValue)} is ${severity}`),
+            chalk.dim(`  ${u.reason}`),
+            chalk.dim(`  Fix: ${u.fix}`),
+          ]);
+        }
+      }
+    },
+    [],
+  );
 
   const handleAddRuleCancel = useCallback(() => {
     setValidatedRule(null);
@@ -774,15 +781,21 @@ export function PermissionRuleList({ onExit, initialTab, onRetryDenials }: Props
             toolPermissionContext: updatedContext,
           }));
 
-          // Persist if remember is true (#16: surface persist error via onPersistError)
+          // Persist if remember is true (#16, #475: check write result before claiming saved)
+          let persisted = true;
           if (remember) {
-            persistPermissionUpdates([permissionUpdate], { onPersistError: handlePersistNotSaved });
+            const persistResult = persistPermissionUpdates([permissionUpdate], {
+              onPersistError: handlePersistNotSaved,
+            });
+            persisted = persistResult.persisted;
           }
 
-          setChanges(prev => [
-            ...prev,
-            `Added directory ${chalk.bold(path)} to workspace${remember ? ' and saved to local settings' : ' for this session'}`,
-          ]);
+          if (!remember || persisted) {
+            setChanges(prev => [
+              ...prev,
+              `Added directory ${chalk.bold(path)} to workspace${remember ? ' and saved to local settings' : ' for this session'}`,
+            ]);
+          }
           setIsAddingWorkspaceDirectory(false);
         }}
         onCancel={() => setIsAddingWorkspaceDirectory(false)}

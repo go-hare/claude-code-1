@@ -262,6 +262,9 @@ export function Config({
   const { addNotification } = useNotifications();
   // Official 2.1.331 `wt` — track every touched setting & plugin option so exit summary covers all changes.
   const touchedSettingsRef = useRef<Set<TouchedConfigEntry>>(new Set());
+  // Official 2.1.348 (#475): track failed setting saves so /config never claims a change was made when writing failed.
+  const failedSettingIdsRef = useRef<Set<string>>(new Set());
+  const lastSaveErrorMessageRef = useRef<string | null>(null);
   const latestFastPickRef = useRef(0);
   const recordTouchedSetting = useCallback((setting: Setting, nextValue: boolean | string, pending: unknown) => {
     const entry: TouchedConfigEntry = {
@@ -270,14 +273,20 @@ export function Config({
       before: String(setting.value),
     };
     touchedSettingsRef.current.add(entry);
+    failedSettingIdsRef.current.delete(setting.id);
     void Promise.resolve(pending).then(
       res => {
-        if (asConfigSettingChange(res)?.error) {
+        const change = asConfigSettingChange(res);
+        if (change?.error) {
           touchedSettingsRef.current.delete(entry);
+          failedSettingIdsRef.current.add(setting.id);
+          lastSaveErrorMessageRef.current = change.error.message;
         }
       },
-      () => {
+      err => {
         touchedSettingsRef.current.delete(entry);
+        failedSettingIdsRef.current.add(setting.id);
+        lastSaveErrorMessageRef.current = err instanceof Error ? err.message : String(err);
       },
     );
   }, []);
@@ -390,12 +399,14 @@ export function Config({
   const isFileCheckpointingAvailable = !isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING);
   const [saveFailedWarning, setSaveFailedWarning] = useState(false);
 
-  // Official 2.1.327 (#395) `fx`: surface a persistent warning under the prompt
-  // whenever saving a settings change to disk fails.
+  // Official 2.1.327 (#395) `fx` & 2.1.348 (#475): surface a persistent warning
+  // whenever saving a settings change to disk fails and record the error so
+  // /config never claims the change was saved.
   const reportSaveResult = useCallback(
     <T extends { error?: Error | null } | undefined>(result: T): T => {
       if (result?.error) {
         setSaveFailedWarning(true);
+        lastSaveErrorMessageRef.current = result.error.message;
         addNotification({
           key: SETTINGS_SAVE_FAILED_NOTIFICATION_KEY,
           text: SETTINGS_SAVE_FAILED_MESSAGE,
@@ -423,11 +434,19 @@ export function Config({
     [reportSaveResult],
   );
   const W = useCallback(
-    function W(updater: (current: GlobalConfig) => GlobalConfig) {
+    function W(updater: (current: GlobalConfig) => GlobalConfig): { error: Error | null } {
       try {
-        saveGlobalConfig(updater);
+        const saved = saveGlobalConfig(updater);
+        if (!saved) {
+          return reportSaveResult({
+            error: new Error('Failed to write configuration file'),
+          });
+        }
+        return { error: null };
       } catch (err) {
-        reportSaveResult({ error: err instanceof Error ? err : new Error(String(err)) });
+        return reportSaveResult({
+          error: err instanceof Error ? err : new Error(String(err)),
+        });
       }
     },
     [reportSaveResult],
@@ -652,6 +671,8 @@ export function Config({
       touchedSettings: touchedSettingsRef.current,
       settingsItems,
       mapleSundial,
+      failedSettingIds: failedSettingIdsRef.current,
+      saveFailedError: saveFailedWarning ? (lastSaveErrorMessageRef.current ?? SETTINGS_SAVE_FAILED_MESSAGE) : null,
     });
     if (allFormattedChanges.length > 0) {
       onClose(allFormattedChanges.join('\n'));

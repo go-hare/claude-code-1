@@ -472,6 +472,8 @@ export type GlobalConfig = {
   taskCompleteNotifEnabled?: boolean
   inputNeededNotifEnabled?: boolean
   agentPushNotifEnabled?: boolean
+  /** Official 2.1.353 (#253): show session name + start of Claude's reply in local desktop notifications (default true). */
+  showNotificationPreviews?: boolean
   pushNotifUpsellSeenCount?: number
   remoteControlUpsellSeenCount?: number
   hasUsedRemoteControl?: boolean
@@ -945,6 +947,7 @@ export function createDefaultGlobalConfig(): GlobalConfig {
     autoUpdates: undefined,
     theme: 'dark',
     preferredNotifChannel: 'auto',
+    showNotificationPreviews: true,
     verbose: false,
     editorMode: 'normal',
     autoCompactEnabled: true,
@@ -1002,6 +1005,7 @@ export const GLOBAL_CONFIG_KEYS = [
   'theme',
   'verbose',
   'preferredNotifChannel',
+  'showNotificationPreviews',
   'shiftEnterKeyBindingInstalled',
   'editorMode',
   'hasUsedBackslashReturn',

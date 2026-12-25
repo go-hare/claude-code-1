@@ -626,6 +626,114 @@ function logAPISuccess({
   setLastApiCompletionTimestamp(now)
 }
 
+/**
+ * Official 2.1.349 (#397): format the OTel `request_status` attribute for
+ * replies that ended early (stopped, aborted, retried, or early stop_reason).
+ * Normal completed turns return `undefined` (omitted).
+ */
+export function formatApiRequestStatus(opts: {
+  requestStatus?: string
+  aborted?: boolean
+  retried?: boolean
+  stopReason?: string | null
+}): string | undefined {
+  if (opts.requestStatus) {
+    return opts.requestStatus
+  }
+  if (opts.aborted) {
+    return 'aborted'
+  }
+  if (opts.retried) {
+    return 'retried'
+  }
+  if (
+    opts.stopReason === 'max_tokens' ||
+    opts.stopReason === 'refusal' ||
+    opts.stopReason === 'model_context_window_exceeded'
+  ) {
+    return opts.stopReason
+  }
+  return undefined
+}
+
+/**
+ * Official 2.1.349 (#397): emit an OpenTelemetry `api_request` event across
+ * main queries, stopped/retried replies, billed auto-mode checks, background
+ * requests, and startup probes, tagging early-ended replies with
+ * `request_status`.
+ */
+export function emitOTelApiRequestEvent(params: {
+  model: string
+  usage: {
+    input_tokens: number
+    output_tokens: number
+    cache_read_input_tokens?: number | null
+    cache_creation_input_tokens?: number | null
+    cache_creation?: {
+      ephemeral_5m_input_tokens?: number | null
+      ephemeral_1h_input_tokens?: number | null
+    } | null
+  }
+  costUSD: number
+  durationMs: number
+  fastMode?: boolean
+  requestId?: string | null
+  clientRequestId?: string
+  querySource?: string
+  betas?: string[]
+  attribution?: OTelAttributionInput
+  requestStatus?: string
+}): void {
+  const {
+    model,
+    usage,
+    costUSD,
+    durationMs,
+    fastMode,
+    requestId,
+    clientRequestId,
+    querySource,
+    betas,
+    attribution,
+    requestStatus,
+  } = params
+  const cacheCreationBreakdown = usage.cache_creation
+  const effectiveAttribution =
+    attribution ??
+    (querySource ? deriveAttributionFromQuerySource(querySource) : undefined)
+  const otelAttributionAttrs =
+    querySource !== undefined && effectiveAttribution !== undefined
+      ? buildOTelAttributionAttributes(querySource, effectiveAttribution)
+      : {}
+  // Official 2.1.345 (#297): Include `canonical_model` (provider-agnostic
+  // canonical model name) and `context_window_size` on every OTel `api_request`.
+  const canonicalModel = getCanonicalName(model)
+  const contextWindowSize = getContextWindowForModel(model, betas)
+  void logOTelEvent('api_request', {
+    model,
+    canonical_model: canonicalModel,
+    context_window_size: String(contextWindowSize),
+    input_tokens: String(usage.input_tokens ?? 0),
+    output_tokens: String(usage.output_tokens ?? 0),
+    cache_read_tokens: String(usage.cache_read_input_tokens ?? 0),
+    cache_creation_tokens: String(usage.cache_creation_input_tokens ?? 0),
+    cache_creation_5m_tokens: String(
+      cacheCreationBreakdown?.ephemeral_5m_input_tokens ?? 0,
+    ),
+    cache_creation_1h_tokens: String(
+      cacheCreationBreakdown?.ephemeral_1h_input_tokens ?? 0,
+    ),
+    cost_usd: String(costUSD),
+    duration_ms: String(durationMs),
+    speed: fastMode ? 'fast' : 'normal',
+    ...(requestId ? { request_id: requestId } : {}),
+    ...(clientRequestId ? { client_request_id: clientRequestId } : {}),
+    ...(querySource ? { query_source: querySource } : {}),
+    ...(requestStatus ? { request_status: requestStatus } : {}),
+    ...otelAttributionAttrs,
+  })
+}
+
 export function logAPISuccessAndDuration({
   model,
   preNormalizedModel,
@@ -656,6 +764,7 @@ export function logAPISuccessAndDuration({
   effort,
   attribution,
   carriedEffortEnded,
+  requestStatus,
 }: {
   model: string
   preNormalizedModel: string
@@ -696,6 +805,8 @@ export function logAPISuccessAndDuration({
   attribution?: OTelAttributionInput
   /** Official 2.1.328 Eji: reason a refusal-fallback carried effort latch ended. */
   carriedEffortEnded?: string
+  /** Official 2.1.349 (#397): explicit OTel `request_status` for early-ended replies. */
+  requestStatus?: string
 }): void {
   const gateway = detectGateway({
     headers,
@@ -783,46 +894,23 @@ export function logAPISuccessAndDuration({
     betas,
     carriedEffortEnded,
   })
-  // Log API request event for OTLP (densable: client_request_id)
-  const cacheCreationBreakdown = (
-    usage as {
-      cache_creation?: {
-        ephemeral_5m_input_tokens?: number | null
-        ephemeral_1h_input_tokens?: number | null
-      } | null
-    }
-  ).cache_creation
   const effectiveAttribution =
     attribution ?? deriveAttributionFromQuerySource(querySource)
-  const otelAttributionAttrs = buildOTelAttributionAttributes(
-    querySource,
-    effectiveAttribution,
-  )
-  // Official 2.1.345 (#297): Include `canonical_model` (provider-agnostic
-  // canonical model name) and `context_window_size` on every OTel `api_request`.
-  const canonicalModel = getCanonicalName(model)
-  const contextWindowSize = getContextWindowForModel(model, betas)
-  void logOTelEvent('api_request', {
+  emitOTelApiRequestEvent({
     model,
-    canonical_model: canonicalModel,
-    context_window_size: String(contextWindowSize),
-    input_tokens: String(usage.input_tokens),
-    output_tokens: String(usage.output_tokens),
-    cache_read_tokens: String(usage.cache_read_input_tokens),
-    cache_creation_tokens: String(usage.cache_creation_input_tokens),
-    cache_creation_5m_tokens: String(
-      cacheCreationBreakdown?.ephemeral_5m_input_tokens ?? 0,
-    ),
-    cache_creation_1h_tokens: String(
-      cacheCreationBreakdown?.ephemeral_1h_input_tokens ?? 0,
-    ),
-    cost_usd: String(costUSD),
-    duration_ms: String(durationMs),
-    speed: fastMode ? 'fast' : 'normal',
-    ...(requestId ? { request_id: requestId } : {}),
-    ...(clientRequestId ? { client_request_id: clientRequestId } : {}),
-    ...(querySource ? { query_source: querySource } : {}),
-    ...otelAttributionAttrs,
+    usage,
+    costUSD,
+    durationMs,
+    fastMode,
+    requestId,
+    clientRequestId,
+    querySource,
+    betas,
+    attribution: effectiveAttribution,
+    requestStatus: formatApiRequestStatus({
+      requestStatus,
+      stopReason,
+    }),
   })
 
   // Official 208: ou("assistant_response", …) after api_request when text present.

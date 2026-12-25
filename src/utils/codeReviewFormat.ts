@@ -116,14 +116,40 @@ function parseCodeReviewFindingsArray(
   return findings
 }
 
+export type FormatCodeReviewFindingsOptions = {
+  /**
+   * Official 2.1.348 / 2.1.352 (#341 / #495): severities hidden by default on
+   * Fable and Opus 5.5+ below `max` effort unless `--include-nits` or
+   * `--include-pre-existing` is passed. Findings whose category is `security`
+   * or `review-md` are always shown.
+   */
+  hideSeverities?: readonly CodeReviewSeverity[]
+}
+
 /**
- * Official `Xt` (2.1.328 #665) — render a JSON array of code review findings as
- * a numbered severity-grouped list. An empty array formats as
- * `"Code review found no issues."`.
+ * Official `Xt` (2.1.328 #665) + 2.1.348/2.1.352 (#341/#495) — render a JSON
+ * array of code review findings as a numbered severity-grouped list. An empty
+ * array (or all findings filtered out) formats as `"Code review found no issues."`.
  */
-export function formatCodeReviewFindings(raw: string): string | undefined {
-  const data = parseCodeReviewFindingsArray(raw)
-  if (data === undefined) return undefined
+export function formatCodeReviewFindings(
+  raw: string,
+  options?: FormatCodeReviewFindingsOptions,
+): string | undefined {
+  const parsed = parseCodeReviewFindingsArray(raw)
+  if (parsed === undefined) return undefined
+  const hidden =
+    options?.hideSeverities && options.hideSeverities.length > 0
+      ? new Set<CodeReviewSeverity>(options.hideSeverities)
+      : null
+  const data = hidden
+    ? parsed.filter(
+        item =>
+          item.category === 'security' ||
+          item.category === 'review-md' ||
+          item.severity === undefined ||
+          !hidden.has(item.severity),
+      )
+    : parsed
   if (data.length === 0) return CODE_REVIEW_NO_ISSUES
 
   const buckets: Array<ParsedCodeReviewFinding[]> = [
@@ -194,15 +220,18 @@ export function formatCodeReviewFindings(raw: string): string | undefined {
  * renders JSON findings (bare array or fenced `json` block) into the
  * severity-badged list or `"Code review found no issues."`.
  */
-export function formatCodeReviewForegroundForkResult(text: string): string {
+export function formatCodeReviewForegroundForkResult(
+  text: string,
+  options?: FormatCodeReviewFindingsOptions,
+): string {
   const format = getPrintOutputFormat()
   if (format === 'text' || format === 'json') return text
   if (text.trimStart().startsWith('[')) {
-    const formatted = formatCodeReviewFindings(text)
+    const formatted = formatCodeReviewFindings(text, options)
     if (formatted !== undefined) return formatted
   }
   return text.replace(
     CODE_REVIEW_JSON_FENCE_RE,
-    (match, body: string) => formatCodeReviewFindings(body) ?? match,
+    (match, body: string) => formatCodeReviewFindings(body, options) ?? match,
   )
 }

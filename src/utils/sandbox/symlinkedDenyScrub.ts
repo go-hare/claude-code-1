@@ -8,7 +8,7 @@
  * hops sit outside every sandbox write root (home-manager/stow retarget).
  * No home-manager/stow special cases — the body is generic.
  */
-import { lstatSync, readlinkSync, realpathSync, rmSync } from 'fs'
+import { lstatSync, readlinkSync, realpathSync, renameSync, rmSync } from 'fs'
 import { homedir } from 'os'
 import { basename, dirname, isAbsolute, join, resolve } from 'path'
 import { logEvent } from '../../services/analytics/index.js'
@@ -49,9 +49,17 @@ type RuntimeConfig = {
   filesystem: FilesystemConfig
 }
 
+export type SymlinkedDenyMovedAsideEntry = {
+  originalPath: string
+  backupPath: string
+  wasSymlink: boolean
+  kind: 'symlink' | 'file' | 'directory' | 'other' | 'unknown'
+}
+
 type SymlinkedDenyScrubHostState = {
   symlinkedDenyScrubPaths: SymlinkedDenyScrubEntry[]
   denyLiteralSymlinkCandidates: string[]
+  movedAsideEntries: SymlinkedDenyMovedAsideEntry[]
   wrapCwdsThisSession: Set<string>
   wrapWriteRootsThisSession: Set<string>
   unconfinedWrapThisSession: boolean
@@ -66,6 +74,7 @@ const symlinkedDenyScrubStateByHost = new HostSlot<SymlinkedDenyScrubHostState>(
   () => ({
     symlinkedDenyScrubPaths: [],
     denyLiteralSymlinkCandidates: [],
+    movedAsideEntries: [],
     wrapCwdsThisSession: new Set<string>(),
     wrapWriteRootsThisSession: new Set<string>(),
     unconfinedWrapThisSession: false,
@@ -90,6 +99,29 @@ export function getDenyLiteralSymlinkCandidates(): readonly string[] {
   return getSymlinkedDenyScrubState().denyLiteralSymlinkCandidates
 }
 
+/**
+ * Official 2.1.348 (#464): inspect entries that the post-command scrub renamed
+ * aside (with a backup suffix) instead of unlinking, so callers/UI can inform
+ * Claude and the user where their symlinked `.git/hooks` or settings file went.
+ */
+export function getSymlinkedDenyMovedAsideEntries(): readonly SymlinkedDenyMovedAsideEntry[] {
+  return getSymlinkedDenyScrubState().movedAsideEntries
+}
+
+export function formatSymlinkedDenyMovedAsideNotice(
+  entry: SymlinkedDenyMovedAsideEntry,
+): string {
+  const kindLabel = entry.wasSymlink ? 'symlink' : entry.kind
+  return `Sandbox post-command check moved aside the changed ${kindLabel} at ${entry.originalPath} to ${entry.backupPath} instead of deleting it. Inspect it and rename it back if this was an expected change.`
+}
+
+export function consumeSymlinkedDenyMovedAsideNotices(): string[] {
+  const state = getSymlinkedDenyScrubState()
+  if (state.movedAsideEntries.length === 0) return []
+  const entries = state.movedAsideEntries.splice(0)
+  return entries.map(formatSymlinkedDenyMovedAsideNotice)
+}
+
 /** densable convert: wipe lists before C.map(Zt). Wrap sets stay session-long. */
 export function clearSymlinkedDenyLists(): void {
   const state = getSymlinkedDenyScrubState()
@@ -103,6 +135,7 @@ export function resetSymlinkedDenyScrubState(): void {
   if (!state) return
   state.symlinkedDenyScrubPaths.length = 0
   state.denyLiteralSymlinkCandidates.length = 0
+  state.movedAsideEntries.length = 0
   state.wrapCwdsThisSession.clear()
   state.wrapWriteRootsThisSession.clear()
   state.unconfinedWrapThisSession = false
@@ -620,6 +653,56 @@ function applySparedUnreachable(
   applySandboxRuntimeConfig(next, updateConfig)
 }
 
+const MAX_BACKUP_SUFFIX_ATTEMPTS = 32
+
+/**
+ * Official 2.1.348 (#464): rename a changed symlinked-deny path (such as a
+ * symlinked `.git/hooks` or settings file) to a non-colliding backup sibling
+ * instead of unlinking it. Only falls back to `rmSync` if renaming fails with
+ * a non-ENOENT error.
+ */
+export function moveAsideSymlinkedDenyPath(
+  literal: string,
+):
+  | { action: 'renamed'; backupPath: string }
+  | { action: 'gone' }
+  | { action: 'unlinked_fallback' }
+  | { action: 'failed' } {
+  const stamp = Date.now()
+  for (let seq = 1; seq <= MAX_BACKUP_SUFFIX_ATTEMPTS; seq++) {
+    const backupPath = `${literal}.claude-sandbox-backup-${stamp}-${seq}`
+    let exists = false
+    try {
+      lstatSync(backupPath)
+      exists = true
+    } catch (err) {
+      if (errorCode(err) !== 'ENOENT') {
+        exists = true
+      }
+    }
+    if (exists) continue
+    try {
+      renameSync(literal, backupPath)
+      return { action: 'renamed', backupPath }
+    } catch (err) {
+      const code = errorCode(err)
+      if (code === 'ENOENT') {
+        return { action: 'gone' }
+      }
+      if (code === 'EEXIST' || code === 'ENOTEMPTY') {
+        continue
+      }
+      break
+    }
+  }
+  try {
+    rmSync(literal, { recursive: true, force: true })
+    return { action: 'unlinked_fallback' }
+  } catch {
+    return { action: 'failed' }
+  }
+}
+
 /**
  * densable LZ — after-command scrub. f stays uninitialized until the
  * realpath-fail catch so `f!==null` is true after a successful retarget.
@@ -627,8 +710,10 @@ function applySparedUnreachable(
 export function scrubSymlinkedDenyPaths(opts: {
   getConfig: () => RuntimeConfig | undefined
   updateConfig: (cfg: SandboxRuntimeConfig) => void
-}): void {
-  const entries = getSymlinkedDenyScrubState().symlinkedDenyScrubPaths
+}): SymlinkedDenyMovedAsideEntry[] {
+  const state = getSymlinkedDenyScrubState()
+  const entries = state.symlinkedDenyScrubPaths
+  const movedThisRun: SymlinkedDenyMovedAsideEntry[] = []
   const spared: ScrubSpare[] = []
   let writeRoots: string[] | null | undefined
   for (let i = 0; i < entries.length; i++) {
@@ -703,31 +788,53 @@ export function scrubSymlinkedDenyPaths(opts: {
         }
       }
     }
-    try {
-      rmSync(literal, { recursive: true, force: true })
+    const kind: SymlinkedDenyMovedAsideEntry['kind'] = stillSymlink
+      ? 'symlink'
+      : st === null
+        ? 'unknown'
+        : st.isDirectory()
+          ? 'directory'
+          : st.isFile()
+            ? 'file'
+            : 'other'
+    const outcome = moveAsideSymlinkedDenyPath(literal)
+    if (outcome.action === 'renamed') {
+      const movedEntry: SymlinkedDenyMovedAsideEntry = {
+        originalPath: literal,
+        backupPath: outcome.backupPath,
+        wasSymlink: stillSymlink,
+        kind,
+      }
+      state.movedAsideEntries.push(movedEntry)
+      movedThisRun.push(movedEntry)
       logForDebugging(
-        `[Sandbox] scrubbed replaced symlinked-deny path: ${literal}`,
+        `[Sandbox] ${formatSymlinkedDenyMovedAsideNotice(movedEntry)}`,
+        { level: 'warn' },
       )
+      logEvent('tengu_sandbox_scrub_moved_aside', {
+        still_symlink: stillSymlink,
+      })
       if (!stillSymlink) {
-        const kind =
-          st === null
-            ? 'unknown'
-            : st.isDirectory()
-              ? 'directory'
-              : st.isFile()
-                ? 'file'
-                : 'other'
-        // official Ks(..., {kind}); local logEvent forbids string metadata
         logForDebugging(
           `[Sandbox] tengu_sandbox_scrub_removed_non_symlink kind=${kind}`,
         )
         logEvent('tengu_sandbox_scrub_removed_non_symlink', {})
       }
-    } catch {
-      // official swallows
+    } else if (outcome.action === 'unlinked_fallback') {
+      logForDebugging(
+        `[Sandbox] scrub_planted_entry_unlinked_after_rename_failure: ${literal}`,
+        { level: 'warn' },
+      )
+      if (!stillSymlink) {
+        logForDebugging(
+          `[Sandbox] tengu_sandbox_scrub_removed_non_symlink kind=${kind}`,
+        )
+        logEvent('tengu_sandbox_scrub_removed_non_symlink', {})
+      }
     }
   }
   if (spared.length > 0) {
     applySparedUnreachable(spared, opts.getConfig, opts.updateConfig)
   }
+  return movedThisRun
 }

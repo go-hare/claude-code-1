@@ -718,13 +718,17 @@ export class StreamingToolExecutor {
         msg.toolDenialKind = 'cancelled'
         return msg
       }
+      // Official 2.1.352 (#281): when the user pressed Esc (or remote-cancel
+      // fired) AFTER a tool had already started running, do not claim the tool
+      // was rejected before execution — tell Claude it was stopped while
+      // running so it knows the command/edit may have taken effect.
+      const explicitlyRejectedAtPrompt =
+        this.toolUseContext.toolDecisions?.get(toolUseId)?.decision === 'reject'
       const rejectMessage =
-        wasRunning && isRemoteCancelAbortReason(abortSignal.reason)
+        wasRunning && !explicitlyRejectedAtPrompt
           ? STOPPED_WHILE_RUNNING_REJECT_MESSAGE
           : REJECT_MESSAGE
-      const denialBeforeRun =
-        !wasRunning ||
-        this.toolUseContext.toolDecisions?.get(toolUseId)?.decision === 'reject'
+      const denialBeforeRun = !wasRunning || explicitlyRejectedAtPrompt
       const msg = createUserMessage({
         content: [
           {

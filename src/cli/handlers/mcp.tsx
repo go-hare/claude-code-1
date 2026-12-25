@@ -35,7 +35,7 @@ import {
   isMcpServerDisabled,
   removeMcpConfig,
 } from '../../services/mcp/config.js';
-import { formatFailedMcpIssue } from '../../services/mcp/mcpConnectionIssue.js';
+import { formatFailedMcpIssue, formatMcpHtmlErrorPage } from '../../services/mcp/mcpConnectionIssue.js';
 import type {
   ConfigScope,
   McpHTTPServerConfig,
@@ -862,6 +862,24 @@ function formatAuthUrlHint(openBrowserAttempted: boolean, url: string): string {
   return `${label}\n  ${url}\n`;
 }
 
+/**
+ * Official 2.1.354 (#67): check for an interactive terminal BEFORE clearing or
+ * revoking existing OAuth tokens in `claude mcp login`, so running in CI or
+ * `ssh` without `-t` fails cleanly without signing the user out.
+ */
+export function getMcpLoginNonTtyError(
+  name: string,
+  stdinIsTTY: boolean | undefined = process.stdin.isTTY,
+): string | null {
+  if (stdinIsTTY) {
+    return null;
+  }
+  return (
+    `Couldn't complete authentication for "${name}": stdin isn't a terminal, so authentication can't be completed here. ` +
+    'Re-run in an interactive terminal — e.g. `ssh -t` — and paste the redirect URL when prompted.'
+  );
+}
+
 // Official 2.1.186: `claude mcp login <name> [--no-browser]`
 export async function mcpLoginHandler(name: string, options: { browser?: boolean } = {}): Promise<void> {
   logEvent('tengu_mcp_login', {});
@@ -899,6 +917,14 @@ export async function mcpLoginHandler(name: string, options: { browser?: boolean
         cliError(
           `"${name}" authenticates with the \`Authorization\` header in its configuration, so there's no separate login. Update that header to change its credentials.`,
         );
+      }
+
+      // Official 2.1.354 (#67): fail cleanly before revoking/clearing existing
+      // credentials when stdin is not a TTY (e.g. CI or `ssh` without `-t`).
+      const nonTtyError = getMcpLoginNonTtyError(name, process.stdin.isTTY);
+      if (nonTtyError) {
+        cliError(nonTtyError);
+        return;
       }
 
       process.stdout.write(`Starting authentication for "${name}"…\n`);
@@ -965,7 +991,9 @@ export async function mcpLoginHandler(name: string, options: { browser?: boolean
           process.exit(130);
           return;
         }
-        cliError(`Couldn't complete authentication for "${name}": ${errorMessage(error)}`);
+        const rawError = errorMessage(error);
+        const formattedError = formatMcpHtmlErrorPage(rawError) ?? rawError;
+        cliError(`Couldn't complete authentication for "${name}": ${formattedError}`);
       } finally {
         clearInterval(keepAlive);
         if (rl) {

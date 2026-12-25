@@ -1475,6 +1475,13 @@ async function callInner(
 
   // --- Notebook ---
   if (ext === 'ipynb') {
+    // Official 2.1.353 (#164): capture mtime/ino/size BEFORE reading the
+    // notebook and compare AFTER reading so if the user saved the notebook
+    // while Claude was reading it, `readFileState.timestamp` stays strictly
+    // older than disk and NotebookEdit refuses to overwrite their edits.
+    const statBefore = openedHandle
+      ? await openedHandle.stat()
+      : await getFsImplementation().stat(resolvedFilePath)
     const cells = await readNotebook(openedHandle ?? resolvedFilePath)
     const cellsJson = jsonStringify(cells)
 
@@ -1492,13 +1499,27 @@ async function callInner(
 
     await validateContentTokens(cellsJson, ext, maxTokens, mainLoopModel)
 
-    // Get mtime via bound handle when available (no symlink swap TOCTOU)
-    const stats = openedHandle
-      ? await openedHandle.stat()
-      : await getFsImplementation().stat(resolvedFilePath)
+    let statAfterPath: { mtimeMs: number; ino?: number; size?: number } =
+      statBefore
+    try {
+      statAfterPath = await getFsImplementation().stat(resolvedFilePath)
+    } catch {
+      // ignore stat failure after read
+    }
+    const modifiedDuringRead =
+      statAfterPath.mtimeMs !== statBefore.mtimeMs ||
+      (statAfterPath.ino !== undefined &&
+        statBefore.ino !== undefined &&
+        statAfterPath.ino !== statBefore.ino) ||
+      (statAfterPath.size !== undefined &&
+        statBefore.size !== undefined &&
+        statAfterPath.size !== statBefore.size)
+    const recordedTimestamp = modifiedDuringRead
+      ? Math.floor(Math.min(statBefore.mtimeMs, statAfterPath.mtimeMs)) - 1
+      : Math.floor(statBefore.mtimeMs)
     readFileState.set(fullFilePath, {
       content: cellsJson,
-      timestamp: Math.floor(stats.mtimeMs),
+      timestamp: recordedTimestamp,
       offset,
       limit,
     })

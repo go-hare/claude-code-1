@@ -58,6 +58,25 @@ export function isNonSpacePrintable(input: string, key: Key): boolean {
   return input.length > 0 && !/^\s/.test(input) && !input.startsWith('\x1b')
 }
 
+const ENDS_WITH_IMAGE_PILL_RE = /\[Image #\d+\]$/
+
+/**
+ * Official 2.1.348 (#455): only insert a lazy separating space after an image
+ * pill when the cursor is still immediately after `[Image #N]` and the user
+ * types a normal printable character (never after a newline or before `\` used
+ * for `\`+Enter newline insertion).
+ */
+export function shouldInsertLazySpaceAfterImagePill(
+  input: string,
+  key: Key,
+  textBeforeCursor: string,
+): boolean {
+  if (!isNonSpacePrintable(input, key)) return false
+  if (input === '\\') return false
+  if (!ENDS_WITH_IMAGE_PILL_RE.test(textBeforeCursor)) return false
+  return true
+}
+
 /**
  * Compute NFC-normalized text and cursor offset after inserting `text` at
  * `cursorOffset` in `currentInput`. Prevents macOS NFD accented text (e.g.

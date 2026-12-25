@@ -54,6 +54,11 @@ type InputSchema = ReturnType<typeof inputSchema>
  */
 export const DEFAULT_GLOB_MAX_RESULTS = 500
 
+export const GLOB_STOPPED_BY_MESSAGE_EMPTY =
+  'The search stopped before it finished, because a new message interrupted it. It is incomplete: no results are shown, but matches may exist.'
+export const GLOB_STOPPED_BY_MESSAGE_PARTIAL =
+  'The search stopped before it finished, because a new message interrupted it. Results are partial; more files may exist.'
+
 const outputSchema = lazySchema(() =>
   z.object({
     durationMs: z
@@ -73,6 +78,12 @@ const outputSchema = lazySchema(() =>
       .optional()
       .describe(
         'True when the time limit stopped the search after these paths were read, so more matches may exist. Absent otherwise.',
+      ),
+    stoppedByMessage: z
+      .boolean()
+      .optional()
+      .describe(
+        'True when a new message sent with Send now interrupted the search before it finished.',
       ),
   }),
 )
@@ -148,10 +159,12 @@ export const GlobTool = buildTool({
         const hostRefusal = remoteHostForwardRefusal(input, GLOB_TOOL_NAME)
         if (hostRefusal) return { ...hostRefusal, errorCode: 3 }
         const { path } = input
-        // If path is provided, validate that it exists and is a directory
+        const fs = getFsImplementation()
+        const effectiveCwd = getEffectiveCwd()
+        // If path is provided, validate that it exists and is a directory;
+        // otherwise also validate the session folder (#203) so a missing CWD
+        // does not silently answer "No files found".
         if (path) {
-          const fs = getFsImplementation()
-          const effectiveCwd = getEffectiveCwd()
           const absolutePath = expandPath(path, effectiveCwd)
 
           // SECURITY: Skip filesystem operations for UNC paths to prevent NTLM credential leaks.
@@ -192,6 +205,29 @@ export const GlobTool = buildTool({
               errorCode: 2,
             }
           }
+        } else if (
+          effectiveCwd &&
+          !effectiveCwd.startsWith('\\\\') &&
+          !effectiveCwd.startsWith('//')
+        ) {
+          try {
+            const stats = await fs.stat(effectiveCwd)
+            if (!stats.isDirectory()) {
+              return {
+                result: false,
+                message: `Path is not a directory: ${effectiveCwd}`,
+                errorCode: 2,
+              }
+            }
+          } catch (e: unknown) {
+            if (isENOENT(e)) {
+              return {
+                result: false,
+                message: `Directory does not exist: ${effectiveCwd}.`,
+                errorCode: 1,
+              }
+            }
+          }
         }
 
         return { result: true }
@@ -222,7 +258,7 @@ export const GlobTool = buildTool({
         const start = Date.now()
         const limit = callCtx.globLimits?.maxResults ?? DEFAULT_GLOB_MAX_RESULTS
         const effectiveCwd = getEffectiveCwd()
-        const { files, truncated, timedOut } = await glob(
+        const { files, truncated, timedOut, stoppedByMessage } = await glob(
           input.pattern,
           getEffectivePath(input.path),
           { limit, offset: 0 },
@@ -239,6 +275,7 @@ export const GlobTool = buildTool({
           numFiles: filenames.length,
           truncated,
           ...(timedOut ? { timedOut: true } : {}),
+          ...(stoppedByMessage ? { stoppedByMessage: true } : {}),
         }
         return {
           data: output,
@@ -247,7 +284,21 @@ export const GlobTool = buildTool({
     }
   },
   mapToolResultToToolResultBlockParam(output, toolUseID) {
-    const prefix = output.timedOut ? `${GLOB_TIMED_OUT_NOTICE}\n\n` : ''
+    const notices: string[] = []
+    if (output.stoppedByMessage) {
+      if (output.filenames.length === 0) {
+        return {
+          tool_use_id: toolUseID,
+          type: 'tool_result',
+          content: GLOB_STOPPED_BY_MESSAGE_EMPTY,
+        }
+      }
+      notices.push(GLOB_STOPPED_BY_MESSAGE_PARTIAL)
+    }
+    if (output.timedOut) {
+      notices.push(GLOB_TIMED_OUT_NOTICE)
+    }
+    const prefix = notices.length > 0 ? `${notices.join('\n\n')}\n\n` : ''
     if (output.filenames.length === 0) {
       return {
         tool_use_id: toolUseID,

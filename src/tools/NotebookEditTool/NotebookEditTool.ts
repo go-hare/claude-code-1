@@ -451,7 +451,7 @@ export const NotebookEditTool = buildTool({
         // this, the model could edit a notebook it never saw, or edit against a
         // stale view after an external change — silent data loss.
         const readTimestamp = deps.readFileState.get(fullPath)
-        if (!readTimestamp) {
+        if (!readTimestamp || readTimestamp.isPartialView) {
           return {
             result: false,
             message:
@@ -620,11 +620,14 @@ export const NotebookEditTool = buildTool({
             )
           }
 
-          // Official 2.1.319 #1744: re-check mtime in call() after any permission
-          // prompt so a concurrent edit while the prompt was open cannot target
-          // the wrong cell.
+          // Official 2.1.319 #1744 & 2.1.353 #164: re-check mtime and partial
+          // read state in call() after any permission prompt so a concurrent
+          // save while Claude was reading/waiting cannot overwrite user edits.
           const lastRead = readFileState.get(fullPath)
-          if (lastRead !== undefined && currentMtime > lastRead.timestamp) {
+          if (
+            lastRead !== undefined &&
+            (lastRead.isPartialView || currentMtime > lastRead.timestamp)
+          ) {
             throw new NotebookEditExecutionError(
               'File has been modified since read, either by the user or by a linter. Read it again before attempting to write it.',
             )

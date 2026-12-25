@@ -178,7 +178,11 @@ import {
   CUSTOM_OFF_SWITCH_MESSAGE,
   getAssistantMessageFromError,
 } from './errors.js'
-import { EMPTY_USAGE, logAPISuccessAndDuration } from './logging.js'
+import {
+  EMPTY_USAGE,
+  emitOTelApiRequestEvent,
+  logAPISuccessAndDuration,
+} from './logging.js'
 import { getModelRedirectTrackingState } from './modelRedirectGuard.js'
 import { recordApiRequestForReplay } from './requestReplay.js'
 import { ThinkingOnlyStreamRetryError } from './thinkingOnlyStreamRetry.js'
@@ -1168,6 +1172,18 @@ async function* queryModel(
           releaseStreamResources,
         })
         if (retryAction === 'retry_without_advisor') {
+          emitOTelApiRequestEvent({
+            model: prepared.resolvedModel,
+            usage: runtime.usage,
+            costUSD: runtime.costUSD,
+            durationMs: Math.max(0, Date.now() - runtime.start),
+            fastMode: runtime.isFastModeRequest,
+            requestId: runtime.streamRequestId ?? null,
+            clientRequestId: runtime.clientRequestId,
+            querySource: options.querySource,
+            betas: adaptation.lastRequestBetas,
+            requestStatus: 'retried',
+          })
           markAdvisorRefused(prepared.advisorModel ?? options.advisorModel)
           yield* queryModelWithStreaming({
             messages,
@@ -1185,6 +1201,18 @@ async function* queryModel(
           return
         }
         if (retryAction === 'retry_without_tool_search') {
+          emitOTelApiRequestEvent({
+            model: prepared.resolvedModel,
+            usage: runtime.usage,
+            costUSD: runtime.costUSD,
+            durationMs: Math.max(0, Date.now() - runtime.start),
+            fastMode: runtime.isFastModeRequest,
+            requestId: runtime.streamRequestId ?? null,
+            clientRequestId: runtime.clientRequestId,
+            querySource: options.querySource,
+            betas: adaptation.lastRequestBetas,
+            requestStatus: 'retried',
+          })
           yield* queryModelWithStreaming({
             messages,
             systemPrompt,
@@ -1199,6 +1227,25 @@ async function* queryModel(
           return
         }
         if (retryAction === 'return') {
+          if (
+            signal.aborted ||
+            runtime.streamRequestId ||
+            runtime.usage.input_tokens > 0 ||
+            runtime.usage.output_tokens > 0
+          ) {
+            emitOTelApiRequestEvent({
+              model: prepared.resolvedModel,
+              usage: runtime.usage,
+              costUSD: runtime.costUSD,
+              durationMs: Math.max(0, Date.now() - runtime.start),
+              fastMode: runtime.isFastModeRequest,
+              requestId: runtime.streamRequestId ?? null,
+              clientRequestId: runtime.clientRequestId,
+              querySource: options.querySource,
+              betas: adaptation.lastRequestBetas,
+              requestStatus: signal.aborted ? 'aborted' : 'stopped',
+            })
+          }
           return
         }
       } finally {
@@ -1226,6 +1273,18 @@ async function* queryModel(
       break
     } catch (streamAttemptError) {
       if (streamAttemptError instanceof ThinkingOnlyStreamRetryError) {
+        emitOTelApiRequestEvent({
+          model: prepared.resolvedModel,
+          usage: runtime.usage,
+          costUSD: runtime.costUSD,
+          durationMs: Math.max(0, Date.now() - runtime.start),
+          fastMode: runtime.isFastModeRequest,
+          requestId: runtime.streamRequestId ?? null,
+          clientRequestId: runtime.clientRequestId,
+          querySource: options.querySource,
+          betas: adaptation.lastRequestBetas,
+          requestStatus: 'retried',
+        })
         if (streamAttemptError.backoffMs > 0) {
           await sleep(streamAttemptError.backoffMs, signal)
         }
@@ -1235,12 +1294,36 @@ async function* queryModel(
         continue
       }
       if (streamAttemptError instanceof OutputFilteredStreamRetryError) {
+        emitOTelApiRequestEvent({
+          model: prepared.resolvedModel,
+          usage: runtime.usage,
+          costUSD: runtime.costUSD,
+          durationMs: Math.max(0, Date.now() - runtime.start),
+          fastMode: runtime.isFastModeRequest,
+          requestId: runtime.streamRequestId ?? null,
+          clientRequestId: runtime.clientRequestId,
+          querySource: options.querySource,
+          betas: adaptation.lastRequestBetas,
+          requestStatus: 'retried',
+        })
         if (signal.aborted) {
           return
         }
         continue
       }
       if (streamAttemptError instanceof MidStreamServerErrorRetryError) {
+        emitOTelApiRequestEvent({
+          model: prepared.resolvedModel,
+          usage: runtime.usage,
+          costUSD: runtime.costUSD,
+          durationMs: Math.max(0, Date.now() - runtime.start),
+          fastMode: runtime.isFastModeRequest,
+          requestId: runtime.streamRequestId ?? null,
+          clientRequestId: runtime.clientRequestId,
+          querySource: options.querySource,
+          betas: adaptation.lastRequestBetas,
+          requestStatus: 'retried',
+        })
         if (streamAttemptError.delayMs > 0) {
           await sleep(streamAttemptError.delayMs, signal)
         }

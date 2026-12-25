@@ -1,9 +1,10 @@
 import type { Token, Tokens } from 'marked';
-import React from 'react';
+import React, { useRef } from 'react';
 import stripAnsi from 'strip-ansi';
 import { useTerminalSize } from '../hooks/useTerminalSize.js';
 import { Ansi, stringWidth, useTheme, wrapAnsi } from '@anthropic/ink';
 import type { CliHighlight } from '../utils/cliHighlight.js';
+import { isFullscreenEnvEnabled } from '../utils/fullscreen.js';
 import { expandTableCellTabs, formatToken, padAligned } from '../utils/markdown.js';
 import { isScreenReaderModeEnabled } from '../utils/screenReaderGate.js';
 import { plural } from '../utils/stringUtils.js';
@@ -73,11 +74,73 @@ export function computeTableColumnWidths(
   };
 }
 
+/**
+ * Official 2.1.348 (#451): stabilize column widths for tall streaming tables
+ * outside fullscreen so late wider rows do not shift already-scrolled-out
+ * columns and cause scrollback text loss or duplication.
+ */
+export function stabilizeStreamingTableColumnWidths(options: {
+  computedWidths: readonly number[];
+  computedNeedsHardWrap: boolean;
+  lockedWidths: readonly number[] | null;
+  availableWidth: number;
+  numCols: number;
+  shouldLock: boolean;
+}): {
+  columnWidths: number[];
+  needsHardWrap: boolean;
+  nextLockedWidths: number[] | null;
+} {
+  const { computedWidths, computedNeedsHardWrap, lockedWidths, availableWidth, numCols, shouldLock } = options;
+  if (!shouldLock) {
+    return {
+      columnWidths: [...computedWidths],
+      needsHardWrap: computedNeedsHardWrap,
+      nextLockedWidths: null,
+    };
+  }
+  if (lockedWidths && lockedWidths.length === numCols) {
+    const lockedSum = lockedWidths.reduce((sum, w) => sum + w, 0);
+    if (lockedSum <= availableWidth) {
+      const needsHardWrap =
+        computedNeedsHardWrap || computedWidths.some((w, idx) => w > (lockedWidths[idx] ?? MIN_COLUMN_WIDTH));
+      return {
+        columnWidths: [...lockedWidths],
+        needsHardWrap,
+        nextLockedWidths: [...lockedWidths],
+      };
+    }
+  }
+  // Allocate the full available width evenly/proportionally on initial lock so
+  // subsequent streaming rows have room without changing column widths.
+  const sum = computedWidths.reduce((acc, w) => acc + w, 0);
+  let locked: number[];
+  if (sum < availableWidth && numCols > 0) {
+    const extra = availableWidth - sum;
+    const perCol = Math.floor(extra / numCols);
+    let rem = extra - perCol * numCols;
+    locked = computedWidths.map(w => {
+      const bonus = perCol + (rem > 0 ? 1 : 0);
+      if (rem > 0) rem--;
+      return w + bonus;
+    });
+  } else {
+    locked = [...computedWidths];
+  }
+  return {
+    columnWidths: locked,
+    needsHardWrap: computedNeedsHardWrap,
+    nextLockedWidths: locked,
+  };
+}
+
 type Props = {
   token: Tokens.Table;
   highlight: CliHighlight | null;
   /** Override terminal width (useful for testing) */
   forceWidth?: number;
+  /** Official 2.1.348 (#451): true while the table is actively streaming. */
+  streamed?: boolean;
 };
 
 /**
@@ -155,11 +218,18 @@ export const MarkdownTable = React.memo(function MarkdownTable({
   token,
   highlight,
   forceWidth,
+  streamed = false,
 }: Props): React.ReactNode {
   const [theme] = useTheme();
-  const { columns: actualTerminalWidth } = useTerminalSize();
+  const { columns: actualTerminalWidth, rows: terminalRows } = useTerminalSize();
   const terminalWidth = forceWidth ?? actualTerminalWidth;
   const screenReader = isScreenReaderModeEnabled();
+  const lockedStreamLayoutRef = useRef<{
+    terminalWidth: number;
+    numCols: number;
+    columnWidths: number[];
+    useVerticalFormat: boolean;
+  } | null>(null);
 
   // densable wr `u` / `d` — slice body to cr before measuring or drawing.
   const truncatedCount = Math.max(0, token.rows.length - MAX_TABLE_ROWS);
@@ -252,7 +322,28 @@ export const MarkdownTable = React.memo(function MarkdownTable({
   const availableWidth = Math.max(terminalWidth - borderOverhead - SAFETY_MARGIN, numCols * MIN_COLUMN_WIDTH);
 
   // Step 3: Calculate column widths that fit available space (Official 2.1.326 #217 water-filling)
-  const { columnWidths, needsHardWrap } = computeTableColumnWidths(minWidths, idealWidths, availableWidth);
+  const computed = computeTableColumnWidths(minWidths, idealWidths, availableWidth);
+  // Official 2.1.348 (#451): outside fullscreen, lock column widths once a
+  // streaming table grows tall enough to approach/enter scrollback so later
+  // rows cannot reflow already-scrolled rows and duplicate/drop scrollback text.
+  const shouldFreezeStreamingWidths =
+    streamed && !isFullscreenEnvEnabled() && rows.length >= Math.max(4, Math.floor(terminalRows / 3));
+  const prevLocked =
+    lockedStreamLayoutRef.current &&
+    lockedStreamLayoutRef.current.terminalWidth === terminalWidth &&
+    lockedStreamLayoutRef.current.numCols === numCols
+      ? lockedStreamLayoutRef.current
+      : null;
+  const stabilized = stabilizeStreamingTableColumnWidths({
+    computedWidths: computed.columnWidths,
+    computedNeedsHardWrap: computed.needsHardWrap,
+    lockedWidths: prevLocked?.columnWidths ?? null,
+    availableWidth,
+    numCols,
+    shouldLock: shouldFreezeStreamingWidths,
+  });
+  const columnWidths = stabilized.columnWidths;
+  const needsHardWrap = stabilized.needsHardWrap;
 
   // Step 4: Single-pass cell preparation — wraps each cell once, caches results
   // for reuse by both row-line counting and rendering.
@@ -280,7 +371,18 @@ export const MarkdownTable = React.memo(function MarkdownTable({
     }
   }
 
-  const useVerticalFormat = maxRowLines > MAX_ROW_LINES;
+  const useVerticalFormat =
+    shouldFreezeStreamingWidths && prevLocked !== null ? prevLocked.useVerticalFormat : maxRowLines > MAX_ROW_LINES;
+  if (shouldFreezeStreamingWidths && stabilized.nextLockedWidths) {
+    lockedStreamLayoutRef.current = {
+      terminalWidth,
+      numCols,
+      columnWidths: stabilized.nextLockedWidths,
+      useVerticalFormat,
+    };
+  } else if (!streamed) {
+    lockedStreamLayoutRef.current = null;
+  }
 
   // Render a single row with potential multi-line cells
   // Returns an array of strings, one per line of the row
