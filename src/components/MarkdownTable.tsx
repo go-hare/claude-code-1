@@ -324,16 +324,22 @@ export const MarkdownTable = React.memo(function MarkdownTable({
   // Step 3: Calculate column widths that fit available space (Official 2.1.326 #217 water-filling)
   const computed = computeTableColumnWidths(minWidths, idealWidths, availableWidth);
   // Official 2.1.348 (#451): outside fullscreen, lock column widths once a
-  // streaming table grows tall enough to approach/enter scrollback so later
-  // rows cannot reflow already-scrolled rows and duplicate/drop scrollback text.
-  const shouldFreezeStreamingWidths =
-    streamed && !isFullscreenEnvEnabled() && rows.length >= Math.max(4, Math.floor(terminalRows / 3));
+  // streaming table grows tall enough to approach/enter scrollback and keep
+  // them latched after streaming ends (`streamed` flips to `false`) so the
+  // finished table does not reflow already-scrolled rows; reset only on resize
+  // or column-count change.
   const prevLocked =
     lockedStreamLayoutRef.current &&
     lockedStreamLayoutRef.current.terminalWidth === terminalWidth &&
     lockedStreamLayoutRef.current.numCols === numCols
       ? lockedStreamLayoutRef.current
       : null;
+  if (lockedStreamLayoutRef.current && prevLocked === null) {
+    lockedStreamLayoutRef.current = null;
+  }
+  const shouldFreezeStreamingWidths =
+    prevLocked !== null ||
+    (streamed && !isFullscreenEnvEnabled() && rows.length >= Math.max(4, Math.floor(terminalRows / 3)));
   const stabilized = stabilizeStreamingTableColumnWidths({
     computedWidths: computed.columnWidths,
     computedNeedsHardWrap: computed.needsHardWrap,
@@ -380,8 +386,6 @@ export const MarkdownTable = React.memo(function MarkdownTable({
       columnWidths: stabilized.nextLockedWidths,
       useVerticalFormat,
     };
-  } else if (!streamed) {
-    lockedStreamLayoutRef.current = null;
   }
 
   // Render a single row with potential multi-line cells

@@ -200,7 +200,7 @@ export function useReplTurnOrchestration(params: {
   isLoading: boolean;
   isExternalLoading: boolean;
   setIsExternalLoading: (value: boolean) => void;
-  resetLoadingState: () => void;
+  resetLoadingState: (interactionMeta?: { success?: boolean; error?: string; errorType?: string }) => void;
   setAbortController: (ac: AbortController | null) => void;
   setAbortControllerForQuery: (ac: AbortController | null) => void;
   getToolUseContext: (

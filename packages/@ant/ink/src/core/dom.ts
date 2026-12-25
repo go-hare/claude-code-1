@@ -166,6 +166,8 @@ export type DOMElement = {
    * children. yC skip-blit miss when clip grew.
    */
   hasAbsoluteDescendant?: boolean
+  /** Official 2.1.347 (#571): true when any descendant carries a non-zero `hitSlop`. */
+  hasHitSlopDescendant?: boolean
   /** densable Mv `paintsPastRect` — child overflow or descendant overflow. */
   paintsPastRect?: boolean
   /** densable `hasEscapingDescendant` — absolute overlay outside parent rect. */
@@ -314,6 +316,23 @@ export const createNode = (
   return node
 }
 
+/** Official 2.1.347 (#571): walk parents setting `hasHitSlopDescendant`. */
+export function stampHitSlopDescendant(node: DOMElement | undefined): void {
+  let cur: DOMElement | undefined = node
+  while (cur && !cur.hasHitSlopDescendant) {
+    cur.hasHitSlopDescendant = true
+    cur = cur.parentNode
+  }
+}
+
+function maybeStampHitSlop(parent: DOMElement, child: DOMNode): void {
+  if (child.nodeName === '#text') return
+  const elem = child as DOMElement
+  if (elem.hitSlop !== undefined || elem.hasHitSlopDescendant) {
+    stampHitSlopDescendant(parent)
+  }
+}
+
 /** densable `nd(n)` — walk parents setting hasAbsoluteDescendant. */
 function leftoverGsStampAbsoluteDescendant(node: DOMElement | undefined): void {
   let cur: DOMElement | undefined = node
@@ -367,6 +386,7 @@ export const appendChildNode = (node: DOMElement, childNode: DOMNode): void => {
   }
 
   leftoverGsMaybeStampAbsolute(node, childNode)
+  maybeStampHitSlop(node, childNode)
 
   markDirty(node)
 }
@@ -409,6 +429,7 @@ export const insertBeforeNode = (
     }
 
     leftoverGsMaybeStampAbsolute(node, newChildNode)
+    maybeStampHitSlop(node, newChildNode)
     markDirty(node)
     return
   }
@@ -423,6 +444,7 @@ export const insertBeforeNode = (
   }
 
   leftoverGsMaybeStampAbsolute(node, newChildNode)
+  maybeStampHitSlop(node, newChildNode)
   markDirty(node)
 }
 

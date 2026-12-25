@@ -1,9 +1,15 @@
 import {
+  chordToString,
+  isKeyboardSelectionStartKey,
+  isOpenLinkUnderCursorKey,
+  matchEffortAdjustKey,
   replayInputEvent,
+  stepEffortLevel,
   Text,
   useApp,
   useInput,
   useOptionalKeybindingContext,
+  useSelection,
   useStdin,
   type KeyHoldAsker,
   type KeyHoldKey,
@@ -18,6 +24,15 @@ import { useDoublePress } from '../../../hooks/useDoublePress.js';
 import { abortSpeculation } from '../../../services/PromptSuggestion/speculation.js';
 import type { Message } from '../../../types/message.js';
 import type { PromptInputMode } from '../../../types/textInputTypes.js';
+import { openBrowser } from '../../../utils/browser.js';
+import {
+  getSupportedEffortLevels,
+  levelSessionEffort,
+  pdSessionEffort,
+  resolveAppliedEffort,
+} from '../../../utils/effort.js';
+import { isFullscreenActive } from '../../../utils/fullscreen.js';
+import { getMainLoopModel } from '../../../utils/model/model.js';
 import { isMacosOptionChar, MACOS_OPTION_SPECIAL_CHARS } from '../../../utils/keyboardShortcuts.js';
 import { getPlatform } from '../../../utils/platform.js';
 import { getPanesState } from '../../../utils/plugins/functionHooks/panes.js';
@@ -134,6 +149,7 @@ export function usePromptRawInput({
   const { askKeys } = useApp();
   const { internal_eventEmitter } = useStdin();
   const keybindingCtx = useOptionalKeybindingContext();
+  const selection = useSelection();
 
   const resolvePromptDefaultAction = (
     keyName: string,
@@ -298,6 +314,67 @@ export function usePromptRawInput({
       // double-Esc Rewind while a dialog is in the foreground.
       if (!isRawPromptInputActive) {
         return;
+      }
+
+      // Official 2.1.348: fullscreen keyboard cursor selection mode (Shift+Left
+      // at empty prompt enters, arrows/Shift+arrows move/extend, Ctrl+] opens link,
+      // Esc exits).
+      if (isFullscreenActive()) {
+        if (selection.isKeyboardSelectionActive()) {
+          if (key.escape) {
+            selection.exitKeyboardSelection();
+            return;
+          }
+          if (isOpenLinkUnderCursorKey(char, key)) {
+            const url = selection.getLinkUnderKeyboardCursor();
+            if (url) {
+              void openBrowser(url);
+            }
+            return;
+          }
+          if (key.leftArrow || key.rightArrow || key.upArrow || key.downArrow) {
+            const dx = key.leftArrow ? -1 : key.rightArrow ? 1 : 0;
+            const dy = key.upArrow ? -1 : key.downArrow ? 1 : 0;
+            selection.moveKeyboardCursor(dx, dy, Boolean(key.shift));
+            return;
+          }
+        } else if (isKeyboardSelectionStartKey(key, liveInputRef.current)) {
+          selection.enterKeyboardSelection();
+          return;
+        }
+      }
+
+      // Official 2.1.354: Shift+Up / Shift+Down & Ctrl+X = / Ctrl+X - effort adjustment.
+      if (!selection.hasSelection()) {
+        const pendingChord = keybindingCtx?.pendingChord;
+        const isPendingCtrlX =
+          pendingChord !== null && pendingChord !== undefined && chordToString(pendingChord) === 'ctrl+x';
+        const effortDir = matchEffortAdjustKey(char, key, isPendingCtrlX);
+        if (effortDir !== null) {
+          const state = store.getState();
+          const model = state.mainLoopModel ?? getMainLoopModel();
+          const supportedLevels = getSupportedEffortLevels(model);
+          if (supportedLevels.length > 0) {
+            const applied = resolveAppliedEffort(model, pdSessionEffort(state, model));
+            const current =
+              typeof applied === 'string' && supportedLevels.includes(applied) ? applied : supportedLevels[0]!;
+            const next = stepEffortLevel(current, effortDir, supportedLevels);
+            if (next !== current) {
+              setAppState(prev => ({ ...prev, sessionEffort: levelSessionEffort(next) }));
+              addNotification({
+                key: 'effort-adjust',
+                jsx: (
+                  <Text dimColor>
+                    Effort set to <Text bold>{next}</Text>
+                  </Text>
+                ),
+                priority: 'immediate',
+                timeoutMs: 2500,
+              });
+            }
+          }
+          return;
+        }
       }
 
       // #394 (2.1.337): record typed keystroke origin so above-prompt number

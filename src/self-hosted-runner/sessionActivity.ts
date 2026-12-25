@@ -96,6 +96,8 @@ export type ActivityPipeState = {
   sawPreInitParked: boolean
   /** Official 2.1.345 (#364) — log malformed/oversized stdout line warning once per stream */
   malformedLineWarned?: boolean
+  /** Official 2.1.349 (#425) — in-flight `can_use_tool` control_request IDs (including nested subagents). */
+  pendingPermissionRequestIds?: Set<string>
 }
 
 function watchdogQuarterMs(limitMs: number): number {
@@ -184,6 +186,7 @@ export function createActivityPipeState(
     followUpTaskIds: new Set(),
     followUpGraceMs: resolveBgResultFollowUpGraceMs(env),
     turnBeganBeforeInitOnTee: false,
+    pendingPermissionRequestIds: new Set(),
   }
 }
 
@@ -519,11 +522,60 @@ function handleActivityLineInner(
     handlers.onReadyIdle?.(false)
   }
 
+  if (
+    msg.type === 'control_request' &&
+    !process.env.CLAUDE_RUNNER_DISABLE_AWAITING_ACTION_OVERRIDE
+  ) {
+    const req = msg.request as
+      | { subtype?: unknown; agent_id?: unknown }
+      | undefined
+    if (req?.subtype === 'can_use_tool') {
+      const reqId =
+        typeof msg.request_id === 'string' && msg.request_id.length > 0
+          ? msg.request_id
+          : 'can_use_tool'
+      state.pendingPermissionRequestIds ??= new Set()
+      state.pendingPermissionRequestIds.add(reqId)
+      state.waitingOnUser = true
+      emit?.('awaiting-action', snapshotBgTasks(state))
+      clearFollowUpHold(
+        state,
+        handlers,
+        typeof req.agent_id === 'string'
+          ? 'nested subagent parked at a permission prompt'
+          : 'child parked at a permission prompt',
+        true,
+      )
+      return
+    }
+  }
+  if (
+    msg.type === 'control_cancel_request' &&
+    typeof msg.request_id === 'string' &&
+    state.pendingPermissionRequestIds?.has(msg.request_id)
+  ) {
+    state.pendingPermissionRequestIds.delete(msg.request_id)
+    if (state.pendingPermissionRequestIds.size === 0 && state.waitingOnUser) {
+      state.waitingOnUser = false
+      emit?.('activity')
+    }
+    return
+  }
+
   if (msg.type === 'control_response') {
     const resp = msg.response as { request_id?: unknown } | undefined
     const rid = resp?.request_id
     if (typeof rid === 'string' && rid.startsWith('shr-token-')) {
       handlers.onTokenAck?.(rid)
+    } else if (
+      typeof rid === 'string' &&
+      state.pendingPermissionRequestIds?.has(rid)
+    ) {
+      state.pendingPermissionRequestIds.delete(rid)
+      if (state.pendingPermissionRequestIds.size === 0 && state.waitingOnUser) {
+        state.waitingOnUser = false
+        emit?.('activity')
+      }
     }
   }
 

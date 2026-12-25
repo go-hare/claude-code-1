@@ -73,6 +73,7 @@ import {
 import {
   beginMcpToolRefreshSequence,
   commitMcpToolRefreshSequence,
+  isMcpToolRefreshSuperseded,
 } from '../mcpListChangedRefresh.js'
 import { buildMcpToolName } from '../mcpStringUtils.js'
 import {
@@ -524,7 +525,7 @@ export function composeMcpToolsFromRawListing(
                 const capturedCallSession = getBootstrapSession()
                 const reconnectRefreshSeq =
                   beginMcpToolRefreshSequence(connectedClient)
-                void fetchToolsForClient(connectedClient)
+                void fetchToolsForClient(connectedClient, reconnectRefreshSeq)
                   .then(freshTools => {
                     if (
                       !commitMcpToolRefreshSequence(
@@ -977,8 +978,18 @@ export function composeMcpToolsFromRawListing(
                     // new connection instead of answering "Not connected".
                     preferredClient = reconnected
                     const capturedReconnectSession = getBootstrapSession()
-                    void fetchToolsForClient(reconnected)
+                    const authReconnectSeq =
+                      beginMcpToolRefreshSequence(reconnected)
+                    void fetchToolsForClient(reconnected, authReconnectSeq)
                       .then(freshTools => {
+                        if (
+                          !commitMcpToolRefreshSequence(
+                            reconnected,
+                            authReconnectSeq,
+                          )
+                        ) {
+                          return
+                        }
                         runWithSession(capturedReconnectSession, () => {
                           swapMcpServerTools(
                             client.name,
@@ -1146,6 +1157,7 @@ export function composeMcpToolsFromRawListing(
       name: candidate.name,
       serverName: client.name,
       toolName: candidate.mcpInfo?.toolName ?? candidate.name,
+      tool: candidate,
       call: async (args, context) =>
         candidate.call(
           args as never,
@@ -1161,6 +1173,7 @@ export function composeMcpToolsFromRawListing(
 
 export async function fetchToolsForClientImpl(
   client: MCPServerConnection,
+  ownedRefreshSeq?: number,
 ): Promise<Tool[]> {
   if (client.type !== 'connected') return []
   const hostState = getHostMcpClientState()
@@ -1175,7 +1188,10 @@ export async function fetchToolsForClientImpl(
     }
 
     const listedAtStart = Date.now()
-    const fetchSeq = beginMcpToolRefreshSequence(client)
+    const fetchSeq =
+      ownedRefreshSeq === undefined
+        ? beginMcpToolRefreshSequence(client)
+        : undefined
     // densable 2.1.289: modern `ai` listTools aggregate; else `$n` 20-page walk.
     const listedTools = (
       readClientProtocolEra(client.client) === 'modern'
@@ -1233,11 +1249,15 @@ export async function fetchToolsForClientImpl(
           'stdio') as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
       })
       if (
+        ownedRefreshSeq === undefined &&
+        fetchSeq !== undefined &&
         result.length > 0 &&
         (durationMs > 2_000 || hadPriorError) &&
-        commitMcpToolRefreshSequence(client, fetchSeq)
+        !isMcpToolRefreshSuperseded(client, fetchSeq)
       ) {
-        swapMcpServerTools(client.name, result, client.config, client)
+        if (swapMcpServerTools(client.name, result, client.config, client)) {
+          commitMcpToolRefreshSequence(client, fetchSeq)
+        }
       }
     }
     if (isMcpDiscoveryCacheEnabled()) {

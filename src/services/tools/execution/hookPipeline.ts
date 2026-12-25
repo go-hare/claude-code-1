@@ -62,7 +62,10 @@ import {
 } from '../../../utils/plugins/functionHooksModules.js'
 import { jsonStringify } from '../../../utils/slowOperations.js'
 import { Stream } from '../../../utils/stream.js'
-import { logOTelEvent } from '../../../utils/telemetry/events.js'
+import {
+  buildOTelToolNameMetadata,
+  logOTelEvent,
+} from '../../../utils/telemetry/events.js'
 import { toolSourceAttributes } from '../../../utils/telemetry/toolSource.js'
 import { processToolResultBlock } from '../../../utils/toolResultStorage.js'
 import type { getLoggingSafeMcpBaseUrl } from '../../mcp/utils.js'
@@ -1012,6 +1015,7 @@ async function dispatchCheckPermissionsAndCallTool(
           decision: 'reject',
           source,
           tool_name: sanitizeToolNameForAnalytics(tool.name),
+          ...buildOTelToolNameMetadata(tool.name),
           tool_use_id: toolUseID,
           ...toolSourceAttributes(
             tool.mcpInfo ? { serverType: mcpServerType } : undefined,

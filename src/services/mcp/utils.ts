@@ -818,24 +818,3 @@ export function redactMcpHeaderValueForGet(key: string, value: string): string {
 export function redactMcpEnvValueForGet(key: string, value: string): string {
   return isSensitiveMcpEnvKey(key) ? MCP_GET_REDACTED_VALUE : value
 }
-
-export function redactMcpHeadersForGet(
-  headers: Record<string, string> | undefined,
-): Record<string, string> {
-  if (!headers) return {}
-  return Object.fromEntries(
-    Object.entries(headers).map(([k, v]) => [
-      k,
-      redactMcpHeaderValueForGet(k, v),
-    ]),
-  )
-}
-
-export function redactMcpEnvForGet(
-  env: Record<string, string> | undefined,
-): Record<string, string> {
-  if (!env) return {}
-  return Object.fromEntries(
-    Object.entries(env).map(([k, v]) => [k, redactMcpEnvValueForGet(k, v)]),
-  )
-}

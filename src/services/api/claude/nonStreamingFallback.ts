@@ -909,7 +909,14 @@ export async function* handleStreamingError(deps: {
                 costUSDForPart,
                 runtime.usage as unknown as BetaUsage,
                 options.model,
-                anthropicCtx.sessionCostAttribution,
+                {
+                  ...anthropicCtx.sessionCostAttribution,
+                  messageId:
+                    runtime.partialMessage?.id ??
+                    attempt.envelope.currentApiMessageId ??
+                    undefined,
+                  requestId: runtime.streamRequestId ?? undefined,
+                },
               )
             }
           }

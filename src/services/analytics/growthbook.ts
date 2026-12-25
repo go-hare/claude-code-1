@@ -1917,7 +1917,13 @@ export async function refreshGrowthBookFeatures(): Promise<void> {
         const { checkAndRefreshOAuthTokenIfNeeded } = await import(
           '../../utils/auth.js'
         )
-        await checkAndRefreshOAuthTokenIfNeeded().catch(() => {})
+        await checkAndRefreshOAuthTokenIfNeeded(
+          0,
+          false,
+          undefined,
+          undefined,
+          { idle: true },
+        ).catch(() => {})
       } catch {
         // auth module load / refresh failure — still compare current headers
       }
@@ -1967,7 +1973,13 @@ export async function refreshGrowthBookFeatures(): Promise<void> {
         const { checkAndRefreshOAuthTokenIfNeeded } = await import(
           '../../utils/auth.js'
         )
-        await checkAndRefreshOAuthTokenIfNeeded().catch(() => {})
+        await checkAndRefreshOAuthTokenIfNeeded(
+          0,
+          false,
+          undefined,
+          undefined,
+          { idle: true },
+        ).catch(() => {})
       } catch {
         // ignore
       }

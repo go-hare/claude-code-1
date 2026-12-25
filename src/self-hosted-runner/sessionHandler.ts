@@ -34,6 +34,7 @@ import {
   withTimeoutMs,
 } from './rootRunner.js'
 import {
+  applyHideTokenFromSandboxEnv,
   buildSessionChildArgs,
   buildSessionChildEnv,
   maybeSpillArgsToSessionArgsFile,
@@ -75,7 +76,15 @@ import {
   isThirdPartyProviderEnv,
   writeGhStandinShimIfMissing,
 } from './ghStandin.js'
-import type { HostConfigSnapshot } from './hostConfig.js'
+import {
+  resolveRunnerModelDefaultsAndFallback,
+  type HostConfigSnapshot,
+} from './hostConfig.js'
+import {
+  checkNestedClaudeBinaryVersion,
+  resolveSessionNestedModelAccess,
+} from './nestedModelAccess.js'
+import { execFileNoThrow } from '../utils/execFileNoThrow.js'
 import {
   assertConfigDirOutsideGlobalTemp,
   assertRunnerPathNotSymlink,
@@ -293,6 +302,13 @@ export type HandleSessionOpts = {
   onPreToolUseUnchecked?: () => void
   /** Official 2.1.345 (#176): managed settings cloud provider & sign-in preservation */
   managedSettings?: ManagedRunnerAuthSettings
+  /** Official 2.1.353: hide raw session token from Bash sandbox commands. */
+  hideTokenFromSandbox?: boolean
+  /** Official 2.1.348 (#508/#596): allow nested Claude Code model access. */
+  nestedModelAccess?: boolean
+  nestedModelAllow?: string[]
+  /** Test seam for binary version check under `--nested-model-access` (#596). */
+  readClaudeBinaryVersion?: (execPath: string) => Promise<string | null>
   /** Official 2.1.345 (#263): track child pids for fatal internal-error teardown */
   onChildSpawned?: (pid: number) => void
   onChildExited?: (pid: number) => void
@@ -440,6 +456,13 @@ export type SpawnSessionChildOpts = {
   baseDir?: string
   /** Official 2.1.345 (#176): managed settings cloud provider & sign-in preservation */
   managedSettings?: ManagedRunnerAuthSettings
+  /** Official 2.1.353: hide raw session token from Bash sandbox commands. */
+  hideTokenFromSandbox?: boolean
+  /** Official 2.1.348 (#508/#596): allow nested Claude Code model access. */
+  nestedModelAccess?: boolean
+  nestedModelAllow?: string[]
+  /** Test seam for binary version check under `--nested-model-access` (#596). */
+  readClaudeBinaryVersion?: (execPath: string) => Promise<string | null>
   /** Official 2.1.345 (#260): turn API error metric hook */
   onTurnApiError?: (errorKind: string) => void
   /** Official 2.1.345 (#361): PreToolUse unchecked tool call metric hook */
@@ -757,7 +780,7 @@ export async function spawnSessionChild(
     serverAppendFromArgs && runnerAppend
       ? `${serverAppendFromArgs}\n\n${runnerAppend}`
       : (serverAppendFromArgs ?? runnerAppend)
-  const env = buildSessionChildEnv({
+  const rawEnv = buildSessionChildEnv({
     sessionId: opts.sessionId,
     sessionToken: opts.sessionToken,
     workerEpoch: opts.workerEpoch,
@@ -779,6 +802,36 @@ export async function spawnSessionChild(
     serverSystemPrompt,
     serverAppendSystemPrompt,
   })
+  // Official 2.1.353: replace raw session & inference tokens with deterministic
+  // stand-in values when `--hide-token-from-sandbox` is enabled.
+  let env = applyHideTokenFromSandboxEnv(rawEnv, {
+    enabled: Boolean(opts.hideTokenFromSandbox),
+    sessionId: opts.sessionId,
+    rawToken: opts.inferenceAccessToken,
+  }).env
+  if (
+    opts.hideTokenFromSandbox &&
+    opts.sessionToken &&
+    opts.sessionToken !== opts.inferenceAccessToken
+  ) {
+    env = applyHideTokenFromSandboxEnv(env, {
+      enabled: true,
+      sessionId: opts.sessionId,
+      rawToken: opts.sessionToken,
+    }).env
+  }
+  if (opts.nestedModelAccess) {
+    env = {
+      ...env,
+      CLAUDE_CODE_NESTED_MODEL_ACCESS: '1',
+      ...(opts.nestedModelAllow && opts.nestedModelAllow.length > 0
+        ? { CLAUDE_CODE_NESTED_MODEL_ALLOW: opts.nestedModelAllow.join(',') }
+        : {}),
+    }
+  } else {
+    delete env.CLAUDE_CODE_NESTED_MODEL_ACCESS
+    delete env.CLAUDE_CODE_NESTED_MODEL_ALLOW
+  }
 
   opts.onDebug(
     `[runner:session] Spawning child: ${[opts.execPath, ...opts.execArgs].join(' ')} (${childArgs.length - opts.execArgs.length} args) ANTHROPIC_BASE_URL=${opts.apiBaseUrl} CLAUDE_CODE_WORKER_EPOCH=${opts.workerEpoch} cwd=${opts.cwd}`,
@@ -2586,14 +2639,94 @@ export async function handleSession(
       },
     })
 
-    const envVars = (remote.environment_variables ?? {}) as Record<
+    const rawEnvVars = (remote.environment_variables ?? {}) as Record<
       string,
       string | undefined
     >
-    const claudeCodeArgs = (remote.claude_code_args ?? {}) as Record<
+    const rawClaudeCodeArgs = (remote.claude_code_args ?? {}) as Record<
       string,
       unknown
     >
+
+    // Official 2.1.354 (#144 & #145): resolve runner default Opus/Sonnet model
+    // overrides and fallbackModel (array or string) from host/managed settings.
+    const requestedModel =
+      typeof rawClaudeCodeArgs.model === 'string'
+        ? rawClaudeCodeArgs.model
+        : undefined
+    const modelResolution = resolveRunnerModelDefaultsAndFallback({
+      hostSnapshot: opts.hostConfigSnapshot,
+      managedSettings: opts.managedSettings as
+        | { env?: Record<string, unknown> | null; fallbackModel?: unknown }
+        | null
+        | undefined,
+      procEnv: { ...process.env, ...rawEnvVars },
+      requestedModel,
+      gatewayLacksRequestedModel: Boolean(
+        (remote as { gateway_lacks_requested_model?: unknown })
+          .gateway_lacks_requested_model,
+      ),
+    })
+    const envVars: Record<string, string | undefined> = { ...rawEnvVars }
+    if (
+      modelResolution.defaultOpusModel &&
+      !envVars.ANTHROPIC_DEFAULT_OPUS_MODEL
+    ) {
+      envVars.ANTHROPIC_DEFAULT_OPUS_MODEL = modelResolution.defaultOpusModel
+    }
+    if (
+      modelResolution.defaultSonnetModel &&
+      !envVars.ANTHROPIC_DEFAULT_SONNET_MODEL
+    ) {
+      envVars.ANTHROPIC_DEFAULT_SONNET_MODEL =
+        modelResolution.defaultSonnetModel
+    }
+    const claudeCodeArgs: Record<string, unknown> = { ...rawClaudeCodeArgs }
+    const resolvedFallbackModel =
+      modelResolution.gatewayFallbackForRequestedModel ??
+      modelResolution.fallbackModels[0]
+    if (
+      resolvedFallbackModel &&
+      claudeCodeArgs['fallback-model'] === undefined &&
+      claudeCodeArgs.fallbackModel === undefined
+    ) {
+      claudeCodeArgs['fallback-model'] = resolvedFallbackModel
+    }
+
+    // Official 2.1.348 (#508) & 2.1.347 (#596): enforce per-session
+    // `--nested-model-access` policy and verify nested Claude binary version.
+    const hasServerManagedSettings = Boolean(
+      (opts.managedSettings && Object.keys(opts.managedSettings).length > 0) ||
+        Boolean((remote as { managed_settings?: unknown }).managed_settings),
+    )
+    const nestedAccessDecision = resolveSessionNestedModelAccess({
+      nestedModelAccess: Boolean(opts.nestedModelAccess),
+      hasServerManagedSettings,
+      hasAnthropicManagedGit: Boolean(governed?.toolConfig.gitConfig),
+      useAnthropicGitProxy: Boolean(opts.anthropicGitProxyBaseUrl),
+    })
+    if (opts.nestedModelAccess && hasServerManagedSettings) {
+      const readVer =
+        opts.readClaudeBinaryVersion ??
+        (async (bin: string) => {
+          const res = await execFileNoThrow(bin, ['--version'], {
+            timeout: 5000,
+          })
+          return res.code === 0 ? res.stdout : null
+        })
+      const binaryVersionOutput = await readVer(execPath)
+      const versionCheck = checkNestedClaudeBinaryVersion({
+        nestedModelAccess: true,
+        hasServerManagedSettings,
+        binaryVersionOutput,
+      })
+      if (!versionCheck.allowed) {
+        throw new Error(versionCheck.message)
+      }
+    }
+    if (opts.nestedModelAccess && !nestedAccessDecision.allowed) {
+      onStatus(`[runner:session] ${sessionId}: ${nestedAccessDecision.message}`)
+    }
 
     // densable: cancel prep heartbeat before spawn (nt?.cancel())
     prepHeartbeat?.cancel()
@@ -2746,6 +2879,11 @@ export async function handleSession(
           : undefined,
         baseDir,
         managedSettings: opts.managedSettings,
+        hideTokenFromSandbox: opts.hideTokenFromSandbox,
+        nestedModelAccess: nestedAccessDecision.allowed,
+        nestedModelAllow: nestedAccessDecision.allowed
+          ? opts.nestedModelAllow
+          : undefined,
         onMaxLifetimeDeadline: opts.onMaxLifetimeDeadline,
         onStdinReady: write => {
           // densable onChildStdinReady: Qt=Wr; if(ke) Wr(Ze)

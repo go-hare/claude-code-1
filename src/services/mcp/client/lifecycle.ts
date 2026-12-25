@@ -82,6 +82,10 @@ import {
   invokeToolRaw,
 } from './errorsAndKeys.js'
 import {
+  beginInitialMcpToolRefreshSequence,
+  beginMcpToolRefreshSequence,
+} from '../mcpListChangedRefresh.js'
+import {
   cleanupConnectedMcpClients,
   clearServerCache,
   connectToServer,
@@ -254,8 +258,9 @@ export async function reconnectMcpServerImpl(
       }
     }
 
+    const initialRefreshSeq = beginInitialMcpToolRefreshSequence(client)
     const [tools, mcpCommands, mcpSkills, resources] = await Promise.all([
-      fetchToolsForClient(client),
+      fetchToolsForClient(client, initialRefreshSeq),
       settleEmpty(fetchCommandsForClient(client), []),
       feature('MCP_SKILLS') && supportsResources
         ? settleEmpty(fetchMcpSkillsForClient!(client), [])
@@ -570,9 +575,10 @@ export async function getMcpToolsCommandsAndResources(
                   return empty
                 }
               }
+              const swrRefreshSeq = beginMcpToolRefreshSequence(liveClient)
               const [liveTools, liveCommands, liveResources] =
                 await Promise.all([
-                  fetchToolsForClient(liveClient),
+                  fetchToolsForClient(liveClient, swrRefreshSeq),
                   settleSwr(fetchCommandsForClient(liveClient), []),
                   liveSupportsResources
                     ? settleSwr(fetchResourcesForClient(liveClient), [])
@@ -655,8 +661,9 @@ export async function getMcpToolsCommandsAndResources(
         }
       }
 
+      const initialRefreshSeq = beginInitialMcpToolRefreshSequence(client)
       const primaryPromise = Promise.all([
-        fetchToolsForClient(client),
+        fetchToolsForClient(client, initialRefreshSeq),
         settleEmpty(fetchCommandsForClient(client), []),
         // Discover skills from skill:// resources
         feature('MCP_SKILLS') && supportsResources

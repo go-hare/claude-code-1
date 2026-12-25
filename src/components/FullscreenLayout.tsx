@@ -35,6 +35,7 @@ import {
   Ns,
   stringWidth,
   useApp,
+  isDimBehindDialogsEnabled,
   useSelection,
   useTerminalFocus,
   type DOMElement,
@@ -1814,11 +1815,23 @@ export function FullscreenLayout({
   // above-prompt content (survey/notice) is displayed.
   const promptMaxHeight = computeFullscreenPromptMaxHeight(bottomMaxHeight, abovePromptHeight, terminalRows);
   const modalVisible = modal?.visible ?? false;
-  const { clearSelection } = useSelection();
+  const { clearSelection, setDimBehindDialogsRegion } = useSelection();
   useLayoutEffect(() => {
     if (!modalVisible) return;
     return clearSelection;
   }, [modalVisible, clearSelection]);
+  // Official 2.1.353: dim transcript behind fullscreen modal dialogs unless
+  // CLAUDE_CODE_DIM_BEHIND_DIALOGS=0 disables it.
+  useLayoutEffect(() => {
+    if (modalVisible && isDimBehindDialogsEnabled(process.env, true)) {
+      const top = showHeader ? HEADER_ROWS : 0;
+      const bottom = Math.max(top, terminalRows - Math.max(modalClaimedHeight ?? 0, 0));
+      setDimBehindDialogsRegion?.({ top, bottom });
+    } else {
+      setDimBehindDialogsRegion?.(null);
+    }
+    return () => setDimBehindDialogsRegion?.(null);
+  }, [modalVisible, showHeader, terminalRows, modalClaimedHeight, setDimBehindDialogsRegion]);
   // Official 2.1.334 (`chunk-2kpej1e8.js` `f4t`): clear transcript selection
   // on entering AND exiting a `placement: "full"` plugin pane.
   useLayoutEffect(() => {

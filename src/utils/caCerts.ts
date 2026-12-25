@@ -100,22 +100,25 @@ function readDerElement(
   return { tag, valueStart, valueEnd, nextOffset: valueEnd }
 }
 
-function decodeDerOid(buf: Uint8Array, start: number, end: number): string {
+export function decodeDerOid(
+  buf: Uint8Array,
+  start: number,
+  end: number,
+): string {
   if (start >= end) {
     throw new Error('DER: unexpected tag')
   }
-  const first = buf[start]!
-  const arcs: number[] =
-    first >= 80 ? [2, first - 80] : [Math.floor(first / 40), first % 40]
-  let pos = start + 1
-  while (pos < end) {
+  const readSubidentifier = (
+    pos: number,
+  ): { value: number; nextPos: number } => {
     if (buf[pos] === 0x80) {
       throw new Error('DER: non-minimal length encoding')
     }
     let val = 0
     let done = false
-    while (pos < end) {
-      const b = buf[pos++]!
+    let cur = pos
+    while (cur < end) {
+      const b = buf[cur++]!
       val = val * 128 + (b & 0x7f)
       if ((b & 0x80) === 0) {
         done = true
@@ -125,7 +128,21 @@ function decodeDerOid(buf: Uint8Array, start: number, end: number): string {
     if (!done) {
       throw new Error('DER: element overruns its container')
     }
-    arcs.push(val)
+    return { value: val, nextPos: cur }
+  }
+
+  // Decode the first subidentifier using base-128 VLQ so enterprise OIDs
+  // with arc0 = 2 and arc1 >= 48 (first subidentifier >= 128, e.g. 2.999)
+  // decode accurately instead of overflowing a single byte.
+  const firstSub = readSubidentifier(start)
+  const first = firstSub.value
+  const arcs: number[] =
+    first >= 80 ? [2, first - 80] : [Math.floor(first / 40), first % 40]
+  let pos = firstSub.nextPos
+  while (pos < end) {
+    const nextSub = readSubidentifier(pos)
+    arcs.push(nextSub.value)
+    pos = nextSub.nextPos
   }
   return arcs.join('.')
 }

@@ -1112,7 +1112,7 @@ export function isSandboxExcludeLockedByPolicy(): boolean {
  * Get excluded commands (commands that should not be sandboxed)
  */
 export function getExcludedCommands(): string[] {
-  if (isAllowManagedExcludedCommandsOnlyEnabled()) {
+  if (isSandboxExcludeLockedByPolicy()) {
     return (
       getSettingsForSource('policySettings')?.sandbox?.excludedCommands ?? []
     )
@@ -1137,7 +1137,7 @@ export function addToExcludedCommandsWithResult(
   settingsSource: 'localSettings' | 'userSettings'
   error: Error | null
 } {
-  if (isAllowManagedExcludedCommandsOnlyEnabled()) {
+  if (isSandboxExcludeLockedByPolicy()) {
     return {
       commandPattern: command,
       settingsSource: source,

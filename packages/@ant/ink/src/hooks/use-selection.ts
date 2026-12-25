@@ -46,6 +46,24 @@ export function useSelection(): {
    *  replaces the old SGR-7 inverse so syntax highlighting stays readable
    *  under selection). Call once on mount + whenever theme changes. */
   setSelectionBgColor: (color: string) => void
+  /** Official 2.1.348: enter fullscreen keyboard cursor selection mode. */
+  enterKeyboardSelection: (col?: number, row?: number) => void
+  /** Official 2.1.348: whether fullscreen keyboard selection mode is active. */
+  isKeyboardSelectionActive: () => boolean
+  /** Official 2.1.348: move fullscreen keyboard cursor (optionally extending selection). */
+  moveKeyboardCursor: (
+    dCol: number,
+    dRow: number,
+    extendSelection?: boolean,
+  ) => void
+  /** Official 2.1.348: exit fullscreen keyboard cursor selection mode. */
+  exitKeyboardSelection: () => void
+  /** Official 2.1.348: hyperlink URL under fullscreen keyboard cursor (Ctrl+]). */
+  getLinkUnderKeyboardCursor: () => string | undefined
+  /** Official 2.1.353: set transcript row range dimmed behind a fullscreen modal dialog. */
+  setDimBehindDialogsRegion: (
+    region: { top: number; bottom: number } | null,
+  ) => void
 } {
   // Look up the Ink instance via stdout — same pattern as instances map.
   // StdinContext is available (it's always provided), and the Ink instance
@@ -71,6 +89,12 @@ export function useSelection(): {
         moveFocus: () => {},
         captureScrolledRows: () => {},
         setSelectionBgColor: () => {},
+        enterKeyboardSelection: () => {},
+        isKeyboardSelectionActive: () => false,
+        moveKeyboardCursor: () => {},
+        exitKeyboardSelection: () => {},
+        getLinkUnderKeyboardCursor: () => undefined,
+        setDimBehindDialogsRegion: () => {},
       }
     }
     return {
@@ -91,6 +115,20 @@ export function useSelection(): {
       captureScrolledRows: (firstRow, lastRow, side) =>
         ink.captureScrolledRows(firstRow, lastRow, side),
       setSelectionBgColor: (color: string) => ink.setSelectionBgColor(color),
+      enterKeyboardSelection: (col?: number, row?: number) =>
+        ink.enterKeyboardSelection?.(col, row),
+      isKeyboardSelectionActive: () =>
+        ink.isKeyboardSelectionActive?.() ?? false,
+      moveKeyboardCursor: (
+        dCol: number,
+        dRow: number,
+        extendSelection = false,
+      ) => ink.moveKeyboardCursor?.(dCol, dRow, extendSelection),
+      exitKeyboardSelection: () => ink.exitKeyboardSelection?.(),
+      getLinkUnderKeyboardCursor: () => ink.getLinkUnderKeyboardCursor?.(),
+      setDimBehindDialogsRegion: (
+        region: { top: number; bottom: number } | null,
+      ) => ink.setDimBehindDialogsRegion?.(region),
     }
   }, [ink])
 }

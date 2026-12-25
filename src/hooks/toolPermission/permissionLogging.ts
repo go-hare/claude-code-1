@@ -21,7 +21,10 @@ import { getLanguageName } from '../../utils/cliHighlight.js'
 import { toExternalPermissionMode } from '../../utils/permissions/PermissionMode.js'
 import { SandboxManager } from '../../utils/sandbox/sandbox-adapter.js'
 import { jsonStringify } from '../../utils/slowOperations.js'
-import { logOTelEvent } from '../../utils/telemetry/events.js'
+import {
+  buildOTelToolNameMetadata,
+  logOTelEvent,
+} from '../../utils/telemetry/events.js'
 import {
   isSdkHostBuiltinMcp,
   toolSourceAttributes,
@@ -370,6 +373,7 @@ function logPermissionDecision(
     decision,
     source: sourceString,
     tool_name: sanitizeToolNameForAnalytics(tool.name),
+    ...buildOTelToolNameMetadata(tool.name),
     tool_use_id: toolUseID,
     ...toolSourceAttributes(mcpInfoForSource),
     ...(Object.keys(toolParams).length > 0 && {

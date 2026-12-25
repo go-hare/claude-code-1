@@ -29,6 +29,10 @@ import { TelemetrySafeError_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS } from 'src
 import { getMTLSConfig } from 'src/utils/mtls.js'
 import { configureGlobalAgents } from 'src/utils/proxy.js'
 import {
+  bridgeTunnelSocketsWithHalfClose,
+  enableHalfOpenOnProxyServer,
+} from '../utils/sandbox/adapter/proxyTunnelHalfClose.js'
+import {
   getBootstrapSessionHost,
   hasActiveSessionAls,
   HostSlot,
@@ -694,16 +698,9 @@ export async function startEgressProxyListener(
       socket.once('close', onClose)
     })
   const pipeBoth = (a: Socket, b: Socket) => {
-    a.pipe(b)
-    b.pipe(a)
-    const boom = () => {
-      a.destroy()
-      b.destroy()
-    }
-    a.on('error', boom)
-    b.on('error', boom)
-    a.on('close', () => endThenDestroy(b, ''))
-    b.on('close', () => endThenDestroy(a, ''))
+    // Official 2.1.353 (#166): propagate TCP half-close / FIN cleanly instead
+    // of immediately destroying the peer socket when upstream closes first.
+    bridgeTunnelSocketsWithHalfClose(a, b)
     a.resume()
     b.resume()
   }
@@ -1093,124 +1090,130 @@ export async function startEgressProxyListener(
 
   let pendingHeads = 0
   const maxPending = opts.maxPendingClients ?? MAX_PENDING_CLIENTS
-  const server = createServer({ pauseOnConnect: true }, client => {
-    track(client)
-    client.on('error', () => client.destroy())
-    if (pendingHeads >= maxPending) {
-      debug('too many connections still sending a request head; refusing one')
-      client.destroy()
-      return
-    }
-    pendingHeads++
-    void (async () => {
-      let head: HttpHead
-      try {
-        head = await readHttpHead(
-          client,
-          CLIENT_HEAD_MAX_BYTES,
-          CLIENT_HEAD_TIMEOUT_MS,
-        )
-      } catch (err) {
-        debug(`client: ${errMsg(err)}`)
-        if (!client.destroyed && client.writable && client.bytesRead > 0) {
-          endThenDestroy(
+  const server = createServer(
+    { pauseOnConnect: true, allowHalfOpen: true },
+    client => {
+      track(client)
+      client.on('error', () => client.destroy())
+      if (pendingHeads >= maxPending) {
+        debug('too many connections still sending a request head; refusing one')
+        client.destroy()
+        return
+      }
+      pendingHeads++
+      void (async () => {
+        let head: HttpHead
+        try {
+          head = await readHttpHead(
             client,
-            httpError(400, 'Bad Request', 'malformed proxy request\r\n'),
+            CLIENT_HEAD_MAX_BYTES,
+            CLIENT_HEAD_TIMEOUT_MS,
           )
-        } else {
-          client.destroy()
+        } catch (err) {
+          debug(`client: ${errMsg(err)}`)
+          if (!client.destroyed && client.writable && client.bytesRead > 0) {
+            endThenDestroy(
+              client,
+              httpError(400, 'Bad Request', 'malformed proxy request\r\n'),
+            )
+          } else {
+            client.destroy()
+          }
+          return
+        } finally {
+          pendingHeads--
         }
-        return
-      } finally {
-        pendingHeads--
-      }
-      if (
-        hasAuthControlChars(head.startLine) ||
-        head.headerLines.some(
-          line => hasAuthControlChars(line) || !HEADER_LINE_RE.test(line),
-        )
-      ) {
-        endThenDestroy(
-          client,
-          httpError(400, 'Bad Request', 'malformed header line\r\n'),
-        )
-        return
-      }
-      const connectMatch = head.startLine.match(
-        /^CONNECT\s+(\S+)\s+HTTP\/1\.[01]$/i,
-      )
-      const isAbsoluteForm =
-        !connectMatch &&
-        /^[A-Z]+\s+http:\/\/\S+\s+HTTP\/1\.[01]$/i.test(head.startLine)
-      if (!connectMatch && !isAbsoluteForm) {
-        endThenDestroy(
-          client,
-          httpError(
-            400,
-            'Bad Request',
-            'this is a forward proxy: expected CONNECT host:port or an absolute-form http:// request\r\n',
-          ),
-        )
-        return
-      }
-      if (!hasLoopbackCreds(head.headerLines)) {
-        debug(
-          `client ${connectMatch ? 'CONNECT' : 'request'} without valid loopback credentials → 407 challenge`,
-        )
-        endThenDestroy(client, loopback407())
-        return
-      }
-      if (isAbsoluteForm && /^TRACE\s/i.test(head.startLine)) {
-        endThenDestroy(
-          client,
-          httpError(
-            405,
-            'Method Not Allowed',
-            'TRACE is not forwarded by this proxy\r\n',
-          ),
-        )
-        return
-      }
-      if (isAbsoluteForm) {
-        const cl = keepHeaders(head.headerLines, ['content-length'])
-        if (headerValue(head.headerLines, 'transfer-encoding') !== undefined) {
+        if (
+          hasAuthControlChars(head.startLine) ||
+          head.headerLines.some(
+            line => hasAuthControlChars(line) || !HEADER_LINE_RE.test(line),
+          )
+        ) {
           endThenDestroy(
             client,
-            httpError(
-              501,
-              'Not Implemented',
-              'request bodies with Transfer-Encoding are not forwarded by this proxy; send a Content-Length\r\n',
-            ),
+            httpError(400, 'Bad Request', 'malformed header line\r\n'),
           )
           return
         }
-        if (
-          cl.length > 1 ||
-          (cl.length === 1 &&
-            !/^content-length:[ \t]*\d{1,15}[ \t]*$/i.test(cl[0]!))
-        ) {
+        const connectMatch = head.startLine.match(
+          /^CONNECT\s+(\S+)\s+HTTP\/1\.[01]$/i,
+        )
+        const isAbsoluteForm =
+          !connectMatch &&
+          /^[A-Z]+\s+http:\/\/\S+\s+HTTP\/1\.[01]$/i.test(head.startLine)
+        if (!connectMatch && !isAbsoluteForm) {
           endThenDestroy(
             client,
             httpError(
               400,
               'Bad Request',
-              'a forwarded request may carry at most one numeric Content-Length\r\n',
+              'this is a forward proxy: expected CONNECT host:port or an absolute-form http:// request\r\n',
             ),
           )
           return
         }
-      }
-      const buffered = bufferClient(client, head.rest)
-      if (connectMatch)
-        await handleConnect(client, connectMatch[1]!, head, buffered)
-      else await handlePlainHttp(client, head, buffered)
-    })().catch(err => {
-      status(
-        `internal error handling a proxied connection: ${redactEgressProxyText(errMsg(err))}`,
-      )
-      client.destroy()
-    })
-  })
+        if (!hasLoopbackCreds(head.headerLines)) {
+          debug(
+            `client ${connectMatch ? 'CONNECT' : 'request'} without valid loopback credentials → 407 challenge`,
+          )
+          endThenDestroy(client, loopback407())
+          return
+        }
+        if (isAbsoluteForm && /^TRACE\s/i.test(head.startLine)) {
+          endThenDestroy(
+            client,
+            httpError(
+              405,
+              'Method Not Allowed',
+              'TRACE is not forwarded by this proxy\r\n',
+            ),
+          )
+          return
+        }
+        if (isAbsoluteForm) {
+          const cl = keepHeaders(head.headerLines, ['content-length'])
+          if (
+            headerValue(head.headerLines, 'transfer-encoding') !== undefined
+          ) {
+            endThenDestroy(
+              client,
+              httpError(
+                501,
+                'Not Implemented',
+                'request bodies with Transfer-Encoding are not forwarded by this proxy; send a Content-Length\r\n',
+              ),
+            )
+            return
+          }
+          if (
+            cl.length > 1 ||
+            (cl.length === 1 &&
+              !/^content-length:[ \t]*\d{1,15}[ \t]*$/i.test(cl[0]!))
+          ) {
+            endThenDestroy(
+              client,
+              httpError(
+                400,
+                'Bad Request',
+                'a forwarded request may carry at most one numeric Content-Length\r\n',
+              ),
+            )
+            return
+          }
+        }
+        const buffered = bufferClient(client, head.rest)
+        if (connectMatch)
+          await handleConnect(client, connectMatch[1]!, head, buffered)
+        else await handlePlainHttp(client, head, buffered)
+      })().catch(err => {
+        status(
+          `internal error handling a proxied connection: ${redactEgressProxyText(errMsg(err))}`,
+        )
+        client.destroy()
+      })
+    },
+  )
+  enableHalfOpenOnProxyServer(server)
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject)
     server.listen({ host: '127.0.0.1', port: 0 }, () => {

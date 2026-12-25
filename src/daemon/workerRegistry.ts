@@ -355,7 +355,12 @@ export function createSupervisorAuthManager(
   const readTokens =
     opts.readTokens ?? (async () => getClaudeAIOAuthTokensAsync())
   const refreshIfNeeded =
-    opts.refreshIfNeeded ?? (async () => checkAndRefreshOAuthTokenIfNeeded())
+    opts.refreshIfNeeded ??
+    (async () =>
+      checkAndRefreshOAuthTokenIfNeeded(0, false, undefined, undefined, {
+        idle: true,
+        signal,
+      }))
   const handle401 =
     opts.handle401 ?? (async (tok: string) => handleOAuth401Error(tok))
   const clearCache = opts.clearCache ?? clearOAuthTokenCache

@@ -97,6 +97,8 @@ import {
 } from 'src/utils/sessionStorage/transcriptLoader.js'
 import {
   resolveCurrentSessionOwner,
+  resolveExpiredClaudeAiFallbackState,
+  resolveResumedLeafUuid,
   saveSessionOwner,
 } from 'src/utils/sessionStorage/transcriptWriter.js'
 import {
@@ -360,12 +362,16 @@ export function enforcePrintSessionOwnerMatch(params: {
     params.currentOwner !== undefined
       ? params.currentOwner
       : resolveCurrentSessionOwner()
+  const { claudeAiLoginExpired, hasConfiguredApiKeyOrProfile } =
+    resolveExpiredClaudeAiFallbackState(params.env)
   const evalRes = evaluateSessionOwnerMismatch({
     sessionId: params.sessionId,
     sessionOwner,
     currentOwner,
     allowAccountSwitch: Boolean(params.allowAccountSwitch),
     isPrintMode: true,
+    claudeAiLoginExpired,
+    hasConfiguredApiKeyOrProfile,
     env: params.env,
   })
   if (evalRes.mismatch && !evalRes.bypassed) {
@@ -538,11 +544,13 @@ export async function loadInitialMessages<
         applyPrintGatewayResumedSessionModel(result, setAppState)
 
         // Restore session metadata so it's re-appended on exit via reAppendSessionMetadata
+        const resumedLeafUuid = resolveResumedLeafUuid(result)
         restoreSessionMetadata(
           options.forkSession
-            ? { ...result, worktreeSession: undefined }
+            ? { ...result, worktreeSession: undefined, leafUuid: undefined }
             : {
                 ...result,
+                ...(resumedLeafUuid ? { leafUuid: resumedLeafUuid } : {}),
                 ...(ownerCheck.sessionOwner
                   ? { sessionOwner: ownerCheck.sessionOwner }
                   : {}),
@@ -1027,11 +1035,13 @@ export async function loadInitialMessages<
       )
 
       // Restore session metadata so it's re-appended on exit via reAppendSessionMetadata
+      const resumedLeafUuid = resolveResumedLeafUuid(result)
       restoreSessionMetadata(
         options.forkSession
-          ? { ...result, worktreeSession: undefined }
+          ? { ...result, worktreeSession: undefined, leafUuid: undefined }
           : {
               ...result,
+              ...(resumedLeafUuid ? { leafUuid: resumedLeafUuid } : {}),
               ...(resumeOwnerCheck.sessionOwner
                 ? { sessionOwner: resumeOwnerCheck.sessionOwner }
                 : {}),

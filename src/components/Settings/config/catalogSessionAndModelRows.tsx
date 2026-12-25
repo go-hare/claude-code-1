@@ -1,4 +1,5 @@
 import { feature } from 'bun:bundle';
+import { isReduceMotionActive } from '@anthropic/ink';
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
@@ -23,6 +24,7 @@ import {
   FAST_MODE_MODEL_DISPLAY,
   isFastModeAvailable,
   isFastModeEnabled,
+  setSessionFastModeDisabled,
 } from '../../../utils/fastMode.js';
 import { type FeedbackDraftsSetting } from '../../../utils/feedbackDrafts/constants.js';
 import { isSendFeedbackSessionEnabled, setFeedbackDraftsSetting } from '../../../utils/feedbackDrafts/gates.js';
@@ -479,7 +481,7 @@ export function buildSessionAndModelRows(n: ConfigHkeBag): Setting[] {
       id: 'reduceMotion',
       notice: getConfigOverrideNotice('reduceMotion', 'localSettings'),
       label: 'Reduce motion',
-      value: settingsData?.prefersReducedMotion ?? false,
+      value: isReduceMotionActive(settingsData?.prefersReducedMotion),
       type: 'boolean' as const,
       onChange(prefersReducedMotion: boolean) {
         const res = F({ prefersReducedMotion });
@@ -573,6 +575,7 @@ export function buildSessionAndModelRows(n: ConfigHkeBag): Setting[] {
                   return hookCheck.error ? { error: hookCheck.error } : undefined;
                 }
                 clearFastModeCooldown();
+                setSessionFastModeDisabled(false);
                 const res = F({
                   fastMode: true,
                 });
@@ -607,6 +610,7 @@ export function buildSessionAndModelRows(n: ConfigHkeBag): Setting[] {
                 return hookCheck.messageSuffix ? { messageSuffix: hookCheck.messageSuffix } : undefined;
               }
               clearFastModeCooldown();
+              setSessionFastModeDisabled(true);
               const res = F({
                 fastMode: undefined,
               });

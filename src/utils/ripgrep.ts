@@ -4,6 +4,7 @@ import { existsSync } from 'fs'
 import { homedir } from 'os'
 import * as path from 'path'
 import { logEvent } from 'src/services/analytics/index.js'
+import { isInterruptAbortReason } from './abortController.js'
 import { isInBundledMode } from './bundledMode.js'
 import { registerCleanup } from './cleanupRegistry.js'
 import { logForDebugging } from './debug.js'
@@ -423,6 +424,22 @@ export type RipGrepOptions = {
   rejectOnPartial?: boolean
   /** Optional spawn/exec cwd (densable f1e/qTm `cwd`). */
   cwd?: string
+  /** Optional per-request timeout in ms (defaults to getRipgrepTimeoutMs()). */
+  timeoutMs?: number
+}
+
+export function getRipgrepTimeoutMs(): number {
+  const defaultTimeout = getPlatform() === 'wsl' ? 60_000 : 20_000
+  let timeout = defaultTimeout
+  try {
+    const parsedSeconds = resolveGlobTimeoutSeconds()
+    if (parsedSeconds !== null) timeout = parsedSeconds * 1000
+  } catch {
+    const parsedSeconds =
+      parsePositiveEnvInt(process.env.CLAUDE_CODE_GLOB_TIMEOUT_SECONDS) ?? 0
+    if (parsedSeconds > 0) timeout = parsedSeconds * 1000
+  }
+  return timeout
 }
 
 /**
@@ -595,6 +612,7 @@ function ripGrepRaw(
   ) => void,
   singleThread = false,
   cwd?: string,
+  timeoutMs?: number,
 ): ChildProcess {
   // NB: When running interactively, ripgrep does not require a path as its last
   // argument, but when run non-interactively, it will hang unless a path or file
@@ -607,16 +625,8 @@ function ripGrepRaw(
   const fullArgs = [...rgArgs, ...threadArgs, ...args, target]
   // Allow timeout to be configured via env var (in seconds), otherwise use platform defaults
   // WSL has severe performance penalty for file reads (3-5x slower on WSL2)
-  const defaultTimeout = getPlatform() === 'wsl' ? 60_000 : 20_000
-  let timeout = defaultTimeout
-  try {
-    const parsedSeconds = resolveGlobTimeoutSeconds()
-    if (parsedSeconds !== null) timeout = parsedSeconds * 1000
-  } catch {
-    const parsedSeconds =
-      parsePositiveEnvInt(process.env.CLAUDE_CODE_GLOB_TIMEOUT_SECONDS) ?? 0
-    if (parsedSeconds > 0) timeout = parsedSeconds * 1000
-  }
+  const timeout =
+    timeoutMs !== undefined && timeoutMs > 0 ? timeoutMs : getRipgrepTimeoutMs()
 
   // Prefer spawn when we need argv0 (embedded rg) or windowsHide.
   //
@@ -954,6 +964,7 @@ export async function ripGrep(
             },
             true, // Force single-threaded mode for this retry only
             options?.cwd,
+            options?.timeoutMs,
           )
         } catch (retrySpawnError) {
           reject(
@@ -970,7 +981,8 @@ export async function ripGrep(
       const isTimeout =
         error.signal === 'SIGTERM' ||
         error.signal === 'SIGKILL' ||
-        error.code === 'ABORT_ERR'
+        error.code === 'ABORT_ERR' ||
+        error.name === 'AbortError'
       const isBufferOverflow =
         error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
       // densable: unexplained code=undefined exits (common signal-ish set)
@@ -1000,6 +1012,15 @@ export async function ripGrep(
       logForDebugging(
         `rg error (signal=${error.signal}, code=${error.code}, stderr: ${stderr}), ${lines.length} results`,
       )
+
+      // Official 2.1.354 (#85): when stopped by a "Send now" interrupt message,
+      // resolve with any complete partial lines collected so far so GrepTool
+      // and GlobTool return partial results with `stoppedByMessage: true`
+      // instead of throwing raw ABORT_ERR.
+      if (abortSignal.aborted && isInterruptAbortReason(abortSignal.reason)) {
+        resolve(lines)
+        return
+      }
 
       // #1570: rejectOnPartial rejects with RipgrepTimeoutError on timeout/kill/overflow
       if (
@@ -1390,6 +1411,7 @@ async function codesignRipgrepIfNecessary() {
 // ============================================================================
 
 export const WINDOWS_RIPGREP_IDLE_TIMEOUT_MS = 60_000
+const MAX_WINDOWS_RIPGREP_CONCURRENCY = 4
 
 export type WindowsRipgrepSearchRequest = {
   args: string[]
@@ -1428,12 +1450,21 @@ export type WindowsRipgrepPoolStats = {
   lastUsedAt: number | null
 }
 
+type WindowsRipgrepSemaphoreWaiter = {
+  resolve: () => void
+  reject: (err: Error) => void
+  abortSignal: AbortSignal
+  onAbort: () => void
+}
+
 type WindowsRipgrepPoolHostState = {
   worker: WindowsRipgrepWorkerTransport | null
   workerRgPath: string | null
   idleTimer: ReturnType<typeof setTimeout> | null
   unregisterCleanup: (() => void) | null
-  queue: Promise<void>
+  inFlight: number
+  waiters: WindowsRipgrepSemaphoreWaiter[]
+  defaultBrokerDisabled: boolean
   spawnCount: number
   reuseCount: number
   fallbackCount: number
@@ -1448,7 +1479,9 @@ const windowsRipgrepPoolSlot = new HostSlot<WindowsRipgrepPoolHostState>(
     workerRgPath: null,
     idleTimer: null,
     unregisterCleanup: null,
-    queue: Promise.resolve(),
+    inFlight: 0,
+    waiters: [],
+    defaultBrokerDisabled: false,
     spawnCount: 0,
     reuseCount: 0,
     fallbackCount: 0,
@@ -1512,23 +1545,34 @@ function createDefaultWindowsRipgrepWorker(
   const brokerScript = [
     "const { spawn } = require('child_process');",
     "const readline = require('readline');",
+    'const active = new Map();',
     'const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });',
     'rl.on("line", line => {',
     '  if (!line.trim()) return;',
     '  let req; try { req = JSON.parse(line); } catch { return; }',
+    '  if (req.type === "cancel") {',
+    '    const proc = active.get(req.id);',
+    '    if (proc) { active.delete(req.id); try { proc.kill(); } catch {} }',
+    '    return;',
+    '  }',
     '  const child = spawn(req.rgPath, [...(req.rgArgs || []), ...(req.args || []), req.target], { cwd: req.cwd || undefined, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });',
-    '  let stdout = "", stderr = "";',
+    '  active.set(req.id, child);',
+    '  let stdout = "", stderr = "", settled = false;',
+    '  const finish = (code, errStr) => {',
+    '    if (settled) return; settled = true; active.delete(req.id);',
+    '    process.stdout.write(JSON.stringify({ id: req.id, code, stdout, stderr: errStr ?? stderr }) + "\\n");',
+    '  };',
     '  child.stdout.on("data", d => { if (stdout.length < 20000000) stdout += d.toString(); });',
     '  child.stderr.on("data", d => { if (stderr.length < 20000000) stderr += d.toString(); });',
-    '  child.on("error", err => { process.stdout.write(JSON.stringify({ id: req.id, code: -1, stdout, stderr: String(err) }) + "\\n"); });',
-    '  child.on("close", code => { process.stdout.write(JSON.stringify({ id: req.id, code: code ?? 1, stdout, stderr }) + "\\n"); });',
+    '  child.on("error", err => finish(-1, String(err)));',
+    '  child.on("close", code => finish(code ?? 1));',
     '});',
   ].join(' ')
 
   let child: ChildProcess
   try {
     child = spawn(process.execPath, ['-e', brokerScript], {
-      env: internalToolSubprocessEnv(),
+      env: { ...internalToolSubprocessEnv(), BUN_BE_BUN: '1' },
       stdio: ['pipe', 'pipe', 'ignore'],
       windowsHide: true,
     })
@@ -1615,6 +1659,13 @@ function createDefaultWindowsRipgrepWorker(
         const id = nextId++
         const onAbort = () => {
           if (pending.delete(id)) {
+            if (alive && child.stdin && !child.stdin.destroyed) {
+              try {
+                child.stdin.write(JSON.stringify({ type: 'cancel', id }) + '\n')
+              } catch {
+                // ignore broken pipe on cancel
+              }
+            }
             const abortErr = new Error('The operation was aborted')
             abortErr.name = 'AbortError'
             reject(abortErr)
@@ -1631,7 +1682,20 @@ function createDefaultWindowsRipgrepWorker(
             reject(err)
           },
         })
-        child.stdin.write(JSON.stringify({ id, ...request }) + '\n')
+        try {
+          child.stdin.write(
+            JSON.stringify({ type: 'run', id, ...request }) + '\n',
+          )
+        } catch (writeErr) {
+          if (pending.delete(id)) {
+            abortSignal.removeEventListener('abort', onAbort)
+            reject(
+              writeErr instanceof Error
+                ? writeErr
+                : new Error(String(writeErr)),
+            )
+          }
+        }
       }),
     dispose: () => {
       alive = false
@@ -1661,6 +1725,14 @@ export function disposeWindowsRipgrepPool(): void {
     state.worker = null
     state.workerRgPath = null
   }
+  const pendingWaiters = state.waiters.splice(0)
+  for (const waiter of pendingWaiters) {
+    waiter.abortSignal.removeEventListener('abort', waiter.onAbort)
+    const abortErr = new Error('Windows ripgrep worker disposed')
+    abortErr.name = 'AbortError'
+    waiter.reject(abortErr)
+  }
+  state.inFlight = 0
   state.unregisterCleanup?.()
   state.unregisterCleanup = null
 }
@@ -1677,6 +1749,64 @@ function scheduleWindowsRipgrepIdleDispose(
   state.idleTimer.unref?.()
 }
 
+function acquireWindowsRipgrepSlot(
+  state: WindowsRipgrepPoolHostState,
+  abortSignal: AbortSignal,
+): Promise<() => void> {
+  const release = (() => {
+    let done = false
+    return () => {
+      if (done) return
+      done = true
+      state.inFlight = Math.max(0, state.inFlight - 1)
+      while (
+        state.waiters.length > 0 &&
+        state.inFlight < MAX_WINDOWS_RIPGREP_CONCURRENCY
+      ) {
+        const next = state.waiters.shift()!
+        next.abortSignal.removeEventListener('abort', next.onAbort)
+        if (next.abortSignal.aborted) {
+          const abortErr = new Error('The operation was aborted')
+          abortErr.name = 'AbortError'
+          next.reject(abortErr)
+          continue
+        }
+        state.inFlight++
+        next.resolve()
+        break
+      }
+    }
+  })()
+
+  if (abortSignal.aborted) {
+    const abortErr = new Error('The operation was aborted')
+    abortErr.name = 'AbortError'
+    return Promise.reject(abortErr)
+  }
+  if (state.inFlight < MAX_WINDOWS_RIPGREP_CONCURRENCY) {
+    state.inFlight++
+    return Promise.resolve(release)
+  }
+  return new Promise<() => void>((resolve, reject) => {
+    const waiter: WindowsRipgrepSemaphoreWaiter = {
+      resolve: () => resolve(release),
+      reject,
+      abortSignal,
+      onAbort: () => {
+        const idx = state.waiters.indexOf(waiter)
+        if (idx >= 0) {
+          state.waiters.splice(idx, 1)
+          const abortErr = new Error('The operation was aborted')
+          abortErr.name = 'AbortError'
+          reject(abortErr)
+        }
+      },
+    }
+    abortSignal.addEventListener('abort', waiter.onAbort, { once: true })
+    state.waiters.push(waiter)
+  })
+}
+
 async function tryRunThroughWindowsRipgrepPool(
   args: string[],
   target: string,
@@ -1684,11 +1814,50 @@ async function tryRunThroughWindowsRipgrepPool(
   options?: RipGrepOptions,
 ): Promise<string[] | null> {
   const state = getWindowsRipgrepPoolState()
+  if (state.customFactory === null && state.defaultBrokerDisabled) {
+    state.fallbackCount++
+    return null
+  }
   const { rgPath, rgArgs } = ripgrepCommand()
   const factory = state.customFactory ?? createDefaultWindowsRipgrepWorker
+  const timeoutMs =
+    options?.timeoutMs !== undefined && options.timeoutMs > 0
+      ? options.timeoutMs
+      : getRipgrepTimeoutMs()
 
-  const runOnPool = async (): Promise<string[] | null> => {
-    let worker = state.worker
+  // Per-request abort controller combining caller abortSignal + request timeout.
+  const reqController = new AbortController()
+  let timedOut = false
+  const onCallerAbort = () => {
+    if (!reqController.signal.aborted) {
+      reqController.abort(abortSignal.reason)
+    }
+  }
+  if (abortSignal.aborted) {
+    if (isInterruptAbortReason(abortSignal.reason)) {
+      return []
+    }
+    const abortErr = new Error('The operation was aborted')
+    abortErr.name = 'AbortError'
+    throw abortErr
+  }
+  abortSignal.addEventListener('abort', onCallerAbort, { once: true })
+  const timeoutTimer = setTimeout(() => {
+    timedOut = true
+    if (!reqController.signal.aborted) {
+      const timeoutErr = new Error(`ripgrep timed out after ${timeoutMs}ms`)
+      timeoutErr.name = 'TimeoutError'
+      reqController.abort(timeoutErr)
+    }
+  }, timeoutMs)
+  timeoutTimer.unref?.()
+
+  let releaseSlot: (() => void) | null = null
+  let worker: WindowsRipgrepWorkerTransport | null = null
+  try {
+    releaseSlot = await acquireWindowsRipgrepSlot(state, reqController.signal)
+
+    worker = state.worker
     if (worker === null || !worker.isAlive() || state.workerRgPath !== rgPath) {
       if (worker !== null) {
         worker.dispose()
@@ -1696,6 +1865,9 @@ async function tryRunThroughWindowsRipgrepPool(
       }
       worker = factory(rgPath, rgArgs)
       if (worker === null) {
+        if (state.customFactory === null) {
+          state.defaultBrokerDisabled = true
+        }
         state.fallbackCount++
         return null
       }
@@ -1713,63 +1885,72 @@ async function tryRunThroughWindowsRipgrepPool(
     state.lastUsedAt = Date.now()
     scheduleWindowsRipgrepIdleDispose(state)
 
-    try {
-      const res = await worker.run(
-        { args, target, cwd: options?.cwd, rgPath, rgArgs },
-        abortSignal,
-      )
-      if (res.code === 0) {
-        if (options?.rejectOnPartial && res.stdout.length >= MAX_BUFFER_SIZE) {
-          throw new RipgrepTimeoutError(
-            'Ripgrep output exceeded the output buffer and was truncated.',
-            [],
-          )
-        }
-        return res.stdout
-          .trim()
-          .split('\n')
-          .map(line => line.replace(/\r$/, ''))
-          .filter(Boolean)
+    const res = await worker.run(
+      { args, target, cwd: options?.cwd, rgPath, rgArgs },
+      reqController.signal,
+    )
+    if (res.code === 0) {
+      if (options?.rejectOnPartial && res.stdout.length >= MAX_BUFFER_SIZE) {
+        throw new RipgrepTimeoutError(
+          'Ripgrep output exceeded the output buffer and was truncated.',
+          [],
+        )
       }
-      if (res.code === 1) {
-        return []
-      }
-      if (
-        options?.rejectOnInputError &&
-        res.code === 2 &&
-        RIPGREP_INPUT_ERROR_RE.test(res.stderr)
-      ) {
-        throw new RipgrepUsageError(res.stderr)
-      }
-      // Fall back to direct ripGrepRaw on unexpected worker failure codes
-      state.fallbackCount++
-      return null
-    } catch (err) {
-      if (
-        err instanceof RipgrepTimeoutError ||
-        err instanceof RipgrepUsageError ||
-        (err instanceof Error && err.name === 'AbortError')
-      ) {
-        throw err
-      }
-      // Dispose unhealthy worker and fall back cleanly to one-shot ripGrepRaw
-      if (state.worker === worker) {
-        worker.dispose()
-        state.worker = null
-        state.workerRgPath = null
-      }
-      state.fallbackCount++
-      return null
+      return res.stdout
+        .trim()
+        .split('\n')
+        .map(line => line.replace(/\r$/, ''))
+        .filter(Boolean)
     }
+    if (res.code === 1) {
+      return []
+    }
+    if (
+      options?.rejectOnInputError &&
+      res.code === 2 &&
+      RIPGREP_INPUT_ERROR_RE.test(res.stderr)
+    ) {
+      throw new RipgrepUsageError(res.stderr)
+    }
+    // Fall back to direct ripGrepRaw on unexpected worker failure codes
+    state.fallbackCount++
+    return null
+  } catch (err) {
+    if (timedOut) {
+      if (options?.rejectOnPartial) {
+        throw new RipgrepTimeoutError(
+          `Ripgrep listing is incomplete: it timed out after ${timeoutMs}ms.`,
+          [],
+        )
+      }
+      return []
+    }
+    if (abortSignal.aborted && isInterruptAbortReason(abortSignal.reason)) {
+      return []
+    }
+    if (
+      err instanceof RipgrepTimeoutError ||
+      err instanceof RipgrepUsageError ||
+      (err instanceof Error && err.name === 'AbortError')
+    ) {
+      throw err
+    }
+    // Dispose unhealthy worker and fall back cleanly to one-shot ripGrepRaw
+    if (worker !== null && state.worker === worker) {
+      worker.dispose()
+      state.worker = null
+      state.workerRgPath = null
+    }
+    if (state.customFactory === null) {
+      state.defaultBrokerDisabled = true
+    }
+    state.fallbackCount++
+    return null
+  } finally {
+    clearTimeout(timeoutTimer)
+    abortSignal.removeEventListener('abort', onCallerAbort)
+    releaseSlot?.()
   }
-
-  // Serialize requests over the single reusable search process
-  const resultPromise = state.queue.then(runOnPool, runOnPool)
-  state.queue = resultPromise.then(
-    () => undefined,
-    () => undefined,
-  )
-  return resultPromise
 }
 
 export function getWindowsRipgrepPoolStats(): WindowsRipgrepPoolStats {
@@ -1796,6 +1977,7 @@ export function setWindowsRipgrepWorkerFactoryForTesting(
 export function resetWindowsRipgrepPoolForTesting(): void {
   const state = getWindowsRipgrepPoolState()
   disposeWindowsRipgrepPool()
+  state.defaultBrokerDisabled = false
   state.spawnCount = 0
   state.reuseCount = 0
   state.fallbackCount = 0

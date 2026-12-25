@@ -1796,6 +1796,8 @@ export function restoreSessionMetadata(meta: {
   sessionOwner?: import('../accountSwitch.js').SessionOwnerInfo
   /** Official 2.1.352 (#279): restored leaf UUID so resumed headless/SDK/cloud turns never lose parent lineage. */
   leafUuid?: string
+  /** Optional resumed messages used as fallback to derive leafUuid when not explicitly passed. */
+  messages?: readonly { uuid?: string }[]
 }): void {
   const project = getProject()
   // ??= so --name (cacheSessionTitle) wins over the resumed
@@ -1842,7 +1844,8 @@ export function restoreSessionMetadata(meta: {
     project.currentSessionPrNumber = meta.prNumber
   if (meta.prUrl) project.currentSessionPrUrl = meta.prUrl
   if (meta.prRepository) project.currentSessionPrRepository = meta.prRepository
-  if (meta.leafUuid) project.currentSessionLeafUuid = meta.leafUuid
+  const resolvedLeafUuid = meta.leafUuid ?? resolveResumedLeafUuid(meta)
+  if (resolvedLeafUuid) project.currentSessionLeafUuid = resolvedLeafUuid
   // densable: if(e.bridgeSessionId) hydrate — empty string / missing is a no-op
   // (user-off tombstone must not re-seed force-on).
   if (meta.bridgeSessionId) {
@@ -1864,6 +1867,91 @@ export function restoreSessionMetadata(meta: {
   }
   if (meta.sessionOwner) {
     project.currentSessionOwner = meta.sessionOwner
+  }
+}
+
+/**
+ * Official 2.1.352 (#279): resolve the resumed leaf UUID from an explicit
+ * `leafUuid`, optional fallback leaf, or the last message with a `uuid`.
+ */
+export function resolveResumedLeafUuid(
+  source:
+    | { leafUuid?: string; messages?: readonly { uuid?: string }[] }
+    | null
+    | undefined,
+  fallbackLeafUuid?: string,
+): string | undefined {
+  if (typeof source?.leafUuid === 'string' && source.leafUuid.length > 0) {
+    return source.leafUuid
+  }
+  if (typeof fallbackLeafUuid === 'string' && fallbackLeafUuid.length > 0) {
+    return fallbackLeafUuid
+  }
+  const msgs = source?.messages
+  if (Array.isArray(msgs)) {
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const uuid = msgs[i]?.uuid
+      if (typeof uuid === 'string' && uuid.length > 0) {
+        return uuid
+      }
+    }
+  }
+  return undefined
+}
+
+/**
+ * Official 2.1.353 (#294): inspect current auth state to determine whether a
+ * stored claude.ai OAuth login has expired alongside a configured Console API
+ * key or `ant auth login` profile, so `evaluateSessionOwnerMismatch` suppresses
+ * false "This session belongs to another account" prompts.
+ */
+export function resolveExpiredClaudeAiFallbackState(
+  env: NodeJS.ProcessEnv = process.env,
+): {
+  claudeAiLoginExpired: boolean
+  hasConfiguredApiKeyOrProfile: boolean
+} {
+  try {
+    const auth =
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      require('../auth.js') as typeof import('../auth.js')
+    const authShared =
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      require('../auth/shared.js') as typeof import('../auth/shared.js')
+    const tokens = auth.getClaudeAIOAuthTokens?.()
+    const tokenExpired =
+      tokens !== null &&
+      tokens !== undefined &&
+      typeof authShared.isOAuthTokenExpired === 'function' &&
+      authShared.isOAuthTokenExpired(tokens.expiresAt ?? null)
+    const activeFallback =
+      auth.detectActiveConsoleFallbackCredential?.() ?? null
+    const hasSavedClaudeAiAccount = Boolean(
+      auth.getOauthAccountInfoFromDisk?.() ?? auth.getOauthAccountInfo?.(),
+    )
+    const apiKeyInfo = auth.getAnthropicApiKeyWithSource?.({
+      skipRetrievingKeyFromApiKeyHelper: true,
+    })
+    const hasConfiguredApiKeyOrProfile = Boolean(
+      apiKeyInfo?.key ||
+        activeFallback !== null ||
+        (typeof env.ANTHROPIC_API_KEY === 'string' &&
+          env.ANTHROPIC_API_KEY.length > 0),
+    )
+    const claudeAiLoginExpired =
+      tokenExpired ||
+      (!tokens?.accessToken &&
+        hasSavedClaudeAiAccount &&
+        hasConfiguredApiKeyOrProfile)
+    return {
+      claudeAiLoginExpired,
+      hasConfiguredApiKeyOrProfile,
+    }
+  } catch {
+    return {
+      claudeAiLoginExpired: false,
+      hasConfiguredApiKeyOrProfile: false,
+    }
   }
 }
 

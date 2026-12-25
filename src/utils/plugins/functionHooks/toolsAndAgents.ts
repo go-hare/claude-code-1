@@ -1612,6 +1612,60 @@ export function buildMcpCallReturnValue(input: {
   }
 }
 
+async function resolveAppOnlyToolForHostExecution(appTool: {
+  name: string
+  tool?: unknown
+  call?: (
+    args: Record<string, unknown>,
+    context: unknown,
+  ) => Promise<{ data?: unknown; isError?: boolean }>
+}): Promise<{ name: string } | undefined> {
+  if (appTool.tool && typeof appTool.tool === 'object') {
+    return appTool.tool as { name: string }
+  }
+  if (typeof appTool.call !== 'function') {
+    return undefined
+  }
+  const [{ buildTool }, { z }] = await Promise.all([
+    import('../../../Tool.js'),
+    import('zod'),
+  ])
+  const callFn = appTool.call
+  const schema = z.record(z.string(), z.unknown())
+  return buildTool({
+    name: appTool.name,
+    isMcp: true,
+    maxResultSizeChars: 100_000,
+    inputSchema: schema,
+    prompt: async () => '',
+    description: async () => '',
+    userFacingName: () => appTool.name,
+    renderToolUseMessage: () => null,
+    isEnabled: () => true,
+    isConcurrencySafe: () => true,
+    isReadOnly: () => false,
+    isDestructive: () => false,
+    checkPermissions: async input => ({
+      behavior: 'passthrough' as const,
+      message: '',
+      updatedInput: input,
+    }),
+    call: async (args, context) => {
+      const raw = await callFn(args as Record<string, unknown>, context)
+      return { data: raw?.data }
+    },
+    mapToolResultToToolResultBlockParam: (data, toolUseId) => ({
+      type: 'tool_result' as const,
+      tool_use_id: toolUseId,
+      content: Array.isArray(data)
+        ? data
+        : typeof data === 'string'
+          ? data
+          : JSON.stringify(data ?? ''),
+    }),
+  })
+}
+
 /**
  * densable `XL` — shared host tool.call path for `$.tool.call` and `$.mcp.call`.
  * Prefer `toolCallHandler` (tests / REPL), else stream `runToolUse` when a
@@ -1625,6 +1679,8 @@ async function runHostToolCallXL(
     origin?: string[]
     /** When true (tool.call), missing tools throw the gold session string. */
     throwIfMissing?: boolean
+    /** App-only MCP tool injected into `runToolUse` so `asApp: true` obeys permissions & hooks. */
+    extraTool?: { name: string }
   } = {},
 ): Promise<HostToolCallXLResult> {
   const plugin = opts.plugin ?? ''
@@ -1646,7 +1702,10 @@ async function runHostToolCallXL(
   // densable XL always streams $3 when the session has tools; handler is the
   // test/compat stand-in only when no tool-use context is bound.
   const earlyToolCallHandler = fhState().toolCallHandler
-  if (!(ctxHostEarly && ctxToolsEarly.length > 0) && earlyToolCallHandler) {
+  const hasCtxToolsEarly =
+    Boolean(ctxHostEarly) &&
+    (ctxToolsEarly.length > 0 || opts.extraTool !== undefined)
+  if (!hasCtxToolsEarly && earlyToolCallHandler) {
     const called = await earlyToolCallHandler({ tool: toolName, ...args })
     if (isEventRecord(called) && called.deny !== undefined) {
       return { deny: String(called.deny) }
@@ -1718,17 +1777,19 @@ async function runHostToolCallXL(
   )
   // Official 2.1.326 #76 (`pke` / `gAa`): fall back to hidden Code Mode
   // primitive tools when a mod invokes `$.tool.call` while Code Mode is active.
-  const codeModeFallback = foundDirectly
-    ? undefined
-    : findCodeModePrimitiveTool(
-        toolName,
-        codeModeLookupPool,
-        permissionContext,
-        primitiveToolGrant,
-      )
-  const found = foundDirectly ?? codeModeFallback
+  const codeModeFallback =
+    foundDirectly || opts.extraTool
+      ? undefined
+      : findCodeModePrimitiveTool(
+          toolName,
+          codeModeLookupPool,
+          permissionContext,
+          primitiveToolGrant,
+        )
+  const injectedTool = opts.extraTool ?? codeModeFallback
+  const found = foundDirectly ?? injectedTool
 
-  if (found && ctxHost && ctxTools.length > 0) {
+  if (found && ctxHost && (ctxTools.length > 0 || injectedTool !== undefined)) {
     const { randomUUID } = await import('crypto')
     const { runToolUse } = await import(
       '../../../services/tools/toolExecution.js'
@@ -1761,11 +1822,11 @@ async function runHostToolCallXL(
     // include the primitive tool in `options.tools` so `runToolUse` can invoke it.
     const toolUseContext = {
       ...baseCtx,
-      ...(codeModeFallback !== undefined
+      ...(injectedTool !== undefined
         ? {
             options: {
               ...baseCtx?.options,
-              tools: [...ctxTools, codeModeFallback],
+              tools: [...ctxTools, injectedTool],
             },
           }
         : {}),
@@ -1888,7 +1949,8 @@ export async function runMcpCall(
   const argsBag = isEventRecord(callArgs) ? callArgs : {}
 
   // Official 2.1.353 (#156): `{ asApp: true }` reaches MCP tools marked
-  // app-only (`_meta.ui.visibility: ["app"]`), which stay hidden from the model.
+  // app-only (`_meta.ui.visibility: ["app"]`), which stay hidden from the model,
+  // while still routing through the shared permission/hook execution pipeline.
   if (!found && asApp === true) {
     const appCandidates = [
       ...(host.appOnlyMcpTools?.() ?? []),
@@ -1896,47 +1958,38 @@ export async function runMcpCall(
     ]
     const appTool = appCandidates.find(item => names.has(item.name))
     if (appTool) {
+      const ctxHost = fhState().functionHooksToolUseContext
+      const context = ctxHost?.getToolUseContext?.()
+      const hasExecutionHost =
+        Boolean(fhState().toolCallHandler) || Boolean(ctxHost && context)
+      if (!hasExecutionHost) {
+        throw new Error(
+          `${prefix}$.tool.call(${appTool.name}) produced no result`,
+        )
+      }
       const appState = fhState().functionHooksAppStateReader?.()
       const mayBeRedacted = mayHookRedactMcpCall(appTool.name, appState)
-      if (fhState().toolCallHandler) {
-        const result = await runHostToolCallXL(
-          cnoToolCallInput(appTool.name, argsBag),
-          { plugin },
+      const resolvedExtraTool =
+        await resolveAppOnlyToolForHostExecution(appTool)
+      const result = await runHostToolCallXL(
+        cnoToolCallInput(appTool.name, argsBag),
+        {
+          plugin,
+          extraTool: resolvedExtraTool,
+        },
+      )
+      if ('deny' in result) {
+        throw new Error(
+          `${prefix}$.mcp.call(${server}, ${tool}) refused: ${result.deny}`,
         )
-        if ('deny' in result) {
-          throw new Error(
-            `${prefix}$.mcp.call(${server}, ${tool}) refused: ${result.deny}`,
-          )
-        }
-        return buildMcpCallReturnValue({
-          result: result.result,
-          text: result.text,
-          isError: result.isError,
-          mcpMeta: result.mcpMeta,
-          mayBeRedacted,
-        })
       }
-      if (typeof appTool.call === 'function') {
-        const context =
-          fhState().functionHooksToolUseContext?.getToolUseContext()
-        const rawRes = await appTool.call(argsBag, context)
-        const rawRec = isEventRecord(rawRes) ? rawRes : undefined
-        const mcpMeta = rawRec ? extractMcpMetaFromRecord(rawRec) : undefined
-        const rawData = rawRes?.data
-        const fallbackText =
-          typeof rawData === 'string'
-            ? rawData
-            : rawData !== undefined
-              ? JSON.stringify(rawData)
-              : ''
-        return buildMcpCallReturnValue({
-          result: Array.isArray(rawData) ? rawData : rawData,
-          text: fallbackText,
-          isError: rawRes?.isError === true,
-          mcpMeta,
-          mayBeRedacted,
-        })
-      }
+      return buildMcpCallReturnValue({
+        result: result.result,
+        text: result.text,
+        isError: result.isError,
+        mcpMeta: result.mcpMeta,
+        mayBeRedacted,
+      })
     }
   }
 

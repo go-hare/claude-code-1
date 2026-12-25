@@ -472,6 +472,7 @@ export type AtomicTempWriteDeps = {
   fstatSync?: typeof fstatSync
   closeSync?: typeof closeSync
   statSync?: (path: string) => Pick<Stats, 'size'>
+  onTempFileCreated?: () => void
 }
 
 /**
@@ -505,6 +506,7 @@ export function writeAndVerifyTempFileSync(
     fsConstants.O_TRUNC |
     (fsConstants.O_NOFOLLOW ?? 0)
   const fd = openFn(tempPath, flags, mode ?? 0o666)
+  deps?.onTempFileCreated?.()
   let closed = false
   try {
     let offset = 0
@@ -708,8 +710,17 @@ export function writeFileSyncAndFlush_DEPRECATED(
 
     const createMode =
       !targetExists && options.mode !== undefined ? options.mode : undefined
-    atomicStage = 'write_temp'
-    writeAndVerifyTempFileSync(tempPath, content, options.encoding, createMode)
+    writeAndVerifyTempFileSync(
+      tempPath,
+      content,
+      options.encoding,
+      createMode,
+      {
+        onTempFileCreated: () => {
+          atomicStage = 'write_temp'
+        },
+      },
+    )
     logForDebugging(
       `Temp file written and verified successfully, size: ${Buffer.byteLength(content, options.encoding)} bytes`,
     )
@@ -753,6 +764,16 @@ export function writeFileSyncAndFlush_DEPRECATED(
     })
     logEvent('tengu_atomic_write_error', {})
 
+    // Check whether the temp file actually existed BEFORE unlinking it so a
+    // mid-write EROFS/EPERM/EACCES never masquerades as a blocked parent dir
+    // and falls through to an in-place O_TRUNC write.
+    let tempExistedBeforeCleanup = false
+    try {
+      tempExistedBeforeCleanup = fs.existsSync(tempPath)
+    } catch {
+      tempExistedBeforeCleanup = false
+    }
+
     // Clean up temp file on error
     try {
       logForDebugging(`Cleaning up temp file: ${tempPath}`)
@@ -764,8 +785,8 @@ export function writeFileSyncAndFlush_DEPRECATED(
     // Official 2.1.354 (#31) & 2.1.348 (#485): NEVER fall back to truncating
     // the destination in-place if writing/flushing/verifying an already-created
     // temp file failed due to a storage/server/I/O error (e.g. sshfs server
-    // refusing content, ENOSPC, EIO, EDQUOT, EFBIG). Rethrow so the original
-    // file stays intact.
+    // refusing content, ENOSPC, EIO, EDQUOT, EFBIG, mid-write EROFS/EPERM).
+    // Rethrow so the original file stays intact.
     // DO fall back to direct in-place write when creating the sibling temp file
     // in a read-only parent directory is blocked (EACCES/EPERM/EROFS before the
     // temp file exists — e.g. Linux sandbox where ~/.claude.json is writable
@@ -776,8 +797,8 @@ export function writeFileSyncAndFlush_DEPRECATED(
       (atomicCode === 'EACCES' ||
         atomicCode === 'EPERM' ||
         atomicCode === 'EROFS') &&
-      (atomicStage === 'create_temp' ||
-        (atomicStage === 'write_temp' && !fs.existsSync(tempPath)))
+      atomicStage === 'create_temp' &&
+      !tempExistedBeforeCleanup
     const isRenamePermissionOrCrossDevice =
       atomicStage === 'rename' &&
       (atomicCode === 'EACCES' ||

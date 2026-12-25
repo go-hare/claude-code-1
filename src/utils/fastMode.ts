@@ -206,6 +206,8 @@ export function resolveVertexRegionForModel(
     ['claude-fable-5-2', 'VERTEX_REGION_CLAUDE_FABLE_5_2'],
     ['claude-fable-5-1', 'VERTEX_REGION_CLAUDE_FABLE_5_1'],
     ['claude-fable-5', 'VERTEX_REGION_CLAUDE_FABLE_5'],
+    ['claude-sonnet-5-6', 'VERTEX_REGION_CLAUDE_5_6_SONNET'],
+    ['claude-opus-5-6', 'VERTEX_REGION_CLAUDE_5_6_OPUS'],
     ['claude-opus-5-5', 'VERTEX_REGION_CLAUDE_5_5_OPUS'],
     ['claude-opus-5', 'VERTEX_REGION_CLAUDE_5_OPUS'],
     ['claude-opus-4-8', 'VERTEX_REGION_CLAUDE_4_8_OPUS'],
@@ -316,6 +318,25 @@ export function shouldAutoEnableFastModeForModel(
  * Changelog "Removed Opus 4.7" conflicts binary — extract densable first.
  * opus-4-6 is NOT in fallthrough; fable has no fast_mode in catalog.
  */
+/**
+ * Official 2.1.354 (#60): Per-session fast-mode toggle-off latch so switching
+ * fast mode off clears it immediately for the rest of the turn and for any
+ * subagents spawned from this session.
+ */
+const sessionFastModeDisabledSlot = new RootSessionSlot<{ disabled: boolean }>(
+  () => ({ disabled: false }),
+)
+
+export function setSessionFastModeDisabled(disabled: boolean): void {
+  sessionFastModeDisabledSlot.of(getBootstrapSession()).disabled = disabled
+}
+
+export function isSessionFastModeDisabled(): boolean {
+  return (
+    sessionFastModeDisabledSlot.peek(getBootstrapSession())?.disabled === true
+  )
+}
+
 export function isFastModeSupportedByModel(
   modelSetting: ModelSetting,
 ): boolean {
@@ -323,7 +344,11 @@ export function isFastModeSupportedByModel(
     return false
   }
   const provider = getAPIProvider()
-  if (provider !== 'firstParty' && provider !== 'vertex') {
+  if (
+    provider !== 'firstParty' &&
+    provider !== 'vertex' &&
+    provider !== 'anthropicGoogleCloud'
+  ) {
     return false
   }
   const model = modelSetting ?? getDefaultMainLoopModelSetting()
@@ -331,9 +356,10 @@ export function isFastModeSupportedByModel(
   if (isModelFastModeRejectedForSession(parsedModel)) {
     return false
   }
-  // Official 2.1.322 (#1963): Vertex requires the `vertex_fast_mode` capability
-  // (e.g. claude-fable-5-2) and does not fall back to first-party Opus strings.
-  if (provider === 'vertex') {
+  // Official 2.1.322 (#1963) + 2.1.354: Vertex and Claude Models on Google
+  // Cloud require the `vertex_fast_mode` capability (e.g. claude-fable-5-2,
+  // claude-opus-5-6) and do not fall back to first-party Opus strings.
+  if (provider === 'vertex' || provider === 'anthropicGoogleCloud') {
     return modelHasCatalogCapability(parsedModel, 'vertex_fast_mode') === true
   }
   // densable ON(lo(r), "fast_mode") short-circuit — only adds positives
@@ -341,6 +367,11 @@ export function isFastModeSupportedByModel(
     return true
   }
   const n = parsedModel.toLowerCase()
+  // Official 2.1.354: Opus 5.6 runs fast ONLY on vertex and anthropicGoogleCloud,
+  // never on firstParty — prevent `'claude-opus-5-6'` from matching `'opus-5'`.
+  if (n.includes('opus-5-6')) {
+    return false
+  }
   return (
     n.includes('opus-4-7') || n.includes('opus-4-8') || n.includes('opus-5')
   )

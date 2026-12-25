@@ -119,7 +119,7 @@ import {
 import { pinValue, restorePinnedKeys } from '../plugins/functionHooksHop.js';
 import { recordSkillUsage } from '../suggestions/skillUsageTracking.js';
 import { logOTelEvent, redactIfDisabled } from '../telemetry/events.js';
-import { buildPluginCommandTelemetryFields } from '../telemetry/pluginTelemetry.js';
+import { buildPluginCommandTelemetryFields, logSkillActivatedOTelEvent } from '../telemetry/pluginTelemetry.js';
 import { getAssistantMessageContentLength } from '../tokens.js';
 import { createAgentId } from '../uuid.js';
 import { finalizeAutonomyRunCompleted, finalizeAutonomyRunFailed } from '../autonomyRuns.js';
@@ -133,7 +133,10 @@ import type {
 } from './processUserInput.js';
 import { parseStackedSlashCommands, shouldParseStackedSlash, STACKED_SLASH_LIMIT } from './stackedSlashExpansion.js';
 import { getDisabledCommandReason } from '../status.js';
-import { formatCodeReviewForegroundForkResult } from '../codeReviewFormat.js';
+import {
+  formatCodeReviewForegroundForkResult,
+  resolveFallbackCodeReviewHiddenSeverities,
+} from '../codeReviewFormat.js';
 
 const COMMANDS_ANSWERING_OWN_HELP = new Set([
   'model',
@@ -866,18 +869,22 @@ async function executeForkedSlashCommand(
   // formatter (including `/code-review` severity-badged JSON findings formatter).
   const formatForegroundForkResult = (
     command as PromptCommand & {
-      formatForegroundForkResult?: (text: string) => string;
+      formatForegroundForkResult?: (text: string, opts?: { args?: string; model?: string }) => string;
     }
   ).formatForegroundForkResult;
   if (typeof formatForegroundForkResult === 'function') {
     try {
-      resultText = formatForegroundForkResult(resultText);
+      resultText = formatForegroundForkResult(resultText, {
+        args,
+        model: context.options.mainLoopModel,
+      });
     } catch (err) {
       logError(err);
     }
   } else if (command.name === 'code-review') {
     try {
-      resultText = formatCodeReviewForegroundForkResult(resultText);
+      const hideSeverities = resolveFallbackCodeReviewHiddenSeverities(args, context.options.mainLoopModel);
+      resultText = formatCodeReviewForegroundForkResult(resultText, { hideSeverities });
     } catch (err) {
       logError(err);
     }
@@ -1751,6 +1758,17 @@ async function getMessagesForSlashCommand(
   // Track skill usage for ranking (only for prompt commands that are user-invocable)
   if (command.type === 'prompt' && command.userInvocable !== false) {
     recordSkillUsage(resolvedName);
+    const skillMarketplace = command.pluginInfo
+      ? parsePluginIdentifier(command.pluginInfo.repository).marketplace
+      : undefined;
+    void logSkillActivatedOTelEvent({
+      skillName: resolvedName,
+      pluginName: command.pluginInfo?.pluginManifest.name,
+      isOfficial:
+        command.source === 'bundled' || (skillMarketplace !== undefined && isOfficialMarketplaceName(skillMarketplace)),
+      source: command.source,
+      trigger: 'user-slash',
+    });
   }
 
   // Check if the command is user-invocable
@@ -2146,7 +2164,13 @@ async function getMessagesForSlashCommand(
             const additionalContextAttachments: AttachmentMessage[] = [];
             const hookErrors: string[] = [];
             const mode = expansionContext.getAppState().toolPermissionContext?.mode ?? 'default';
-            for await (const hookResult of executeUserPromptSubmitHooks(hookPrompt, mode, expansionContext)) {
+            for await (const hookResult of executeUserPromptSubmitHooks(
+              hookPrompt,
+              mode,
+              expansionContext,
+              undefined,
+              precedingInputBlocks.length > 0 ? { promptContentBlocks: precedingInputBlocks } : undefined,
+            )) {
               if (hookResult.message?.type === 'progress') continue;
               if (hookResult.message?.type === 'attachment') {
                 const att = hookResult.message.attachment;
@@ -2290,6 +2314,18 @@ async function getMessagesForSlashCommand(
               }
               if (stackedCommand.type === 'prompt' && stackedCommand.userInvocable !== false) {
                 recordSkillUsage(stackedCommand.name);
+                const stackedMarketplace = stackedCommand.pluginInfo
+                  ? parsePluginIdentifier(stackedCommand.pluginInfo.repository).marketplace
+                  : undefined;
+                void logSkillActivatedOTelEvent({
+                  skillName: stackedCommand.name,
+                  pluginName: stackedCommand.pluginInfo?.pluginManifest.name,
+                  isOfficial:
+                    stackedCommand.source === 'bundled' ||
+                    (stackedMarketplace !== undefined && isOfficialMarketplaceName(stackedMarketplace)),
+                  source: stackedCommand.source,
+                  trigger: 'user-slash',
+                });
               }
               if (stackedCommand.pluginInfo) {
                 incrementPluginUsage(stackedCommand.pluginInfo.repository);

@@ -28,19 +28,6 @@ export type DangerousManagedSettingsSummary = {
   approvalReasons?: string[]
 }
 
-/**
- * Official 2.1.353: returns true when managed settings (e.g. from a gateway)
- * turn on `sandbox.autoAllowBashIfSandboxed`, which requires user approval.
- */
-export function requiresGatewaySandboxAutoAllowApproval(
-  settings: Record<string, unknown> | null | undefined,
-): boolean {
-  if (!isPlainRecord(settings) || !isPlainRecord(settings.sandbox)) {
-    return false
-  }
-  return settings.sandbox.autoAllowBashIfSandboxed === true
-}
-
 const DANGEROUS_SHELL_KEYS = [
   'apiKeyHelper',
   'awsCredentialExport',

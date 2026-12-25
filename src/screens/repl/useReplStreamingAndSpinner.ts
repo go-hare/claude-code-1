@@ -185,7 +185,11 @@ export function useReplStreamingAndSpinner(params: {
   setSpinnerShimmerColor: (shimmer: keyof Theme | null) => void
   retryStatus: RetryStatus | null
   setRetryStatus: (status: RetryStatus | null) => void
-  resetLoadingState: () => void
+  resetLoadingState: (interactionMeta?: {
+    success?: boolean
+    error?: string
+    errorType?: string
+  }) => void
   showSpinner: boolean
   focusedSpinnerRefs: {
     loadingStartTimeRef: { readonly current: number }
@@ -696,43 +700,50 @@ export function useReplStreamingAndSpinner(params: {
     absorbExplanationRequests,
   ])
 
-  const resetLoadingState = useCallback(() => {
-    setIsExternalLoading(false)
-    turnController.resetRequestState()
-    setUserInputOnProcessing(undefined)
-    responseLengthRef.current = 0
-    apiMetricsRef.current = []
-    clearStreamingText()
-    setStreamingToolUses([])
-    setSpinnerMessage(null)
-    setSpinnerColor(null)
-    setSpinnerShimmerColor(null)
-    setRetryStatus(null)
-    setOutputLimitRecovery(null)
-    pickNewSpinnerTip()
-    endInteractionSpan()
-    try {
-      const { leftoverIhr } =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('../../utils/collapseReadSearch.js') as typeof import('../../utils/collapseReadSearch.js')
-      leftoverIhr.main.resetOverrides()
-      leftoverIhr.main.setMode('responding')
-    } catch {
-      // isolation — optional
-    }
-    clearSpeculativeChecks()
-  }, [
-    turnController,
-    pickNewSpinnerTip,
-    clearStreamingText,
-    setIsExternalLoading,
-    setUserInputOnProcessing,
-    setStreamingToolUses,
-    setSpinnerColor,
-    setSpinnerShimmerColor,
-    setRetryStatus,
-    setOutputLimitRecovery,
-  ])
+  const resetLoadingState = useCallback(
+    (interactionMeta?: {
+      success?: boolean
+      error?: string
+      errorType?: string
+    }) => {
+      setIsExternalLoading(false)
+      turnController.resetRequestState()
+      setUserInputOnProcessing(undefined)
+      responseLengthRef.current = 0
+      apiMetricsRef.current = []
+      clearStreamingText()
+      setStreamingToolUses([])
+      setSpinnerMessage(null)
+      setSpinnerColor(null)
+      setSpinnerShimmerColor(null)
+      setRetryStatus(null)
+      setOutputLimitRecovery(null)
+      pickNewSpinnerTip()
+      endInteractionSpan(interactionMeta)
+      try {
+        const { leftoverIhr } =
+          // eslint-disable-next-line @typescript-eslint/no-require-imports
+          require('../../utils/collapseReadSearch.js') as typeof import('../../utils/collapseReadSearch.js')
+        leftoverIhr.main.resetOverrides()
+        leftoverIhr.main.setMode('responding')
+      } catch {
+        // isolation — optional
+      }
+      clearSpeculativeChecks()
+    },
+    [
+      turnController,
+      pickNewSpinnerTip,
+      clearStreamingText,
+      setIsExternalLoading,
+      setUserInputOnProcessing,
+      setStreamingToolUses,
+      setSpinnerColor,
+      setSpinnerShimmerColor,
+      setRetryStatus,
+      setOutputLimitRecovery,
+    ],
+  )
 
   const hasRunningTeammates = useMemo(
     () => getAllInProcessTeammateTasks(tasks).some(t => t.status === 'running'),

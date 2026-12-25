@@ -637,12 +637,17 @@ describe('Wave 2C (2.1.346–2.1.357) Sandbox, Auto Mode, Bash & Rewind UX', () 
     expect(typeof untrustedReason).toBe('string')
     expect(untrustedReason!).toContain('top folder')
 
-    // Except in auto mode -> allowed without manual prompt
-    expect(
-      checkReadOnlyGitRepositoryTrust(subDir, subDir, {
+    // In auto mode, also returns the untrusted reason so checkReadOnlyConstraints
+    // returns passthrough (letting the auto-mode classifier decide instead of unconditionally allowing)
+    const autoUntrustedReason = checkReadOnlyGitRepositoryTrust(
+      subDir,
+      subDir,
+      {
         permissionMode: 'auto',
-      }),
-    ).toBeUndefined()
+      },
+    )
+    expect(typeof autoUntrustedReason).toBe('string')
+    expect(autoUntrustedReason!).toContain('top folder')
 
     // If checkout root is homedir, mentions `--add-dir ~` (verify copy in source)
     const roSrc = readFileSync(

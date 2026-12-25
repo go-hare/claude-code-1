@@ -66,7 +66,11 @@ import {
   IDLE_COMPACT_COMPLETED_MESSAGE,
   isIdleCompactionSettingEnabled,
 } from './idleCompaction.js';
-import { shouldPreserveMessagesOnCompaction, shouldResetConversationIdOnCompaction } from './runReplTurn.js';
+import {
+  preserveFullscreenPreCompactMessages,
+  shouldPreserveMessagesOnCompaction,
+  shouldResetConversationIdOnCompaction,
+} from './runReplTurn.js';
 import type { TurnController } from './TurnController.js';
 
 /* eslint-disable @typescript-eslint/no-require-imports */
@@ -507,16 +511,22 @@ export function useReplPluginAndCompactHost(params: {
           return { compacted: false };
         }
         const nextMessages = buildPostCompactMessages(result) as typeof msgs;
-        if (shouldPreserveMessagesOnCompaction()) {
-          setMessages(old => [...old, ...nextMessages]);
-        } else {
-          setMessages(nextMessages);
-        }
+        const retainCompactedMessages = (old: typeof msgs, incoming: typeof msgs): typeof msgs => {
+          if (!shouldPreserveMessagesOnCompaction()) {
+            return incoming;
+          }
+          if (isFullscreenEnvEnabled() && incoming.length > 0) {
+            return [...preserveFullscreenPreCompactMessages(old, incoming[0]!), ...incoming.slice(1)];
+          }
+          return [...old, ...incoming];
+        };
+        const retainedMessages = retainCompactedMessages(preCompactSnapshot, nextMessages);
+        setMessages(old => retainCompactedMessages(old, nextMessages));
         scrollPin.resetForCompaction(nextMessages);
         if (shouldResetConversationIdOnCompaction()) {
           setConversationId(randomUUID());
         }
-        setAppState(prev => pruneDisplayedMessageContent(prev, nextMessages));
+        setAppState(prev => pruneDisplayedMessageContent(prev, retainedMessages));
         resetMicrocompactState();
         runPostCompactCleanup(ctx.options.querySource);
         if (feature('PROACTIVE') || feature('KAIROS')) {
@@ -596,16 +606,22 @@ export function useReplPluginAndCompactHost(params: {
           const postMessages = buildPostCompactMessages(result) as typeof msgs;
           const tokensAfter = tokenCountWithEstimation(postMessages);
           const nextMessages = [...postMessages, createSysMsg(IDLE_COMPACT_COMPLETED_MESSAGE, 'info')] as typeof msgs;
-          if (shouldPreserveMessagesOnCompaction()) {
-            setMessages(old => [...old, ...nextMessages]);
-          } else {
-            setMessages(nextMessages);
-          }
+          const retainIdleCompactedMessages = (old: typeof msgs, incoming: typeof msgs): typeof msgs => {
+            if (!shouldPreserveMessagesOnCompaction()) {
+              return incoming;
+            }
+            if (isFullscreenEnvEnabled() && incoming.length > 0) {
+              return [...preserveFullscreenPreCompactMessages(old, incoming[0]!), ...incoming.slice(1)];
+            }
+            return [...old, ...incoming];
+          };
+          const retainedMessages = retainIdleCompactedMessages(preCompactSnapshot, nextMessages);
+          setMessages(old => retainIdleCompactedMessages(old, nextMessages));
           scrollPin.resetForCompaction(nextMessages);
           if (shouldResetConversationIdOnCompaction()) {
             setConversationId(randomUUID());
           }
-          setAppState(prev => pruneDisplayedMessageContent(prev, nextMessages));
+          setAppState(prev => pruneDisplayedMessageContent(prev, retainedMessages));
           resetMicrocompactState();
           runPostCompactCleanup(ctx.options.querySource);
           if (feature('PROACTIVE') || feature('KAIROS')) {

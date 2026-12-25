@@ -172,18 +172,37 @@ export function formatAutoCompactGaveUpMessage(params: {
 export async function drainQueuedMessagesSentDuringAutoCompact(
   agentId?: string,
 ): Promise<Message[]> {
-  const [{ dequeueAllMatching }, { getMainThreadAgentId }] = await Promise.all([
+  const [
+    { getCommandQueueSnapshot, dequeueAllMatching },
+    { getMainThreadAgentId, isMainThreadQueuedCommand },
+    { filterMidTurnAbsorbableCommands },
+  ] = await Promise.all([
     import('../utils/messageQueueManager.js'),
     import('../bootstrap/state.js'),
+    import('./toolRoundHelpers.js'),
   ])
   const mainId = getMainThreadAgentId()
-  const drained = dequeueAllMatching(
-    cmd =>
-      cmd.mode === 'prompt' &&
-      (agentId === undefined
-        ? cmd.agentId === undefined || cmd.agentId === mainId
-        : cmd.agentId === agentId),
+  const isTargetMainThread = agentId === undefined || agentId === mainId
+  // Official 2.1.352 (#280) + 2.1.353 (#238): reuse filterMidTurnAbsorbableCommands
+  // so queued slash commands (/clear, /exit, etc.), waitsOutStop/passive entries,
+  // and prompts queued after /clear are never absorbed into the pre-clear session.
+  const absorbable = filterMidTurnAbsorbableCommands(
+    getCommandQueueSnapshot(),
+    {
+      isMainThread: true,
+      currentAgentId: agentId,
+      isMainThreadQueuedCommand: cmd =>
+        cmd.mode === 'prompt' &&
+        (isTargetMainThread
+          ? isMainThreadQueuedCommand(cmd)
+          : cmd.agentId === agentId),
+    },
   )
+  if (absorbable.length === 0) {
+    return []
+  }
+  const absorbableSet = new Set(absorbable)
+  const drained = dequeueAllMatching(cmd => absorbableSet.has(cmd))
   if (drained.length === 0) {
     return []
   }

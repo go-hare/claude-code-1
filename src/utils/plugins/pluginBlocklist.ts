@@ -22,6 +22,7 @@ import {
   loadFlaggedPlugins,
 } from './pluginFlagging.js'
 import {
+  applyManagedPluginRedirects,
   getManagedPluginRedirects,
   isPluginCoveredByRedirect,
   type PluginRedirectsMap,
@@ -71,6 +72,14 @@ export function detectDelistedPlugins(
  * @returns List of newly flagged plugin IDs
  */
 export async function detectAndUninstallDelistedPlugins(): Promise<string[]> {
+  try {
+    applyManagedPluginRedirects()
+  } catch (error) {
+    logForDebugging(
+      `Failed to apply managed plugin redirects before delist check: ${errorMessage(error)}`,
+      { level: 'warn' },
+    )
+  }
   await loadFlaggedPlugins()
 
   const installedPlugins = loadInstalledPluginsV2()

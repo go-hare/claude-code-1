@@ -59,7 +59,10 @@ import {
   searchSessionsByCustomTitle,
 } from '../../utils/sessionStorage.js'
 import { getLoadedSessionOwner } from '../../utils/sessionStorage/transcriptLoader.js'
-import { resolveCurrentSessionOwner } from '../../utils/sessionStorage/transcriptWriter.js'
+import {
+  resolveCurrentSessionOwner,
+  resolveExpiredClaudeAiFallbackState,
+} from '../../utils/sessionStorage/transcriptWriter.js'
 import { profileCheckpoint } from '../../utils/startupProfiler.js'
 import type { ThinkingConfig } from '../../utils/thinking.js'
 import { validateUuid } from '../../utils/uuid.js'
@@ -188,11 +191,15 @@ export async function enforceSessionOwnerOnResume(params: {
     return true
   }
   const currentOwner = resolveCurrentSessionOwner()
+  const { claudeAiLoginExpired, hasConfiguredApiKeyOrProfile } =
+    resolveExpiredClaudeAiFallbackState()
   const ownerEval = evaluateSessionOwnerMismatch({
     sessionId,
     sessionOwner: recordedOwner,
     currentOwner,
     allowAccountSwitch: Boolean(options.allowAccountSwitch),
+    claudeAiLoginExpired,
+    hasConfiguredApiKeyOrProfile,
   })
   if (!ownerEval.mismatch || ownerEval.bypassed) {
     return true

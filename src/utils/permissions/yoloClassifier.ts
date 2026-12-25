@@ -126,7 +126,10 @@ export function classifyClassifierErrorKind(error: unknown): string {
   if (error instanceof APIConnectionTimeoutError) return 'connection_timeout'
   if (error instanceof APIConnectionError) return 'connection_error'
   if (error instanceof APIError && typeof error.status === 'number') {
-    if (error.headers?.get('x-should-retry') === 'false') {
+    if (
+      error.headers?.get('x-should-retry') === 'false' ||
+      isNonRetryableGatewayClassifierError(error)
+    ) {
       return `http_${error.status}_no_retry`
     }
     return `http_${error.status}`
@@ -472,7 +475,6 @@ export type TranscriptEntry = {
   content: TranscriptBlock[]
 }
 
-const ASK_USER_QUESTION_RESULT_PREFIX = 'User has answered your questions:'
 const PLAN_REJECTED_TAG_PREFIX = '[Plan Rejected]'
 
 function extractToolResultPlainText(content: unknown): string {
@@ -500,48 +502,51 @@ function extractToolResultPlainText(content: unknown): string {
  *    where `hostClassifierContext` may not be attached).
  */
 export function extractUserIntentFromToolResult(
-  block: { tool_use_id?: string; content?: unknown },
+  block: { tool_use_id?: string; content?: unknown; is_error?: boolean },
   call: { name: string; input: unknown } | undefined,
   opts?: { hasHostClassifierContext?: boolean },
 ): string | null {
   const raw = extractToolResultPlainText(block.content).trim()
   if (!raw) return null
 
-  if (raw.startsWith(REJECT_MESSAGE_WITH_REASON_PREFIX)) {
-    const feedback = raw.slice(REJECT_MESSAGE_WITH_REASON_PREFIX.length).trim()
-    return feedback.length > 0 ? feedback : null
-  }
-  if (raw.startsWith(SUBAGENT_REJECT_MESSAGE_WITH_REASON_PREFIX)) {
-    const feedback = raw
-      .slice(SUBAGENT_REJECT_MESSAGE_WITH_REASON_PREFIX.length)
-      .trim()
-    return feedback.length > 0 ? feedback : null
-  }
-  if (raw.startsWith(PLAN_REJECTED_TAG_PREFIX)) {
-    const feedback = raw
-      .slice(PLAN_REJECTED_TAG_PREFIX.length)
-      .replace(/\s*\(request_id=[^)]+\)\s*$/, '')
-      .trim()
-    return feedback.length > 0 ? feedback : null
-  }
-  if (raw.startsWith(PLAN_REJECTION_PREFIX)) {
-    const afterPrefix = raw.slice(PLAN_REJECTION_PREFIX.length)
-    const feedbackMarker = '\n\nUser feedback:\n'
-    const markerIdx = afterPrefix.indexOf(feedbackMarker)
-    if (markerIdx !== -1) {
-      const feedback = afterPrefix
-        .slice(markerIdx + feedbackMarker.length)
+  if (block.is_error === true) {
+    if (raw.startsWith(REJECT_MESSAGE_WITH_REASON_PREFIX)) {
+      const feedback = raw
+        .slice(REJECT_MESSAGE_WITH_REASON_PREFIX.length)
         .trim()
       return feedback.length > 0 ? feedback : null
     }
-    return null
+    if (raw.startsWith(SUBAGENT_REJECT_MESSAGE_WITH_REASON_PREFIX)) {
+      const feedback = raw
+        .slice(SUBAGENT_REJECT_MESSAGE_WITH_REASON_PREFIX.length)
+        .trim()
+      return feedback.length > 0 ? feedback : null
+    }
+    if (raw.startsWith(PLAN_REJECTED_TAG_PREFIX)) {
+      const feedback = raw
+        .slice(PLAN_REJECTED_TAG_PREFIX.length)
+        .replace(/\s*\(request_id=[^)]+\)\s*$/, '')
+        .trim()
+      return feedback.length > 0 ? feedback : null
+    }
+    if (raw.startsWith(PLAN_REJECTION_PREFIX)) {
+      const afterPrefix = raw.slice(PLAN_REJECTION_PREFIX.length)
+      const feedbackMarker = '\n\nUser feedback:\n'
+      const markerIdx = afterPrefix.indexOf(feedbackMarker)
+      if (markerIdx !== -1) {
+        const feedback = afterPrefix
+          .slice(markerIdx + feedbackMarker.length)
+          .trim()
+        return feedback.length > 0 ? feedback : null
+      }
+      return null
+    }
   }
 
-  // AskUserQuestion answers: include when hostClassifierContext did not already
-  // relay this tool_result (e.g. behind gateways or local classifier path).
-  const isAskUserQuestion =
-    call?.name === 'AskUserQuestion' ||
-    raw.startsWith(ASK_USER_QUESTION_RESULT_PREFIX)
+  // AskUserQuestion answers: include ONLY when the paired tool_use is
+  // genuinely AskUserQuestion (never on arbitrary untrusted tool_result
+  // outputs that happen to begin with the same prefix).
+  const isAskUserQuestion = call?.name === 'AskUserQuestion'
   if (isAskUserQuestion && !opts?.hasHostClassifierContext) {
     return raw
   }
@@ -659,10 +664,7 @@ export function buildTranscriptEntries(messages: Message[]): TranscriptEntry[] {
       // Official QPu: system conversation updates set isMeta without origin.
       // Including them trains the classifier to treat harness text as user intent.
       const origin = (msg as { origin?: unknown }).origin
-      const isHumanSubagentMsg =
-        (msg as { isSubagentUserMessage?: boolean }).isSubagentUserMessage ===
-        true
-      if (msg.isMeta && !origin && !isHumanSubagentMsg) {
+      if (msg.isMeta && !origin) {
         continue
       }
       const content = msg.message!.content
@@ -853,6 +855,15 @@ export function extractRecentUserMessagesForSubagentClassifier(
   ) {
     return []
   }
+  const parentCalls = new Map<string, { name: string; input: unknown }>()
+  for (const pm of parentMessages) {
+    if (pm?.type !== 'assistant') continue
+    for (const block of pm.message?.content ?? []) {
+      if (typeof block !== 'string' && block.type === 'tool_use') {
+        parentCalls.set(block.id, { name: block.name, input: block.input })
+      }
+    }
+  }
   const picked: Message[] = []
   let totalChars = 0
   for (let i = parentMessages.length - 1; i >= 0; i--) {
@@ -908,11 +919,16 @@ export function extractRecentUserMessagesForSubagentClassifier(
           text?: unknown
           content?: unknown
           tool_use_id?: string
+          is_error?: boolean
         }
         if (rec.type === 'text' && typeof rec.text === 'string') {
           textParts.push(rec.text)
         } else if (rec.type === 'tool_result') {
-          const extracted = extractUserIntentFromToolResult(rec, undefined)
+          const call =
+            typeof rec.tool_use_id === 'string'
+              ? parentCalls.get(rec.tool_use_id)
+              : undefined
+          const extracted = extractUserIntentFromToolResult(rec, call)
           if (extracted !== null) {
             textParts.push(extracted)
           }

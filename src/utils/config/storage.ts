@@ -506,8 +506,6 @@ export function getUnexpandedClaudeConfigDirWarning(
   return null
 }
 
-let unexpandedConfigDirWarningEmitted = false
-
 export function warnIfUnexpandedClaudeConfigDir(
   env: NodeJS.ProcessEnv = process.env,
   writeFn?: (line: string) => void,
@@ -518,8 +516,9 @@ export function warnIfUnexpandedClaudeConfigDir(
     writeFn(`${warning}\n`)
     return warning
   }
-  if (!unexpandedConfigDirWarningEmitted) {
-    unexpandedConfigDirWarningEmitted = true
+  const hostState = getConfigHostState()
+  if (!hostState.unexpandedConfigDirWarningEmitted) {
+    hostState.unexpandedConfigDirWarningEmitted = true
     process.stderr.write(`Warning: ${warning}\n`)
   }
   return warning

@@ -37,14 +37,33 @@ export function useAnimationFrame(
   const pausedForViewport = !!clock && intervalMs !== null && !visible
 
   const subscribeViewportResume = useCallback(
-    (onStoreChange: () => void) =>
-      subscribeScrollActivity(() => {
+    (onStoreChange: () => void) => {
+      const handleResume = () => {
         if (recompute()) {
           clock?.resume?.()
+          // Advance lastRef BEFORE notifying useSyncExternalStore so the
+          // stale-closure getSnapshot() observes Object.is(prev, next) === false
+          // and triggers a real re-render to flip `active` back to true.
+          const step = Math.max(1, snapped ?? 1)
+          const nowBucket =
+            clock && snapped !== null
+              ? Math.floor(clock.now() / snapped) * snapped
+              : lastRef.current + step
+          lastRef.current =
+            nowBucket > lastRef.current ? nowBucket : lastRef.current + step
           onStoreChange()
         }
-      }),
-    [clock, recompute],
+      }
+      const unsubClock = subscribeScrollActivity(handleResume, clock)
+      const unsubHost = clock?.subscribeScrollActivity
+        ? subscribeScrollActivity(handleResume)
+        : undefined
+      return () => {
+        unsubClock()
+        unsubHost?.()
+      }
+    },
+    [clock, recompute, snapped],
   )
 
   const subscribe =

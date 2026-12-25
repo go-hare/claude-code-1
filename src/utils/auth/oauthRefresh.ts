@@ -788,6 +788,13 @@ async function checkAndRefreshOAuthTokenIfNeededImpl(
   void storageV5
   const MAX_RETRIES = 5
 
+  if (isOAuthRefreshShuttingDown() || options?.signal?.aborted) {
+    return false
+  }
+  if (options?.idle && !force && detectRecentSystemSleep().sleepDetected) {
+    return false
+  }
+
   await invalidateOAuthCacheIfDiskChanged()
 
   // densable Al: the fast check is `await il(credentials)`, not sync `mn()`.
@@ -897,6 +904,7 @@ async function checkAndRefreshOAuthTokenIfNeededImpl(
           totalWaitMs + waitMs,
           observed,
           takenOver,
+          options,
         )
       }
       // densable 2.1.314 (#1366): wait up to ALIVE_HOLDER_WAIT_MS (7.5s) to
@@ -937,6 +945,7 @@ async function checkAndRefreshOAuthTokenIfNeededImpl(
             0,
             undefined,
             true,
+            options,
           )
         }
       }
@@ -966,6 +975,7 @@ async function checkAndRefreshOAuthTokenIfNeededImpl(
           totalWaitMs,
           undefined,
           true,
+          options,
         )
       } catch (cleanupErr) {
         logError(cleanupErr)

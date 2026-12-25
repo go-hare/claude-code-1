@@ -166,6 +166,7 @@ export type Options = {
   querySource: QuerySource
   agents: AgentDefinition[]
   allowedAgentTypes?: string[]
+  customSystemPrompt?: string
   hasAppendSystemPrompt: boolean
   fetchOverride?: ClientOptions['fetch']
   enablePromptCaching?: boolean

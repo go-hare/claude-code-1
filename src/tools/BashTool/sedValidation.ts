@@ -239,13 +239,33 @@ function isSubstitutionCommand(
   return true
 }
 
+const READ_ONLY_SED_NO_ARG_FLAGS = new Set([
+  '-n',
+  '--quiet',
+  '--silent',
+  '-E',
+  '-r',
+  '--regexp-extended',
+  '--posix',
+  '-z',
+  '--null-data',
+  '-u',
+  '--unbuffered',
+  '-s',
+  '--separate',
+])
+
+const READ_ONLY_SED_SHORT_FLAG_CHARS = new Set(['n', 'E', 'r', 'z', 'u', 's'])
+
 /**
  * Official 2.1.346 (#629): returns true when a `sed` invocation only READS its
  * file operands (prints transformed output to stdout) rather than editing files
- * in-place (`-i` / `--in-place`) or writing/executing via dangerous sed
- * commands (`w`/`W`/`e`/`E`) or loading an uninspected external `-f` script.
- * Used by `pathValidation.ts` so `sed` reading from skill/agent/command or
- * `--plugin-dir` folders does not trigger an edit/write permission prompt.
+ * in-place (`-i` / `--in-place` / GNU prefix abbreviations like `--in-p`) or
+ * writing/executing via dangerous sed commands (`w`/`W`/`e`/`E`) or loading an
+ * uninspected external `-f` / `--file` / `--fil` script.
+ *
+ * Uses a strict allowlist of read-only sed flags so GNU long-option prefix
+ * abbreviations or unknown flags always fail closed.
  */
 export function isSedReadOnlyFileOperation(command: string): boolean {
   const normalized = normalizeSedSubcommand(command)
@@ -269,38 +289,45 @@ export function isSedReadOnlyFileOperation(command: string): boolean {
     if (sawDoubleDash || !tok.startsWith('-') || tok === '-') {
       continue
     }
-    if (
-      tok === '-i' ||
-      tok === '--in-place' ||
-      tok.startsWith('--in-place=') ||
-      tok.startsWith('-i')
-    ) {
-      return false
+    if (READ_ONLY_SED_NO_ARG_FLAGS.has(tok)) {
+      continue
     }
-    if (
-      tok === '-f' ||
-      tok === '--file' ||
-      tok.startsWith('--file=') ||
-      tok.startsWith('-f')
-    ) {
-      return false
-    }
-    if (
-      (tok === '-e' || tok === '--expression') &&
-      i + 1 < parseResult.tokens.length
-    ) {
+    if (tok === '-e' || tok === '--expression') {
+      if (i + 1 >= parseResult.tokens.length) {
+        return false
+      }
       i++
       continue
     }
-    if (!tok.startsWith('--') && tok.length > 2) {
-      // Combined short flags like -ni, -Ei, -nf
-      const flagChars = tok.slice(1)
-      if (flagChars.includes('i') || flagChars.includes('f')) {
+    if (tok.startsWith('--expression=')) {
+      continue
+    }
+    // Reject all other long options (including GNU prefix abbreviations such as `--in-p` or `--fil`)
+    if (tok.startsWith('--')) {
+      return false
+    }
+    // Short flag cluster (e.g. `-nE`, `-rn`, `-ne 's/a/b/'`, `-e's/a/b/'`)
+    const flagChars = tok.slice(1)
+    let consumedInlineExpr = false
+    for (let j = 0; j < flagChars.length; j++) {
+      const ch = flagChars[j]!
+      if (ch === 'e') {
+        if (j === flagChars.length - 1) {
+          if (i + 1 >= parseResult.tokens.length) {
+            return false
+          }
+          i++
+        }
+        // Any remaining characters after `e` in `-e...` are the expression itself
+        consumedInlineExpr = true
+        break
+      }
+      if (!READ_ONLY_SED_SHORT_FLAG_CHARS.has(ch)) {
         return false
       }
-      if (flagChars.endsWith('e') && i + 1 < parseResult.tokens.length) {
-        i++
-      }
+    }
+    if (!consumedInlineExpr && flagChars.length === 0) {
+      return false
     }
   }
 

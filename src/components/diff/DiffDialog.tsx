@@ -16,6 +16,7 @@ import {
   Tab,
   Tabs,
   Text,
+  useInput,
   useModalScrollViewport,
 } from '@anthropic/ink';
 import { useRegisterKeybindingContext } from '../../keybindings/KeybindingContext.js';
@@ -227,7 +228,20 @@ export function turnDiffToDiffData(turn: TurnDiff): DiffData {
     .map(f => {
       const normalized = normalizeNewFileHunks(f.hunks, f.isNewFile);
       hunks.set(f.filePath, normalized.hunks);
-      const linesAdded = Math.max(0, f.linesAdded - normalized.trailingBlankLineTrimmed);
+      let linesAdded = Math.max(0, f.linesAdded - normalized.trailingBlankLineTrimmed);
+      if (f.isNewFile && normalized.hunks.length > 0) {
+        const addedLines: string[] = [];
+        for (const h of normalized.hunks) {
+          for (const line of h.lines) {
+            if (line.startsWith('+')) {
+              addedLines.push(line.slice(1));
+            }
+          }
+        }
+        if (addedLines.length > 0) {
+          linesAdded = countFileLinesWithoutTrailingBlank(addedLines.join('\n'));
+        }
+      }
       totalAdded += linesAdded;
       totalRemoved += f.linesRemoved;
       return {
@@ -261,7 +275,6 @@ export function DiffDialog({ messages, onDone }: Props): React.ReactNode {
   const additionalWorkingDirectories = useAppState(s => s.toolPermissionContext.additionalWorkingDirectories);
   const setAppState = useSetAppState();
   const { processQueue } = useNotifications();
-  const gitDiffData = useDiffData('uncommitted', revision);
   const turnDiffs = useTurnDiffs(messages);
 
   // Official 2.1.352: multi-repo tabs when workspace or `/add-dir` includes multiple git repos.
@@ -271,6 +284,9 @@ export function DiffDialog({ messages, onDone }: Props): React.ReactNode {
   );
   const [activeRepoIndex, setActiveRepoIndex] = useState<number>(0);
   const activeRepo = repoTabs[activeRepoIndex] ?? repoTabs[0];
+  // Query git diff directly inside the active repository root so non-primary
+  // repo tabs show their real git diffs instead of filtering primary-repo paths.
+  const gitDiffData = useDiffData('uncommitted', revision, activeRepo?.rootDir);
 
   useEffect(() => {
     if (repoTabs.length > 0 && activeRepoIndex >= repoTabs.length) {
@@ -290,6 +306,7 @@ export function DiffDialog({ messages, onDone }: Props): React.ReactNode {
 
   const [viewMode, setViewMode] = useState<ViewMode>('list');
   const [sourceIndex, setSourceIndex] = useState<number>(0);
+  const [focusedTabBar, setFocusedTabBar] = useState<'repo' | 'source'>('source');
   const [selection, setSelection] = useState<{ source: number; index: number; mount: number }>({
     source: 0,
     index: 0,
@@ -324,11 +341,15 @@ export function DiffDialog({ messages, onDone }: Props): React.ReactNode {
   }, [turnWindow]);
 
   const diffData = useMemo((): DiffData => {
-    const base = currentTurn ? turnDiffToDiffData(currentTurn) : gitDiffData;
+    if (!currentTurn) {
+      // gitDiffData is already fetched directly from activeRepo.rootDir.
+      return gitDiffData;
+    }
+    const base = turnDiffToDiffData(currentTurn);
     if (repoTabs.length <= 1 || !activeRepo) {
       return base;
     }
-    // Filter files belonging to the selected repository when multiple repos are active.
+    // Filter turn-diff files belonging to the selected repository when multiple repos are active.
     const repoPrefix = `${activeRepo.rootDir}/`;
     const primaryRoot = repoTabs[0]?.rootDir;
     const isPrimary = activeRepo.rootDir === primaryRoot;
@@ -577,10 +598,32 @@ export function DiffDialog({ messages, onDone }: Props): React.ReactNode {
     </Box>
   );
 
+  const bothTabBarsVisible = repoTabs.length > 1 && sources.length > 1;
+  const effectiveFocusedTabBar: 'repo' | 'source' = bothTabBarsVisible
+    ? focusedTabBar
+    : repoTabs.length > 1
+      ? 'repo'
+      : 'source';
+
+  useInput(
+    (_input, key) => {
+      if (key.tab && bothTabBarsVisible && viewMode === 'list') {
+        setFocusedTabBar(prev => (prev === 'repo' ? 'source' : 'repo'));
+      }
+    },
+    { isActive: bothTabBarsVisible && viewMode === 'list' },
+  );
+
   const inputGuide =
     viewMode === 'list' ? (
       <Byline>
-        {sources.length > 1 && <KeyboardShortcutHint shortcut="←/→" action="switch source" />}
+        {bothTabBarsVisible && <KeyboardShortcutHint shortcut="tab" action="switch repo/source" />}
+        {(sources.length > 1 || repoTabs.length > 1) && (
+          <KeyboardShortcutHint
+            shortcut="←/→"
+            action={effectiveFocusedTabBar === 'repo' ? 'switch repo' : 'switch source'}
+          />
+        )}
         <KeyboardShortcutHint shortcut="↑/↓" action="select" />
         <KeyboardShortcutHint shortcut="enter" action="view" />
         <ConfigurableShortcutHint action="diff:dismiss" context="DiffDialog" fallback="Esc" description="close" />
@@ -602,7 +645,7 @@ export function DiffDialog({ messages, onDone }: Props): React.ReactNode {
               const idx = repoTabs.findIndex(r => r.id === tabId);
               if (idx >= 0) setActiveRepoIndex(idx);
             }}
-            disableNavigation={viewMode === 'detail'}
+            disableNavigation={viewMode === 'detail' || effectiveFocusedTabBar !== 'repo'}
           >
             {repoTabs.map(repo => (
               <Tab key={repo.id} id={repo.id} title={repo.label}>
@@ -616,7 +659,7 @@ export function DiffDialog({ messages, onDone }: Props): React.ReactNode {
         hidden={sources.length <= 1}
         selectedTab={String(sourceIndex)}
         onTabChange={tabId => setSourceIndex(Number(tabId))}
-        disableNavigation={viewMode === 'detail'}
+        disableNavigation={viewMode === 'detail' || effectiveFocusedTabBar !== 'source'}
       >
         {windowedTabs.map(tab => (
           <Tab key={tab.sourceIndex} id={String(tab.sourceIndex)} title={tab.title}>

@@ -699,11 +699,16 @@ export const GrepTool = buildTool({
               rejectOnPartial: true,
               cwd: root.spawnCwd,
             }).catch(err => {
-              if (
-                err instanceof RipgrepTimeoutError &&
-                err.partialResults.length > 0
-              ) {
-                return err.partialResults
+              const interruptedByMessage =
+                callCtx.signal.aborted &&
+                isInterruptAbortReason(callCtx.signal.reason)
+              if (err instanceof RipgrepTimeoutError) {
+                if (err.partialResults.length > 0 || interruptedByMessage) {
+                  return err.partialResults
+                }
+              }
+              if (interruptedByMessage) {
+                return []
               }
               throw err
             })

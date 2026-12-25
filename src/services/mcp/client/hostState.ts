@@ -29,6 +29,7 @@ import {
   runWithSession,
 } from '../../../utils/sessionRoot.js'
 import { clearKeychainCache } from '../../../utils/secureStorage/macOsKeychainHelpers.js'
+import { clearAppOnlyMcpTools } from '../../../utils/plugins/pluginToolSessionHost.js'
 import { clearAuthReconnectInFlight } from '../authReconnect.js'
 import {
   advanceMcpIdentityEpoch,
@@ -68,7 +69,10 @@ export type McpClientMemoImpls = {
     serverRef: ScopedMcpServerConfig,
     serverStats?: McpServerStats,
   ) => Promise<MCPServerConnection>
-  fetchToolsForClientImpl: (client: MCPServerConnection) => Promise<Tool[]>
+  fetchToolsForClientImpl: (
+    client: MCPServerConnection,
+    ownedRefreshSeq?: number,
+  ) => Promise<Tool[]>
   fetchResourcesForClientImpl: (
     client: MCPServerConnection,
   ) => Promise<ServerResource[]>
@@ -126,9 +130,13 @@ function getMcpClientFetchCacheKey(client: MCPServerConnection): string {
 
 function createFetchToolsMemo() {
   return memoizeWithLRU(
-    (client: MCPServerConnection) =>
-      getRegisteredMcpClientImpls().fetchToolsForClientImpl(client),
-    getMcpClientFetchCacheKey,
+    (client: MCPServerConnection, ownedRefreshSeq?: number) =>
+      getRegisteredMcpClientImpls().fetchToolsForClientImpl(
+        client,
+        ownedRefreshSeq,
+      ),
+    (client: MCPServerConnection, _ownedRefreshSeq?: number) =>
+      getMcpClientFetchCacheKey(client),
     MCP_FETCH_CACHE_SIZE,
   )
 }
@@ -399,6 +407,7 @@ async function settleMemoizedConnection(
 function evictMcpMemoCaches(key: string, name?: string): void {
   connectToServer.cache.delete(key)
   const serverName = name ?? key.slice(0, Math.max(0, key.lastIndexOf('-')))
+  clearAppOnlyMcpTools(serverName)
   fetchToolsForClient.cache.delete(key)
   fetchToolsForClient.cache.delete(serverName)
   fetchResourcesForClient.cache.delete(key)
@@ -884,8 +893,8 @@ export async function ensureConnectedClient(
 
 export const fetchToolsForClient: ReturnType<typeof createFetchToolsMemo> =
   Object.assign(
-    (client: MCPServerConnection): Promise<Tool[]> =>
-      getHostMcpClientState().fetchToolsMemo(client),
+    (client: MCPServerConnection, ownedRefreshSeq?: number): Promise<Tool[]> =>
+      getHostMcpClientState().fetchToolsMemo(client, ownedRefreshSeq),
     {
       cache: createHostCacheProxy(
         () => getHostMcpClientState().fetchToolsMemo.cache,

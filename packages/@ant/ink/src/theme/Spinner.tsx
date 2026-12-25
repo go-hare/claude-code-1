@@ -1,4 +1,5 @@
 import React, { useContext } from 'react';
+import { isReduceMotionActive } from '../core/fullscreenUx.js';
 import { hasInkActiveSessionAls, InkHostSlot } from '../core/instances.js';
 import { useAnimationFrame } from '../hooks/use-animation-frame.js';
 import { AccessibilityContext, Box, Text } from '../index.js';
@@ -22,7 +23,7 @@ function getSpinnerPingPongFrames(): string[] {
 
 // densable Ws `Em(Ko(cr))` — settings.prefersReducedMotion. Ink cannot import
 // src settings, so the host injects the reader at startup.
-let defaultPrefersReducedMotion: () => boolean = () => false;
+let defaultPrefersReducedMotion: () => boolean = () => isReduceMotionActive(undefined);
 const spinnerReducedMotionHostSlot = new InkHostSlot<{
   getter: (() => boolean) | undefined;
 }>(() => ({ getter: undefined }));

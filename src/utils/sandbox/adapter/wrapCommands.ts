@@ -38,7 +38,9 @@ import { parseAndNormalizePemBundle } from '../../tlsCaCerts.js'
 import { getCwd } from '../../cwd.js'
 import { logForDebugging } from '../../debug.js'
 import { isENOENT } from '../../errors.js'
+import { isEnvTruthy } from '../../envUtils.js'
 import { getPlatform } from '../../platform.js'
+import { wrapMacOsSandboxedCommandWithDeathGuard } from './sessionIsolation.js'
 import { getBootstrapSessionHost, HostSlot } from '../../sessionHost.js'
 import { getSettings_DEPRECATED } from '../../settings/settings.js'
 import { recheckReadDenyAndCredentialMasksBeforeWrap } from '../readDenyRecheck.js'
@@ -188,6 +190,33 @@ export function applyMacOsSeatbeltAllowLocalPorts(
  * project, while preserving explicit subpath protection for the existing
  * repository's `.git/hooks` and `.git/config`.
  */
+function escapeRegexForSeatbeltMatch(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function isRuleAnchoredToExistingCwdGitDir(
+  trimmedLine: string,
+  cwd: string,
+): boolean {
+  const cleanCwd = cwd.replace(/\/+$/, '')
+  if (!cleanCwd) return false
+  // Match either regex-escaped cwd (as emitted by Seatbelt profile builders,
+  // e.g. `/work/my\.app\+1/\.git/(?:hooks|config)`) or literal cwd followed
+  // directly by `/.git/hooks` or `/.git/config` — with NO wildcard segment
+  // (`.*`, `[^/]*`) between `cwd` and `.git`.
+  const escapedCwdForSeatbelt = escapeRegexForSeatbeltMatch(cleanCwd)
+  const doubleEscapedCwd = escapedCwdForSeatbelt.replace(/\\/g, '\\\\')
+  const variants = [
+    escapeRegexForSeatbeltMatch(doubleEscapedCwd),
+    escapeRegexForSeatbeltMatch(escapedCwdForSeatbelt),
+    escapeRegexForSeatbeltMatch(cleanCwd),
+  ]
+  const anchoredPattern = new RegExp(
+    `(?:\\^|"|')?(?:${variants.join('|')})\\\\?/\\\\?\\.git\\\\?/(?:hooks|config)\\b`,
+  )
+  return anchoredPattern.test(trimmedLine)
+}
+
 export function applyMacOsSeatbeltAllowNewRepositories(
   wrappedCommand: string,
   allowNewRepositories: boolean | undefined,
@@ -205,8 +234,8 @@ export function applyMacOsSeatbeltAllowNewRepositories(
       /\\?\.git\/(?:hooks|config)\b/.test(trimmed) &&
       (trimmed.includes('.*') || trimmed.includes('[^/]*'))
     if (!isWildcardGitHooksOrConfig) return true
-    // Never remove a rule that is anchored specifically to the existing project's cwd
-    if (cwd && trimmed.includes(cwd)) return true
+    // Never remove a rule anchored directly to the existing project's `<cwd>/.git/{hooks,config}`
+    if (cwd && isRuleAnchoredToExistingCwdGitDir(trimmed, cwd)) return true
     return false
   })
   return filtered.join('\n')
@@ -215,6 +244,8 @@ export function applyMacOsSeatbeltAllowNewRepositories(
 /**
  * Official 2.1.346: ensure Linux/WSL wrapped commands invoke the pinned system
  * or managed `bwrap` path rather than a bare `bwrap` resolved via untrusted PATH.
+ * Uses tokenizer-based command-word matching so quoted arguments or inner user
+ * commands containing the word `bwrap` are never rewritten.
  */
 export function applyLinuxPinnedSandboxBwrapPath(
   wrappedCommand: string,
@@ -226,7 +257,47 @@ export function applyLinuxPinnedSandboxBwrapPath(
   const quotedBwrap = /[\s'"\\$`]/.test(bwrapPath)
     ? `'${bwrapPath.replace(/'/g, "'\\''")}'`
     : bwrapPath
-  return wrappedCommand.replace(/(^|\s)bwrap(?=\s)/, `$1${quotedBwrap}`)
+  const tokens = tokenizeShellCommandPreservingRaw(wrappedCommand)
+  if (tokens.length === 0) return wrappedCommand
+
+  // Walk leading command-position tokens (skipping leading `VAR=value` assignments,
+  // `env` / `exec` wrappers, and shell command separators) until we find the
+  // bwrap invocation token. Stop once we reach `-c` (inner command body).
+  let replaced = false
+  let expectCommand = true
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i]!
+    if (!expectCommand) {
+      if (
+        tok.raw === '&&' ||
+        tok.raw === '||' ||
+        tok.raw === ';' ||
+        tok.raw === '|'
+      ) {
+        expectCommand = true
+      }
+      continue
+    }
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok.value)) {
+      continue
+    }
+    if (
+      tok.value === 'env' ||
+      tok.value === 'exec' ||
+      tok.value === 'command'
+    ) {
+      continue
+    }
+    if (tok.value === 'bwrap' && tok.raw === 'bwrap') {
+      tok.raw = quotedBwrap
+      replaced = true
+      break
+    }
+    // First non-wrapper command word reached and it is not bare `bwrap`
+    expectCommand = false
+  }
+  if (!replaced) return wrappedCommand
+  return tokens.map(t => t.sep + t.raw).join('')
 }
 
 /**
@@ -1352,6 +1423,11 @@ export async function wrapWithSandbox(
       }
     } catch {
       // Fail open: CA file generation must never block sandboxed commands.
+    }
+    // Official 2.1.354 (#86): wrap macOS sandboxed commands with a parent-liveness
+    // death guard so sandboxed children terminate cleanly if Claude Code dies.
+    if (!isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_MACOS_DEATH_GUARD)) {
+      commandToWrap = wrapMacOsSandboxedCommandWithDeathGuard(commandToWrap)
     }
   }
   const wrapped = await BaseSandboxManager.wrapWithSandbox(

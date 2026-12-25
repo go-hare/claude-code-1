@@ -23,6 +23,7 @@ export type ShellProvider = {
       id: number | string
       sandboxTmpDir?: string
       useSandbox: boolean
+      rmGuardDir?: string
     },
   ): Promise<{
     commandString: string

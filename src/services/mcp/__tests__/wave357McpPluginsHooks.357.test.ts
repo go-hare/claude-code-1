@@ -85,8 +85,8 @@ import {
 } from '../mcpToolSchema.js'
 import {
   MCP_GET_REDACTED_VALUE,
-  redactMcpEnvForGet,
-  redactMcpHeadersForGet,
+  redactMcpEnvValueForGet,
+  redactMcpHeaderValueForGet,
 } from '../utils.js'
 
 const tempDirs: string[] = []
@@ -172,7 +172,7 @@ describe('Wave 2.1.346-2.1.357 Lane A3: Bundled Assets, MCP, Hooks, Plugins, Sub
 
   describe('2. claude mcp get secret redaction (2.1.346)', () => {
     test('redacts secret headers and env values while keeping non-secret values readable', () => {
-      const headers = redactMcpHeadersForGet({
+      const rawHeaders = {
         Authorization: 'Bearer sk-live-secret',
         'X-API-Key': 'key-123',
         'X-Custom-Secret': 'shh',
@@ -180,7 +180,13 @@ describe('Wave 2.1.346-2.1.357 Lane A3: Bundled Assets, MCP, Hooks, Plugins, Sub
         'X-Custom-Bearer': 'Bearer inline-token',
         'Content-Type': 'application/json',
         'X-Workspace': 'engineering',
-      })
+      }
+      const headers = Object.fromEntries(
+        Object.entries(rawHeaders).map(([k, v]) => [
+          k,
+          redactMcpHeaderValueForGet(k, v),
+        ]),
+      )
       expect(headers.Authorization).toBe(MCP_GET_REDACTED_VALUE)
       expect(headers['X-API-Key']).toBe(MCP_GET_REDACTED_VALUE)
       expect(headers['X-Custom-Secret']).toBe(MCP_GET_REDACTED_VALUE)
@@ -189,14 +195,20 @@ describe('Wave 2.1.346-2.1.357 Lane A3: Bundled Assets, MCP, Hooks, Plugins, Sub
       expect(headers['Content-Type']).toBe('application/json')
       expect(headers['X-Workspace']).toBe('engineering')
 
-      const env = redactMcpEnvForGet({
+      const rawEnv = {
         GITHUB_TOKEN: 'ghp_secret',
         API_KEY: 'sk-ant-123',
         DB_PASSWORD: 'hunter2',
         CLIENT_SECRET: 'xyz',
         NODE_ENV: 'production',
         LOG_LEVEL: 'info',
-      })
+      }
+      const env = Object.fromEntries(
+        Object.entries(rawEnv).map(([k, v]) => [
+          k,
+          redactMcpEnvValueForGet(k, v),
+        ]),
+      )
       expect(env.GITHUB_TOKEN).toBe(MCP_GET_REDACTED_VALUE)
       expect(env.API_KEY).toBe(MCP_GET_REDACTED_VALUE)
       expect(env.DB_PASSWORD).toBe(MCP_GET_REDACTED_VALUE)

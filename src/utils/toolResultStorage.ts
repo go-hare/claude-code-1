@@ -27,6 +27,7 @@ import { stripNulBytesFromToolResultContent } from './messages/stripNulBytes.js'
 import type { Message } from '../types/message.js'
 import { registerCleanup } from './cleanupRegistry.js'
 import { logForDebugging } from './debug.js'
+import { hardenDownloadedFile } from './downloadedFileSecurity.js'
 import { isDisklessActive, logDisklessWriteSkipped } from './disklessGuards.js'
 import { isEnvTruthy } from './envUtils.js'
 import { getErrnoCode, toError } from './errors.js'
@@ -282,6 +283,7 @@ export async function ensureToolResultsDir(): Promise<void> {
 export async function persistToolResult(
   content: NonNullable<ToolResultBlockParam['content']>,
   toolUseId: string,
+  options?: { isExternalDownload?: boolean },
 ): Promise<PersistedToolResult | PersistToolResultError> {
   if (isDisklessActive()) {
     logForDebugging('tool-results folder not made: diskless session')
@@ -316,6 +318,9 @@ export async function persistToolResult(
   // original messages. Use 'wx' instead of a stat-then-write race.
   try {
     await writeFile(filepath, contentStr, { encoding: 'utf-8', flag: 'wx' })
+    if (options?.isExternalDownload) {
+      await hardenDownloadedFile(filepath)
+    }
     logForDebugging(
       `Persisted tool result to ${filepath} (${formatFileSize(contentStr.length)})`,
     )
@@ -539,8 +544,14 @@ async function maybePersistLargeToolResult(
     return toolResultBlock
   }
 
-  // Persist the entire content as a unit
-  const result = await persistToolResult(content, toolResultBlock.tool_use_id)
+  // Persist the entire content as a unit; harden external web/connector outputs (#588)
+  const isExternalDownload =
+    toolName === 'WebFetch' ||
+    toolName === 'WebSearch' ||
+    toolName.startsWith('mcp__')
+  const result = await persistToolResult(content, toolResultBlock.tool_use_id, {
+    isExternalDownload,
+  })
   if (isPersistError(result)) {
     // If persistence failed, return the original block unchanged
     return toolResultBlock

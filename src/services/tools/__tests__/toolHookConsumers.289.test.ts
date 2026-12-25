@@ -9,6 +9,7 @@ import {
   buildDroppedOutputRewriteNotice,
   holdPostToolUseAbortGrace,
   isAccountMemoryHookTool,
+  isBackgroundedCommandEmptySuccess,
   isPostToolUseOutputRewriteProtected,
   POST_TOOL_USE_INTERRUPT_GRACE_MS,
 } from '../toolHooks.js'
@@ -42,6 +43,7 @@ function postHookConsumer(results: Record<string, unknown>[]) {
       createAttachmentMessage,
       holdPostToolUseAbortGrace,
       isAccountMemoryHookTool,
+      isBackgroundedCommandEmptySuccess,
       isMcpTool,
       isPostToolUseOutputRewriteProtected,
       POST_TOOL_USE_INTERRUPT_GRACE_MS,

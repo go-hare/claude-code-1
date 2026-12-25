@@ -30,6 +30,7 @@ import {
 import { verifyAndDemote } from '../dependencyResolver.js'
 import { getManagedPluginNames } from '../managedPlugins.js'
 import { filterPluginsByEngineRange } from '../pluginEngineRange.js'
+import { applyManagedPluginRedirects } from '../pluginRedirects.js'
 import { SYNCED_MARKETPLACE_NAME } from '../pluginIdentifier.js'
 import {
   ensureSyncedPluginDirsHydrated,
@@ -219,6 +220,17 @@ async function assemblePluginLoadResult(
     warnings?: PluginWarning[]
   }>,
 ): Promise<PluginLoadResult> {
+  // Official 2.1.352/2.1.353: Apply managed `pluginRedirects` before loading
+  // marketplace plugins so redirected plugins preserve enabled state and
+  // non-secret options on the target vetted plugin ID.
+  try {
+    applyManagedPluginRedirects()
+  } catch (error) {
+    logForDebugging(
+      `Failed to apply managed plugin redirects: ${error instanceof Error ? error.message : String(error)}`,
+      { level: 'warn' },
+    )
+  }
   // Load marketplace plugins and session-only plugins in parallel.
   // getInlinePlugins() is a synchronous state read with no dependency on
   // marketplace loading, so these two sources can be fetched concurrently.

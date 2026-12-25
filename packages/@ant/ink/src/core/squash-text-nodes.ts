@@ -1,4 +1,8 @@
 import type { DOMElement } from './dom.js'
+import {
+  formatHiddenCharacters,
+  isShowHiddenCharactersEnabled,
+} from './fullscreenUx.js'
 import type { TextStyles } from './styles.js'
 
 /**
@@ -31,6 +35,9 @@ export function squashTextNodesToSegments(
     }
 
     if (childNode.nodeName === '#text') {
+      const nodeText = isShowHiddenCharactersEnabled()
+        ? formatHiddenCharacters(childNode.nodeValue, true)
+        : childNode.nodeValue
       // Official 2.1.302 (#915): if the previous segment ended with a high
       // surrogate (0xD800-0xDBFF) and this text node starts with a low
       // surrogate (0xDC00-0xDFFF), merge the low surrogate onto the previous
@@ -39,14 +46,12 @@ export function squashTextNodesToSegments(
       const prev = out.at(-1)
       const splitSurrogate =
         prev !== undefined &&
-        (childNode.nodeValue.charCodeAt(0) & 0xfc00) === 0xdc00 &&
+        (nodeText.charCodeAt(0) & 0xfc00) === 0xdc00 &&
         (prev.text.charCodeAt(prev.text.length - 1) & 0xfc00) === 0xd800
       if (splitSurrogate) {
-        prev.text += childNode.nodeValue.charAt(0)
+        prev.text += nodeText.charAt(0)
       }
-      const rest = splitSurrogate
-        ? childNode.nodeValue.substring(1)
-        : childNode.nodeValue
+      const rest = splitSurrogate ? nodeText.substring(1) : nodeText
       if (rest.length > 0) {
         out.push({
           text: rest,
@@ -91,7 +96,9 @@ function squashTextNodes(node: DOMElement): string {
     }
 
     if (childNode.nodeName === '#text') {
-      text += childNode.nodeValue
+      text += isShowHiddenCharactersEnabled()
+        ? formatHiddenCharacters(childNode.nodeValue, true)
+        : childNode.nodeValue
     } else if (
       childNode.nodeName === 'ink-text' ||
       childNode.nodeName === 'ink-virtual-text'

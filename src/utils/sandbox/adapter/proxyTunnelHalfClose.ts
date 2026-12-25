@@ -12,7 +12,6 @@
  * client socket before buffered trailing bytes finish flushing to the client.
  */
 
-import type { Server as HttpServer } from 'http'
 import type { Duplex } from 'stream'
 
 export type TunnelSocket = Duplex & {
@@ -102,7 +101,9 @@ export function bridgeTunnelSocketsWithHalfClose(
  * Mark an HTTP proxy server so incoming client sockets preserve half-open
  * semantics (`allowHalfOpen = true`) during CONNECT tunnels.
  */
-export function enableHalfOpenOnProxyServer(server: HttpServer): void {
+export function enableHalfOpenOnProxyServer(server: {
+  on(event: 'connection', listener: (socket: TunnelSocket) => void): unknown
+}): void {
   const onConnection = (socket: TunnelSocket): void => {
     try {
       socket.allowHalfOpen = true

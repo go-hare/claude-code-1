@@ -1407,7 +1407,10 @@ export function getHeldOAuthRefreshPromise(): Promise<void> | null {
  * Ctrl+C at startup or external host stopping Claude right after its first answer).
  */
 export function getHeldOAuthRefreshTimeoutMs(): number {
-  if (getIsNonInteractiveSession() || isOAuthRefreshPostInFlight()) {
+  if (isOAuthRefreshPostInFlight()) {
+    return OAUTH_REFRESH_SHORT_CMD_CAP_MS
+  }
+  if (getIsNonInteractiveSession()) {
     return Math.max(
       OAUTH_REFRESH_WAIT_MS,
       OAUTH_REFRESH_SHORT_CMD_CAP_MS - process.uptime() * 1000,

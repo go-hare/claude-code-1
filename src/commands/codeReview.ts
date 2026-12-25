@@ -20,6 +20,7 @@ import type { ContentBlockParam } from '@anthropic-ai/sdk/resources/messages.js'
 import type { Command } from '../types/command.js'
 import type { ToolUseContext } from '../Tool.js'
 import { getPrintOutputFormat } from '../bootstrap/state.js'
+import { getMainLoopModel } from '../utils/model/model.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../services/analytics/growthbook.js'
 import { isBundledSkillKillSwitchOn } from '../skills/bundledSkills.js'
 import {
@@ -1089,7 +1090,24 @@ const codeReview = {
   isEnabled: () => !isBundledSkillKillSwitchOn(),
   progressMessage: 'Reviewing code...',
   contentLength: 2000,
-  formatForegroundForkResult: formatCodeReviewForegroundForkResult,
+  formatForegroundForkResult: (
+    text: string,
+    opts?: { args?: string; model?: string },
+  ): string => {
+    const storedLast = getGlobalConfig().codeReviewLastEffort
+    const lastEffort =
+      storedLast && (EFFORT_LEVELS as readonly string[]).includes(storedLast)
+        ? (storedLast as EffortLevel)
+        : undefined
+    const parsed = parseCodeReviewArgs(opts?.args ?? '', lastEffort)
+    const hideSeverities = getCodeReviewHiddenSeverities({
+      model: opts?.model ?? getMainLoopModel(),
+      level: parsed.level,
+      includeNits: parsed.includeNits,
+      includePreExisting: parsed.includePreExisting,
+    })
+    return formatCodeReviewForegroundForkResult(text, { hideSeverities })
+  },
   async getPromptForCommand(
     args: string,
     context: ToolUseContext,

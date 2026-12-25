@@ -76,6 +76,7 @@ import {
   resolveSandboxStrictAllowlist,
   shouldAllowManagedSandboxDomainsOnly,
 } from './pathPolicy.js'
+import { buildUniqueLinuxSandboxSocketPaths } from './sessionIsolation.js'
 
 function installHostSettingsSubscriptions(hostState: SandboxHostState): void {
   hostState.settingsSubscriptionCleanup?.()
@@ -279,6 +280,10 @@ export async function initialize(
       if (platForInit === 'linux' || platForInit === 'wsl') {
         hostState.srtAllowNestedUserns =
           getSrtAllowNestedUsernsEnv(settings)[SRT_ALLOW_NESTED_USERNS_ENV]
+        // Official 2.1.354 (#86): allocate collision-free PID + session + nonce
+        // Unix-domain socket paths per concurrent Linux sandbox host.
+        hostState.linuxSandboxSocketPaths ??=
+          buildUniqueLinuxSandboxSocketPaths()
       }
       const hasNetworkLists =
         (runtimeConfig.network?.allowedDomains?.length ?? 0) > 0 ||
@@ -397,6 +402,7 @@ export async function reset(): Promise<void> {
   hostState.baseCheckDependenciesMemo = undefined
   hostState.baseIsSupportedPlatformMemo = undefined
   hostState.srtAllowNestedUserns = undefined
+  hostState.linuxSandboxSocketPaths = undefined
   resetSymlinkedDenyScrubState()
   // densable mSb drops whole CFd (sessionAllowedHosts with it)
   hostState.sessionAllowedHosts.clear()

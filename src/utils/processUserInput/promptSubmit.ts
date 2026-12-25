@@ -451,6 +451,25 @@ export function framePluginPromptSubmitText(
   return text
 }
 
+function extractPromptContentBlocksForSubmitHook(
+  originalInput: string | unknown,
+  messages: SubmitResult['messages'],
+): unknown[] {
+  if (Array.isArray(originalInput) && originalInput.length > 0) {
+    return originalInput
+  }
+  const blocks: unknown[] = []
+  for (const msg of messages) {
+    if (msg.type !== 'user') continue
+    const content = (msg as { message?: { content?: unknown } }).message
+      ?.content
+    if (Array.isArray(content)) {
+      blocks.push(...content)
+    }
+  }
+  return blocks
+}
+
 /**
  * densable `yUn` — settings UserPromptSubmit over `result`.
  */
@@ -458,23 +477,34 @@ export async function runUserPromptSubmit(
   text: string,
   result: SubmitResult,
   context: ToolUseContext,
-  _originalInput?: string | unknown,
+  originalInput?: string | unknown,
   options?: {
     isCloudMidTurn?: boolean
     isCodeModeScriptOutput?: boolean
+    promptContentBlocks?: readonly unknown[]
   },
 ): Promise<UpsOutcome> {
   const appState = context.getAppState()
   let suppressOriginalPrompt = false
   let sessionTitle: string | undefined
+  const promptContentBlocks =
+    options?.promptContentBlocks ??
+    extractPromptContentBlocksForSubmitHook(originalInput, result.messages)
+  const hookOptions =
+    options?.isCodeModeScriptOutput || promptContentBlocks.length > 0
+      ? {
+          ...(options?.isCodeModeScriptOutput
+            ? { isCodeModeScriptOutput: true }
+            : {}),
+          ...(promptContentBlocks.length > 0 ? { promptContentBlocks } : {}),
+        }
+      : undefined
   for await (const hookResult of executeUserPromptSubmitHooks(
     text,
     appState.toolPermissionContext.mode,
     context,
     context.requestPrompt,
-    options?.isCodeModeScriptOutput
-      ? { isCodeModeScriptOutput: true }
-      : undefined,
+    hookOptions,
   )) {
     if (hookResult.message?.type === 'progress') {
       continue

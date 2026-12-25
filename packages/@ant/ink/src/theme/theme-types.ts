@@ -562,15 +562,15 @@ const darkTheme: Theme = {
   diffRemovedDimmed: 'rgb(105,72,77)', // Very dark red
   diffAddedWord: 'rgb(56,166,96)', // Medium green
   diffRemovedWord: 'rgb(179,89,107)', // Softer red (less intense than bright red)
-  // Agent colors
-  red_FOR_SUBAGENTS_ONLY: 'rgb(165,15,15)', // High-contrast red on light bg (2.1.348 #489)
-  blue_FOR_SUBAGENTS_ONLY: 'rgb(25,76,174)',
-  green_FOR_SUBAGENTS_ONLY: 'rgb(25,122,59)', // High-contrast green
-  yellow_FOR_SUBAGENTS_ONLY: 'rgb(125,50,0)', // High-contrast amber
-  purple_FOR_SUBAGENTS_ONLY: 'rgb(95,0,185)',
-  orange_FOR_SUBAGENTS_ONLY: 'rgb(178,76,25)',
-  pink_FOR_SUBAGENTS_ONLY: 'rgb(150,0,77)',
-  cyan_FOR_SUBAGENTS_ONLY: 'rgb(0,76,128)', // High-contrast cyan
+  // Agent colors (high-contrast on dark bg, WCAG AA >= 4.5:1 on #1e1e1e)
+  red_FOR_SUBAGENTS_ONLY: 'rgb(255,107,128)', // Bright coral red (6.09:1)
+  blue_FOR_SUBAGENTS_ONLY: 'rgb(116,174,240)', // Bright sky blue (7.19:1)
+  green_FOR_SUBAGENTS_ONLY: 'rgb(78,201,118)', // Bright green (7.89:1)
+  yellow_FOR_SUBAGENTS_ONLY: 'rgb(250,204,21)', // Bright yellow (10.89:1)
+  purple_FOR_SUBAGENTS_ONLY: 'rgb(186,152,255)', // Bright lavender (7.16:1)
+  orange_FOR_SUBAGENTS_ONLY: 'rgb(245,148,92)', // Bright orange (7.36:1)
+  pink_FOR_SUBAGENTS_ONLY: 'rgb(244,130,184)', // Bright pink (6.93:1)
+  cyan_FOR_SUBAGENTS_ONLY: 'rgb(56,205,224)', // Bright cyan (8.71:1)
   // Grove colors
   professionalBlue: 'rgb(106,155,204)',
   // Chrome colors

@@ -1001,7 +1001,14 @@ export async function* processStreamEvent(deps: {
             costUSDForPart,
             runtime.usage as unknown as BetaUsage,
             options.model,
-            anthropicCtx.sessionCostAttribution,
+            {
+              ...anthropicCtx.sessionCostAttribution,
+              messageId:
+                runtime.partialMessage?.id ??
+                attempt.envelope.currentApiMessageId ??
+                undefined,
+              requestId: runtime.streamRequestId ?? undefined,
+            },
           )
         }
       }
@@ -1354,7 +1361,14 @@ export async function* processStreamEvent(deps: {
             costUSDForStop,
             runtime.usage as unknown as BetaUsage,
             options.model,
-            anthropicCtx.sessionCostAttribution,
+            {
+              ...anthropicCtx.sessionCostAttribution,
+              messageId:
+                runtime.partialMessage?.id ??
+                attempt.envelope.currentApiMessageId ??
+                undefined,
+              requestId: runtime.streamRequestId ?? undefined,
+            },
           )
         }
         if (adaptation.serverClassifierRequest !== undefined) {

@@ -29,6 +29,10 @@ function hasAbsoluteDescendant(node: DOMElement): boolean {
   )
 }
 
+function hasHitSlopDescendant(node: DOMElement): boolean {
+  return Boolean(node.hasHitSlopDescendant)
+}
+
 function rectContains(
   rect: { x: number; y: number; width: number; height: number },
   col: number,
@@ -164,7 +168,14 @@ export function hitTest(
   if (!y) return null
   const g = rectContains(y, col, row)
   const gSlop = !g && rectContainsWithHitSlop(node, y, col, row)
-  if (!g && !gSlop && !hasAbsoluteDescendant(node)) return null
+  if (
+    !g &&
+    !gSlop &&
+    !hasAbsoluteDescendant(node) &&
+    !hasHitSlopDescendant(node)
+  ) {
+    return null
+  }
   if (!g && !gSlop) {
     const overflowX = node.style.overflowX ?? node.style.overflow
     const overflowY = node.style.overflowY ?? node.style.overflow
@@ -188,11 +199,23 @@ export function hitTest(
     const childContains = rectContains(childRect, col, row)
     const childSlop =
       !childContains && rectContainsWithHitSlop(child, childRect, col, row)
-    if (!childContains && !childSlop && !hasAbsoluteDescendant(child)) continue
+    const childHasSlopDescendant = hasHitSlopDescendant(child)
+    const childHasAbsDescendant = hasAbsoluteDescendant(child)
+    if (
+      !childContains &&
+      !childSlop &&
+      !childHasAbsDescendant &&
+      !childHasSlopDescendant
+    ) {
+      continue
+    }
     if (hit !== null && childContains) continue
     const nested = hitTest(child, col, row, depth + 1)
     if (!nested) continue
-    if (childSlop) {
+    const fromSlop =
+      childSlop ||
+      (!childContains && !childHasAbsDescendant && childHasSlopDescendant)
+    if (fromSlop) {
       if (slopHit === null) slopHit = nested
       continue
     }

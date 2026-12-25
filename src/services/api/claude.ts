@@ -37,7 +37,11 @@ import {
   isContext1mBetaRefusedForModel,
   markContext1mBetaRefusedForModel,
 } from '../../utils/betaRefusals.js'
-import { isEnvDefinedFalsy, parsePositiveEnvInt } from '../../utils/envUtils.js'
+import {
+  isEnvDefinedFalsy,
+  isEnvTruthy,
+  parsePositiveEnvInt,
+} from '../../utils/envUtils.js'
 import { checkStreamIdleSuspend } from '../../utils/firstByteWatchdog.js'
 import { captureAPIRequest } from '../../utils/log.js'
 import { createUserMessage } from '../../utils/messages.js'
@@ -749,6 +753,11 @@ async function* queryModel(
           300_000,
         )
         let byteStreamIdleTimeoutMs = STREAM_IDLE_TIMEOUT_MS
+        const isBedrockBetasOff =
+          getAPIProvider() === 'bedrock' &&
+          (!anthropicCtx.useBetas ||
+            (adaptation.lastRequestBetas?.length ?? 0) === 0 ||
+            isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS))
         try {
           const {
             isStreamWatchdogEnabled,
@@ -758,9 +767,13 @@ async function* queryModel(
             // eslint-disable-next-line @typescript-eslint/no-require-imports
             require('../../utils/streamWatchdogGates.js') as typeof import('../../utils/streamWatchdogGates.js')
           streamWatchdogEnabled = isStreamWatchdogEnabled()
-          STREAM_IDLE_TIMEOUT_MS = resolveStreamIdleTimeoutMs()
+          STREAM_IDLE_TIMEOUT_MS = resolveStreamIdleTimeoutMs(process.env, {
+            provider: getAPIProvider(),
+            betasOff: isBedrockBetasOff,
+          })
           byteStreamIdleTimeoutMs = resolveByteStreamIdleTimeoutMs({
             provider: getAPIProvider(),
+            betasOff: isBedrockBetasOff,
           })
         } catch {
           // densable optional — keep inline fallbacks above
@@ -1266,7 +1279,11 @@ async function* queryModel(
             fallbackCost,
             fallbackUsage as unknown as BetaUsage,
             options.model,
-            anthropicCtx.sessionCostAttribution,
+            {
+              ...anthropicCtx.sessionCostAttribution,
+              messageId: runtime.fallbackMessage.message.id,
+              requestId: runtime.streamRequestId ?? undefined,
+            },
           )
         }
       }

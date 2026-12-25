@@ -636,6 +636,7 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
             promptRenderEpoch,
             ...(config.gates.fastModeEnabled && {
               fastMode: appState.fastMode,
+              getFastMode: () => toolUseContext.getAppState().fastMode,
             }),
             toolChoice: undefined,
             isNonInteractiveSession:
@@ -767,6 +768,7 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
             agents: toolUseContext.options.agentDefinitions.activeAgents,
             allowedAgentTypes:
               toolUseContext.options.agentDefinitions.allowedAgentTypes,
+            customSystemPrompt: toolUseContext.options.customSystemPrompt,
             hasAppendSystemPrompt: !!toolUseContext.options.appendSystemPrompt,
             maxOutputTokensOverride,
             fetchOverride: dumpPromptsFetch,

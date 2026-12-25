@@ -1593,12 +1593,14 @@ export function getOTLPExporterConfig(
       : undefined) || process.env.OTEL_EXPORTER_OTLP_ENDPOINT
   // Official 2.1.347 (#522): Support IPv6 addresses and `user:password@` in
   // OTLP HTTP endpoints by extracting Basic auth and stripping credentials from URL.
+  let agentEndpoint = otelEndpoint
   if (isHttpProtocol && otelEndpoint) {
     const resolvedUrl = signal
       ? resolveOtlpEndpointForSignal(signal)
       : otelEndpoint
     const parsedEndpoint = parseOtlpEndpointAuth(resolvedUrl ?? otelEndpoint)
     if (parsedEndpoint) {
+      agentEndpoint = parsedEndpoint.url
       if (parsedEndpoint.authorization) {
         config.url = parsedEndpoint.url
         const prevHeaders = config.headers as
@@ -1617,6 +1619,6 @@ export function getOTLPExporterConfig(
       }
     }
   }
-  config.httpAgentOptions = createOtlpHttpAgentFactory(otelEndpoint)
+  config.httpAgentOptions = createOtlpHttpAgentFactory(agentEndpoint)
   return config
 }

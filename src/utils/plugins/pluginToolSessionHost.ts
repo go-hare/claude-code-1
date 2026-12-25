@@ -5,6 +5,7 @@
  * Bound from REPL / print headless so register can mount dynamic HTTP MCP.
  */
 import type { ScopedMcpServerConfig } from 'src/services/mcp/types.js'
+import type { Tool } from 'src/Tool.js'
 import { getBootstrapSessionHost, HostSlot } from '../sessionHost.js'
 
 export type PluginMcpRefusal =
@@ -57,6 +58,7 @@ export type PluginToolSessionHost = {
    */
   appOnlyMcpTools?: () => ReadonlyArray<{
     name: string
+    tool?: Tool
     call?: (
       args: Record<string, unknown>,
       context: unknown,
@@ -113,6 +115,7 @@ export type AppOnlyMcpToolEntry = {
   name: string
   serverName: string
   toolName: string
+  tool?: Tool
   call?: (
     args: Record<string, unknown>,
     context: unknown,

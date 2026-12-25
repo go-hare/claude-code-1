@@ -1,5 +1,5 @@
 import { feature } from 'bun:bundle';
-import { Text } from '@anthropic/ink';
+import { resolveWheelScrollAccelerationEnabled, Text } from '@anthropic/ink';
 import { OUTPUT_STYLE_CONFIG } from 'src/constants/outputStyles.js';
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -419,7 +419,7 @@ export function buildBehaviorAndIntegrationsRows(n: ConfigHkeBag, agentsState: A
           {
             id: 'wheelScrollAccelerationEnabled',
             label: 'Wheel scroll acceleration',
-            value: settingsData?.wheelScrollAccelerationEnabled ?? true,
+            value: resolveWheelScrollAccelerationEnabled(settingsData?.wheelScrollAccelerationEnabled),
             type: 'boolean' as const,
             onChange(wheelScrollAccelerationEnabled: boolean) {
               const result = F({

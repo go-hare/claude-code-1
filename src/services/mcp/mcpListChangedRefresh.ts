@@ -91,6 +91,7 @@ export function formatListChangedRefreshFailed(
 export type ToolRefreshSequenceState = {
   started: number
   applied: number
+  initialConnectSeq: number
   dirty: boolean
   pendingRefetch: boolean
   inFlight: Promise<void> | null
@@ -106,6 +107,7 @@ function getOrCreateToolRefreshState(
     state = {
       started: 0,
       applied: 0,
+      initialConnectSeq: 0,
       dirty: false,
       pendingRefetch: false,
       inFlight: null,
@@ -119,6 +121,22 @@ export function beginMcpToolRefreshSequence(connection: object): number {
   const state = getOrCreateToolRefreshState(connection)
   state.started += 1
   return state.started
+}
+
+/**
+ * Official 2.1.353 (#191): allocate and record the sequence owned by the
+ * initial connection listing so `onConnectionAttempt` only treats commits
+ * strictly newer than the initial connect sequence as superseding refreshes.
+ */
+export function beginInitialMcpToolRefreshSequence(connection: object): number {
+  const state = getOrCreateToolRefreshState(connection)
+  state.started += 1
+  state.initialConnectSeq = state.started
+  return state.started
+}
+
+export function getInitialMcpToolRefreshSequence(connection: object): number {
+  return toolRefreshSequences.get(connection)?.initialConnectSeq ?? 0
 }
 
 export function isMcpToolRefreshSuperseded(

@@ -62,7 +62,11 @@ import {
   type SessionLogResult,
 } from '../utils/sessionStorage.js';
 import { getLoadedSessionOwner } from '../utils/sessionStorage/transcriptLoader.js';
-import { resolveCurrentSessionOwner } from '../utils/sessionStorage/transcriptWriter.js';
+import {
+  resolveCurrentSessionOwner,
+  resolveExpiredClaudeAiFallbackState,
+  resolveResumedLeafUuid,
+} from '../utils/sessionStorage/transcriptWriter.js';
 import type { ThinkingConfig } from '../utils/thinking.js';
 import type { ContentReplacementRecord } from '../utils/toolResultStorage.js';
 import { validateUuid } from '../utils/uuid.js';
@@ -409,11 +413,14 @@ export function ResumeConversation({
           getLoadedSessionOwner(ownerSessionId);
         if (recordedOwner) {
           const currentOwner = resolveCurrentSessionOwner();
+          const { claudeAiLoginExpired, hasConfiguredApiKeyOrProfile } = resolveExpiredClaudeAiFallbackState();
           const ownerEval = evaluateSessionOwnerMismatch({
             sessionId: ownerSessionId,
             sessionOwner: recordedOwner,
             currentOwner,
             allowAccountSwitch,
+            claudeAiLoginExpired,
+            hasConfiguredApiKeyOrProfile,
           });
           if (ownerEval.mismatch && !ownerEval.bypassed && currentOwner) {
             const choice = await new Promise<AccountSwitchChoice>(resolve => {
@@ -532,7 +539,12 @@ export function ResumeConversation({
       });
       void updateSessionName(result.agentName);
 
-      restoreSessionMetadata(forkSession ? { ...result, worktreeSession: undefined } : result);
+      const resumedLeafUuid = resolveResumedLeafUuid(result, log.leafUuid);
+      restoreSessionMetadata(
+        forkSession
+          ? { ...result, worktreeSession: undefined, leafUuid: undefined }
+          : { ...result, ...(resumedLeafUuid ? { leafUuid: resumedLeafUuid } : {}) },
+      );
 
       if (!forkSession) {
         restoreWorktreeForResume(result.worktreeSession);

@@ -432,6 +432,8 @@ export class LogUpdate {
     // First pass: render changes to existing rows (rows < prev.screen.height)
     let needsFullReset = false
     let resetTriggerY = -1
+    let scrollbackDivergenceChecked = false
+    let scrollbackDiverged = false
     diffEach(prev.screen, next.screen, (x, y, removed, added) => {
       // Skip new rows - we'll render them directly after
       if (growing && y >= prev.screen.height) {
@@ -472,16 +474,26 @@ export class LogUpdate {
 
       // If the cell outside the viewport range has changed, we need to reset
       // because we can't move the cursor there to draw.
-      // Official 2.1.349 (#370): also reset when a previously committed row
-      // above viewportY changed while growing (e.g. API error retry or reply
-      // arriving while Ctrl+O / tall panel was open) so lines are not dropped.
+      // Official 2.1.349 (#370): during non-fullscreen growth, narrow full-reset
+      // to genuine non-append scrollback divergence (e.g. API error retry or
+      // tall overlay teardown where an unmatched multi-row scrollback block was
+      // replaced) rather than triggering on every isolated off-viewport diff.
       if (y < viewportY) {
-        if (
-          altScreen ||
-          shrinking ||
-          y >= nextViewportStartY ||
-          y < prev.screen.height
-        ) {
+        if (altScreen || shrinking || y >= nextViewportStartY) {
+          needsFullReset = true
+          resetTriggerY = y
+          return true // early exit
+        }
+        if (!scrollbackDivergenceChecked) {
+          scrollbackDivergenceChecked = true
+          if (scrollbackY > 0) {
+            const kept = this.rowsStillInScrollback(prev, next, scrollbackY)
+            scrollbackDiverged =
+              kept < scrollbackY &&
+              scrollbackY - kept >= Math.min(prev.viewport.height, 2)
+          }
+        }
+        if (scrollbackDiverged) {
           needsFullReset = true
           resetTriggerY = y
           return true // early exit

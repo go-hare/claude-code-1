@@ -42,6 +42,8 @@ import {
   isFastModeCooldown,
   isFastModeEnabled,
   isFastModeSupportedByModel,
+  isSessionFastModeDisabled,
+  setSessionFastModeDisabled,
 } from 'src/utils/fastMode.js'
 import { stripFoundryUnsupportedToolFields } from 'src/utils/foundryCapabilities.js'
 import { isMcpInstructionsDeltaEnabled } from 'src/utils/mcpInstructionsDelta.js'
@@ -181,24 +183,7 @@ const autoModeStateModule = feature('TRANSCRIPT_CLASSIFIER')
  * (OpenAI/Gemini/Grok short-circuit after this step, before Anthropic-specific
  * system prompt caching and beta latches).
  */
-/**
- * Official 2.1.354 (#60): Per-session fast-mode toggle-off latch so switching
- * fast mode off clears it immediately for the rest of the turn and for any
- * subagents spawned from this session.
- */
-const sessionFastModeDisabledSlot = new RootSessionSlot<{ disabled: boolean }>(
-  () => ({ disabled: false }),
-)
-
-export function setSessionFastModeDisabled(disabled: boolean): void {
-  sessionFastModeDisabledSlot.of(getBootstrapSession()).disabled = disabled
-}
-
-export function isSessionFastModeDisabled(): boolean {
-  return (
-    sessionFastModeDisabledSlot.peek(getBootstrapSession())?.disabled === true
-  )
-}
+export { isSessionFastModeDisabled, setSessionFastModeDisabled }
 
 export function resolveEffectiveFastModeForRequest(
   requestedFastMode: boolean | undefined,
@@ -996,6 +981,9 @@ export function prepareAnthropicRequestContext(params: {
           ...(includeSystemPromptContext
             ? {
                 systemPrompt: systemPrompt.join('\n\n'),
+                ...(options.customSystemPrompt
+                  ? { customSystemPrompt: options.customSystemPrompt }
+                  : {}),
                 ...(options.hasAppendSystemPrompt
                   ? { appendSystemPrompt: systemPrompt.at(-1) }
                   : {}),

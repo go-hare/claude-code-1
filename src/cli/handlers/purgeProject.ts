@@ -5,6 +5,7 @@
 import { closeSync, openSync } from 'fs'
 import {
   lstat,
+  open,
   readdir,
   readFile,
   readlink,
@@ -267,9 +268,12 @@ export function isExactOrSubpathOf(
 export async function readSessionCwdFromTranscript(
   transcriptPath: string,
 ): Promise<string | null> {
+  let fh: Awaited<ReturnType<typeof open>> | undefined
   try {
-    const raw = await readFile(transcriptPath, 'utf8')
-    const sample = raw.length > 32_768 ? raw.slice(0, 32_768) : raw
+    fh = await open(transcriptPath, 'r')
+    const buf = Buffer.allocUnsafe(32_768)
+    const { bytesRead } = await fh.read(buf, 0, buf.length, 0)
+    const sample = buf.toString('utf8', 0, bytesRead)
     for (const line of sample.split('\n')) {
       const trimmed = line.trim()
       if (!trimmed) continue
@@ -293,6 +297,8 @@ export async function readSessionCwdFromTranscript(
     }
   } catch {
     // unreadable transcript
+  } finally {
+    await fh?.close().catch(() => {})
   }
   return null
 }

@@ -6,6 +6,7 @@ import type * as React from 'react'
 import { getReplBridgeHandle } from '../../bridge/replBridgeHandle.js'
 import {
   getBudgetContinuationCount,
+  getCachedClaudeMdContent,
   getCurrentTurnTokenBudget,
   getMainThreadAgentId,
   getPromptRenderEpoch,
@@ -1292,7 +1293,11 @@ export type RunReplTurnDeps = {
   setAppState: SetAppState
   messagesRef: { current: MessageType[] }
   setMessages: React.Dispatch<React.SetStateAction<MessageType[]>>
-  resetLoadingState: () => void
+  resetLoadingState: (interactionMeta?: {
+    success?: boolean
+    error?: string
+    errorType?: string
+  }) => void
   setAbortController: (ac: AbortController | null) => void
   getToolUseContext: (
     messages: MessageType[],
@@ -2227,6 +2232,7 @@ export async function runReplTurn(
 
   setMainLoopBusy(true)
   let engineResult: SDKResultMessage | undefined
+  let turnError: unknown
 
   try {
     // Capture the previous tail message timestamp BEFORE appending newMessages
@@ -2330,6 +2336,7 @@ export async function runReplTurn(
         additionalDisallowedTools,
       )
     } catch (error) {
+      turnError = error
       if (feature('UDS_INBOX')) {
         pipeReturnHadErrorRef.current = true
         relayPipeMessage({
@@ -2348,7 +2355,21 @@ export async function runReplTurn(
         // while main-thread queued commands remain to avoid spinner/busy flicker.
         setMainLoopBusy(getMainThreadQueueLength() > 0)
         setLastQueryCompletionTime(turnEndMs)
-        resetLoadingState()
+        resetLoadingState(
+          turnError !== undefined
+            ? {
+                success: false,
+                error:
+                  turnError instanceof Error
+                    ? turnError.message
+                    : String(turnError),
+                errorType:
+                  turnError instanceof Error && turnError.name
+                    ? turnError.name
+                    : 'turn_error',
+              }
+            : { success: true },
+        )
         const idleRunner = getIdleCompactionRunner()
         idleRunner.recordTurnEnd(
           abortController.signal.aborted ? 'aborted' : 'completed',
@@ -2360,14 +2381,36 @@ export async function runReplTurn(
             isInteractive: true,
             getContextTokens: () =>
               tokenCountWithEstimation(messagesRef.current),
-            getFixedBaselineTokens: () =>
-              estimateFixedBaselineTokensFromSession({
-                tools: deps.store.getState().mcp?.tools,
+            getFixedBaselineTokens: () => {
+              let baselineTools:
+                | ReadonlyArray<{
+                    name?: string
+                    description?: unknown
+                    inputJSONSchema?: unknown
+                  }>
+                | undefined = deps.store.getState().mcp?.tools
+              try {
+                const ctxTools = deps.getToolUseContext(
+                  messagesRef.current,
+                  [],
+                  abortController,
+                  mainLoopModelParam,
+                ).options.tools
+                if (ctxTools && ctxTools.length > 0) {
+                  baselineTools = ctxTools
+                }
+              } catch {
+                // Fall back to MCP tools if toolUseContext cannot be built
+              }
+              return estimateFixedBaselineTokensFromSession({
+                tools: baselineTools,
                 instructionTexts: [
                   deps.customSystemPrompt,
                   deps.appendSystemPrompt,
+                  getCachedClaudeMdContent() ?? undefined,
                 ],
-              }),
+              })
+            },
           },
         )
         turnMessages = messagesRef.current

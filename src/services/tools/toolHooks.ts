@@ -630,7 +630,18 @@ export async function* runPostToolUseHooks<Input extends AnyObject, Output>(
     const rewriteProtected = isPostToolUseOutputRewriteProtected(tool)
     let rewriteNoticeYielded = false
 
-    const toolOutput = toolResponse
+    const toolOutput = isBackgroundedCommandEmptySuccess(
+      tool.name,
+      toolResponse,
+    )
+      ? ({
+          stdout: '',
+          stderr: '',
+          interrupted: false,
+          backgroundTaskId: (toolResponse as { backgroundTaskId?: string })
+            .backgroundTaskId,
+        } as unknown as Output)
+      : toolResponse
     for await (const result of executePostToolHooks(
       tool.name,
       toolUseID,

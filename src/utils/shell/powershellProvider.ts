@@ -728,11 +728,8 @@ export async function startWaitingPowerShell(
   ) {
     return false
   }
-  if (
-    opts.initialLaunch !== undefined &&
-    headStartState.lastPowerShellLaunch === undefined
-  ) {
-    headStartState.lastPowerShellLaunch = opts.initialLaunch
+  if (opts.initialLaunch !== undefined) {
+    seedInitialPowerShellHeadStartLaunch(opts.initialLaunch)
   }
   const launch = headStartState.lastPowerShellLaunch
   if (

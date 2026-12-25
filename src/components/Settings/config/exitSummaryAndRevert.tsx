@@ -1,4 +1,5 @@
 import { feature } from 'bun:bundle';
+import { resolveWheelScrollAccelerationEnabled } from '@anthropic/ink';
 import chalk from 'chalk';
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -223,14 +224,11 @@ export function collectConfigExitSummaryLines(params: {
     coveredIds.add('defaultToAgentsView');
     formattedChanges.push(`${globalConfig.defaultToAgentsView ? 'Enabled' : 'Disabled'} open agents view by default`);
   }
-  if (
-    (settingsData?.wheelScrollAccelerationEnabled ?? true) !==
-    (initialSettingsData?.wheelScrollAccelerationEnabled ?? true)
-  ) {
+  const nextWheelAccel = resolveWheelScrollAccelerationEnabled(settingsData?.wheelScrollAccelerationEnabled);
+  const initialWheelAccel = resolveWheelScrollAccelerationEnabled(initialSettingsData?.wheelScrollAccelerationEnabled);
+  if (nextWheelAccel !== initialWheelAccel) {
     coveredIds.add('wheelScrollAcceleration');
-    formattedChanges.push(
-      `${(settingsData?.wheelScrollAccelerationEnabled ?? true) ? 'Enabled' : 'Disabled'} wheel scroll acceleration`,
-    );
+    formattedChanges.push(`${nextWheelAccel ? 'Enabled' : 'Disabled'} wheel scroll acceleration`);
   }
   if (globalConfig.terminalProgressBarEnabled !== initialConfig.terminalProgressBarEnabled) {
     coveredIds.add('progressBar');

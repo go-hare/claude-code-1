@@ -2,6 +2,11 @@ import chalk from 'chalk'
 import indentString from 'indent-string'
 import { applyTextStyles, colorize } from './colorize.js'
 import type { DOMElement, DOMNode } from './dom.js'
+import {
+  computeMaxHorizontalScroll,
+  isHorizontalScrollEnabled,
+  sliceHorizontalViewport,
+} from './fullscreenUx.js'
 import getMaxWidth from './get-max-width.js'
 import { InkHostSlot } from './instances.js'
 import type { Rectangle } from './layout/geometry.js'
@@ -1642,13 +1647,19 @@ function renderNodeToOutput(
       // style re-application — output.write() parses ANSI directly into cells.
       const text = node.attributes['rawText'] as string
       if (typeof text === 'string' && text) {
-        output.write(
-          x,
-          y,
-          inheritedBackgroundColor
-            ? leftoverGsRawAnsiWrite(ctx, node, text, inheritedBackgroundColor)
-            : text,
-        )
+        let prepared = inheritedBackgroundColor
+          ? leftoverGsRawAnsiWrite(ctx, node, text, inheritedBackgroundColor)
+          : text
+        const rawScrollLeft = node.scrollLeft ?? 0
+        if (rawScrollLeft > 0 && isHorizontalScrollEnabled() && width > 0) {
+          const rawLines = prepared.split('\n')
+          const maxLeft = computeMaxHorizontalScroll(rawLines, width)
+          const clampedLeft = Math.min(rawScrollLeft, maxLeft)
+          prepared = rawLines
+            .map(l => sliceHorizontalViewport(l, clampedLeft, width))
+            .join('\n')
+        }
+        output.write(x, y, prepared)
       }
     } else if (node.nodeName === 'ink-text') {
       const segments = squashTextNodesToSegments(
@@ -1861,10 +1872,13 @@ function renderNodeToOutput(
         // culled against the visible window.
         const padTop = yogaNode.getComputedPadding(LayoutEdge.Top)
         const padBottom = yogaNode.getComputedPadding(LayoutEdge.Bottom)
+        const padLeft = yogaNode.getComputedPadding(LayoutEdge.Left)
+        const padRight = yogaNode.getComputedPadding(LayoutEdge.Right)
         const innerHeight = Math.max(
           0,
           (y2 ?? y + height) - (y1 ?? y) - padTop - padBottom,
         )
+        const innerWidth = Math.max(0, width - padLeft - padRight)
 
         const content = node.childNodes.find(c => (c as DOMElement).yogaNode) as
           | DOMElement
@@ -1876,12 +1890,15 @@ function renderNodeToOutput(
         // paddingTop), and innerHeight already subtracts padding, so
         // including it double-counts padding and inflates maxScroll.
         const scrollHeight = contentYoga?.getComputedHeight() ?? 0
+        const scrollWidth = contentYoga?.getComputedWidth() ?? 0
         // Capture previous scroll bounds BEFORE overwriting — the at-bottom
         // follow check compares against last frame's max.
         const prevScrollHeight = node.scrollHeight ?? scrollHeight
         const prevInnerHeight = node.scrollViewportHeight ?? innerHeight
         node.scrollHeight = scrollHeight
         node.scrollViewportHeight = innerHeight
+        node.scrollWidth = scrollWidth
+        node.scrollViewportWidth = innerWidth
         // Absolute screen-buffer row where the scrollable area (inside
         // padding) begins. Exposed via ScrollBoxHandle.getViewportTop() so
         // drag-to-scroll can detect when the drag leaves the scroll viewport.
@@ -2104,10 +2121,23 @@ function renderNodeToOutput(
         }
         node.scrollTopRendered = scrollTop
 
+        const maxScrollLeft = Math.max(0, scrollWidth - innerWidth)
+        const effectiveScrollLeft =
+          overflowX === 'scroll' && isHorizontalScrollEnabled()
+            ? Math.min(
+                Math.max(0, Math.floor(node.scrollLeft ?? 0)),
+                maxScrollLeft,
+              )
+            : 0
+        if (node.scrollLeft !== undefined) {
+          node.scrollLeft = effectiveScrollLeft
+        }
+
         if (content && contentYoga) {
           // Compute content wrapper's absolute render position with scroll
           // offset applied, then render its children with culling.
-          const contentX = x + contentYoga.getComputedLeft()
+          const contentX =
+            x + contentYoga.getComputedLeft() - effectiveScrollLeft
           const contentY = y + contentYoga.getComputedTop() - scrollTop
           // layoutShifted detection gap: when scrollTop moves by >= viewport
           // height (batched PageUps, fast wheel), every visible child gets

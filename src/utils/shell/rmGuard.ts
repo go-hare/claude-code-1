@@ -888,13 +888,17 @@ export async function createRmGuardStandInDir(opts?: {
     opts?.keepPaths && opts.keepPaths.length > 0
       ? opts.keepPaths.map(p => resolve(p))
       : [resolve(homedir())]
-  const script = renderRmStandInScript({
+  const renderOpts: RenderRmStandInOptions = {
     wordsPath,
     outcome,
     refuse: opts?.refuse ?? true,
     keepPaths,
     ownDir: dir,
-  })
+  }
+  const script =
+    process.platform === 'win32'
+      ? renderWindowsGitBashRmStandInScript(renderOpts)
+      : renderRmStandInScript(renderOpts)
   await writeFile(wordsPath, '', { mode: 0o600 })
   await writeFile(scriptPath, script, { mode: 0o700 })
   await chmod(scriptPath, 0o700)

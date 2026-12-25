@@ -1161,6 +1161,7 @@ export function applyConfigEnvironmentVariables(): void {
   // applying project settings so setting ANTHROPIC_BASE_URL to an LLM gateway
   // invalidates stale first-party model caches.
   const previousProviderRoute = getProviderBoundRouteSnapshot()
+  const prevConfigDir = process.env.CLAUDE_CONFIG_DIR
 
   const state = getManagedEnvHostState()
   state.appliedGlobalConfigEnv = filterSettingsEnv(
@@ -1179,6 +1180,15 @@ export function applyConfigEnvironmentVariables(): void {
 
   // densable Sz → dTd() after settings env Object.assign (policy wins merge).
   applyManagedOtelEndpointSupremacy()
+
+  // Official 2.1.353 (#198): if CLAUDE_CONFIG_DIR changed via settings.env,
+  // refresh the config-dir cache and invalidate any startup macOS keychain
+  // prefetch/cache that ran under the previous config dir.
+  if (process.env.CLAUDE_CONFIG_DIR !== prevConfigDir) {
+    getClaudeConfigHomeDir.cache?.clear?.()
+    clearKeychainCache()
+    invalidateKeychainPrefetchForConfigDirChange()
+  }
 
   // Official 2.1.327 (#436): reset provider-bound model caches if route moved.
   resetProviderBoundCachesIfMoved(previousProviderRoute)

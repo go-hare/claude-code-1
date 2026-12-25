@@ -920,7 +920,9 @@ export async function maybeResizeAndDownsampleImageBuffer(
     // error or PNG validation fails.
     if (
       errorType === ERROR_TYPE_VIPS ||
-      /corrupt|damaged|invalid|truncated|eof|bad/i.test(errorMsg)
+      /corrupt|damaged|invalid|truncated|eof|bad|premature end|zlib:\s*data error/i.test(
+        errorMsg,
+      )
     ) {
       throw new ImageResizeError(
         `Unable to process image because it appears damaged or invalid (${errorMsg}).`,

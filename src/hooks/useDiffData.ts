@@ -4,6 +4,7 @@ import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
 } from '../services/analytics/index.js'
+import { runWithCwd } from '../utils/cwd.js'
 import {
   emptyDiffHunks,
   fetchGitDiff,
@@ -83,18 +84,30 @@ type DiffFetchState = {
 export function useDiffData(
   mode: DiffFetchMode = 'uncommitted',
   revision = 0,
+  repoDir?: string,
 ): DiffData {
   const [fetched, setFetched] = useState<DiffFetchState | null>(null)
   const [loading, setLoading] = useState(true)
   const hasFetchedRef = useRef(false)
+  const prevRepoDirRef = useRef(repoDir)
 
   useEffect(() => {
     let cancelled = false
     const abort = new AbortController()
+    if (prevRepoDirRef.current !== repoDir) {
+      prevRepoDirRef.current = repoDir
+      hasFetchedRef.current = false
+      setFetched(null)
+      setLoading(true)
+    }
 
     async function loadDiffData() {
       try {
-        const statsResult = await fetchGitDiff(mode, abort.signal)
+        const runInRepo = <T>(fn: () => Promise<T>): Promise<T> =>
+          repoDir ? runWithCwd(repoDir, fn) : fn()
+        const statsResult = await runInRepo(() =>
+          fetchGitDiff(mode, abort.signal),
+        )
         if (cancelled) return
         if (statsResult === null) {
           hasFetchedRef.current = true
@@ -106,7 +119,7 @@ export function useDiffData(
         const hunksResult =
           statsResult.stats.filesCount === 0
             ? emptyDiffHunks()
-            : await fetchGitDiffHunks(nextRef, abort.signal)
+            : await runInRepo(() => fetchGitDiffHunks(nextRef, abort.signal))
         if (cancelled) return
         setFetched(prev => ({
           result: statsResult,
@@ -141,7 +154,7 @@ export function useDiffData(
       clearTimeout(timer)
       abort.abort()
     }
-  }, [mode, revision])
+  }, [mode, revision, repoDir])
 
   return useMemo(() => {
     if (!fetched) {

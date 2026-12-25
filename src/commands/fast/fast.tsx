@@ -20,6 +20,7 @@ import {
   isFastModeEnabled,
   isFastModeSupportedByModel,
   prefetchFastModeStatus,
+  setSessionFastModeDisabled,
 } from '../../utils/fastMode.js';
 import { formatDuration } from '../../utils/format.js';
 import { formatModelPricing, getOpus46CostTier } from '../../utils/modelCost.js';
@@ -67,6 +68,7 @@ export function isFastModePersistedToSettings(): boolean {
 
 function applyFastMode(enable: boolean, setAppState: (f: (prev: AppState) => AppState) => void, persist = true): void {
   clearFastModeCooldown();
+  setSessionFastModeDisabled(!enable);
   if (persist && isFastModePersistedToSettings()) {
     updateSettingsForSource('userSettings', {
       fastMode: enable ? true : undefined,
@@ -124,6 +126,7 @@ export function FastModePicker({
       const sessionSuffix = isFastModePersistedToSettings() ? '' : ' (this session only)';
       onDone(`${fastIcon} Fast mode ON${modelUpdated} · ${pricing}${sessionSuffix}`);
     } else {
+      setSessionFastModeDisabled(true);
       setAppState(prev => ({ ...prev, fastMode: false }));
       onDone(`Fast mode OFF`);
     }

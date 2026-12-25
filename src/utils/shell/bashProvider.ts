@@ -1,6 +1,12 @@
 import { spawn, type ChildProcess } from 'child_process'
 import { createHmac, randomBytes, randomUUID } from 'crypto'
-import { closeSync, ftruncateSync, openSync, writeFileSync } from 'fs'
+import {
+  closeSync,
+  ftruncateSync,
+  openSync,
+  renameSync,
+  writeFileSync,
+} from 'fs'
 import { access, open, unlink } from 'fs/promises'
 import { tmpdir as osTmpdir } from 'os'
 import { join as nativeJoin } from 'path'
@@ -27,6 +33,7 @@ import {
   hasTmuxToolBeenUsed,
 } from '../tmuxSocket.js'
 import { getShellOptionHardeningCommand } from './hardening.js'
+import { normalizePathForGitBashRmGuard } from './rmGuard.js'
 import { windowsPathToPosixPath } from '../windowsPaths.js'
 import type { ShellProvider } from './shellProvider.js'
 import {
@@ -87,6 +94,7 @@ export async function createBashShellProvider(
         sandboxTmpDir?: string
         useSandbox: boolean
         noBashEnv?: boolean
+        rmGuardDir?: string
       },
     ): ReturnType<ShellProvider['buildExecCommand']> {
       lastUseSandbox = opts.useSandbox || Boolean(opts.noBashEnv)
@@ -181,6 +189,16 @@ export async function createBashShellProvider(
       const disableExtglobCmd = getDisableExtglobCommand(shellPath)
       if (disableExtglobCmd) {
         commandParts.push(disableExtglobCmd)
+      }
+
+      // Official 2.1.347–2.1.358: prepend the runtime `rm` stand-in directory
+      // AFTER snapshot & session env sourcing so user PATH exports in the
+      // snapshot cannot shadow the guard.
+      if (opts.rmGuardDir) {
+        const rmDirForShell = isWindows
+          ? normalizePathForGitBashRmGuard(opts.rmGuardDir, 'win32')
+          : opts.rmGuardDir
+        commandParts.push(`export PATH=${quote([rmDirForShell])}:"$PATH"`)
       }
 
       // When sourcing a file with aliases, they won't be expanded in the same command line
@@ -502,9 +520,21 @@ export function buildWaitingBashBootstrapScript(): string {
     `done`,
     `[ -s "$__cc_path" ] || exit 0`,
     `IFS= read -r __cc_sig < "$__cc_path" || exit 1`,
-    `__cc_body=$(tail -n +2 "$__cc_path")`,
-    `unset __cc_path __cc_key __cc_loops __cc_sig`,
-    `eval "$__cc_body"`,
+    `__cc_sig=$(printf '%s' "$__cc_sig" | tr -d '\\r')`,
+    `__cc_calc=""`,
+    `if command -v openssl >/dev/null 2>&1; then`,
+    `  __cc_calc=$(tail -n +2 "$__cc_path" | openssl dgst -sha256 -hmac "$__cc_key" 2>/dev/null | sed 's/^.* //' | tr '[:lower:]' '[:upper:]')`,
+    `elif command -v node >/dev/null 2>&1; then`,
+    `  __cc_calc=$(tail -n +2 "$__cc_path" | __cc_key="$__cc_key" node -e "const c=require('crypto'),fs=require('fs');const d=fs.readFileSync(0);process.stdout.write(c.createHmac('sha256',process.env.__cc_key).update(d).digest('hex').toUpperCase())" 2>/dev/null)`,
+    `elif command -v bun >/dev/null 2>&1; then`,
+    `  __cc_calc=$(tail -n +2 "$__cc_path" | __cc_key="$__cc_key" bun -e "const c=require('crypto'),fs=require('fs');const d=fs.readFileSync(0);process.stdout.write(c.createHmac('sha256',process.env.__cc_key).update(d).digest('hex').toUpperCase())" 2>/dev/null)`,
+    `else`,
+    `  exit 1`,
+    `fi`,
+    `[ -n "$__cc_calc" ] && [ "$__cc_calc" = "$__cc_sig" ] || exit 1`,
+    `__cc_run=$(tail -n +2 "$__cc_path")`,
+    `unset __cc_path __cc_key __cc_loops __cc_sig __cc_calc`,
+    `eval "unset __cc_run\n$__cc_run"`,
   ].join('\n')
 }
 
@@ -524,6 +554,7 @@ export class WaitingBash {
   private errorOrExitCounted = false
   private hitWaitLimit = false
   private isHandOverFileOpen = true
+  private startupDurationRecorded = false
 
   constructor(
     taskId: string,
@@ -615,6 +646,10 @@ export class WaitingBash {
         () => false,
       )
       if (!markExists) {
+        if (!this.startupDurationRecorded) {
+          this.startupDurationRecorded = true
+          recordWindowsGitBashStartupDuration(Date.now() - this.startedAt)
+        }
         return access(this.handOverFile.path).then(
           () => true,
           () => false,
@@ -656,10 +691,26 @@ export class WaitingBash {
       )
     }
     const sig = computeBashHandOverHmac(this.handOverFile.key, script)
+    const tmpPath = `${this.handOverFile.path}.tmp`
     try {
-      // eslint-disable-next-line custom-rules/no-sync-fs -- atomic handover write to open fd
-      writeFileSync(this.handOverFile.fd, `${sig}\n${script}\n`)
+      // Close the placeholder fd before atomic temp+rename so Windows allows
+      // replacing the destination file and the waiting shell never observes a
+      // partially written handover file.
+      if (this.isHandOverFileOpen) {
+        this.isHandOverFileOpen = false
+        try {
+          // eslint-disable-next-line custom-rules/no-sync-fs -- close handover fd before atomic rename
+          closeSync(this.handOverFile.fd)
+        } catch {
+          // ignore close errors
+        }
+      }
+      // eslint-disable-next-line custom-rules/no-sync-fs -- atomic temp+rename handover write
+      writeFileSync(tmpPath, `${sig}\n${script}`, { mode: 0o600 })
+      // eslint-disable-next-line custom-rules/no-sync-fs -- atomic rename onto handover path
+      renameSync(tmpPath, this.handOverFile.path)
     } catch (err) {
+      void unlink(tmpPath).catch(() => {})
       logForDebugging(`The hand-over to a waiting Git Bash failed: ${err}`)
       this.wipeHandOverFile()
       this.state.failedWaitingBashes = MAX_FAILED_WAITING_BASHES
@@ -705,7 +756,11 @@ export class WaitingBash {
 
   private removeHandOverFiles(): void {
     this.wipeHandOverFile()
-    for (const p of [this.handOverFile.path, this.startingMarkPath]) {
+    for (const p of [
+      this.handOverFile.path,
+      `${this.handOverFile.path}.tmp`,
+      this.startingMarkPath,
+    ]) {
       void unlink(p).catch(() => {})
     }
   }

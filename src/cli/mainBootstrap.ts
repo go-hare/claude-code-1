@@ -1,5 +1,5 @@
 import { feature } from 'bun:bundle'
-import { SHOW_CURSOR } from '@anthropic/ink'
+import { isReduceMotionActive, SHOW_CURSOR } from '@anthropic/ink'
 import chalk from 'chalk'
 import { readFileSync } from 'fs'
 import { relative } from 'path'
@@ -271,7 +271,9 @@ export async function logStartupTelemetry(): Promise<void> {
     is_auto_bash_allowed_if_sandbox_enabled:
       SandboxManager.isAutoAllowBashIfSandboxedEnabled(),
     auto_updater_disabled: isAutoUpdaterDisabled(),
-    prefers_reduced_motion: getInitialSettings().prefersReducedMotion ?? false,
+    prefers_reduced_motion: isReduceMotionActive(
+      getInitialSettings().prefersReducedMotion,
+    ),
     ...getCertEnvVarTelemetry(),
   })
 }

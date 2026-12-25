@@ -32,6 +32,7 @@ import {
   type SandboxRootMoveHold,
 } from './constants.js'
 import { shouldAllowManagedSandboxDomainsOnly } from './pathPolicy.js'
+import type { UniqueLinuxSandboxPaths } from './sessionIsolation.js'
 
 function readInitialSandboxRootMoveHold(): SandboxRootMoveHold | undefined {
   const raw = process.env[RELAUNCH_SANDBOX_HOLD_ENV]
@@ -67,6 +68,7 @@ export type SandboxHostState = {
   baseCheckDependenciesMemo: SandboxDependencyCheck | undefined
   baseIsSupportedPlatformMemo: boolean | undefined
   srtAllowNestedUserns: '0' | '1' | undefined
+  linuxSandboxSocketPaths: UniqueLinuxSandboxPaths | undefined
   createdLinuxPlaceholderFiles: Set<string>
   placeholderCleanupRegistered: boolean
   gitDirSnapshotsBeforeWrap: Map<string, GitDirSnapshotEntry>
@@ -165,6 +167,7 @@ const sandboxStateByHost = new HostSlot<SandboxHostState>(() => {
     baseCheckDependenciesMemo: undefined,
     baseIsSupportedPlatformMemo: undefined,
     srtAllowNestedUserns: undefined,
+    linuxSandboxSocketPaths: undefined,
     createdLinuxPlaceholderFiles: new Set<string>(),
     placeholderCleanupRegistered: false,
     gitDirSnapshotsBeforeWrap: new Map<string, GitDirSnapshotEntry>(),

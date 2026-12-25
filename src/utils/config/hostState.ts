@@ -54,6 +54,7 @@ export type ConfigHostState = {
   configReadingAllowed: boolean
   disklessWriteChain: Promise<void>
   disklessWritePreExitFlushRegistered: boolean
+  unexpandedConfigDirWarningEmitted: boolean
 }
 
 const configStateByHost = new HostSlot<ConfigHostState>(() => ({
@@ -86,6 +87,7 @@ const configStateByHost = new HostSlot<ConfigHostState>(() => ({
   configReadingAllowed: defaultConfigReadingAllowed,
   disklessWriteChain: Promise.resolve(),
   disklessWritePreExitFlushRegistered: false,
+  unexpandedConfigDirWarningEmitted: false,
 }))
 
 export function getConfigHostState(): ConfigHostState {

@@ -3,7 +3,9 @@
  * Claude Tag configuration support and self-hosted agent proxy management
  * for self-hosted environments.
  */
-import { lstat, readFile } from 'node:fs/promises'
+import { spawn } from 'node:child_process'
+import { access, lstat, readFile } from 'node:fs/promises'
+import { constants as fsConstants } from 'node:fs'
 import { isAbsolute, resolve as pathResolve } from 'node:path'
 import { isEnvTruthy } from '../utils/envUtils.js'
 
@@ -565,6 +567,7 @@ export async function selfHostedAgentProxyCliMain(
     platform?: NodeJS.Platform
     writeOut?: (s: string) => void
     writeErr?: (s: string) => void
+    binaryPath?: string
   },
 ): Promise<number> {
   const out = opts?.writeOut ?? (s => process.stdout.write(s))
@@ -608,6 +611,9 @@ export async function selfHostedAgentProxyCliMain(
     return report.ok ? 0 : 1
   }
 
+  const configuredBin =
+    opts?.binaryPath ?? process.env.SELF_HOSTED_AGENT_PROXY_BIN
+
   if (args.command === 'run') {
     const report = await runAgentProxyDoctor(args, { platform })
     if (!report.ok) {
@@ -616,14 +622,40 @@ export async function selfHostedAgentProxyCliMain(
       }
       return 1
     }
-    out(
-      `[agent-proxy] ready (api=${args.apiUrl}, tags=${Object.keys(report.tagConfig?.tags ?? {}).length})\n`,
-    )
-    return 0
+    if (!configuredBin) {
+      errOut(
+        'claude self-hosted-agent-proxy run: standalone agent-proxy binary is not installed. Set SELF_HOSTED_AGENT_PROXY_BIN to the Linux self-hosted-agent-proxy executable path.\n',
+      )
+      return 1
+    }
+    try {
+      await access(configuredBin, fsConstants.X_OK)
+    } catch {
+      errOut(
+        `claude self-hosted-agent-proxy run: executable binary not found or not executable at ${configuredBin}.\n`,
+      )
+      return 1
+    }
+    return await new Promise<number>(resolveExit => {
+      const child = spawn(configuredBin, argv, {
+        stdio: 'inherit',
+        windowsHide: true,
+      })
+      child.once('error', spawnErr => {
+        errOut(
+          `claude self-hosted-agent-proxy run: failed to launch ${configuredBin}: ${spawnErr.message}\n`,
+        )
+        resolveExit(1)
+      })
+      child.once('exit', code => {
+        resolveExit(code ?? 1)
+      })
+    })
   }
 
-  out(
-    `claude self-hosted-agent-proxy ${args.command}: pinned for Linux (api=${args.apiUrl})\n`,
+  // `download` / `install`: fail closed rather than silently succeeding with exit 0
+  errOut(
+    `claude self-hosted-agent-proxy ${args.command}: standalone agent-proxy binary distribution is not bundled in this CLI build (api=${args.apiUrl}). Install the Linux release binary manually and set SELF_HOSTED_AGENT_PROXY_BIN.\n`,
   )
-  return 0
+  return 1
 }

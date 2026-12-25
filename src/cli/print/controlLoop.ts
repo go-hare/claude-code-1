@@ -1645,6 +1645,10 @@ export function startControlInputLoop(
                   midTurnPromptText,
                   streamCtx.getAppState().toolPermissionContext.mode,
                   hookCtx,
+                  undefined,
+                  Array.isArray(rawMidTurnContent)
+                    ? { promptContentBlocks: rawMidTurnContent }
+                    : undefined,
                 ),
               evalSignal,
             )

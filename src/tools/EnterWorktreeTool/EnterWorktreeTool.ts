@@ -117,9 +117,15 @@ export const EnterWorktreeTool = buildTool({
         const targetForScopeCheck = input.path
           ? resolve(currentCwd, input.path)
           : currentCwd
+        const additionalDirsMap =
+          deps.permissions?.()?.additionalWorkingDirectories
+        const addedDirs = additionalDirsMap
+          ? Array.from(additionalDirsMap.keys())
+          : undefined
         const runnerScopeCheck = await validateSelfHostedRunnerWorktreeScope({
           targetPath: targetForScopeCheck,
           launchRoot: getOriginalCwd(),
+          addedDirs,
         })
         if (!runnerScopeCheck.ok) {
           return {
@@ -183,9 +189,15 @@ export const EnterWorktreeTool = buildTool({
         const scopeTarget = input.path
           ? resolve(preEnterCwd, input.path)
           : preEnterCwd
+        const additionalDirsMap =
+          deps.permissions?.()?.additionalWorkingDirectories
+        const addedDirs = additionalDirsMap
+          ? Array.from(additionalDirsMap.keys())
+          : undefined
         const runnerScope = await validateSelfHostedRunnerWorktreeScope({
           targetPath: scopeTarget,
           launchRoot: launchProjectRoot,
+          addedDirs,
         })
         if (!runnerScope.ok) {
           throw new Error(runnerScope.message)

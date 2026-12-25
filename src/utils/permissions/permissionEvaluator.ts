@@ -567,28 +567,6 @@ export const evaluateToolPermission: CanUseToolFn = async (
         return allowDecision
       }
 
-      // Official 2.1.347–2.1.348 (#514, #490): honor one-shot (`ctrl+x o`) or
-      // session-scoped (`ctrl+x y` for compound `|`/`&&` commands) post-turn
-      // approval granted by the user after auto mode blocked this action.
-      const inputCommand =
-        typeof (input as { command?: unknown })?.command === 'string'
-          ? (input as { command: string }).command
-          : undefined
-      const postTurnAllowance = consumeAutoModePostTurnAllowance(
-        tool.name,
-        inputCommand,
-      )
-      if (postTurnAllowance !== null) {
-        return finalizeAutoAllow({
-          behavior: 'allow',
-          updatedInput: result.updatedInput ?? input,
-          decisionReason: {
-            type: 'mode',
-            mode: 'auto',
-          },
-        })
-      }
-
       // densable 2.1.218 W9 + ctn:
       //   v = W9(decisionReason, V => !V.classifierApprovable &&
       //         !(V.circuitBreaker !== undefined && ctn(context)))
@@ -777,6 +755,30 @@ export const evaluateToolPermission: CanUseToolFn = async (
           }
           return result
         }
+      }
+
+      // Official 2.1.347–2.1.348 (#514, #490): honor one-shot (`ctrl+x o`) or
+      // session-scoped (`ctrl+x y` for compound `|`/`&&` commands) post-turn
+      // approval ONLY AFTER safety circuit breakers, sandboxOverride,
+      // plan_mode_floor, ask_rule, org_ask_ceiling, and org connector asks.
+      const inputCommand =
+        typeof (input as { command?: unknown })?.command === 'string'
+          ? (input as { command: string }).command
+          : undefined
+      const postTurnAllowance = consumeAutoModePostTurnAllowance(
+        tool.name,
+        inputCommand,
+        input,
+      )
+      if (postTurnAllowance !== null) {
+        return finalizeAutoAllow({
+          behavior: 'allow',
+          updatedInput: result.updatedInput ?? input,
+          decisionReason: {
+            type: 'mode',
+            mode: 'auto',
+          },
+        })
       }
 
       // Official 2.1.325 #2328: in cloud sessions while plugins are still
@@ -2046,6 +2048,7 @@ export const evaluateToolPermission: CanUseToolFn = async (
             toolName: tool.name,
             toolUseId: toolUseID,
             command: cmdStr,
+            input,
             description: descStr,
             reason: classifierResult.reason,
             isStandInReason:

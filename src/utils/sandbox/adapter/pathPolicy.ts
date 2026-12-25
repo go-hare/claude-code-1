@@ -533,7 +533,10 @@ export function resolveSandboxFilesystemAskPaths(): string[] {
   return out
 }
 
-function globPatternMatchesPath(pattern: string, target: string): boolean {
+export function globPatternMatchesPath(
+  pattern: string,
+  target: string,
+): boolean {
   let out = '^'
   for (let i = 0; i < pattern.length; i++) {
     const ch = pattern[i]!
@@ -551,7 +554,38 @@ function globPatternMatchesPath(pattern: string, target: string): boolean {
       }
     } else if (ch === '?') {
       out += '[^/]'
-    } else if ('\\^$.|+()[]{}'.includes(ch)) {
+    } else if (ch === '[') {
+      // Glob character class: `[0-9]`, `[a-z]`, `[!0-9]`, `[^a-z]`
+      let j = i + 1
+      let negated = false
+      if (j < pattern.length && (pattern[j] === '!' || pattern[j] === '^')) {
+        negated = true
+        j++
+      }
+      if (j < pattern.length && pattern[j] === ']') {
+        // Literal `]` as first char in class
+        j++
+      }
+      let closeIdx = -1
+      for (let k = j; k < pattern.length; k++) {
+        if (pattern[k] === ']') {
+          closeIdx = k
+          break
+        }
+      }
+      if (closeIdx === -1) {
+        out += '\\['
+      } else {
+        const innerStart = negated ? i + 2 : i + 1
+        const rawInner = pattern.slice(innerStart, closeIdx)
+        // Escape backslashes inside character class; forbid matching `/`
+        const escapedInner = rawInner.replace(/\\/g, '\\\\')
+        out += negated
+          ? `(?!/)(?:[^${escapedInner}])`
+          : `(?!/)([${escapedInner}])`
+        i = closeIdx
+      }
+    } else if ('\\^$.|+()]{}'.includes(ch)) {
       out += `\\${ch}`
     } else {
       out += ch

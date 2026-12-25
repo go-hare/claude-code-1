@@ -1,8 +1,15 @@
 import { AsyncLocalStorage } from 'async_hooks'
 import { execFileSync, spawn, type ChildProcess } from 'child_process'
 import { constants as fsConstants, readFileSync } from 'fs'
-import { type FileHandle, mkdir, open, realpath, stat } from 'fs/promises'
-import { tmpdir } from 'os'
+import {
+  type FileHandle,
+  mkdir,
+  open,
+  readFile,
+  realpath,
+  stat,
+} from 'fs/promises'
+import { homedir, tmpdir } from 'os'
 import {
   delimiter as pathDelimiter,
   isAbsolute,
@@ -73,6 +80,7 @@ import {
   registerSandboxedChildPgid,
   unregisterSandboxedChildPgid,
 } from './sandbox/adapter/sessionIsolation.js'
+import { consumeSymlinkedDenyMovedAsideNotices } from './sandbox/symlinkedDenyScrub.js'
 import {
   getSessionEnvironmentVariables,
   invalidateSessionEnvCache,
@@ -82,11 +90,16 @@ import {
   isWindowsBashHeadStartEnabled,
   markBashCommandEnded,
   recordBashCommandLaunch,
-  recordWindowsGitBashStartupDuration,
   startWaitingBash,
   takeWaitingBash,
   type WaitingBashLaunch,
 } from './shell/bashProvider.js'
+import {
+  createRmGuardStandInDir,
+  isRmGuardSupportedForShell,
+  parseRmGuardWordsFile,
+  type RmGuardStandInHandle,
+} from './shell/rmGuard.js'
 import { getCachedPowerShellPath } from './shell/powershellDetection.js'
 import {
   createPowerShellProvider,
@@ -1008,6 +1021,48 @@ export async function exec(
     getClaudeTempDirName(),
   )
 
+  // Official 2.1.347–2.1.358: materialize the POSIX `rm` stand-in directory
+  // before building the exec command so bashProvider prepends it to PATH after
+  // sourcing the shell snapshot (and Shell.ts prepends it to spawnEnv.PATH).
+  let rmGuardHandle: RmGuardStandInHandle | undefined
+  const cleanupRmGuard = async (): Promise<void> => {
+    const handle = rmGuardHandle
+    if (!handle) return
+    rmGuardHandle = undefined
+    try {
+      const wordsRaw = await readFile(handle.wordsPath, 'utf8').catch(() => '')
+      const parsed = parseRmGuardWordsFile(wordsRaw)
+      if (parsed.events.length > 0) {
+        logForDebugging(
+          `[rmGuard] runtime rm guard recorded events: ${parsed.events.join(', ')}`,
+          { level: 'warn' },
+        )
+        logEvent('tengu_rm_guard_triggered', {
+          first_rm_seen: parsed.firstRmSeen,
+          event_count: parsed.events.length,
+        })
+      }
+    } catch {
+      // telemetry best-effort
+    }
+    await handle.cleanup()
+  }
+  if (
+    shellType === 'bash' &&
+    isRmGuardSupportedForShell({ platform: getPlatform(), shell: 'bash' }) &&
+    !isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_RM_GUARD)
+  ) {
+    rmGuardHandle = await createRmGuardStandInDir({
+      baseDir: shouldUseSandbox ? sandboxTmpDir : undefined,
+      keepPaths: provider.detached ? [resolve(homedir())] : [],
+      outcome: 'refused',
+      refuse: true,
+    }).catch(err => {
+      logForDebugging(`[rmGuard] failed to create stand-in dir: ${err}`)
+      return undefined
+    })
+  }
+
   const {
     commandString: builtCommand,
     cwdFilePath,
@@ -1016,6 +1071,7 @@ export async function exec(
     id,
     sandboxTmpDir: shouldUseSandbox ? sandboxTmpDir : undefined,
     useSandbox: shouldUseSandbox ?? false,
+    rmGuardDir: rmGuardHandle?.dir,
   })
 
   let commandString = builtCommand
@@ -1364,10 +1420,20 @@ export async function exec(
   const taskOutput = new TaskOutput(taskId, onProgress ?? null, !usePipeMode)
   let outputHandle: FileHandle | undefined
   let childProcess: ChildProcess | undefined
-  const bashSpawnStartedAt = canUseWaitingBash ? Date.now() : 0
 
   try {
     await mkdir(getTaskOutputDir(), { recursive: true })
+
+    if (rmGuardHandle && reusedWaitingBash === undefined) {
+      const curPath = spawnEnv.PATH ?? spawnEnv.Path ?? ''
+      const nextPath = curPath
+        ? `${rmGuardHandle.dir}${pathDelimiter}${curPath}`
+        : rmGuardHandle.dir
+      spawnEnv.PATH = nextPath
+      if ('Path' in spawnEnv) {
+        spawnEnv.Path = nextPath
+      }
+    }
 
     if (reusedWaitingPowerShell !== undefined) {
       childProcess = reusedWaitingPowerShell.handOver(spawnEnv, commandString)
@@ -1502,9 +1568,6 @@ export async function exec(
 
     if (canUseWaitingBash) {
       childProcess.once('exit', () => {
-        if (reusedWaitingBash === undefined && bashSpawnStartedAt > 0) {
-          recordWindowsGitBashStartupDuration(Date.now() - bashSpawnStartedAt)
-        }
         markBashCommandEnded()
         const nextTaskId = generateTaskId('local_bash')
         const nextOutputPath = new TaskOutput(nextTaskId, null, true).path
@@ -1639,6 +1702,15 @@ export async function exec(
               scrubAfterCommand: () => SandboxManager.scrubAfterCommand(),
             })
           }
+          // Official 2.1.348 (#464): consume & surface any moved-aside symlink
+          // deny notices so callers/UI know where changed files were preserved.
+          const movedNotices = consumeSymlinkedDenyMovedAsideNotices()
+          if (movedNotices.length > 0 && result) {
+            const suffix = movedNotices.join('\n')
+            result.stderr = result.stderr
+              ? `${result.stderr}\n${suffix}`
+              : suffix
+          }
         }
         // Only foreground tasks update the cwd
         if (result && !preventCwdChanges && !result.backgroundTaskId) {
@@ -1681,9 +1753,11 @@ export async function exec(
         if (childProcess && shouldDeferCwdTrackingUnlink(childProcess)) {
           childProcess.once('exit', () => {
             void unlinkCwdTrackingFile(nativeCwdFilePath)
+            void cleanupRmGuard()
           })
         } else {
           await unlinkCwdTrackingFile(nativeCwdFilePath)
+          await cleanupRmGuard()
         }
         return result
       }),
@@ -1691,6 +1765,7 @@ export async function exec(
 
     return shellCommand
   } catch (error) {
+    await cleanupRmGuard()
     // Close the fd if spawn failed (child never got its dup)
     if (outputHandle !== undefined) {
       try {

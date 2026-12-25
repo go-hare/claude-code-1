@@ -31,6 +31,8 @@ import { isBackgroundTasksDisabled as isBackgroundTasksDisabledEnv } from '../..
 import { tailFile } from '../../utils/fsOperations.js';
 import { logForDebugging } from '../../utils/debug.js';
 import { logError } from '../../utils/log.js';
+import { getBlockedHostsForToolUse } from '../../utils/permissions/blockedActionOffer.js';
+import { SandboxManager } from '../../utils/sandbox/sandbox-adapter.js';
 import { shouldSuppressForeignBackgroundShellStoppedNotice } from '../../utils/messages/attachmentNormalizer.js';
 import {
   enqueuePendingNotification,
@@ -981,6 +983,31 @@ export function interpretShellExitResult(
   return isError ? { status: 'failed', exitNote: undefined } : { status: 'completed', exitNote: message };
 }
 
+function resolveTaskSandboxBlockedSiteCount(
+  task: LocalShellTaskState | undefined,
+  toolUseId?: string,
+): number | undefined {
+  let count = task?.sandboxBlockedSiteCount ?? 0;
+  if (toolUseId) {
+    const blockedHosts = getBlockedHostsForToolUse(toolUseId);
+    if (blockedHosts.length > count) {
+      count = blockedHosts.length;
+    }
+  }
+  const cmd = task?.command;
+  if (cmd) {
+    try {
+      const violations = SandboxManager.getSandboxViolationStore().getViolationsForCommand(cmd);
+      if (violations.length > count) {
+        count = violations.length;
+      }
+    } catch {
+      // Sandbox violation store unavailable
+    }
+  }
+  return count > 0 ? count : undefined;
+}
+
 export async function enqueueShellNotification(
   taskId: string,
   description: string,
@@ -1020,15 +1047,22 @@ export async function enqueueShellNotification(
   // enqueueing to avoid sending redundant messages to the model.
   let shouldEnqueue = false;
   let claimedTask: LocalShellTaskState | undefined;
+  let resolvedBlockedSiteCount: number | undefined;
   registry.update(taskId, task => {
     if (isLocalShellTask(task)) {
-      claimedTask = task;
+      resolvedBlockedSiteCount = resolveTaskSandboxBlockedSiteCount(task, toolUseId);
+      claimedTask =
+        resolvedBlockedSiteCount !== undefined && task.sandboxBlockedSiteCount !== resolvedBlockedSiteCount
+          ? { ...task, sandboxBlockedSiteCount: resolvedBlockedSiteCount }
+          : task;
     }
     if (task.notified) {
       return task;
     }
     shouldEnqueue = true;
-    return { ...task, notified: true };
+    return isLocalShellTask(task) && resolvedBlockedSiteCount !== undefined
+      ? { ...task, sandboxBlockedSiteCount: resolvedBlockedSiteCount, notified: true }
+      : { ...task, notified: true };
   });
 
   if (!shouldEnqueue) {
@@ -1357,8 +1391,10 @@ export async function spawnShellTask(
             settledExit = interpretShellExitResult(result, task);
             cleanupFn = task.unregisterCleanup ?? cleanupFn;
 
+            const sandboxBlockedSiteCount = resolveTaskSandboxBlockedSiteCount(task, toolUseId);
             return {
               ...task,
+              ...(sandboxBlockedSiteCount !== undefined ? { sandboxBlockedSiteCount } : {}),
               status: settledExit.status,
               result: { code: result.code, interrupted: result.interrupted },
               shellCommand: null,
@@ -1598,8 +1634,10 @@ export function backgroundTask(
                 // Capture cleanup function to call outside of updater
                 cleanupFn = t.unregisterCleanup;
 
+                const sandboxBlockedSiteCount = resolveTaskSandboxBlockedSiteCount(t, toolUseId);
                 return {
                   ...t,
+                  ...(sandboxBlockedSiteCount !== undefined ? { sandboxBlockedSiteCount } : {}),
                   status: settledExit.status,
                   result: { code: result.code, interrupted: result.interrupted },
                   shellCommand: null,
@@ -1885,8 +1923,10 @@ export function backgroundExistingForegroundTask(
                 }
                 settledExit = interpretShellExitResult(result, t);
                 cleanupFn = t.unregisterCleanup;
+                const sandboxBlockedSiteCount = resolveTaskSandboxBlockedSiteCount(t, toolUseId);
                 return {
                   ...t,
+                  ...(sandboxBlockedSiteCount !== undefined ? { sandboxBlockedSiteCount } : {}),
                   status: settledExit.status,
                   result: { code: result.code, interrupted: result.interrupted },
                   shellCommand: null,

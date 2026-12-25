@@ -404,6 +404,7 @@ async function getFilesUsingGit(
   respectGitignore: boolean,
 ): Promise<string[] | null> {
   const startTime = Date.now()
+  const generation = state.cacheGeneration
   logForDebugging(`[FileIndex] getFilesUsingGit called`)
 
   // Check if we're in a git repo. findGitRoot is LRU-memoized per path.
@@ -449,7 +450,6 @@ async function getFilesUsingGit(
       )
     }
 
-    const generation = state.cacheGeneration
     // Cache tracked files for later merge with untracked (skip if cleared mid-flight)
     if (generation !== state.cacheGeneration) {
       return null

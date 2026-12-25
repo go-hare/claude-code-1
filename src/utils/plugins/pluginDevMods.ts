@@ -1463,22 +1463,6 @@ export function isRoutineDevModReloadEvent(
   return event.kind === 'reloaded' && event.refused === undefined
 }
 
-export function emitDevModReloadStatus(
-  plugin: string,
-  event: DevModReloadStatusEvent,
-): void {
-  const line = formatDevModReloadStatus(event)
-  if (line === undefined) return
-  const { recordPluginUiLog, recordPluginUiLogDebug } =
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    require('./pluginUiLog.js') as typeof import('./pluginUiLog.js')
-  if (isRoutineDevModReloadEvent(event)) {
-    recordPluginUiLogDebug(plugin, line)
-  } else {
-    recordPluginUiLog(plugin, line)
-  }
-}
-
 /** Upstream v2.1.304 `Yfo` / `Vfo` — human-readable mod status lines. */
 export function formatDevModReloadStatus(
   event: DevModReloadStatusEvent,

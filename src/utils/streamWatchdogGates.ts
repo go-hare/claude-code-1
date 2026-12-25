@@ -16,6 +16,17 @@ import { isFirstPartyAnthropicBaseUrl } from './model/providers.js'
 /** Official IAi floor — 5 minutes. */
 export const STREAM_IDLE_TIMEOUT_FLOOR_MS = 300_000
 
+/** Official 2.1.354 (#130): Bedrock streaming extended wait with betas off — 15 minutes. */
+export const BEDROCK_STREAM_IDLE_TIMEOUT_MS = 900_000
+
+function isRetryWatchdogActiveForStream(env: NodeJS.ProcessEnv): boolean {
+  const raw = env.CLAUDE_CODE_RETRY_WATCHDOG
+  if (!raw) return false
+  if (isEnvTruthy(raw)) return true
+  const parsed = Number.parseInt(raw, 10)
+  return !Number.isNaN(parsed) && parsed > 0
+}
+
 /** Official A_h — first-party byte-stream default (3 min). */
 export const BYTE_STREAM_IDLE_TIMEOUT_FIRST_PARTY_MS = 180_000
 
@@ -35,13 +46,27 @@ export function isStreamWatchdogEnabled(
 
 /**
  * Official IAi — max(env STREAM_IDLE_TIMEOUT_MS, 300_000).
+ * Official 2.1.354 (#130): streaming Bedrock requests with betas off wait up to
+ * 15 minutes when `CLAUDE_CODE_RETRY_WATCHDOG` is not set and
+ * `CLAUDE_STREAM_IDLE_TIMEOUT_MS` is not explicitly set.
  */
 export function resolveStreamIdleTimeoutMs(
   env: NodeJS.ProcessEnv = process.env,
+  opts?: { provider?: string; betasOff?: boolean },
 ): number {
   const n = Number(env.CLAUDE_STREAM_IDLE_TIMEOUT_MS)
   const parsed = Number.isFinite(n) && n > 0 ? n : 0
-  return Math.max(parsed, STREAM_IDLE_TIMEOUT_FLOOR_MS)
+  if (parsed > 0) {
+    return Math.max(parsed, STREAM_IDLE_TIMEOUT_FLOOR_MS)
+  }
+  const bedrockBetasOff =
+    opts?.provider === 'bedrock' &&
+    (opts.betasOff === true ||
+      isEnvTruthy(env.CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS))
+  if (bedrockBetasOff && !isRetryWatchdogActiveForStream(env)) {
+    return BEDROCK_STREAM_IDLE_TIMEOUT_MS
+  }
+  return STREAM_IDLE_TIMEOUT_FLOOR_MS
 }
 
 /**
@@ -162,9 +187,13 @@ export function resolveByteStreamIdleTimeoutMs(input: {
   provider: string
   env?: NodeJS.ProcessEnv
   gbTimeoutMs?: number | null
+  betasOff?: boolean
 }): number {
   const env = input.env ?? process.env
-  const streamFloor = resolveStreamIdleTimeoutMs(env)
+  const streamFloor = resolveStreamIdleTimeoutMs(env, {
+    provider: input.provider,
+    betasOff: input.betasOff,
+  })
   // Official VIo(e) -> fv(Zd(e) ? e : undefined):
   // Custom ANTHROPIC_BASE_URL makes Zd('firstParty') false, so fv(undefined)
   // keeps the 300s streamFloor unconditionally without consulting GrowthBook.

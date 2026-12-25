@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
 import { FRAME_INTERVAL_MS } from '../core/constants.js';
+import { InkHostSlot } from '../core/instances.js';
 import { useTerminalFocus } from '../hooks/use-terminal-focus.js';
 
 export type Clock = {
@@ -11,25 +12,38 @@ export type Clock = {
   /** Official #315: ensure the clock interval resumes cleanly after pause/scroll/edits. */
   resume?: () => void;
   isRunning?: () => boolean;
+  /** Per-clock scroll activity channel so separate Ink instances stay isolated. */
+  notifyScrollActivity?: () => void;
+  subscribeScrollActivity?: (listener: () => void) => () => void;
 };
 
-const scrollActivityListeners = new Set<() => void>();
+const scrollActivityHostSlot = new InkHostSlot<Set<() => void>>(() => new Set());
 
 /**
  * Official #315: notify paused viewport animations (e.g. fullscreen spinners
  * and elapsed timers) when ScrollBox scrolls or layout reflows so timers
  * scrolled away and back resume immediately.
  */
-export function notifyScrollActivity(): void {
-  for (const listener of scrollActivityListeners) {
+export function notifyScrollActivity(clock?: Clock | null): void {
+  if (clock?.notifyScrollActivity) {
+    clock.notifyScrollActivity();
+    return;
+  }
+  const listeners = scrollActivityHostSlot.peek();
+  if (!listeners) return;
+  for (const listener of listeners) {
     listener();
   }
 }
 
-export function subscribeScrollActivity(listener: () => void): () => void {
-  scrollActivityListeners.add(listener);
+export function subscribeScrollActivity(listener: () => void, clock?: Clock | null): () => void {
+  if (clock?.subscribeScrollActivity) {
+    return clock.subscribeScrollActivity(listener);
+  }
+  const listeners = scrollActivityHostSlot.of();
+  listeners.add(listener);
   return () => {
-    scrollActivityListeners.delete(listener);
+    listeners.delete(listener);
   };
 }
 
@@ -49,6 +63,7 @@ export function snapClockIntervalMs(intervalMs: number): number {
 
 export function createClock(tickIntervalMs: number): Clock {
   const subscribers = new Map<() => void, boolean>();
+  const scrollListeners = new Set<() => void>();
   let keepAliveCount = 0;
   let interval: ReturnType<typeof setInterval> | null = null;
   let activeTickIntervalMs = tickIntervalMs;
@@ -134,6 +149,17 @@ export function createClock(tickIntervalMs: number): Clock {
     },
     isRunning() {
       return interval !== null;
+    },
+    notifyScrollActivity() {
+      for (const listener of scrollListeners) {
+        listener();
+      }
+    },
+    subscribeScrollActivity(listener: () => void) {
+      scrollListeners.add(listener);
+      return () => {
+        scrollListeners.delete(listener);
+      };
     },
   };
 }

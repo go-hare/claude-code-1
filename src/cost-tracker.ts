@@ -22,7 +22,7 @@ import {
   getTotalWebSearchRequests,
   getUsageForModel,
   hasUnknownModelCost,
-  resetCostState,
+  resetCostState as bootstrapResetCostState,
   resetStateForTests,
   setCostStateForRestore,
   setHasUnknownModelCost,
@@ -47,6 +47,12 @@ import { formatDuration, formatNumber } from './utils/format.js'
 import type { FpsMetrics } from './utils/fpsTracker.js'
 import { getCanonicalName } from './utils/model/model.js'
 import { calculateUSDCost } from './utils/modelCost.js'
+import { getBootstrapSession, RootSessionSlot } from './utils/sessionRoot.js'
+
+export function resetCostState(): void {
+  bootstrapResetCostState()
+  resetCountedResponseUsage()
+}
 export {
   getTotalCostUSD as getTotalCost,
   getTotalDuration,
@@ -63,7 +69,6 @@ export {
   formatCost,
   hasUnknownModelCost,
   resetStateForTests,
-  resetCostState,
   setHasUnknownModelCost,
   getModelUsage,
   getUsageForModel,
@@ -314,18 +319,38 @@ type CountedResponseUsage = {
   cacheReadInputTokens: number
   cacheCreationInputTokens: number
   webSearchRequests: number
+  countedAdvisorCount: number
 }
 
-const countedResponseUsageBySession = new Map<
+const countedResponseUsageSlot = new RootSessionSlot<{
+  epoch: number
+  bySession: Map<string, Map<string, CountedResponseUsage>>
+}>(() => ({
+  epoch: -1,
+  bySession: new Map(),
+}))
+
+function getCountedResponseUsageBySession(): Map<
   string,
   Map<string, CountedResponseUsage>
->()
+> {
+  const session = getBootstrapSession()
+  const slot = countedResponseUsageSlot.of(session)
+  const epoch = session.costLedger.resetEpoch()
+  if (slot.epoch !== epoch) {
+    slot.bySession.clear()
+    slot.epoch = epoch
+  }
+  return slot.bySession
+}
 
 export function resetCountedResponseUsage(sessionId?: string): void {
+  const slot = countedResponseUsageSlot.peek(getBootstrapSession())
+  if (!slot) return
   if (sessionId !== undefined) {
-    countedResponseUsageBySession.delete(sessionId)
+    slot.bySession.delete(sessionId)
   } else {
-    countedResponseUsageBySession.clear()
+    slot.bySession.clear()
   }
 }
 
@@ -420,6 +445,8 @@ export function addToTotalSessionCost(
 ): number {
   let effectiveCost = cost
   let effectiveUsage: Usage = usage
+  const allAdvisorUsages = getAdvisorUsage(usage)
+  let advisorUsagesToCredit = allAdvisorUsages
 
   // Official 2.1.354 (#90): deduplicate session cost & token accumulation by
   // response messageId / requestId so repeated chunks for the same API
@@ -432,10 +459,11 @@ export function addToTotalSessionCost(
         : undefined
   if (responseKey !== undefined) {
     const sid = getSessionId()
-    let seen = countedResponseUsageBySession.get(sid)
+    const bySession = getCountedResponseUsageBySession()
+    let seen = bySession.get(sid)
     if (!seen) {
       seen = new Map()
-      countedResponseUsageBySession.set(sid, seen)
+      bySession.set(sid, seen)
     }
     const nextSnapshot: CountedResponseUsage = {
       costUSD: cost,
@@ -444,6 +472,7 @@ export function addToTotalSessionCost(
       cacheReadInputTokens: usage.cache_read_input_tokens ?? 0,
       cacheCreationInputTokens: usage.cache_creation_input_tokens ?? 0,
       webSearchRequests: usage.server_tool_use?.web_search_requests ?? 0,
+      countedAdvisorCount: allAdvisorUsages.length,
     }
     const prev = seen.get(responseKey)
     if (prev) {
@@ -465,13 +494,15 @@ export function addToTotalSessionCost(
         0,
         nextSnapshot.webSearchRequests - prev.webSearchRequests,
       )
+      advisorUsagesToCredit = allAdvisorUsages.slice(prev.countedAdvisorCount)
       if (
         deltaCost === 0 &&
         deltaIn === 0 &&
         deltaOut === 0 &&
         deltaCacheRead === 0 &&
         deltaCacheCreate === 0 &&
-        deltaWebSearch === 0
+        deltaWebSearch === 0 &&
+        advisorUsagesToCredit.length === 0
       ) {
         return 0
       }
@@ -490,6 +521,10 @@ export function addToTotalSessionCost(
         webSearchRequests: Math.max(
           prev.webSearchRequests,
           nextSnapshot.webSearchRequests,
+        ),
+        countedAdvisorCount: Math.max(
+          prev.countedAdvisorCount,
+          allAdvisorUsages.length,
         ),
       })
       effectiveCost = deltaCost
@@ -600,31 +635,41 @@ export function addToTotalSessionCost(
     type: 'cacheCreation',
   })
 
-  // Official 2.1.333 (#186): emit `session.measure` with cost and promptCache status.
+  // Official 2.1.333 (#186) + 2.1.347 (#549): emit `session.measure` with cost
+  // and promptCache status, omitting `promptCache` for advisor sub-calls so
+  // advisor turns never clobber the main thread's prompt cache warmth state.
+  const isAdvisorSubCall = attribution?.isAdvisorSubCall === true
   const cacheReadTokens = effectiveUsage.cache_read_input_tokens ?? 0
   const cacheCreateTokens = effectiveUsage.cache_creation_input_tokens ?? 0
   const cacheWarm = cacheReadTokens > 0 || cacheCreateTokens > 0
   const ttlMs =
     attribution?.intendedPromptCacheTtl === '1h' ? 3_600_000 : 300_000
+  const measureTopics: Array<'cost' | 'promptCache'> = isAdvisorSubCall
+    ? ['cost']
+    : ['cost', 'promptCache']
   void import('./utils/plugins/functionHooks/promptAndSession.js')
     .then(({ dispatchSessionMeasure }) =>
-      dispatchSessionMeasure(['cost', 'promptCache'], {
+      dispatchSessionMeasure(measureTopics, {
         cost: {
           usd: effectiveCost,
           model,
           inputTokens: effectiveUsage.input_tokens,
           outputTokens: effectiveUsage.output_tokens,
         },
-        promptCache: {
-          isWarm: cacheWarm,
-          ...(cacheWarm ? { expiresAt: Date.now() + ttlMs } : {}),
-        },
+        ...(!isAdvisorSubCall
+          ? {
+              promptCache: {
+                isWarm: cacheWarm,
+                ...(cacheWarm ? { expiresAt: Date.now() + ttlMs } : {}),
+              },
+            }
+          : {}),
       }),
     )
     .catch(() => {})
 
   let totalCost = effectiveCost
-  for (const advisorUsage of getAdvisorUsage(effectiveUsage)) {
+  for (const advisorUsage of advisorUsagesToCredit) {
     const advisorCost = calculateUSDCost(advisorUsage.model, advisorUsage)
     logEvent('tengu_advisor_tool_token_usage', {
       advisor_model:

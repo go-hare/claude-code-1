@@ -420,24 +420,6 @@ export async function glob(
     }
     return { files: [], truncated: false }
   }
-  // Official 2.1.353 (#203): validateInput skips stat on UNC/network/WSL paths
-  // before permission approval to avoid NTLM leaks. After approval, check that
-  // the path exists so non-existent network/WSL folders error instead of
-  // returning "No files found".
-  if (searchDir.startsWith('\\\\') || searchDir.startsWith('//')) {
-    try {
-      const stats = await getFsImplementation().stat(searchDir)
-      if (!stats.isDirectory()) {
-        throw new Error(`Path is not a directory: ${searchDir}`)
-      }
-    } catch (e: unknown) {
-      if (isENOENT(e)) {
-        throw new Error(`Directory does not exist: ${searchDir}`)
-      }
-      throw e
-    }
-  }
-
   // Official 2.1.334 (#514): strip leading `./` from relative glob patterns.
   const normalizedPattern = normalizeLeadingDotSlashGlob(searchPattern, root)
 
@@ -460,6 +442,23 @@ export async function glob(
   let absolutePaths: string[]
   let timedOut = false
   try {
+    // Official 2.1.353 (#203): validateInput skips stat on UNC/network/WSL paths
+    // before permission approval to avoid NTLM leaks. After approval, check that
+    // the path exists inside try/finally so `root` is always closed on error.
+    if (searchDir.startsWith('\\\\') || searchDir.startsWith('//')) {
+      try {
+        const stats = await getFsImplementation().stat(searchDir)
+        if (!stats.isDirectory()) {
+          throw new Error(`Path is not a directory: ${searchDir}`)
+        }
+      } catch (e: unknown) {
+        if (isENOENT(e)) {
+          throw new Error(`Directory does not exist: ${searchDir}`)
+        }
+        throw e
+      }
+    }
+
     await root.recheckBeforeSpawn()
     for (const pattern of compileReadDenyRgGlobs(toolPermissionContext, root)) {
       baseArgs.push('--glob', pattern)

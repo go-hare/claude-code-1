@@ -22,7 +22,6 @@ import {
 } from 'src/utils/git.js'
 import type { PermissionResult } from 'src/utils/permissions/PermissionResult.js'
 import type { PermissionMode } from 'src/types/permissions.js'
-import { isAutoModeActive } from 'src/utils/permissions/autoModeState.js'
 import { getPlatform } from 'src/utils/platform.js'
 import { SandboxManager } from 'src/utils/sandbox/sandbox-adapter.js'
 import {
@@ -2451,25 +2450,22 @@ export function checkReadOnlyConstraints(
  *
  * Exceptions:
  * - Remote sessions (`CLAUDE_CODE_REMOTE`).
- * - Auto mode (`permissionMode === 'auto'` or `isAutoModeActive()`): auto mode
- *   handles safety classification without forcing a manual ask prompt.
  * - Repository top folder itself matches `originalCwd`, persisted trust
  *   (`isPathTrusted`), or an explicit CLI `--add-dir` (e.g. `--add-dir ~` if
  *   the repository top folder is the user's home directory).
+ *
+ * NOTE: Do NOT exempt auto mode here — returning `undefined` causes
+ * `checkReadOnlyConstraints()` to return `allow` unconditionally, bypassing
+ * both the permission prompt AND the auto-mode classifier. Returning the
+ * untrusted-repo reason causes `passthrough` so auto mode classifies the
+ * command safely (and default mode asks).
  */
 export function checkReadOnlyGitRepositoryTrust(
   cwd: string = getCwd(),
   originalCwd: string = getOriginalCwd(),
-  options?: { permissionMode?: PermissionMode },
+  _options?: { permissionMode?: PermissionMode },
 ): string | undefined {
   if (isEnvTruthy(process.env.CLAUDE_CODE_REMOTE)) {
-    return undefined
-  }
-  const effectiveAutoMode =
-    options?.permissionMode !== undefined
-      ? options.permissionMode === 'auto'
-      : isAutoModeActive()
-  if (effectiveAutoMode) {
     return undefined
   }
   const fs = getFsImplementation()

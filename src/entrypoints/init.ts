@@ -85,6 +85,7 @@ import { getBootstrapSessionHost, HostSlot } from '../utils/sessionHost.js'
 import { initUser } from '../utils/user.js'
 import { initLangfuse, shutdownLangfuse } from '../services/langfuse/index.js'
 import {
+  isReduceMotionActive,
   registerSystemThemeMirror,
   setAppCallbacks,
   setSpinnerReducedMotionGetter,
@@ -435,10 +436,10 @@ export const init = memoizePerHost(async (): Promise<void> => {
         ),
       isShutdownCommitted: isShuttingDown,
     })
-    // densable Ws `Em(Ko(cr))` — LoadingState spinner honors prefersReducedMotion.
+    // densable Ws `Em(Ko(cr))` — LoadingState spinner honors prefersReducedMotion + OS Reduce Motion.
     const { getInitialSettings } = await import('../utils/settings/settings.js')
-    setSpinnerReducedMotionGetter(
-      () => getInitialSettings().prefersReducedMotion === true,
+    setSpinnerReducedMotionGetter(() =>
+      isReduceMotionActive(getInitialSettings().prefersReducedMotion),
     )
     logForDiagnosticsNoPII('info', 'init_configs_enabled', {
       duration_ms: Date.now() - configsStart,

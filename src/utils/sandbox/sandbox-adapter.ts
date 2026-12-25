@@ -56,7 +56,10 @@ import {
   spawnSandboxedOnWindows,
   wouldSetAsideSandboxRequirementInHostedWorker,
 } from './adapter/diagnostics.js'
-import { markHostedToolContainer } from './adapter/hostState.js'
+import {
+  getSandboxHostState,
+  markHostedToolContainer,
+} from './adapter/hostState.js'
 import {
   addSessionAllowedHost,
   cleanupAfterCommand,
@@ -430,8 +433,12 @@ export const SandboxManager: ISandboxManager = {
   getEnableWeakerNestedSandbox: BaseSandboxManager.getEnableWeakerNestedSandbox,
   getProxyPort: BaseSandboxManager.getProxyPort,
   getSocksProxyPort: BaseSandboxManager.getSocksProxyPort,
-  getLinuxHttpSocketPath: BaseSandboxManager.getLinuxHttpSocketPath,
-  getLinuxSocksSocketPath: BaseSandboxManager.getLinuxSocksSocketPath,
+  getLinuxHttpSocketPath: () =>
+    BaseSandboxManager.getLinuxHttpSocketPath() ??
+    getSandboxHostState().linuxSandboxSocketPaths?.httpSocketPath,
+  getLinuxSocksSocketPath: () =>
+    BaseSandboxManager.getLinuxSocksSocketPath() ??
+    getSandboxHostState().linuxSandboxSocketPaths?.socksSocketPath,
   waitForNetworkInitialization: BaseSandboxManager.waitForNetworkInitialization,
   getSandboxViolationStore: BaseSandboxManager.getSandboxViolationStore,
   annotateStderrWithSandboxFailures,
@@ -543,6 +550,7 @@ export {
   isSandboxAdminMandated,
   isSandboxFilesystemDisabledLockedByManaged,
   maskCredentialInjectionWarning,
+  globPatternMatchesPath,
   matchSandboxFilesystemAskPath,
   mergeSandboxCredentialsForRuntime,
   precreateMissingLinuxAddDirs,

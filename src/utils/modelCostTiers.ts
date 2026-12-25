@@ -13,6 +13,7 @@ import {
   CLAUDE_OPUS_4_8_CONFIG,
   CLAUDE_OPUS_4_CONFIG,
   CLAUDE_OPUS_5_5_CONFIG,
+  CLAUDE_OPUS_5_6_CONFIG,
   CLAUDE_OPUS_5_CONFIG,
   CLAUDE_SONNET_4_5_CONFIG,
   CLAUDE_SONNET_4_6_CONFIG,
@@ -196,7 +197,9 @@ export function getFastModeCostTier(
     return COST_TIER_16_80
   }
   if (
-    shortName === firstPartyNameToCanonical(CLAUDE_OPUS_5_5_CONFIG.firstParty)
+    shortName ===
+      firstPartyNameToCanonical(CLAUDE_OPUS_5_5_CONFIG.firstParty) ||
+    shortName === firstPartyNameToCanonical(CLAUDE_OPUS_5_6_CONFIG.firstParty)
   ) {
     return COST_TIER_8_40
   }

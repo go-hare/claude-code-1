@@ -215,6 +215,32 @@ export function formatCodeReviewFindings(
 }
 
 /**
+ * Official 2.1.348 / 2.1.352 (#341 / #495): fallback severity filter for
+ * `/code-review` when invoked via a command object that does not carry its own
+ * `formatForegroundForkResult` hook.
+ */
+export function resolveFallbackCodeReviewHiddenSeverities(
+  args: string,
+  model: string | undefined,
+): CodeReviewSeverity[] {
+  const lowerModel = (model ?? '').toLowerCase()
+  const isFableOrOpus55Plus =
+    lowerModel.includes('fable') ||
+    /claude-opus-(?:5-(?:[5-9]|\d{2,})|[6-9]|\d{2,})/.test(lowerModel)
+  if (!isFableOrOpus55Plus) return []
+  const tokens = args.trim().split(/\s+/).filter(Boolean)
+  if (tokens.some(t => t.toLowerCase() === 'max')) return []
+  const hidden: CodeReviewSeverity[] = []
+  if (!tokens.includes('--include-nits')) {
+    hidden.push('nit')
+  }
+  if (!tokens.includes('--include-pre-existing')) {
+    hidden.push('pre_existing')
+  }
+  return hidden
+}
+
+/**
  * Official `Jt` (2.1.328 #665) — `formatForegroundForkResult` hook for
  * `/code-review`. Leaves `--output-format text|json` untouched; otherwise
  * renders JSON findings (bare array or fenced `json` block) into the

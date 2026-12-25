@@ -385,6 +385,7 @@ export {
   isReduceMotionActive,
   isShowHiddenCharactersEnabled,
   matchEffortAdjustKey,
+  resetOsReduceMotionCacheForTests,
   resolveWheelScrollAccelerationEnabled,
   sliceHorizontalViewport,
   stepEffortLevel,

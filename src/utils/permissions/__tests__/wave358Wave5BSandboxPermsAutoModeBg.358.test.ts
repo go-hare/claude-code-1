@@ -772,6 +772,7 @@ describe('Wave 5B (2.1.346–2.1.358): Sandbox, Permissions, Auto Mode & Bg Resi
             {
               type: 'tool_result',
               tool_use_id: 'tu_bash',
+              is_error: true,
               content: `${REJECT_MESSAGE_WITH_REASON_PREFIX}Use bun test instead of npm test`,
             },
           ],
@@ -786,6 +787,7 @@ describe('Wave 5B (2.1.346–2.1.358): Sandbox, Permissions, Auto Mode & Bg Resi
             {
               type: 'tool_result',
               tool_use_id: 'tu_plan',
+              is_error: true,
               content: '[Plan Rejected] Keep the existing database schema',
             },
           ],
@@ -831,6 +833,7 @@ describe('Wave 5B (2.1.346–2.1.358): Sandbox, Permissions, Auto Mode & Bg Resi
       extractUserIntentFromToolResult(
         {
           tool_use_id: 'tu_sub',
+          is_error: true,
           content: `${SUBAGENT_REJECT_MESSAGE_WITH_REASON_PREFIX}Only edit files in src/ui/`,
         },
         undefined,
@@ -840,6 +843,7 @@ describe('Wave 5B (2.1.346–2.1.358): Sandbox, Permissions, Auto Mode & Bg Resi
       extractUserIntentFromToolResult(
         {
           tool_use_id: 'tu_plan2',
+          is_error: true,
           content: `${PLAN_REJECTION_PREFIX}Step 1\n\nUser feedback:\nSplit into two PRs`,
         },
         undefined,

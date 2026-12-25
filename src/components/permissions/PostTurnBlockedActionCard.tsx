@@ -99,7 +99,24 @@ export function buildPostTurnBlockedApprovalEffect(
       refreshSandboxConfig: false,
     };
   }
-  const destination = decision === 'session' || offer.isCompoundWithPipeOrAnd ? 'session' : 'localSettings';
+  // Strictly honor `offer.canAlwaysAllow` and `offer.canAllowForSession` (#514/#490):
+  // never persist to localSettings when `canAlwaysAllow` is false or command is compound.
+  let destination: 'localSettings' | 'session' | null = null;
+  if (decision === 'always') {
+    if (offer.canAlwaysAllow && !offer.isCompoundWithPipeOrAnd) {
+      destination = 'localSettings';
+    } else if (offer.canAllowForSession) {
+      destination = 'session';
+    }
+  } else if (decision === 'session' && offer.canAllowForSession) {
+    destination = 'session';
+  }
+  if (destination === null) {
+    return {
+      persistToSettings: false,
+      refreshSandboxConfig: false,
+    };
+  }
   return {
     permissionUpdate: {
       type: 'addRules',
@@ -279,14 +296,35 @@ export function PostTurnBlockedActionCard({
     [onApplyPermissionUpdate, onRetryWithPrompt],
   );
 
+  const allowYDecision: 'always' | 'session' | null = (() => {
+    if (!currentOffer) return null;
+    if (currentOffer.kind === 'sandbox_site') {
+      return currentOffer.managedDomainsOnly ? null : 'always';
+    }
+    if (currentOffer.isCompoundWithPipeOrAnd) {
+      return currentOffer.canAllowForSession ? 'session' : null;
+    }
+    if (currentOffer.canAlwaysAllow) return 'always';
+    if (currentOffer.canAllowForSession) return 'session';
+    return null;
+  })();
+
   useKeybinding('permissionPrompt:allowBlockedOnce', () => handleDecision('once'), {
     context: 'Chat',
     isActive: active,
   });
-  useKeybinding('permissionPrompt:allowBlockedAlways', () => handleDecision('always'), {
-    context: 'Chat',
-    isActive: active,
-  });
+  useKeybinding(
+    'permissionPrompt:allowBlockedAlways',
+    () => {
+      if (allowYDecision !== null) {
+        handleDecision(allowYDecision);
+      }
+    },
+    {
+      context: 'Chat',
+      isActive: active && allowYDecision !== null,
+    },
+  );
   useKeybinding('permissionPrompt:denyBlocked', () => handleDecision('deny'), { context: 'Chat', isActive: active });
 
   if (!active || !currentOffer) {

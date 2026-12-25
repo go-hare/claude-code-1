@@ -1,3 +1,4 @@
+import { onSessionSwitch } from '../../bootstrap/state.js'
 import { summarizePromptCache } from '../../commands/cost/promptCacheTracker.js'
 import { logEvent } from '../../services/analytics/index.js'
 import { currentLimits } from '../../services/claudeAiLimits.js'
@@ -261,14 +262,7 @@ export function checkIdleCompactionEligibility(
       Number.isFinite(ctx.lastCompactedTokensAfter) &&
       ctx.lastCompactedTokensAfter > 0 &&
       contextTokens - ctx.lastCompactedTokensAfter <
-        Math.max(minSavings, IDLE_COMPACT_FLOOR_MIN_TOKENS)) ||
-    (typeof ctx.lastCompactionSavedTokens === 'number' &&
-      Number.isFinite(ctx.lastCompactionSavedTokens) &&
-      ctx.lastCompactionSavedTokens < minSavings &&
-      typeof ctx.lastCompactedTokensAfter === 'number' &&
-      Number.isFinite(ctx.lastCompactedTokensAfter) &&
-      contextTokens - ctx.lastCompactedTokensAfter <
-        IDLE_COMPACT_FLOOR_MIN_TOKENS)
+        Math.max(minSavings, IDLE_COMPACT_FLOOR_MIN_TOKENS))
   ) {
     return 'small'
   }
@@ -669,3 +663,10 @@ const idleCompactionRunnerBySession = new RootSessionSlot<IdleCompactionRunner>(
 export function getIdleCompactionRunner(): IdleCompactionRunner {
   return idleCompactionRunnerBySession.of(getBootstrapSession())
 }
+
+onSessionSwitch(
+  () => {
+    getIdleCompactionRunner().resetCompactionBaseline()
+  },
+  { scope: 'global' },
+)

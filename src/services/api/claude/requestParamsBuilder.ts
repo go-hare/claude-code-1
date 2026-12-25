@@ -177,21 +177,29 @@ export function createParamsFromContext(deps: {
   } = deps
 
   return (retryContext: RetryContext): BetaMessageStreamParams => {
+    const optionalApiFeaturesDisabled =
+      getOptionalApiFeaturesDisabledUntilClear()
     const isBetaRejectedForRequest = (header: string): boolean =>
-      state.rejectedBetas?.has(header) === true || isStickyBetaRejected(header)
+      optionalApiFeaturesDisabled ||
+      state.rejectedBetas?.has(header) === true ||
+      isStickyBetaRejected(header)
 
     const omitContext1mBeta =
+      optionalApiFeaturesDisabled ||
       (state.context1mBetaRetryPhase !== 'idle' &&
         state.context1mBetaRetryPhase !== 'spent') ||
       isContext1mBetaRefusedForModel(retryContext.model)
-    let betasParams = state.betas.filter(
-      b =>
-        (b !== CONTEXT_1M_BETA_HEADER || !omitContext1mBeta) &&
-        state.rejectedBetas?.has(b) !== true,
-    )
+    let betasParams = optionalApiFeaturesDisabled
+      ? []
+      : state.betas.filter(
+          b =>
+            (b !== CONTEXT_1M_BETA_HEADER || !omitContext1mBeta) &&
+            state.rejectedBetas?.has(b) !== true,
+        )
 
     // Append 1M beta dynamically for the Sonnet 1M experiment.
     if (
+      !optionalApiFeaturesDisabled &&
       !omitContext1mBeta &&
       state.context1mBetaRetryPhase === 'idle' &&
       !betasParams.includes(CONTEXT_1M_BETA_HEADER) &&
@@ -202,7 +210,7 @@ export function createParamsFromContext(deps: {
 
     // For Bedrock, include model-based betas (no tool search header — self-built search)
     const bedrockBetas =
-      getAPIProvider() === 'bedrock'
+      !optionalApiFeaturesDisabled && getAPIProvider() === 'bedrock'
         ? getBedrockExtraBodyParamsBetas(retryContext.model).filter(
             b =>
               !state.strippedBedrockBetas.has(b) &&
@@ -211,19 +219,24 @@ export function createParamsFromContext(deps: {
         : []
     state.lastRequestBedrockBetas = bedrockBetas
     const extraBodyParams = getExtraBodyParams(bedrockBetas)
+    if (optionalApiFeaturesDisabled) {
+      delete extraBodyParams.anthropic_beta
+      state.effort = undefined
+    }
     const provider = getAPIProvider()
     const isBedrock = provider === 'bedrock'
     // densable Joe @184955815 / @184955861 / @184956555 / @184957363
-    copyBetaHeaderToExtraBody(
-      extraBodyParams,
-      THINKING_TOKEN_COUNT_BETA_HEADER,
-      isBedrock && betasParams.includes(THINKING_TOKEN_COUNT_BETA_HEADER),
-    )
+    if (!optionalApiFeaturesDisabled) {
+      copyBetaHeaderToExtraBody(
+        extraBodyParams,
+        THINKING_TOKEN_COUNT_BETA_HEADER,
+        isBedrock && betasParams.includes(THINKING_TOKEN_COUNT_BETA_HEADER),
+      )
+    }
     // densable `$h` — sticky-send Gv when the classifier compositor is on.
-    const allowsDangerousToolUseBeta = modelAllowsDangerousToolUseBeta(
-      provider,
-      resolvedModel,
-    )
+    const allowsDangerousToolUseBeta =
+      !optionalApiFeaturesDisabled &&
+      modelAllowsDangerousToolUseBeta(provider, resolvedModel)
     const classifierContext =
       options.serverClassifier === true &&
       options.autoModeServerContext !== undefined
@@ -250,22 +263,27 @@ export function createParamsFromContext(deps: {
     ) {
       betasParams.push(DANGEROUS_TOOL_USE_BETA_HEADER)
     }
-    copyBetaHeaderToExtraBody(
-      extraBodyParams,
-      DANGEROUS_TOOL_USE_BETA_HEADER,
-      isBedrock && betasParams.includes(DANGEROUS_TOOL_USE_BETA_HEADER),
-    )
-    copyBetaHeaderToExtraBody(
-      extraBodyParams,
-      THINKING_BINDING_CONTROLS_BETA_HEADER,
-      isBedrock,
-    )
+    if (!optionalApiFeaturesDisabled) {
+      copyBetaHeaderToExtraBody(
+        extraBodyParams,
+        DANGEROUS_TOOL_USE_BETA_HEADER,
+        isBedrock && betasParams.includes(DANGEROUS_TOOL_USE_BETA_HEADER),
+      )
+      copyBetaHeaderToExtraBody(
+        extraBodyParams,
+        THINKING_BINDING_CONTROLS_BETA_HEADER,
+        isBedrock,
+      )
+    }
 
     const outputConfig: BetaOutputConfig = {
       ...((extraBodyParams.output_config as BetaOutputConfig) ?? {}),
     }
 
-    if (state.rejectedBetas?.has(EFFORT_BETA_HEADER) !== true) {
+    if (
+      !optionalApiFeaturesDisabled &&
+      state.rejectedBetas?.has(EFFORT_BETA_HEADER) !== true
+    ) {
       configureEffortParams(
         state.effort,
         outputConfig,
@@ -274,7 +292,7 @@ export function createParamsFromContext(deps: {
         options.model,
       )
     }
-    if (isEffortUnsupported(options.model)) {
+    if (optionalApiFeaturesDisabled || isEffortUnsupported(options.model)) {
       delete (outputConfig as { effort?: unknown }).effort
     }
 
@@ -595,14 +613,18 @@ export function createParamsFromContext(deps: {
     }
 
     // Get API context management strategies if enabled (official SUn + idle-gated zjn)
-    const contextManagement = getAPIContextManagement({
-      hasThinking,
-      isRedactThinkingActive: betasParams.includes(REDACT_THINKING_BETA_HEADER),
-      clearAllThinking: false,
-      model: options.model,
-      messages,
-      disableClearToolUses: state.clearToolUsesDisabledForRequest,
-    })
+    const contextManagement = optionalApiFeaturesDisabled
+      ? undefined
+      : getAPIContextManagement({
+          hasThinking,
+          isRedactThinkingActive: betasParams.includes(
+            REDACT_THINKING_BETA_HEADER,
+          ),
+          clearAllThinking: false,
+          model: options.model,
+          messages,
+          disableClearToolUses: state.clearToolUsesDisabledForRequest,
+        })
     state.lastSentClearToolUses =
       contextManagement?.edits.some(
         edit => edit.type === 'clear_tool_uses_20250919',
@@ -777,7 +799,9 @@ export function createParamsFromContext(deps: {
       // densable optional when helpers unavailable
     }
     const sendBetasWithFallback =
-      useBetas && (!simulateProxy || requestBetas.length > 0)
+      useBetas &&
+      !optionalApiFeaturesDisabled &&
+      (!simulateProxy || requestBetas.length > 0)
 
     const resolvedTools = replaceRefusedToolSchemas(
       allTools,

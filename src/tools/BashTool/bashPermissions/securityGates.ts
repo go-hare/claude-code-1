@@ -648,44 +648,117 @@ export function checkSandboxFilesystemAskPaths(
   }
   const command = input.command
   const parsed = tryParseShellCommand(command)
-  const rawTokens: string[] = []
+  // Split into subcommand token groups so we can track `cd <dir>` before
+  // resolving relative paths in subsequent subcommands (e.g. `cd /secret && cat key.pem`).
+  const subcommands: string[][] = [[]]
   if (parsed.success) {
     for (const tok of parsed.tokens) {
-      if (typeof tok === 'string' && tok.length > 0) {
-        rawTokens.push(tok)
+      if (typeof tok === 'string') {
+        if (tok.length > 0) {
+          subcommands[subcommands.length - 1]!.push(tok)
+        }
+      } else if (tok && typeof tok === 'object' && 'op' in tok) {
+        const op = (tok as { op?: unknown }).op
+        if (
+          op === '&&' ||
+          op === '||' ||
+          op === ';' ||
+          op === '|' ||
+          op === '\n' ||
+          op === '&'
+        ) {
+          if (subcommands[subcommands.length - 1]!.length > 0) {
+            subcommands.push([])
+          }
+        }
       }
     }
   } else {
-    rawTokens.push(...command.split(/\s+/).filter(Boolean))
+    for (const part of command.split(/(?:&&|\|\||[;\n|])/)) {
+      const toks = part.trim().split(/\s+/).filter(Boolean)
+      if (toks.length > 0) {
+        subcommands.push(toks)
+      }
+    }
   }
 
-  for (const raw of rawTokens) {
-    // Strip leading redirection prefixes (e.g. `</secret/file`, `>>/secret/file`)
-    // and `--flag=value` prefixes
-    const cleaned = raw
-      .replace(/^[\d&]*[<>]{1,2}/, '')
-      .replace(/^--?[A-Za-z0-9_-]+=/, '')
-      .replace(/^['"]|['"]$/g, '')
-    if (!cleaned || cleaned.startsWith('-')) continue
-    // Candidate path if absolute, tilde, relative with slash, or direct filename
-    const candidate =
-      cleaned.startsWith('/') || cleaned.startsWith('~')
-        ? cleaned
-        : resolvePath(cwd, cleaned)
-    const matched = matchSandboxFilesystemAskPath(candidate, askPaths)
-    if (matched !== null) {
-      const reason = `Sandboxed command accesses "${matched}" listed in sandbox.filesystem.ask and requires approval`
-      return {
-        behavior: 'ask',
-        message: createPermissionRequestMessage(BASH_TOOL_NAME, {
-          type: 'other',
-          reason,
-        }),
-        decisionReason: {
-          type: 'other',
-          reason,
-        },
-        suppressAlwaysAllowRule: true,
+  let effectiveCwd = cwd
+  let prevCwd = cwd
+
+  for (const tokens of subcommands) {
+    if (tokens.length === 0) continue
+
+    // Check every token against sandbox.filesystem.ask using the current effectiveCwd
+    for (const raw of tokens) {
+      // Strip leading redirection prefixes (e.g. `</secret/file`, `>>/secret/file`)
+      // and `--flag=value` prefixes
+      const cleaned = raw
+        .replace(/^[\d&]*[<>]{1,2}/, '')
+        .replace(/^--?[A-Za-z0-9_-]+=/, '')
+        .replace(/^['"]|['"]$/g, '')
+      if (!cleaned || cleaned.startsWith('-')) continue
+      // Candidate path if absolute, tilde, relative with slash, or direct filename
+      const candidate =
+        cleaned.startsWith('/') || cleaned.startsWith('~')
+          ? cleaned
+          : resolvePath(effectiveCwd, cleaned)
+      const matched = matchSandboxFilesystemAskPath(candidate, askPaths)
+      if (matched !== null) {
+        const reason = `Sandboxed command accesses "${matched}" listed in sandbox.filesystem.ask and requires approval`
+        return {
+          behavior: 'ask',
+          message: createPermissionRequestMessage(BASH_TOOL_NAME, {
+            type: 'other',
+            reason,
+          }),
+          decisionReason: {
+            type: 'other',
+            reason,
+          },
+          suppressAlwaysAllowRule: true,
+        }
+      }
+    }
+
+    // Track `cd` / `pushd` directory transitions for subsequent subcommands
+    let cmdIdx = 0
+    while (
+      cmdIdx < tokens.length &&
+      /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[cmdIdx]!)
+    ) {
+      cmdIdx++
+    }
+    const cmdName = tokens[cmdIdx]
+    if (cmdName === 'cd' || cmdName === 'pushd') {
+      let argIdx = cmdIdx + 1
+      while (argIdx < tokens.length) {
+        const a = tokens[argIdx]!
+        if (a === '--') {
+          argIdx++
+          break
+        }
+        if (a === '-L' || a === '-P' || a === '-e' || a === '-@') {
+          argIdx++
+          continue
+        }
+        break
+      }
+      const rawTarget = tokens[argIdx]?.replace(/^['"]|['"]$/g, '')
+      let nextDir: string | undefined
+      if (!rawTarget) {
+        nextDir = homedir()
+      } else if (rawTarget === '-') {
+        nextDir = prevCwd
+      } else if (rawTarget.startsWith('~')) {
+        nextDir = expandTilde(rawTarget)
+      } else if (rawTarget.startsWith('/')) {
+        nextDir = rawTarget
+      } else if (!rawTarget.includes('$')) {
+        nextDir = resolvePath(effectiveCwd, rawTarget)
+      }
+      if (nextDir) {
+        prevCwd = effectiveCwd
+        effectiveCwd = nextDir
       }
     }
   }

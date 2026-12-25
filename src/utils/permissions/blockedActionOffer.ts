@@ -15,6 +15,7 @@
  *      commands), `ctrl+x o` allows once, `ctrl+x d` denies & advances
  */
 
+import { createHash } from 'crypto'
 import type { APIProvider } from '../model/providers.js'
 import { getBootstrapSessionHost, HostSlot } from '../sessionHost.js'
 
@@ -35,6 +36,8 @@ export type BlockedAutoModeOffer = {
   toolName: string
   toolUseId?: string
   command?: string
+  /** Canonical SHA-256 hash of non-command tool input so one-shot approvals never wildcard an entire tool (#514). */
+  inputHash?: string
   /** Official 2.1.353 (#236): Claude's description of the blocked command. */
   description?: string
   /** Official 2.1.353 (#236): Auto mode's explicit reason for blocking. */
@@ -166,6 +169,10 @@ function commandHasDisallowedCompoundOps(command: string): boolean {
         i++
         continue
       }
+      // Command substitution inside double quotes is still executed by bash
+      if (ch === '`' || (ch === '$' && command[i + 1] === '(')) {
+        return true
+      }
       if (ch === '"') inDouble = false
       continue
     }
@@ -182,6 +189,9 @@ function commandHasDisallowedCompoundOps(command: string): boolean {
       continue
     }
     if (ch === ';' || ch === '\n' || ch === '\r' || ch === '`') {
+      return true
+    }
+    if ((ch === '$' || ch === '<' || ch === '>') && command[i + 1] === '(') {
       return true
     }
     if (ch === '|' && command[i + 1] === '|') {
@@ -318,8 +328,46 @@ function notify(state: BlockedOfferHostState): void {
   }
 }
 
-function oneShotKey(toolName: string, command?: string): string {
-  return `${toolName}\0${(command ?? '').trim()}`
+function canonicalizeInputValue(value: unknown): unknown {
+  if (value === null || typeof value !== 'object') {
+    return value
+  }
+  if (Array.isArray(value)) {
+    return value.map(canonicalizeInputValue)
+  }
+  const sorted: Record<string, unknown> = {}
+  for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+    const v = (value as Record<string, unknown>)[key]
+    if (v !== undefined) {
+      sorted[key] = canonicalizeInputValue(v)
+    }
+  }
+  return sorted
+}
+
+export function computeCanonicalInputHash(input: unknown): string {
+  const serialized =
+    JSON.stringify(canonicalizeInputValue(input)) ?? 'undefined'
+  return createHash('sha256').update(serialized).digest('hex')
+}
+
+function sessionCommandKey(toolName: string, command: string): string {
+  return `${toolName}\0${command.trim()}`
+}
+
+function oneShotKey(
+  toolName: string,
+  command?: string,
+  inputHash?: string,
+): string | null {
+  const trimmedCmd = (command ?? '').trim()
+  if (trimmedCmd) {
+    return `${toolName}\0cmd:${trimmedCmd}`
+  }
+  if (inputHash) {
+    return `${toolName}\0hash:${inputHash}`
+  }
+  return null
 }
 
 export function subscribeBlockedActionOffers(listener: () => void): () => void {
@@ -445,6 +493,8 @@ export function enqueueBlockedAutoModeOffer(params: {
   toolName: string
   toolUseId?: string
   command?: string
+  input?: unknown
+  inputHash?: string
   description?: string
   reason?: string | null
   isStandInReason?: boolean
@@ -494,12 +544,19 @@ export function enqueueBlockedAutoModeOffer(params: {
   const canAlwaysAllow =
     !params.isOrgAskCapped && canAllowForSession && !isCompoundWithPipeOrAnd
 
+  const inputHash =
+    params.inputHash ??
+    (!params.command?.trim() && params.input !== undefined
+      ? computeCanonicalInputHash(params.input)
+      : undefined)
+
   const offer: BlockedAutoModeOffer = {
     kind: 'auto_mode_action',
     id: `auto-mode-${state.nextSeq++}`,
     toolName: params.toolName,
     toolUseId: params.toolUseId,
     command: params.command,
+    ...(inputHash ? { inputHash } : {}),
     description: params.description?.trim() || undefined,
     reason: params.reason!.trim(),
     cwd: params.cwd,
@@ -595,13 +652,17 @@ export function resolveCurrentBlockedActionOffer(
       effectiveDecision = 'session'
     }
     if (effectiveDecision === 'once') {
-      const k = oneShotKey(current.toolName, current.command)
-      state.oneShotAutoModeAllowances.set(
-        k,
-        (state.oneShotAutoModeAllowances.get(k) ?? 0) + 1,
+      const k = oneShotKey(current.toolName, current.command, current.inputHash)
+      if (k !== null) {
+        state.oneShotAutoModeAllowances.set(
+          k,
+          (state.oneShotAutoModeAllowances.get(k) ?? 0) + 1,
+        )
+      }
+    } else if (effectiveDecision === 'session' && current.command?.trim()) {
+      state.sessionAutoModeAllowedCommands.add(
+        sessionCommandKey(current.toolName, current.command),
       )
-    } else if (effectiveDecision === 'session' && current.command) {
-      state.sessionAutoModeAllowedCommands.add(current.command.trim())
     }
   }
 
@@ -627,13 +688,26 @@ export function resolveCurrentBlockedActionOffer(
 export function consumeAutoModePostTurnAllowance(
   toolName: string,
   command?: string,
+  input?: unknown,
 ): 'once' | 'session' | null {
   const state = getState()
   const trimmedCmd = (command ?? '').trim()
-  if (trimmedCmd && state.sessionAutoModeAllowedCommands.has(trimmedCmd)) {
+  if (
+    trimmedCmd &&
+    state.sessionAutoModeAllowedCommands.has(
+      sessionCommandKey(toolName, trimmedCmd),
+    )
+  ) {
     return 'session'
   }
-  const k = oneShotKey(toolName, trimmedCmd)
+  const inputHash =
+    !trimmedCmd && input !== undefined
+      ? computeCanonicalInputHash(input)
+      : undefined
+  const k = oneShotKey(toolName, trimmedCmd, inputHash)
+  if (k === null) {
+    return null
+  }
   const count = state.oneShotAutoModeAllowances.get(k) ?? 0
   if (count > 0) {
     if (count === 1) {

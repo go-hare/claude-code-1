@@ -515,7 +515,7 @@ export function AttachmentMessage({ attachment, addMargin, verbose, isTranscript
       const failed = attachment.failed === true;
       const unfinished = !failed && attachment.unfinished === true;
       const stats: string[] = [];
-      if (attachment.met || failed) {
+      if (attachment.met || failed || unfinished) {
         if (attachment.durationMs !== undefined) {
           stats.push(formatDuration(attachment.durationMs, { mostSignificantOnly: true }));
         }

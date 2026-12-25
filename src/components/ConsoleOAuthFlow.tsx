@@ -16,7 +16,6 @@ import {
   useTerminalNotification,
   Box,
   Link,
-  RawAnsi,
   Text,
   KeyboardShortcutHint,
   useInput,
@@ -884,10 +883,11 @@ export function ConsoleOAuthFlow({
           <Text color="success">✓ Long-lived authentication token created successfully!</Text>
           <Box flexDirection="column" gap={1}>
             <Text>Your OAuth token (valid for 1 year):</Text>
-            <RawAnsi
-              lines={[formatSetupTokenForTerminal(oauthStatus.token)]}
-              width={Math.max(1, formatSetupTokenForTerminal(oauthStatus.token).length)}
-            />
+            <Box marginX={urlOutdent ? -urlOutdent : undefined}>
+              <Text color="warning" wrap="wrap">
+                {formatSetupTokenForTerminal(oauthStatus.token)}
+              </Text>
+            </Box>
             <Text dimColor>Store this token securely. You won&apos;t be able to see it again.</Text>
             <Text dimColor>Use this token by setting: export CLAUDE_CODE_OAUTH_TOKEN=&lt;token&gt;</Text>
           </Box>

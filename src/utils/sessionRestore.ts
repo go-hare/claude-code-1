@@ -84,6 +84,7 @@ import {
   saveMode,
   saveWorktreeState,
 } from './sessionStorage.js'
+import { resolveResumedLeafUuid } from './sessionStorage/transcriptWriter.js'
 import { isTodoV2Enabled } from './tasks.js'
 import type { TodoList } from './todo/types.js'
 import { TodoListSchema } from './todo/types.js'
@@ -838,16 +839,19 @@ export async function processResumedConversation(
   // original session's worktree — a "Remove" on the fork's exit dialog
   // would delete a worktree the original session still references — so
   // strip worktreeSession from the fork path so the cache stays unset.
+  const resumedLeafUuid = resolveResumedLeafUuid(result)
   restoreSessionMetadata(
     opts.forkSession
       ? {
           ...result,
           permissionMode: result.permissionMode as PermissionMode | undefined,
           worktreeSession: undefined,
+          leafUuid: undefined,
         }
       : {
           ...result,
           permissionMode: result.permissionMode as PermissionMode | undefined,
+          ...(resumedLeafUuid ? { leafUuid: resumedLeafUuid } : {}),
         },
   )
 

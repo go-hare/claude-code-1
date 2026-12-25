@@ -205,7 +205,7 @@ const BEDROCK_COMMERCIAL_HOST_RE = new RegExp(
   `\\.(?!us-gov-)${AWS_REGION_RE}\\.(?:vpce\\.)?(?:amazonaws\\.com|api\\.aws)$`,
 )
 const BEDROCK_GOVCLOUD_HOST_RE =
-  /^(?:vpce-[a-z0-9-]+\.)?bedrock(?:-runtime)?(?:-fips)?\.us-gov-[a-z]+-\d+\.(?:vpce\.)?(?:amazonaws\.com|amazonaws-us-gov\.com|api\.aws)$|(?:^|\.)amazonaws-us-gov\.com$/
+  /^(?:vpce-[a-z0-9-]+\.)?bedrock(?:-runtime)?(?:-fips)?\.us-gov-[a-z]+-\d+\.(?:vpce\.)?(?:amazonaws\.com|amazonaws-us-gov\.com|api\.aws)$/
 
 /**
  * Official 2.1.346 (#658): true when `ANTHROPIC_BEDROCK_BASE_URL` names an AWS

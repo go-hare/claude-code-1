@@ -58,7 +58,7 @@ import {
 import {
   extractDangerousManagedSettings,
   GATEWAY_AUTO_ALLOW_SANDBOX_APPROVAL_REASON,
-  requiresGatewaySandboxAutoAllowApproval,
+  hasDangerousManagedSettings,
 } from '../../settings/dangerousManagedSettings.js'
 import { validatePermissionRule } from '../../settings/permissionValidation.js'
 import { applyUserSecurityPrecedenceOverProject } from '../../settings/settings.js'
@@ -308,12 +308,12 @@ describe('2.1.346–2.1.357 Wave A2: Sandbox Configuration & Security Upgrades',
 
   test('2.1.353 gateway managed-settings approval prompt for sandbox.autoAllowBashIfSandboxed', () => {
     expect(
-      requiresGatewaySandboxAutoAllowApproval({
+      hasDangerousManagedSettings({
         sandbox: { autoAllowBashIfSandboxed: true },
       }),
     ).toBe(true)
     expect(
-      requiresGatewaySandboxAutoAllowApproval({
+      hasDangerousManagedSettings({
         sandbox: { autoAllowBashIfSandboxed: false },
       }),
     ).toBe(false)

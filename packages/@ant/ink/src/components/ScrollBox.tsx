@@ -1,4 +1,4 @@
-import React, { type PropsWithChildren, type Ref, useImperativeHandle, useRef, useState } from 'react';
+import React, { type PropsWithChildren, type Ref, useContext, useImperativeHandle, useRef, useState } from 'react';
 import type { Except } from 'type-fest';
 import type { DOMElement } from '../core/dom.js';
 import { markDirty, scheduleRenderFrom } from '../core/dom.js';
@@ -7,7 +7,7 @@ import { clampScrollTopToContentMax } from '../core/scrollHeightHwm.js';
 import { isHorizontalScrollEnabled } from '../core/fullscreenUx.js';
 import type { Styles } from '../core/styles.js';
 import Box from './Box.js';
-import { notifyScrollActivity } from './ClockContext.js';
+import { ClockContext, notifyScrollActivity } from './ClockContext.js';
 
 export type ScrollBoxHandle = {
   /**
@@ -119,6 +119,7 @@ function ScrollBox({
   // render — otherwise scheduleRender's leading edge fires on the FIRST
   // event before subsequent events mutate scrollTop. scrollToBottom still
   // forces a React render: sticky is attribute-observed, no DOM-only path.
+  const clock = useContext(ClockContext);
   const [, forceRender] = useState(0);
   const listenersRef = useRef(new Set<() => void>());
   const renderQueuedRef = useRef(false);
@@ -135,7 +136,7 @@ function ScrollBox({
     markDirty(el);
     markCommitStart(el);
     notify();
-    notifyScrollActivity();
+    notifyScrollActivity(clock);
     if (renderQueuedRef.current) return;
     renderQueuedRef.current = true;
     queueMicrotask(() => {

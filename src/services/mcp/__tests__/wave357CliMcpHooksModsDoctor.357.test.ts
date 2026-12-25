@@ -45,6 +45,10 @@ import {
   getDeprecatedModelInfo,
   getModelDeprecationWarning,
 } from '../../../utils/model/deprecation.js'
+import {
+  setFunctionHooksToolUseContext,
+  setToolCallHandler,
+} from '../../../utils/plugins/functionHooks/state.js'
 import { setLoadedFunctionHooksModules } from '../../../utils/plugins/functionHooks/workerAndLoader.js'
 import { runMcpCall } from '../../../utils/plugins/functionHooks/toolsAndAgents.js'
 import {
@@ -52,7 +56,7 @@ import {
   offerPromptSuggestionToMods,
 } from '../../../utils/plugins/functionHooks/uiRender.js'
 import {
-  emitDevModReloadStatus,
+  formatDevModReloadStatus,
   isRoutineDevModReloadEvent,
 } from '../../../utils/plugins/pluginDevMods.js'
 import {
@@ -65,10 +69,6 @@ import {
   registerAppOnlyMcpTools,
   setPluginToolSessionHost,
 } from '../../../utils/plugins/pluginToolSessionHost.js'
-import {
-  type PluginUiLog,
-  subscribePluginUiLog,
-} from '../../../utils/plugins/pluginUiLog.js'
 import { getBootstrapSession } from '../../../utils/sessionRoot.js'
 import { SettingsSchema } from '../../../utils/settings/types.js'
 import {
@@ -103,6 +103,8 @@ afterEach(() => {
   }
   clearAppOnlyMcpTools()
   setPluginToolSessionHost(undefined)
+  setToolCallHandler(undefined)
+  setFunctionHooksToolUseContext(undefined)
   setLoadedFunctionHooksModules([])
   clearBundledSkills()
 })
@@ -381,24 +383,24 @@ describe('Wave 2D (2.1.346–2.1.357): CLI, MCP, Hooks, Mods, Doctor, Opus 4.1',
       )
       expect(isAppOnlyMcpToolMeta(undefined)).toBe(false)
 
-      let calledArgs: Record<string, unknown> | undefined
+      let calledInput: Record<string, unknown> | undefined
       setPluginToolSessionHost({
         addMcpServer: () => {},
         tools: () => [],
         mcpServers: () => ['widget'],
+      })
+      setToolCallHandler(async input => {
+        calledInput = input
+        return {
+          content: [{ type: 'text', text: 'panel refreshed' }],
+          isError: false,
+        }
       })
       registerAppOnlyMcpTools('widget', [
         {
           name: 'mcp__widget__refresh_panel',
           serverName: 'widget',
           toolName: 'refresh_panel',
-          call: async args => {
-            calledArgs = args
-            return {
-              data: [{ type: 'text', text: 'panel refreshed' }],
-              isError: false,
-            }
-          },
         },
       ])
 
@@ -410,7 +412,7 @@ describe('Wave 2D (2.1.346–2.1.357): CLI, MCP, Hooks, Mods, Doctor, Opus 4.1',
         ),
       ).rejects.toThrow(/no connected MCP tool/)
 
-      // With asApp: true -> reaches app-only tool
+      // With asApp: true -> reaches app-only tool through the shared host pipeline
       const result = (await runMcpCall(
         {
           server: 'widget',
@@ -420,7 +422,10 @@ describe('Wave 2D (2.1.346–2.1.357): CLI, MCP, Hooks, Mods, Doctor, Opus 4.1',
         },
         'demo-mod',
       )) as { content: Array<{ type: string; text: string }>; isError: boolean }
-      expect(calledArgs).toEqual({ id: 7 })
+      expect(calledInput).toEqual({
+        tool: 'mcp__widget__refresh_panel',
+        id: 7,
+      })
       expect(result.isError).toBe(false)
       expect(result.content[0]?.text).toBe('panel refreshed')
     })
@@ -506,24 +511,14 @@ describe('Wave 2D (2.1.346–2.1.357): CLI, MCP, Hooks, Mods, Doctor, Opus 4.1',
         }),
       ).toBe(false)
 
-      const transcriptEntries: PluginUiLog[] = []
-      const unsub = subscribePluginUiLog(entry => {
-        transcriptEntries.push(entry)
+      const routineLine = formatDevModReloadStatus({ kind: 'reloaded' })
+      expect(routineLine).toContain('reloaded')
+      const refusedLine = formatDevModReloadStatus({
+        kind: 'reloaded',
+        refused: 'bad export',
       })
-      try {
-        emitDevModReloadStatus('my-mod', { kind: 'reloaded' })
-        expect(transcriptEntries).toHaveLength(0)
-
-        emitDevModReloadStatus('my-mod', {
-          kind: 'reloaded',
-          refused: 'bad export',
-        })
-        expect(transcriptEntries).toHaveLength(1)
-        expect(transcriptEntries[0]?.text).toContain("didn't load")
-        expect(transcriptEntries[0]?.text).toContain('bad export')
-      } finally {
-        unsub()
-      }
+      expect(refusedLine).toContain("didn't load")
+      expect(refusedLine).toContain('bad export')
     })
   })
 
@@ -721,7 +716,10 @@ describe('Wave 2D (2.1.346–2.1.357): CLI, MCP, Hooks, Mods, Doctor, Opus 4.1',
 
       expect(DOCTOR_PROMPT_AUDIT_INSTRUCTIONS).toContain('memory directory')
       expect(DOCTOR_PROMPT_AUDIT_INSTRUCTIONS).toContain('sacrifice grammar')
-      expect(DOCTOR_PROMPT_AUDIT_INSTRUCTIONS).toContain(
+      expect(DOCTOR_PROMPT_AUDIT_INSTRUCTIONS).not.toContain(
+        'Subcommands table above',
+      )
+      expect(DOCTOR_PROMPT_AUDIT_INSTRUCTIONS).not.toContain(
         'shared/prompt-audit.md',
       )
 

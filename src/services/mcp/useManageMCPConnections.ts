@@ -42,10 +42,12 @@ import {
   consumeMcpToolListDirty,
   createSerializedMcpToolRefresher,
   formatListChangedRefreshFailed,
+  getInitialMcpToolRefreshSequence,
   getLatestCommittedMcpToolRefreshSequence,
   resolvePromptsListChangedRefresh,
   resolveResourcesListChangedRefresh,
 } from './mcpListChangedRefresh.js'
+import { clearAppOnlyMcpTools } from '../../utils/plugins/pluginToolSessionHost.js'
 import { registerMcpListenPostReopenHandler } from './mcpListenReopen.js'
 import type {
   MCPServerConnection,
@@ -1009,6 +1011,10 @@ export function useManageMCPConnections(
             ? (rawRes ?? [])
             : rawRes
 
+        if (client.type === 'disabled' || client.type === 'failed') {
+          clearAppOnlyMcpTools(client.name)
+        }
+
         const prefix = getMcpPrefix(client.name)
         const existingClient = mcp.clients.find(c => c.name === client.name)
         if (
@@ -1174,9 +1180,23 @@ export function useManageMCPConnections(
       // Official 2.1.353 (#191): if a newer tools/list_changed refresh already
       // committed on this connection while initial connection was settling,
       // do not clobber the newer tools with the older initial listing.
+      const initialSeq =
+        client.type === 'connected'
+          ? getInitialMcpToolRefreshSequence(client)
+          : 0
+      const latestCommittedSeq =
+        client.type === 'connected'
+          ? getLatestCommittedMcpToolRefreshSequence(client)
+          : 0
       const hasNewerCommittedTools =
+        client.type === 'connected' && latestCommittedSeq > initialSeq
+      if (
         client.type === 'connected' &&
-        getLatestCommittedMcpToolRefreshSequence(client) > 0
+        !hasNewerCommittedTools &&
+        initialSeq > 0
+      ) {
+        commitMcpToolRefreshSequence(client, initialSeq)
+      }
       updateServer(
         hasNewerCommittedTools
           ? { ...client, commands, resources }
@@ -1223,6 +1243,7 @@ export function useManageMCPConnections(
             }
 
             const configType = client.config.type ?? 'stdio'
+            clearAppOnlyMcpTools(client.name)
 
             clearServerCache(client.name, client.config).catch(() => {
               logForDebugging(
@@ -1513,7 +1534,7 @@ export function useManageMCPConnections(
                   const previousToolsPromise =
                     fetchToolsForClient.cache.get(cacheKey)
                   fetchToolsForClient.cache.delete(cacheKey)
-                  const newTools = await fetchToolsForClient(client)
+                  const newTools = await fetchToolsForClient(client, refreshSeq)
                   // Official 325 #1893: discard stale/failed refreshes so tools are never wiped.
                   if (client.toolsListError) {
                     logMCPDebug(
@@ -1912,6 +1933,7 @@ export function useManageMCPConnections(
             // Official 2.1.326 #80: Mark removed server so any concurrent or
             // stale tool call never reconnects to it or reports needs-auth.
             markMcpServerRemovedFromSession(s.name, s.config)
+            clearAppOnlyMcpTools(s.name)
             // Official 2.1.325 #2303: also evict in-flight ('pending') connects
             // from the memo cache so removed plugin servers don't stay listed.
             if (s.type === 'connected' || s.type === 'pending') {
@@ -2158,7 +2180,7 @@ export function useManageMCPConnections(
         const current = store
           .getState()
           .mcp.clients.find(c => c.name === serverName)
-        if (!current) return false
+        if (!current || current.type === 'pending') return false
         updateServer({
           ...(connectedClient ?? current),
           tools,
@@ -2219,6 +2241,7 @@ export function useManageMCPConnections(
         flushTimerRef.current = null
         flushPendingUpdates()
       }
+      clearAppOnlyMcpTools()
     }
   }, [flushPendingUpdates])
 

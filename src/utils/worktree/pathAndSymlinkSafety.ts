@@ -1700,17 +1700,34 @@ export async function checkWorktreeForMountedPaths(
 
   // Fallback when /proc/self/mountinfo is unreadable: walk subdirectories
   // without following symlinks and fail closed if any entry crosses a device
-  // boundary or cannot be read.
+  // boundary or cannot be read. Transient child ENOENT skips only that entry
+  // instead of aborting the rest of the walk with `{ safe: true }`.
   try {
     const rootStat = await lstatFn(normalizedRoot)
     const rootDev = rootStat.dev
     const queue: string[] = [normalizedRoot]
     while (queue.length > 0) {
       const dir = queue.pop()!
-      const names = await readdirFn(dir)
+      let names: string[]
+      try {
+        names = await readdirFn(dir)
+      } catch (err) {
+        if (dir !== normalizedRoot && isENOENT(err)) {
+          continue
+        }
+        throw err
+      }
       for (const name of names) {
         const child = join(dir, name)
-        const st = await lstatFn(child)
+        let st: Awaited<ReturnType<typeof lstatFn>>
+        try {
+          st = await lstatFn(child)
+        } catch (err) {
+          if (isENOENT(err)) {
+            continue
+          }
+          throw err
+        }
         if (st.isSymbolicLink()) continue
         if (st.dev !== rootDev) {
           logForDebugging(

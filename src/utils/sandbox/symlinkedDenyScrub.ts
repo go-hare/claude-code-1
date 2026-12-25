@@ -23,6 +23,8 @@ import { resetStagingDirIdentities } from './wrapPreflight.js'
 
 /** densable CZ — hop-walk budget in bu() */
 const HOP_WALK_BUDGET = 32
+/** Bound stored moved-aside notices so long-running sessions never accumulate unboundedly. */
+const MAX_MOVED_ASIDE_ENTRIES = 100
 
 export type SymlinkedDenyScrubEntry = {
   literal: string
@@ -806,6 +808,12 @@ export function scrubSymlinkedDenyPaths(opts: {
         kind,
       }
       state.movedAsideEntries.push(movedEntry)
+      if (state.movedAsideEntries.length > MAX_MOVED_ASIDE_ENTRIES) {
+        state.movedAsideEntries.splice(
+          0,
+          state.movedAsideEntries.length - MAX_MOVED_ASIDE_ENTRIES,
+        )
+      }
       movedThisRun.push(movedEntry)
       logForDebugging(
         `[Sandbox] ${formatSymlinkedDenyMovedAsideNotice(movedEntry)}`,

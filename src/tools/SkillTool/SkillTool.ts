@@ -46,7 +46,10 @@ import {
   isOfficialMarketplaceName,
   parsePluginIdentifier,
 } from 'src/utils/plugins/pluginIdentifier.js'
-import { buildPluginCommandTelemetryFields } from 'src/utils/telemetry/pluginTelemetry.js'
+import {
+  buildPluginCommandTelemetryFields,
+  logSkillActivatedOTelEvent,
+} from 'src/utils/telemetry/pluginTelemetry.js'
 import { z } from 'zod/v4'
 import {
   formatSubagentSafeguardsGuidance,
@@ -554,6 +557,16 @@ async function executeForkedSkill(
     : undefined
   const queryDepth = context.queryTracking?.depth ?? 0
   const parentAgentId = getAgentContext()?.agentId
+  void logSkillActivatedOTelEvent({
+    skillName: commandName,
+    pluginName: command.pluginInfo?.pluginManifest.name,
+    isOfficial:
+      command.source === 'bundled' ||
+      (pluginMarketplace !== undefined &&
+        isOfficialMarketplaceName(pluginMarketplace)),
+    source: command.source,
+    trigger: queryDepth > 0 ? 'nested-skill' : 'claude-proactive',
+  })
   logEvent('tengu_skill_tool_invocation', {
     command_name:
       forkedSanitizedName as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -1007,6 +1020,20 @@ async function executeSkillCall(
         : undefined
     const queryDepth = deps.queryTracking?.depth ?? 0
     const parentAgentId = getAgentContext()?.agentId
+    void logSkillActivatedOTelEvent({
+      skillName: commandName,
+      pluginName:
+        command?.type === 'prompt'
+          ? command.pluginInfo?.pluginManifest.name
+          : undefined,
+      isOfficial:
+        command?.type === 'prompt' &&
+        (command.source === 'bundled' ||
+          (pluginMarketplace !== undefined &&
+            isOfficialMarketplaceName(pluginMarketplace))),
+      source: command?.type === 'prompt' ? command.source : undefined,
+      trigger: queryDepth > 0 ? 'nested-skill' : 'claude-proactive',
+    })
     logEvent('tengu_skill_tool_invocation', {
       command_name:
         sanitizedCommandName as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -2041,6 +2068,11 @@ async function executeRemoteSkill(
   // remote from local invocations without joining on skill name prefixes.
   const queryDepth = context.queryTracking?.depth ?? 0
   const parentAgentId = getAgentContext()?.agentId
+  void logSkillActivatedOTelEvent({
+    skillName: commandName,
+    source: 'remote',
+    trigger: queryDepth > 0 ? 'nested-skill' : 'claude-proactive',
+  })
   logEvent('tengu_skill_tool_invocation', {
     command_name:
       'remote_skill' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,

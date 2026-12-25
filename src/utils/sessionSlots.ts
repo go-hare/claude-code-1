@@ -51,6 +51,11 @@ export class CostLedger {
   #saver: ((row: unknown) => void) | null = null
   #transcriptRecorder: ((a: unknown, b: unknown) => void) | null = null
   #ownerSessionId: string | null = null
+  #resetEpoch = 0
+
+  resetEpoch(): number {
+    return this.#resetEpoch
+  }
 
   totalCostUSD(): number {
     return this.#totalCostUSD
@@ -135,6 +140,7 @@ export class CostLedger {
     this.#totalAPIDuration = 0
     this.#totalAPIDurationWithoutRetries = 0
     this.#totalCostUSD = 0
+    this.#resetEpoch++
   }
   restartClock(): void {
     this.#startTime = Date.now()
@@ -253,6 +259,7 @@ export class CostLedger {
     this.#totalLinesRemoved = 0
     this.#hasUnknownModelCost = false
     this.#modelUsage = usageBag()
+    this.#resetEpoch++
   }
 }
 

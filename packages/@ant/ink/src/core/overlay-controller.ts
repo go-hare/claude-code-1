@@ -2,6 +2,7 @@ import type { DOMElement } from './dom.js'
 import {
   computeLinkTooltipPosition,
   formatLinkTooltipText,
+  isDimBehindDialogsEnabled,
   isLinkHoverTooltipEnabled,
 } from './fullscreenUx.js'
 import { getInkHostAdapter } from './hostAdapter.js'
@@ -14,7 +15,14 @@ import {
   applyPositionedHighlight,
   type MatchPosition,
 } from './render-to-screen.js'
-import { CellWidth, type Screen, setCellAt, type StylePool } from './screen.js'
+import {
+  CellWidth,
+  cellAt,
+  type Screen,
+  setCellAt,
+  setCellStyleId,
+  type StylePool,
+} from './screen.js'
 import { applySearchHighlight } from './searchHighlight.js'
 import { stringWidth } from './stringWidth.js'
 import {
@@ -23,6 +31,7 @@ import {
   createSelectionState,
   hasSelection,
   hyperlinkAt,
+  isKeyboardSelectionModeActive,
   leftoverGsSelectionBothEndsOff,
   type SelectionState,
   shiftAnchor,
@@ -109,6 +118,7 @@ export class OverlayController {
   hoveredLink: string | undefined = undefined
   hoveredLinkSpans: ReturnType<typeof underlineHoveredLink> = []
   lastTooltip: { col: number; row: number; text: string } | null = null
+  dimBehindDialogsRegion: { top: number; bottom: number } | null = null
   private readonly selectionListeners = new Set<() => void>()
   private readonly selectionTakeDownListeners = new Set<() => void>()
   private prevOverlaySig = ''
@@ -124,9 +134,10 @@ export class OverlayController {
   }
 
   changedSinceLastFrame(): boolean {
-    const { anchor, focus } = this.selection
+    const { anchor, focus, keyboardCursor } = this.selection
     const pos = this.searchPositions
-    const sig = `${anchor?.row},${anchor?.col},${focus?.row},${focus?.col}|${this.searchHighlightQuery}|${pos?.currentIdx},${pos?.rowOffset},${pos?.positions.length}|${this.hoveredLink ?? ''}`
+    const dim = this.dimBehindDialogsRegion
+    const sig = `${anchor?.row},${anchor?.col},${focus?.row},${focus?.col}|${keyboardCursor?.row},${keyboardCursor?.col}|${this.searchHighlightQuery}|${pos?.currentIdx},${pos?.rowOffset},${pos?.positions.length}|${this.hoveredLink ?? ''}|${dim ? `${dim.top}:${dim.bottom}` : ''}`
     const changed =
       sig !== this.prevOverlaySig ||
       this.hoveredLinkSpans.length > 0 ||
@@ -136,13 +147,17 @@ export class OverlayController {
   }
 
   isActive(): boolean {
-    return leftoverGsOverlayActive({
-      anchor: this.selection.anchor,
-      focus: this.selection.focus,
-      selectionBothEndsOff: leftoverGsSelectionBothEndsOff(this.selection),
-      searchHighlightQuery: this.searchHighlightQuery,
-      searchPositions: this.searchPositions,
-    })
+    return (
+      leftoverGsOverlayActive({
+        anchor: this.selection.anchor,
+        focus: this.selection.focus,
+        selectionBothEndsOff: leftoverGsSelectionBothEndsOff(this.selection),
+        searchHighlightQuery: this.searchHighlightQuery,
+        searchPositions: this.searchPositions,
+      }) ||
+      isKeyboardSelectionModeActive(this.selection) ||
+      this.dimBehindDialogsRegion !== null
+    )
   }
 
   followScroll(follow: FollowScroll | null): void {
@@ -280,7 +295,56 @@ export class OverlayController {
       )
       hlActive = hlActive || posApplied
     }
-    return selActive || hlActive || hoveredLinkPainted
+    let dimApplied = false
+    if (
+      this.dimBehindDialogsRegion !== null &&
+      isDimBehindDialogsEnabled(process.env, this.host.isAltScreenActive())
+    ) {
+      const top = Math.max(0, Math.floor(this.dimBehindDialogsRegion.top))
+      const bottom = Math.min(
+        screen.height,
+        Math.floor(this.dimBehindDialogsRegion.bottom),
+      )
+      for (let r = top; r < bottom; r++) {
+        for (let c = 0; c < screen.width; c++) {
+          const cell = cellAt(screen, c, r)
+          if (!cell || cell.width === CellWidth.SpacerTail) continue
+          if (cell.char === ' ' && cell.styleId === this.stylePool.none)
+            continue
+          const existing = this.stylePool.get(cell.styleId)
+          const dimId = this.stylePool.intern([
+            ...existing,
+            { type: 'ansi', code: '\x1b[2m', endCode: '\x1b[22m' },
+          ])
+          setCellStyleId(screen, c, r, dimId)
+          dimApplied = true
+        }
+      }
+    }
+    let kbCursorApplied = false
+    if (
+      isKeyboardSelectionModeActive(this.selection) &&
+      this.selection.keyboardCursor
+    ) {
+      const { col, row } = this.selection.keyboardCursor
+      const cell = cellAt(screen, col, row)
+      if (cell) {
+        const existing = this.stylePool.get(cell.styleId)
+        const cursorStyleId = this.stylePool.intern([
+          ...existing,
+          { type: 'ansi', code: '\x1b[7m', endCode: '\x1b[27m' },
+        ])
+        setCellStyleId(screen, col, row, cursorStyleId)
+        kbCursorApplied = true
+      }
+    }
+    return (
+      selActive ||
+      hlActive ||
+      hoveredLinkPainted ||
+      dimApplied ||
+      kbCursorApplied
+    )
   }
 
   /**

@@ -11,6 +11,10 @@ import { expandPath } from '../../path.js'
 import { isPathInLocalMarketplacePluginSync } from '../../plugins/marketplaceManager.js'
 import { SETTING_SOURCES } from '../../settings/constants.js'
 import { getSettingsForSource } from '../../settings/settings.js'
+import {
+  matchSandboxFilesystemAskPath,
+  resolveSandboxFilesystemAskPaths,
+} from '../../sandbox/adapter/pathPolicy.js'
 import { isEvalConfined } from '../evalConfined.js'
 import { contextBlocksOutsideReads } from '../outsideReads.js'
 import type {
@@ -167,6 +171,30 @@ export function denyBlockedOutsideWritesForFileTool(
         reason: BLOCK_WRITES_SETTINGS_MESSAGE,
       },
       blockedPath: path,
+    }
+  }
+  return null
+}
+
+function askSandboxFilesystemPath(
+  pathsToCheck: readonly string[],
+  actionVerb: 'read from' | 'write to',
+): PermissionAskDecision | null {
+  const askPaths = resolveSandboxFilesystemAskPaths()
+  if (askPaths.length === 0) return null
+  for (const pathToCheck of pathsToCheck) {
+    const matched = matchSandboxFilesystemAskPath(pathToCheck, askPaths)
+    if (matched !== null) {
+      const reason = `Path matches "${matched}" listed in sandbox.filesystem.ask and requires approval`
+      return {
+        behavior: 'ask',
+        message: `Claude requested permissions to ${actionVerb} ${pathToCheck}, which matches "${matched}" in sandbox.filesystem.ask.`,
+        decisionReason: {
+          type: 'other',
+          reason,
+        },
+        suppressAlwaysAllowRule: true,
+      }
     }
   }
   return null
@@ -455,6 +483,10 @@ export function checkReadPermissionForTool(
         },
       }
     }
+  }
+  const sandboxReadAsk = askSandboxFilesystemPath(pathsToCheck, 'read from')
+  if (sandboxReadAsk) {
+    return sandboxReadAsk
   }
 
   // 5. Edit access implies read access (but only if no read-specific deny/ask rules exist)
@@ -844,6 +876,10 @@ function nsWritePermissionForTool<Input extends AnyObject>(
         },
       }
     }
+  }
+  const sandboxWriteAsk = askSandboxFilesystemPath(pathsToCheck, 'write to')
+  if (sandboxWriteAsk) {
+    return sandboxWriteAsk
   }
 
   // densable wit: after safety/ask rules, plan mode forces ask for writes

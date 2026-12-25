@@ -5,6 +5,7 @@ import { delimiter, join, posix, win32 } from 'path'
 import { checkGlobalInstallPermissions } from './autoUpdater.js'
 import { isInBundledMode } from './bundledMode.js'
 import {
+  checkHasTrustDialogAccepted,
   formatAutoUpdaterDisabledReason,
   getAutoUpdaterDisabledReason,
   getGlobalConfig,
@@ -867,7 +868,9 @@ export async function detectSlowBareShellStartupWarning(options?: {
 }): Promise<{ issue: string; fix: string } | null> {
   const platform = options?.platform ?? getPlatform()
   if (platform === 'windows') return null
-  const trusted = options?.trusted ?? true
+  const trusted =
+    options?.trusted ??
+    (options?.measureOnce ? true : checkHasTrustDialogAccepted())
   if (!trusted) return null
 
   const runs = Math.max(1, options?.runs ?? 3)
@@ -926,7 +929,9 @@ export async function getDoctorDiagnostic(): Promise<DiagnosticInfo> {
   if (process.env.NODE_ENV !== 'test') {
     const [fseventsdWarning, shellStartupWarning] = await Promise.all([
       detectMacOsFseventsdMemoryWarning().catch(() => null),
-      detectSlowBareShellStartupWarning().catch(() => null),
+      detectSlowBareShellStartupWarning({
+        trusted: checkHasTrustDialogAccepted(),
+      }).catch(() => null),
     ])
     if (fseventsdWarning) warnings.push(fseventsdWarning)
     if (shellStartupWarning) warnings.push(shellStartupWarning)

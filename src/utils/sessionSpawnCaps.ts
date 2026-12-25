@@ -17,7 +17,10 @@
 import { totalmem } from 'node:os'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from 'src/services/analytics/growthbook.js'
 import type { AppState } from 'src/state/AppState.js'
-import { getAbortReasonMessage } from 'src/utils/abortController.js'
+import {
+  getAbortReasonMessage,
+  isInterruptAbortReason,
+} from 'src/utils/abortController.js'
 import type { AgentContext } from 'src/utils/agentContext.js'
 import { logForDebugging } from 'src/utils/debug.js'
 import { type EffortValue, isUltracodeModeActive } from 'src/utils/effort.js'
@@ -55,6 +58,7 @@ type ConcurrencySlotWaiter = {
   take: () => () => void
   canTake: () => boolean
   abortSignal?: AbortSignal
+  allowInterrupt?: boolean
   onAbort?: () => void
 }
 
@@ -282,6 +286,16 @@ function wrapReleaseWithQueueDrain(release: () => void): () => void {
   }
 }
 
+function isEffectiveConcurrencySlotAbort(
+  signal: AbortSignal | undefined,
+  allowInterrupt?: boolean,
+): boolean {
+  return Boolean(
+    signal?.aborted &&
+      !(allowInterrupt && isInterruptAbortReason(signal.reason)),
+  )
+}
+
 /**
  * Official 2.1.354 (#43): wake the next non-aborted queued subagent waiter
  * whenever a running subagent releases its concurrency slot.
@@ -290,10 +304,12 @@ function drainNextSubagentConcurrencyWaiter(): void {
   const state = getSessionSpawnCapState()
   while (state.concurrencyWaiters.length > 0) {
     const next = state.concurrencyWaiters[0]!
-    if (next.abortSignal?.aborted) {
+    if (
+      isEffectiveConcurrencySlotAbort(next.abortSignal, next.allowInterrupt)
+    ) {
       state.concurrencyWaiters.shift()
       if (next.onAbort) {
-        next.abortSignal.removeEventListener('abort', next.onAbort)
+        next.abortSignal?.removeEventListener('abort', next.onAbort)
       }
       next.reject(
         makeSubagentQueueAbortError('Aborted while queued for subagent slot'),
@@ -463,6 +479,8 @@ export async function acquireConcurrencySlotOrQueue(options?: {
   effortValue?: EffortValue
   ultracode?: boolean
   abortSignal?: AbortSignal
+  /** Preserve local async subagent interrupt immunity (#15). */
+  allowInterrupt?: boolean
   taskRegistry?: {
     getConcurrentSubagents(): number
     takeConcurrencySlot(): () => void
@@ -470,7 +488,12 @@ export async function acquireConcurrencySlotOrQueue(options?: {
   getAppState?: () => AppState
   setAppState?: (updater: (prev: AppState) => AppState) => void
 }): Promise<() => void> {
-  if (options?.abortSignal?.aborted) {
+  if (
+    isEffectiveConcurrencySlotAbort(
+      options?.abortSignal,
+      options?.allowInterrupt,
+    )
+  ) {
     throw makeSubagentQueueAbortError('Aborted before taking subagent slot')
   }
   const max = resolveMaxConcurrentSubagents(options?.env)
@@ -512,9 +535,18 @@ export async function acquireConcurrencySlotOrQueue(options?: {
       take,
       canTake: canTakeNow,
       abortSignal: options?.abortSignal,
+      allowInterrupt: options?.allowInterrupt,
     }
-    if (options?.abortSignal) {
+    if (options?.abortSignal && !options.abortSignal.aborted) {
       const onAbort = () => {
+        if (
+          !isEffectiveConcurrencySlotAbort(
+            options.abortSignal,
+            options.allowInterrupt,
+          )
+        ) {
+          return
+        }
         const idx = state.concurrencyWaiters.indexOf(waiter)
         if (idx >= 0) {
           state.concurrencyWaiters.splice(idx, 1)

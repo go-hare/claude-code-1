@@ -62,7 +62,10 @@ import {
 } from '../../../utils/permissions/hostClassifierContext.js'
 import type { PermissionDecision } from '../../../utils/permissions/PermissionResult.js'
 import { jsonStringify } from '../../../utils/slowOperations.js'
-import { logOTelEvent } from '../../../utils/telemetry/events.js'
+import {
+  buildOTelToolNameMetadata,
+  logOTelEvent,
+} from '../../../utils/telemetry/events.js'
 import {
   addToolContentEvent,
   endToolExecutionSpan,
@@ -276,6 +279,7 @@ export function buildDetachedOutcomeMessages(opts: {
     : null
   void logOTelEvent('tool_result', {
     tool_name: sanitizeToolNameForAnalytics(tool.name),
+    ...buildOTelToolNameMetadata(tool.name),
     success: 'true',
     duration_ms: String(durationMs),
     ...(Object.keys(toolParameters).length > 0 && {
@@ -537,6 +541,7 @@ export async function recordToolSuccessTelemetry(opts: {
 
   void logOTelEvent('tool_result', {
     tool_name: sanitizeToolNameForAnalytics(tool.name),
+    ...buildOTelToolNameMetadata(tool.name),
     success: 'true',
     duration_ms: String(durationMs),
     ...(Object.keys(toolParameters).length > 0 && {
@@ -703,6 +708,7 @@ export async function handleToolCallError(opts: {
 
     void logOTelEvent('tool_result', {
       tool_name: sanitizeToolNameForAnalytics(tool.name),
+      ...buildOTelToolNameMetadata(tool.name),
       use_id: toolUseID,
       success: 'false',
       duration_ms: String(durationMs),

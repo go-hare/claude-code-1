@@ -1,8 +1,9 @@
 import { createHash } from 'crypto'
 import { open, readFile, realpath, stat } from 'fs/promises'
 import memoize from 'lodash-es/memoize.js'
-import { join, resolve } from 'path'
+import { dirname, join, resolve } from 'path'
 import { hasBinaryExtension, isBinaryContent } from '../constants/files.js'
+import { checkHasTrustDialogAccepted, isPathTrusted } from './config/trust.js'
 import { getCwd } from './cwd.js'
 import { logForDebugging } from './debug.js'
 import { logForDiagnosticsNoPII } from './diagLogs.js'
@@ -32,6 +33,12 @@ import {
   normalizeGitPathForComparison,
   refreshFindGitRoot,
 } from './git/gitRoot.js'
+import {
+  buildUntrustedGitFilterArgs,
+  buildUntrustedGitWrapperInvocation,
+  checkUntrustedSubmoduleSearch,
+  inspectUntrustedGitDir,
+} from './git/untrustedGitRead.js'
 import { RootSessionSlot } from './hostSlot.js'
 import { logError } from './log.js'
 import { getBootstrapSession } from './sessionRoot.js'
@@ -222,6 +229,98 @@ export function gitFastConfigArgs(
   ]
 }
 
+function isWorkspaceTrustedForGitRead(cwd: string): boolean {
+  const repoRoot = findGitRoot(cwd) ?? cwd
+  if (isPathTrusted(repoRoot)) {
+    return true
+  }
+  const canonicalRoot = findCanonicalGitRoot(repoRoot)
+  if (canonicalRoot && isPathTrusted(canonicalRoot)) {
+    return true
+  }
+  return repoRoot === getCwd() && checkHasTrustDialogAccepted()
+}
+
+/**
+ * Official 2.1.348 (#509, #510, #511) & 2.1.353 (#263): Execute a read-only
+ * git command without workspace trust using full `.git` inspection (rejecting
+ * split index, symlinked/hardlinked `.git/index`, symlinked/oversized
+ * `.git/objects`, and `objects/info/alternates`), submodule-search refusal,
+ * non-LFS filter neutralization, and clean `PATH` / `GIT_*` wrapper invocation.
+ */
+export async function execUntrustedGitRead(opts: {
+  cwd: string
+  subcommand: string
+  args?: readonly string[]
+  targetPath?: string
+  execPath?: string
+  timeout?: number
+  baseEnv?: NodeJS.ProcessEnv
+  preserveOutputOnError?: boolean
+}): Promise<Awaited<ReturnType<typeof execFileNoThrowWithCwd>>> {
+  const repoRoot = findGitRoot(opts.cwd) ?? opts.cwd
+  const subCheck = checkUntrustedSubmoduleSearch({
+    repoRoot,
+    targetPath: opts.targetPath,
+    gitArgs: opts.args,
+  })
+  if (!subCheck.allowed) {
+    return {
+      stdout: '',
+      stderr: subCheck.message,
+      code: 1,
+    }
+  }
+  const gitDir = await resolveGitDir(opts.cwd)
+  let repoConfigText: string | undefined
+  if (gitDir) {
+    const dirCheck = inspectUntrustedGitDir(gitDir)
+    if (!dirCheck.ok) {
+      return {
+        stdout: '',
+        stderr: dirCheck.message,
+        code: 1,
+      }
+    }
+    try {
+      repoConfigText = await readFile(join(gitDir, 'config'), 'utf8')
+    } catch {
+      // Missing or unreadable config is handled by git / inspectUntrustedGitDir
+    }
+  }
+  const parentDir = dirname(repoRoot)
+  const ceilingDir = parentDir !== repoRoot ? parentDir : undefined
+  const invocation = buildUntrustedGitWrapperInvocation({
+    gitBin: gitExe(),
+    execPath: opts.execPath,
+    subcommand: opts.subcommand,
+    args: opts.args,
+    cwd: opts.cwd,
+    ceilingDir,
+    repoConfigText,
+    baseEnv: opts.baseEnv ?? gitSubprocessEnv(),
+  })
+  // Ensure non-LFS filter overrides are always present alongside gitFastConfigArgs
+  const filterArgs =
+    invocation.argv.length > 0
+      ? invocation.argv
+      : [
+          ...buildUntrustedGitFilterArgs(repoConfigText),
+          opts.subcommand,
+          ...(opts.args ?? []),
+        ]
+  return execFileNoThrowWithCwd(
+    invocation.command,
+    [...gitFastConfigArgs(), ...filterArgs],
+    {
+      cwd: opts.cwd,
+      env: invocation.env,
+      preserveOutputOnError: opts.preserveOutputOnError ?? false,
+      timeout: opts.timeout ?? DEFAULT_GIT_SUBPROCESS_TIMEOUT_MS,
+    },
+  )
+}
+
 async function execGit(
   args: string[],
   options?: Parameters<typeof execFileNoThrow>[2],
@@ -244,11 +343,23 @@ export async function isInsideGitWorkTree(
   if (findGitRoot(dir) !== null) {
     return true
   }
-  const { stdout, code } = await execFileNoThrow(
-    gitExe(),
-    ['-C', dir, '--no-optional-locks', 'rev-parse', '--is-inside-work-tree'],
-    { env: gitSubprocessEnv() },
-  )
+  const { stdout, code } = isWorkspaceTrustedForGitRead(dir)
+    ? await execFileNoThrow(
+        gitExe(),
+        [
+          '-C',
+          dir,
+          '--no-optional-locks',
+          'rev-parse',
+          '--is-inside-work-tree',
+        ],
+        { env: gitSubprocessEnv() },
+      )
+    : await execUntrustedGitRead({
+        cwd: dir,
+        subcommand: 'rev-parse',
+        args: ['--is-inside-work-tree'],
+      })
   return code === 0 && stdout.trim() === 'true'
 }
 
@@ -382,16 +493,24 @@ export async function getBranchForDir(cwd: string): Promise<string> {
       }
     }
   }
-  const { stdout, code } = await execFileNoThrowWithCwd(
-    gitExe(),
-    [...gitFastConfigArgs(), 'rev-parse', '--abbrev-ref', 'HEAD'],
-    {
-      cwd,
-      env: gitSubprocessEnv(),
-      preserveOutputOnError: false,
-      timeout: DEFAULT_GIT_SUBPROCESS_TIMEOUT_MS,
-    },
-  )
+  const { stdout, code } = isWorkspaceTrustedForGitRead(cwd)
+    ? await execFileNoThrowWithCwd(
+        gitExe(),
+        [...gitFastConfigArgs(), 'rev-parse', '--abbrev-ref', 'HEAD'],
+        {
+          cwd,
+          env: gitSubprocessEnv(),
+          preserveOutputOnError: false,
+          timeout: DEFAULT_GIT_SUBPROCESS_TIMEOUT_MS,
+        },
+      )
+    : await execUntrustedGitRead({
+        cwd,
+        subcommand: 'rev-parse',
+        args: ['--abbrev-ref', 'HEAD'],
+        preserveOutputOnError: false,
+        timeout: DEFAULT_GIT_SUBPROCESS_TIMEOUT_MS,
+      })
   if (code !== 0) return ''
   const branch = stdout.trim()
   return branch === 'HEAD' || isSafeRefName(branch) ? branch : ''
@@ -633,12 +752,15 @@ export async function getFastGitStatusSnapshot(options?: {
   ignoreUntracked?: boolean
   timeoutMs?: number
   cacheTtlMs?: number
+  untrusted?: boolean
 }): Promise<{ stdout: string; code: number; timedOut: boolean }> {
   const cwd = options?.cwd ?? getCwd()
   const ignoreUntracked = options?.ignoreUntracked === true
   const timeoutMs = options?.timeoutMs ?? FAST_GIT_STATUS_TIMEOUT_MS
   const cacheTtlMs = options?.cacheTtlMs ?? FAST_GIT_STATUS_CACHE_TTL_MS
-  const cacheKey = `${cwd}\0${ignoreUntracked ? 'uno' : 'all'}`
+  const useUntrusted =
+    options?.untrusted === true || !isWorkspaceTrustedForGitRead(cwd)
+  const cacheKey = `${cwd}\0${ignoreUntracked ? 'uno' : 'all'}\0${useUntrusted ? 'untrusted' : 'trusted'}`
   const now = Date.now()
   const cached = fastGitStatusCache.get(cacheKey)
   if (cached && cacheTtlMs > 0 && now - cached.fetchedAt < cacheTtlMs) {
@@ -650,20 +772,33 @@ export async function getFastGitStatusSnapshot(options?: {
   }
   let inFlight = fastGitStatusInFlight.get(cacheKey)
   if (!inFlight) {
-    const args = ['--no-optional-locks', 'status', '--porcelain']
-    if (ignoreUntracked) {
-      args.push('-uno')
-    }
-    inFlight = execFileNoThrowWithCwd(
-      gitExe(),
-      [...gitFastConfigArgs(), ...args],
-      {
-        cwd,
-        env: gitSubprocessEnv(),
-        preserveOutputOnError: false,
-        timeout: timeoutMs,
-      },
-    )
+    const statusArgs = ignoreUntracked
+      ? ['--porcelain', '-uno']
+      : ['--porcelain']
+    const runPromise = useUntrusted
+      ? execUntrustedGitRead({
+          cwd,
+          subcommand: 'status',
+          args: statusArgs,
+          preserveOutputOnError: false,
+          timeout: timeoutMs,
+        })
+      : execFileNoThrowWithCwd(
+          gitExe(),
+          [
+            ...gitFastConfigArgs(),
+            '--no-optional-locks',
+            'status',
+            ...statusArgs,
+          ],
+          {
+            cwd,
+            env: gitSubprocessEnv(),
+            preserveOutputOnError: false,
+            timeout: timeoutMs,
+          },
+        )
+    inFlight = runPromise
       .then(res => {
         const entry: FastGitStatusCacheEntry = {
           stdout: res.stdout,

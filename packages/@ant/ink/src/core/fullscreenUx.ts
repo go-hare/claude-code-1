@@ -205,23 +205,90 @@ function isHiddenCodePoint(cp: number): boolean {
 
 /**
  * Official 2.1.353: replace invisible/bidi characters with `U+XXXX` notation
- * when `CLAUDE_CODE_SHOW_HIDDEN_CHARACTERS` is enabled.
+ * when `CLAUDE_CODE_SHOW_HIDDEN_CHARACTERS` is enabled. Preserves valid ANSI
+ * CSI/OSC escape sequences so styled terminal strings are not corrupted.
  */
 export function formatHiddenCharacters(
   text: string,
   enabled: boolean = isShowHiddenCharactersEnabled(),
 ): string {
   if (!enabled || text.length === 0) return text
+  // Fast path: plain printable ASCII + standard whitespace (\t, \n, \r).
+  let needsScan = false
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i)
+    if (
+      (code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) ||
+      code >= 0x7f
+    ) {
+      needsScan = true
+      break
+    }
+  }
+  if (!needsScan) return text
+
   let out = ''
   let changed = false
-  for (const ch of text) {
-    const cp = ch.codePointAt(0)
-    if (cp !== undefined && isHiddenCodePoint(cp)) {
+  for (let i = 0; i < text.length; ) {
+    const code = text.charCodeAt(i)
+    // Preserve valid ANSI CSI (\x1b[...) and OSC (\x1b]...BEL/ST) sequences.
+    if (code === 0x1b && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1)
+      if (next === 0x5b) {
+        // CSI: ESC [ params intermediates final(0x40..0x7E)
+        let j = i + 2
+        while (j < text.length) {
+          const c = text.charCodeAt(j)
+          if (c >= 0x40 && c <= 0x7e) {
+            j++
+            break
+          }
+          if (c < 0x20 || c > 0x3f) {
+            j = -1
+            break
+          }
+          j++
+        }
+        if (j > i + 2) {
+          out += text.slice(i, j)
+          i = j
+          continue
+        }
+      } else if (next === 0x5d) {
+        // OSC: ESC ] ... (BEL | ESC \)
+        let j = i + 2
+        while (j < text.length) {
+          const c = text.charCodeAt(j)
+          if (c === 0x07) {
+            j++
+            break
+          }
+          if (
+            c === 0x1b &&
+            j + 1 < text.length &&
+            text.charCodeAt(j + 1) === 0x5c
+          ) {
+            j += 2
+            break
+          }
+          j++
+        }
+        if (j > i + 2) {
+          out += text.slice(i, j)
+          i = j
+          continue
+        }
+      }
+    }
+    const cp = text.codePointAt(i)!
+    const step = cp > 0xffff ? 2 : 1
+    if (isHiddenCodePoint(cp)) {
       out += `U+${cp.toString(16).toUpperCase().padStart(4, '0')}`
       changed = true
     } else {
-      out += ch
+      out += text.slice(i, i + step)
     }
+    i += step
   }
   return changed ? out : text
 }
@@ -269,6 +336,12 @@ export function detectOsReduceMotion(opts?: OsReduceMotionProbeOpts): boolean {
   return false
 }
 
+let cachedOsReduceMotion: boolean | undefined
+
+export function resetOsReduceMotionCacheForTests(): void {
+  cachedOsReduceMotion = undefined
+}
+
 /**
  * Official 2.1.353: resolve effective `reduceMotion` state. Explicit boolean
  * config overrides OS detection; `undefined` honors OS Reduce Motion.
@@ -278,7 +351,11 @@ export function isReduceMotionActive(
   osReduceMotion?: boolean,
 ): boolean {
   if (configSetting !== undefined) return configSetting
-  return osReduceMotion ?? detectOsReduceMotion()
+  if (osReduceMotion !== undefined) return osReduceMotion
+  if (cachedOsReduceMotion === undefined) {
+    cachedOsReduceMotion = detectOsReduceMotion()
+  }
+  return cachedOsReduceMotion
 }
 
 const WHEEL_SCROLL_ACCEL_OFF_TERMINALS = new Set([

@@ -106,9 +106,12 @@ function BridgeToggle({ onDone, parsedArgs = { action: 'toggle' } }: Props): Rea
             showRemoteCallout: true,
           };
         });
+        // Defer auto-submission when first-time Remote Control callout is shown:
+        // prefill `nextInput` without `submitNextInput: true` so the message is
+        // not submitted before the user accepts the callout.
         onDone('', {
           display: 'system',
-          ...(parsedArgs.action === 'message' ? { nextInput: parsedArgs.message, submitNextInput: true } : {}),
+          ...(parsedArgs.action === 'message' ? { nextInput: parsedArgs.message, submitNextInput: false } : {}),
         });
         return;
       }

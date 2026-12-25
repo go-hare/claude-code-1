@@ -89,7 +89,10 @@ import {
 } from '../../utils/sessionActivity.js'
 import { getBootstrapSessionHost, HostSlot } from '../../utils/sessionHost.js'
 import { jsonStringify } from '../../utils/slowOperations.js'
-import { logOTelEvent } from '../../utils/telemetry/events.js'
+import {
+  buildOTelToolNameMetadata,
+  logOTelEvent,
+} from '../../utils/telemetry/events.js'
 import {
   endToolBlockedOnUserSpan,
   endToolSpan,
@@ -826,6 +829,7 @@ async function checkPermissionsAndCallTool(
       decision,
       source,
       tool_name: sanitizeToolNameForAnalytics(tool.name),
+      ...buildOTelToolNameMetadata(tool.name),
       tool_use_id: toolUseID,
       ...toolSourceAttributes(
         tool.mcpInfo

@@ -1,44 +1,10 @@
 import { getIsNonInteractiveSession } from '../../bootstrap/state.js'
 import type { Command } from '../../commands.js'
-import {
-  deduplicateResponseUsageEntries,
-  type ResponseUsageEntryLike,
-} from '../../cost-tracker.js'
 import type { LocalCommandCall } from '../../types/command.js'
-
-export type DeduplicatedUsageTotals = {
-  responseCount: number
-  inputTokens: number
-  outputTokens: number
-  cacheReadInputTokens: number
-  cacheCreationInputTokens: number
-}
-
-/**
- * Official 2.1.354 (#90): aggregate `/usage` Stats token totals with response
- * deduplication by message/request ID so each API response counts once.
- */
-export function aggregateDeduplicatedUsageStats(
-  entries: readonly ResponseUsageEntryLike[],
-): DeduplicatedUsageTotals {
-  const unique = deduplicateResponseUsageEntries(entries)
-  const totals: DeduplicatedUsageTotals = {
-    responseCount: unique.length,
-    inputTokens: 0,
-    outputTokens: 0,
-    cacheReadInputTokens: 0,
-    cacheCreationInputTokens: 0,
-  }
-  for (const entry of unique) {
-    const u = entry.usage ?? entry.message?.usage
-    if (!u) continue
-    totals.inputTokens += u.input_tokens ?? 0
-    totals.outputTokens += u.output_tokens ?? 0
-    totals.cacheReadInputTokens += u.cache_read_input_tokens ?? 0
-    totals.cacheCreationInputTokens += u.cache_creation_input_tokens ?? 0
-  }
-  return totals
-}
+export {
+  aggregateDeduplicatedUsageStats,
+  type DeduplicatedUsageTotals,
+} from '../../utils/stats.js'
 
 export type UsageRateLimitEntry = {
   utilization: number | null

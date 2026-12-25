@@ -14,6 +14,7 @@ import {
   consumeJediTermArrowBurstCount,
   useStdin,
   selectionOwnsScroll,
+  resolveWheelScrollAccelerationEnabled,
 } from '@anthropic/ink';
 import { useKeybindings } from '../keybindings/useKeybinding.js';
 import { useAppState } from '../state/AppState.js';
@@ -681,19 +682,17 @@ export function initWheelAccel(
 }
 
 /**
- * Official vc("wheelScrollAccelerationEnabled", true) densable — merged
- * settings (getInitialSettings), default true.
+ * Official 2.1.352: merged `wheelScrollAccelerationEnabled` setting —
+ * defaults to `false` in Terminal.app, Ghostty, and Rex when unset.
  */
 export function isWheelScrollAccelerationEnabled(): boolean {
   try {
     const { getInitialSettings } =
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       require('../utils/settings/settings.js') as typeof import('../utils/settings/settings.js');
-    const v = getInitialSettings().wheelScrollAccelerationEnabled;
-    if (v === false) return false;
-    return true;
+    return resolveWheelScrollAccelerationEnabled(getInitialSettings().wheelScrollAccelerationEnabled);
   } catch {
-    return true;
+    return resolveWheelScrollAccelerationEnabled(undefined);
   }
 }
 

@@ -69,6 +69,7 @@ import {
 } from './runnerUtils.js'
 import {
   captureGovernedGitConfigSeed,
+  checkGitForStartup,
   codeSignArtifacts,
   coauthorHookStubs,
   configureAnthropicGitProxy,
@@ -1843,6 +1844,9 @@ export type PollSkeletonOpts = {
   secretRotator?: EnvironmentSecretRotator
   /** Official 2.1.353: hide raw session token from Bash sandbox commands. */
   hideTokenFromSandbox?: boolean
+  /** Official 2.1.348 (#508/#596): allow nested Claude Code model access. */
+  nestedModelAccess?: boolean
+  nestedModelAllow?: string[]
   clientLabel?: string
   lockToAccountId?: string
   onStatus: (msg: string) => void
@@ -3178,6 +3182,9 @@ export async function runPollSkeleton(
                 onSessionActivity,
                 onMaxLifetimeDeadline: () => requestStandingRelease('max-age'),
                 managedSettings: opts.managedSettings,
+                hideTokenFromSandbox: opts.hideTokenFromSandbox,
+                nestedModelAccess: opts.nestedModelAccess,
+                nestedModelAllow: opts.nestedModelAllow,
                 onInitStepDuration: health
                   ? (step, durationSec) =>
                       observeInitStepDuration(health, step, durationSec)
@@ -3600,6 +3607,7 @@ export type StartupFatalCode =
   | 'gitconfig_wipe_failed'
   | 'configure_git_failed'
   | 'git_proxy_setup_failed'
+  | 'git_startup_check_failed'
   | 'startup_failed'
 
 export const STARTUP_FAILURE_DEREGISTER_REASONS: Record<
@@ -3609,6 +3617,7 @@ export const STARTUP_FAILURE_DEREGISTER_REASONS: Record<
   gitconfig_wipe_failed: 'startup_git_proxy_setup_failed',
   git_proxy_setup_failed: 'startup_git_proxy_setup_failed',
   configure_git_failed: 'startup_configure_git_failed',
+  git_startup_check_failed: 'startup_configure_git_failed',
   startup_failed: 'startup_failed',
 }
 
@@ -4326,6 +4335,16 @@ export async function selfHostedRunnerMain(
       }
     }
 
+    // Official 2.1.354 (#142): probe `git --version` at startup with clear
+    // distinction between missing git, malformed config/wrapper, and hangs.
+    const gitStartupProbe = await checkGitForStartup()
+    if (!gitStartupProbe.ok) {
+      throw new StartupFatalError(
+        'git_startup_check_failed',
+        `git startup check failed: ${gitStartupProbe.reason}`,
+      )
+    }
+
     validateNestedModelAccessConfig({
       nestedModelAccess: Boolean(args.nestedModelAccess),
       nestedModelAllow: args.nestedModelAllow,
@@ -4427,6 +4446,8 @@ export async function selfHostedRunnerMain(
         managedSettings: managedSettingsForPosture,
         secretRotator,
         hideTokenFromSandbox: args.hideTokenFromSandbox,
+        nestedModelAccess: args.nestedModelAccess,
+        nestedModelAllow: args.nestedModelAllow,
         clientLabel,
         lockToAccountId: args.lockToAccountId,
         anthropicGitProxyBaseUrl: args.useAnthropicGitProxy

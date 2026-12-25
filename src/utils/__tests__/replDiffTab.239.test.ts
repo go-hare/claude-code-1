@@ -235,7 +235,7 @@ describe('densable Zmu visible stats + empty copy', () => {
       join(import.meta.dir, '../../components/diff/ReplDiffPanel.tsx'),
       'utf8',
     )
-    expect(hook).toContain('[mode, revision]')
+    expect(hook).toContain('[mode, revision, repoDir]')
     expect(hook).toContain('noCommits')
     expect(hook).toContain('diffResult.noCommits')
     expect(hook).toContain('nextHunksOnVFf')

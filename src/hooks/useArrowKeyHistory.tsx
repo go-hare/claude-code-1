@@ -1,4 +1,5 @@
 import { useCallback, useRef, useState } from 'react';
+import { onSessionSwitch } from '../bootstrap/state.js';
 import { getModeFromInput } from 'src/components/PromptInput/inputModes.js';
 import { useNotifications } from 'src/context/notifications.js';
 import { ConfigurableShortcutHint } from '../components/ConfigurableShortcutHint.js';
@@ -125,6 +126,13 @@ export function resetArrowHistoryBrowseState(): void {
   s.initialModeFilter = undefined;
   s.lastRecalledValue = null;
 }
+
+onSessionSwitch(
+  () => {
+    resetArrowHistoryBrowseState();
+  },
+  { scope: 'global' },
+);
 
 export function useArrowKeyHistory(
   onSetInput: (value: string, mode: HistoryMode, pastedContents: Record<number, PastedContent>) => void,

@@ -1627,11 +1627,18 @@ async function executeAgentCall(
   let releaseConcurrencySlot: (() => void) | undefined;
   try {
     const slotAppState = toolUseContext.getAppState();
+    const slotAbortSignal =
+      shouldRunAsync &&
+      toolUseContext.abortController.signal.aborted &&
+      isInterruptAbortReason(toolUseContext.abortController.signal.reason)
+        ? undefined
+        : toolUseContext.abortController.signal;
     releaseConcurrencySlot = await acquireConcurrencySlotOrQueue({
       mainLoopModel: toolUseContext.options.mainLoopModel,
       effortValue: pdSessionEffort(slotAppState, toolUseContext.options.mainLoopModel),
       ultracode: slotAppState.ultracode,
-      abortSignal: toolUseContext.abortController.signal,
+      abortSignal: slotAbortSignal,
+      allowInterrupt: shouldRunAsync,
       taskRegistry: toolUseContext.taskRegistry,
       getAppState: toolUseContext.getAppState,
       setAppState: rootSetAppState,
@@ -1653,187 +1660,197 @@ async function executeAgentCall(
   };
 
   if (shouldRunAsync) {
-    const asyncAgentId = earlyAgentId;
-    if (spawnGate.admitted !== undefined) {
-      const confirm = spawnGate.admitted.confirm(toolUseContext.abortController.signal);
-      if (confirm?.kind === 'aborted') {
-        throw new AbortError();
-      }
-      if (confirm?.kind === 'closed') {
-        throw new Error(confirm.message || BACKGROUND_LAUNCH_NOT_TAKEN_MESSAGE);
-      }
-    }
-    // densable bJ/Sot: He = c.agentId (raw caller); Re = Yeo(He)??mi().
-    // ownerAgentId:Re (BRt/keepalive); parentAgentId:He (lineage walk).
-    // Gge via registerAsyncAgent no-ops when owner is not local_agent (main).
-    // Gold bJ does NOT stamp handbackContract — densable bGo runs later in
-    // runAgent after Ut arming (KEEP that site; do not invent early Sot stamp).
-    const parentAgentId = toolUseContext.agentId;
-    const ownerId =
-      resolvePanelOwnerAgentId(toolUseContext.agentId, toolUseContext.getAppState) ?? getMainThreadAgentId();
-    const canReadOutputFile = toolUseContext.options.tools.some(
-      t => toolMatchesName(t, FILE_READ_TOOL_NAME) || toolMatchesName(t, BASH_TOOL_NAME),
-    );
-    const canContinueAgent = toolUseContext.options.tools.some(t => toolMatchesName(t, SEND_MESSAGE_TOOL_NAME));
-    const spawnedSubagent = recordSubagentSpawn({
-      agentType: selectedAgent.agentType,
-      runInBackground: run_in_background,
-      runsInBackground: true,
-      depth: childSpawnDepth,
-    });
-    const agentBackgroundTask = registerAsyncAgent({
-      agentId: asyncAgentId,
-      description,
-      prompt,
-      selectedAgent,
-      setAppState: rootSetAppState,
-      // Don't link to parent's abort controller -- background agents should
-      // survive when the user presses ESC to cancel the main thread.
-      // They are killed explicitly via chat:killAgents.
-      toolUseId: toolUseContext.toolUseId,
-      ownerAgentId: ownerId,
-      notificationTargetAgentId: asAgentId(ownerId),
-      parentAgentId,
-      spawnDepth: childSpawnDepth,
-      cwd: cwdOverridePath ?? getEffectiveCwd(),
-      spawnedSubagent,
-      webFetchSavedFiles: webFetchSavedFilesForAgent(selectedAgent),
-      outputFileReadable: canReadOutputFile,
-      model: resolvedAgentModel,
-      getAppState: toolUseContext.getAppState,
-      // densable YP after handover — Gge only when taken.
-      attachOwnerKeepalive: false,
-    });
-    if (spawnGate.admitted !== undefined) {
-      const taken = spawnGate.admitted.handOver({
-        agentId: agentBackgroundTask.agentId,
-        abortController: agentBackgroundTask.abortController ?? new AbortController(),
-      });
-      if (!taken) {
-        // densable zA(..., {lifecycleNotStarted:!0}), ze(), lx() — never-started.
-        killAsyncAgent(
-          agentBackgroundTask.agentId,
-          createTaskRegistry(toolUseContext.getAppState, rootSetAppState),
-          'system',
-          { lifecycleNotStarted: true },
-        );
-        releaseConcurrencySlot?.();
-        logEvent('tengu_feature_bad', {
-          feature_name: 'subagent_launch' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-          error_code:
-            'subagent_background_launch_not_taken' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-        });
-        throw new Error(BACKGROUND_LAUNCH_NOT_TAKEN_MESSAGE);
-      }
-    }
-    if (!getIsNonInteractiveSession()) {
-      addKeepaliveReason(
-        ownerId,
-        agentKeepaliveReason(asyncAgentId),
-        createTaskRegistry(toolUseContext.getAppState, rootSetAppState),
-      );
-    }
-
-    // Register name → agentId for SendMessage routing. Post-registerAsyncAgent
-    // so we don't leave a stale entry if spawn fails. Sync agents skipped —
-    // coordinator is blocked, so SendMessage routing doesn't apply.
-    // densable registerName: refuse reserved MAIN_RECIPIENT_NAME ("main").
-    if (name && !isReservedSpawnAgentName(name)) {
-      rootSetAppState(prev => {
-        const next = new Map(prev.agentNameRegistry);
-        next.set(name, asAgentId(asyncAgentId));
-        return { ...prev, agentNameRegistry: next };
-      });
-    } else if (name && isReservedSpawnAgentName(name)) {
-      logForDebugging(
-        `[registerName] refused reserved name "${name}" for ${asyncAgentId} — SendMessage routes it to the main conversation`,
-      );
-    }
-
-    // Wrap async agent execution in agent context for analytics attribution
-    // Gold Wo @194849731: tn=Xo(e.agentContext) → ...tn&&{delegatedObservation:!0}
-    const asyncAgentContext: SubagentContext = {
-      agentId: asyncAgentId,
-      // For subagents from teammates: use team lead's session
-      // For subagents from main REPL: undefined (no parent session)
-      parentSessionId: getParentSessionId(),
-      agentType: 'subagent' as const,
-      subagentName: selectedAgent.agentType,
-      isBuiltIn: isBuiltInAgent(selectedAgent),
-      invokingRequestId: assistantMessage?.requestId as string | undefined,
-      invocationKind: 'spawn' as const,
-      invocationEmitted: false,
-      isBackgroundAgent: true,
-      isAsync: true,
-      // densable depth:ie
-      depth: childSpawnDepth,
-      ...(isDelegatedObservation(getAgentContext()) ? { delegatedObservation: true } : {}),
-    };
-
-    // Seed initial prompt messages into AppState.transcripts so opening the
-    // subagent view immediately after spawn shows the prompt without waiting
-    // on disk persistence (fork subagents load inherited context from disk).
-    if (!isForkPath) {
-      seedTaskTranscriptMessages(agentBackgroundTask.agentId, promptMessages, rootSetAppState);
-      storeTaskTranscriptBrief(agentBackgroundTask.agentId, promptMessages, rootSetAppState);
-    }
-
-    // Workload propagation: handlePromptSubmit wraps the entire turn in
-    // runWithWorkload (AsyncLocalStorage). ALS context is captured at
-    // invocation time — when this `void` fires — and survives every await
-    // inside. No capture/restore needed; the detached closure sees the
-    // parent turn's workload automatically, isolated from its finally.
-    void runWithAgentContext(asyncAgentContext, () =>
-      wrapWithCwd(async () => {
-        try {
-          await runAsyncAgentLifecycle({
-            taskId: agentBackgroundTask.agentId,
-            abortController: agentBackgroundTask.abortController!,
-            makeStream: (onCacheSafeParams, onQueryProgress, onStreamTokenEstimate) =>
-              runAgent({
-                ...runAgentParams,
-                override: {
-                  ...runAgentParams.override,
-                  agentId: asAgentId(agentBackgroundTask.agentId),
-                  abortController: agentBackgroundTask.abortController!,
-                },
-                onCacheSafeParams,
-                onQueryProgress,
-                onStreamTokenEstimate,
-              }),
-            metadata,
-            description,
-            toolUseContext,
-            rootSetAppState,
-            agentIdForCleanup: asyncAgentId,
-            enableSummarization:
-              isCoordinator || isForkSubagentProductEnabled() || getSdkAgentProgressSummariesEnabled(),
-            getWorktreeResult: cleanupWorktreeIfNeeded,
-            // densable Oze finally p?.() — release concurrent slot on settle
-            onRunSettled: releaseConcurrencySlot,
-          });
-        } finally {
-          releaseAgentLocks(agentBackgroundTask.agentId);
+    return await withConcurrencyRelease(async () => {
+      const asyncAgentId = earlyAgentId;
+      let launchedAsyncLifecycle = false;
+      try {
+        if (spawnGate.admitted !== undefined) {
+          const confirm = spawnGate.admitted.confirm(toolUseContext.abortController.signal);
+          if (confirm?.kind === 'aborted') {
+            throw new AbortError();
+          }
+          if (confirm?.kind === 'closed') {
+            throw new Error(confirm.message || BACKGROUND_LAUNCH_NOT_TAKEN_MESSAGE);
+          }
         }
-      }),
-    );
+        // densable bJ/Sot: He = c.agentId (raw caller); Re = Yeo(He)??mi().
+        // ownerAgentId:Re (BRt/keepalive); parentAgentId:He (lineage walk).
+        // Gge via registerAsyncAgent no-ops when owner is not local_agent (main).
+        // Gold bJ does NOT stamp handbackContract — densable bGo runs later in
+        // runAgent after Ut arming (KEEP that site; do not invent early Sot stamp).
+        const parentAgentId = toolUseContext.agentId;
+        const ownerId =
+          resolvePanelOwnerAgentId(toolUseContext.agentId, toolUseContext.getAppState) ?? getMainThreadAgentId();
+        const canReadOutputFile = toolUseContext.options.tools.some(
+          t => toolMatchesName(t, FILE_READ_TOOL_NAME) || toolMatchesName(t, BASH_TOOL_NAME),
+        );
+        const canContinueAgent = toolUseContext.options.tools.some(t => toolMatchesName(t, SEND_MESSAGE_TOOL_NAME));
+        const spawnedSubagent = recordSubagentSpawn({
+          agentType: selectedAgent.agentType,
+          runInBackground: run_in_background,
+          runsInBackground: true,
+          depth: childSpawnDepth,
+        });
+        const agentBackgroundTask = registerAsyncAgent({
+          agentId: asyncAgentId,
+          description,
+          prompt,
+          selectedAgent,
+          setAppState: rootSetAppState,
+          // Don't link to parent's abort controller -- background agents should
+          // survive when the user presses ESC to cancel the main thread.
+          // They are killed explicitly via chat:killAgents.
+          toolUseId: toolUseContext.toolUseId,
+          ownerAgentId: ownerId,
+          notificationTargetAgentId: asAgentId(ownerId),
+          parentAgentId,
+          spawnDepth: childSpawnDepth,
+          cwd: cwdOverridePath ?? getEffectiveCwd(),
+          spawnedSubagent,
+          webFetchSavedFiles: webFetchSavedFilesForAgent(selectedAgent),
+          outputFileReadable: canReadOutputFile,
+          model: resolvedAgentModel,
+          getAppState: toolUseContext.getAppState,
+          // densable YP after handover — Gge only when taken.
+          attachOwnerKeepalive: false,
+        });
+        if (spawnGate.admitted !== undefined) {
+          const taken = spawnGate.admitted.handOver({
+            agentId: agentBackgroundTask.agentId,
+            abortController: agentBackgroundTask.abortController ?? new AbortController(),
+          });
+          if (!taken) {
+            // densable zA(..., {lifecycleNotStarted:!0}), ze(), lx() — never-started.
+            killAsyncAgent(
+              agentBackgroundTask.agentId,
+              createTaskRegistry(toolUseContext.getAppState, rootSetAppState),
+              'system',
+              { lifecycleNotStarted: true },
+            );
+            logEvent('tengu_feature_bad', {
+              feature_name: 'subagent_launch' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+              error_code:
+                'subagent_background_launch_not_taken' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+            });
+            throw new Error(BACKGROUND_LAUNCH_NOT_TAKEN_MESSAGE);
+          }
+        }
+        if (!getIsNonInteractiveSession()) {
+          addKeepaliveReason(
+            ownerId,
+            agentKeepaliveReason(asyncAgentId),
+            createTaskRegistry(toolUseContext.getAppState, rootSetAppState),
+          );
+        }
 
-    return {
-      data: {
-        isAsync: true as const,
-        status: 'async_launched' as const,
-        agentId: agentBackgroundTask.agentId,
-        description: description,
-        resolvedModel: resolvedAgentModel,
-        modelsUsed: [resolvedAgentModel],
-        prompt: prompt,
-        agentType: selectedAgent.agentType,
-        outputFile: getTaskOutputPath(agentBackgroundTask.agentId),
-        canReadOutputFile,
-        canContinueAgent,
-        ...(sharesCwd ? { sharesCwd: true as const } : {}),
-      },
-    };
+        // Register name → agentId for SendMessage routing. Post-registerAsyncAgent
+        // so we don't leave a stale entry if spawn fails. Sync agents skipped —
+        // coordinator is blocked, so SendMessage routing doesn't apply.
+        // densable registerName: refuse reserved MAIN_RECIPIENT_NAME ("main").
+        if (name && !isReservedSpawnAgentName(name)) {
+          rootSetAppState(prev => {
+            const next = new Map(prev.agentNameRegistry);
+            next.set(name, asAgentId(asyncAgentId));
+            return { ...prev, agentNameRegistry: next };
+          });
+        } else if (name && isReservedSpawnAgentName(name)) {
+          logForDebugging(
+            `[registerName] refused reserved name "${name}" for ${asyncAgentId} — SendMessage routes it to the main conversation`,
+          );
+        }
+
+        // Wrap async agent execution in agent context for analytics attribution
+        // Gold Wo @194849731: tn=Xo(e.agentContext) → ...tn&&{delegatedObservation:!0}
+        const asyncAgentContext: SubagentContext = {
+          agentId: asyncAgentId,
+          // For subagents from teammates: use team lead's session
+          // For subagents from main REPL: undefined (no parent session)
+          parentSessionId: getParentSessionId(),
+          agentType: 'subagent' as const,
+          subagentName: selectedAgent.agentType,
+          isBuiltIn: isBuiltInAgent(selectedAgent),
+          invokingRequestId: assistantMessage?.requestId as string | undefined,
+          invocationKind: 'spawn' as const,
+          invocationEmitted: false,
+          isBackgroundAgent: true,
+          isAsync: true,
+          // densable depth:ie
+          depth: childSpawnDepth,
+          ...(isDelegatedObservation(getAgentContext()) ? { delegatedObservation: true } : {}),
+        };
+
+        // Seed initial prompt messages into AppState.transcripts so opening the
+        // subagent view immediately after spawn shows the prompt without waiting
+        // on disk persistence (fork subagents load inherited context from disk).
+        if (!isForkPath) {
+          seedTaskTranscriptMessages(agentBackgroundTask.agentId, promptMessages, rootSetAppState);
+          storeTaskTranscriptBrief(agentBackgroundTask.agentId, promptMessages, rootSetAppState);
+        }
+
+        // Workload propagation: handlePromptSubmit wraps the entire turn in
+        // runWithWorkload (AsyncLocalStorage). ALS context is captured at
+        // invocation time — when this `void` fires — and survives every await
+        // inside. No capture/restore needed; the detached closure sees the
+        // parent turn's workload automatically, isolated from its finally.
+        launchedAsyncLifecycle = true;
+        void runWithAgentContext(asyncAgentContext, () =>
+          wrapWithCwd(async () => {
+            try {
+              await runAsyncAgentLifecycle({
+                taskId: agentBackgroundTask.agentId,
+                abortController: agentBackgroundTask.abortController!,
+                makeStream: (onCacheSafeParams, onQueryProgress, onStreamTokenEstimate) =>
+                  runAgent({
+                    ...runAgentParams,
+                    override: {
+                      ...runAgentParams.override,
+                      agentId: asAgentId(agentBackgroundTask.agentId),
+                      abortController: agentBackgroundTask.abortController!,
+                    },
+                    onCacheSafeParams,
+                    onQueryProgress,
+                    onStreamTokenEstimate,
+                  }),
+                metadata,
+                description,
+                toolUseContext,
+                rootSetAppState,
+                agentIdForCleanup: asyncAgentId,
+                enableSummarization:
+                  isCoordinator || isForkSubagentProductEnabled() || getSdkAgentProgressSummariesEnabled(),
+                getWorktreeResult: cleanupWorktreeIfNeeded,
+                // densable Oze finally p?.() — release concurrent slot on settle
+                onRunSettled: releaseConcurrencySlot,
+              });
+            } finally {
+              releaseAgentLocks(agentBackgroundTask.agentId);
+            }
+          }),
+        );
+
+        return {
+          data: {
+            isAsync: true as const,
+            status: 'async_launched' as const,
+            agentId: agentBackgroundTask.agentId,
+            description: description,
+            resolvedModel: resolvedAgentModel,
+            modelsUsed: [resolvedAgentModel],
+            prompt: prompt,
+            agentType: selectedAgent.agentType,
+            outputFile: getTaskOutputPath(agentBackgroundTask.agentId),
+            canReadOutputFile,
+            canContinueAgent,
+            ...(sharesCwd ? { sharesCwd: true as const } : {}),
+          },
+        };
+      } catch (error) {
+        if (!launchedAsyncLifecycle) {
+          await cleanupWorktreeIfNeeded();
+        }
+        throw error;
+      }
+    });
   } else {
     // Create an explicit agentId for sync agents
     const syncAgentId = asAgentId(earlyAgentId);

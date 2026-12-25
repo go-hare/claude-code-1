@@ -96,12 +96,17 @@ import {
 import {
   captureScrolledRows,
   clearSelection,
+  enterKeyboardSelectionMode,
+  exitKeyboardSelectionMode,
   extendSelection,
   type FocusMove,
   findPlainTextUrlAt,
+  getLinkUrlUnderKeyboardCursor,
   getSelectedText,
   hasSelection,
+  isKeyboardSelectionModeActive,
   moveFocus,
+  moveKeyboardSelectionCursor,
   type SelectionState,
   selectLineAt,
   selectRangeTo,
@@ -3819,6 +3824,60 @@ export default class Ink {
     return hasSelection(this.selection);
   }
 
+  /** Enter fullscreen keyboard cursor selection mode (Shift+Left on empty prompt). */
+  enterKeyboardSelection(col?: number, row?: number): void {
+    if (!this.altScreenActive) return;
+    const { width, height } = this.frontFrame.screen;
+    const targetCol = col ?? Math.max(0, width - 1);
+    const targetRow = row ?? Math.max(0, height - 1);
+    const scope = selectionScopeAt(this.rootNode, targetCol, targetRow);
+    enterKeyboardSelectionMode(this.selection, targetCol, targetRow, scope);
+    this.notifySelectionChange();
+  }
+
+  /** Whether fullscreen keyboard cursor selection mode is active. */
+  isKeyboardSelectionActive(): boolean {
+    return isKeyboardSelectionModeActive(this.selection);
+  }
+
+  /** Move fullscreen keyboard cursor, optionally extending selection with Shift. */
+  moveKeyboardCursor(dCol: number, dRow: number, extendSelection = false): void {
+    if (!this.altScreenActive || !isKeyboardSelectionModeActive(this.selection)) return;
+    const { width, height } = this.frontFrame.screen;
+    moveKeyboardSelectionCursor(
+      this.selection,
+      dCol,
+      dRow,
+      Math.max(0, width - 1),
+      Math.max(0, height - 1),
+      extendSelection,
+    );
+    this.notifySelectionChange();
+  }
+
+  /** Exit fullscreen keyboard cursor selection mode. */
+  exitKeyboardSelection(): void {
+    if (!isKeyboardSelectionModeActive(this.selection)) return;
+    exitKeyboardSelectionMode(this.selection);
+    this.notifySelectionChange();
+  }
+
+  /** Return OSC-8 hyperlink URL under the fullscreen keyboard selection cursor. */
+  getLinkUnderKeyboardCursor(): string | undefined {
+    if (!this.altScreenActive) return undefined;
+    return getLinkUrlUnderKeyboardCursor(this.selection, this.frontFrame.screen);
+  }
+
+  /** Official 2.1.353: dim transcript rows behind an open fullscreen modal dialog. */
+  setDimBehindDialogsRegion(region: { top: number; bottom: number } | null): void {
+    const prev = this.overlays.dimBehindDialogsRegion;
+    if (prev?.top === region?.top && prev?.bottom === region?.bottom) return;
+    this.overlays.dimBehindDialogsRegion = region;
+    if (!this.isUnmounted) {
+      this.scheduleRender();
+    }
+  }
+
   /**
    * Subscribe to selection state changes. Fires whenever the selection
    * is started, updated, cleared, or copied. Returns an unsubscribe fn.
@@ -4461,6 +4520,19 @@ export default class Ink {
         this.logger.debug(`unmount nonBlockingStdout.restore failed: ${restoreErr}`, { level: 'error' });
       }
       this.nonBlockingStdout = null;
+      // Official 2.1.353 (#152): reset OSC 22 hand pointer shape back to default
+      // on exit/unmount so the terminal does not stay stuck on a hand cursor.
+      if (this.currentPointerShape !== 'default') {
+        const ptrSeq = setPointerShapeSeq('default');
+        this.currentPointerShape = 'default';
+        if (ptrSeq !== '') {
+          try {
+            this.writeBeforeExit(ptrSeq);
+          } catch (ptrErr) {
+            this.logger.debug(`unmount pointer shape reset failed: ${ptrErr}`, { level: 'error' });
+          }
+        }
+      }
       if (this.options.stdout.isTTY) {
         const wasMouseTracking = this.altScreenMouseTracking !== 'off';
         try {

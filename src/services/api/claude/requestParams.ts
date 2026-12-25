@@ -418,10 +418,11 @@ export function getNonstreamingFallbackTimeoutMs(opts?: {
   if (override !== undefined) return override
   const provider = opts?.provider ?? getAPIProvider()
   // Official 2.1.354 (#62/#130): Bedrock requests with betas off or after a
-  // failed stream wait up to 15 minutes unless CLAUDE_STREAM_IDLE_TIMEOUT_MS
-  // overrides (e.g. CLAUDE_STREAM_IDLE_TIMEOUT_MS=300000 undoes it).
+  // failed stream wait up to 15 minutes unless CLAUDE_CODE_RETRY_WATCHDOG is
+  // set or CLAUDE_STREAM_IDLE_TIMEOUT_MS overrides (e.g. =300000 undoes it).
   if (
     provider === 'bedrock' &&
+    !isRetryWatchdogEnvActive(env) &&
     (opts?.afterFailedStream !== false ||
       opts?.betasOff === true ||
       isEnvTruthy(env.CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS))

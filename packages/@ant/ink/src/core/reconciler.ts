@@ -19,6 +19,7 @@ import {
   setTextNodeValue,
   setTextStyles,
   stampFirstFrame,
+  stampHitSlopDescendant,
   type DOMAccessibility,
   type TextNode,
 } from './dom.js'
@@ -260,6 +261,9 @@ function applyProp(node: DOMElement, key: string, value: unknown): void {
   }
   if (key === 'hitSlop') {
     node.hitSlop = value as DOMElement['hitSlop']
+    if (value !== undefined) {
+      stampHitSlopDescendant(node.parentNode)
+    }
     return
   }
 
@@ -564,6 +568,9 @@ const reconciler = createReconciler<
         }
         if (key === 'hitSlop') {
           node.hitSlop = value as DOMElement['hitSlop']
+          if (value !== undefined) {
+            stampHitSlopDescendant(node.parentNode)
+          }
           continue
         }
 

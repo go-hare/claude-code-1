@@ -9,6 +9,7 @@ import {
   getXtversionName,
   iterm2PlaceholderGrid,
   Link,
+  RawAnsi,
   resolveTranscriptImageThumbnailProtocol,
   subscribeImageProtocol,
   supportsHyperlinks,
@@ -81,7 +82,12 @@ export function UserImageMessage({ imageId, addMargin, startsUserTurn, imagePara
   const { columns: terminalColumns } = useTerminalSize();
   const [enlarged, setEnlarged] = useState(false);
   const [, setProtoTick] = useState(0);
-  const [allocatedId, setAllocatedId] = useState<number | null>(null);
+  const [transmitted, setTransmitted] = useState<{
+    id: number;
+    columns: number;
+    rows: number;
+    protocol: ImageProtocol;
+  } | null>(null);
 
   const imagePath =
     useAppStateMaybeOutsideOfProvider(s =>
@@ -109,20 +115,28 @@ export function UserImageMessage({ imageId, addMargin, startsUserTurn, imagePara
 
   useEffect(() => {
     if (!thumbnailProtocol || !pngBase64 || terminalImages === null) {
-      setAllocatedId(null);
+      setTransmitted(null);
       return;
     }
-    const bits = kittyImageIdBits();
+    // iTerm2 placeholder encoding requires 8-bit image IDs.
+    const bits = thumbnailProtocol === 'iterm' ? 8 : (kittyImageIdBits() ?? 8);
     const id = terminalImages.allocate(
-      bits ?? 8,
+      bits,
       undefined,
       thumbnailProtocol,
       imageId !== undefined ? `transcript-thumb:${imageId}:${enlarged ? 'lg' : 'sm'}` : undefined,
     );
     if (id === undefined) {
-      setAllocatedId(null);
+      setTransmitted(null);
       return;
     }
+    let freed = false;
+    const release = () => {
+      if (!freed) {
+        freed = true;
+        terminalImages.free(id);
+      }
+    };
     const ok = terminalImages.transmit(
       id,
       imgId =>
@@ -131,10 +145,18 @@ export function UserImageMessage({ imageId, addMargin, startsUserTurn, imagePara
           : encodeKittyTransmit(imgId, { png: pngBase64 }, dims.columns, dims.rows),
       { resend: true, box: dims },
     );
-    setAllocatedId(ok ? id : null);
-    return () => {
-      terminalImages.free(id);
-    };
+    if (!ok) {
+      release();
+      setTransmitted(null);
+      return;
+    }
+    setTransmitted({
+      id,
+      columns: dims.columns,
+      rows: dims.rows,
+      protocol: thumbnailProtocol,
+    });
+    return release;
   }, [thumbnailProtocol, pngBase64, terminalImages, dims.columns, dims.rows, imageId, enlarged]);
 
   const labelNode =
@@ -146,33 +168,39 @@ export function UserImageMessage({ imageId, addMargin, startsUserTurn, imagePara
       <Text>{label}</Text>
     );
 
-  const placeholderGrid =
-    allocatedId !== null && thumbnailProtocol !== null
-      ? thumbnailProtocol === 'iterm'
-        ? iterm2PlaceholderGrid(allocatedId, dims.columns, dims.rows)
-        : kittyPlaceholderGrid(allocatedId, dims.columns, dims.rows)
-      : null;
+  const placeholderLines = (() => {
+    if (!transmitted) return null;
+    try {
+      const grid =
+        transmitted.protocol === 'iterm'
+          ? iterm2PlaceholderGrid(transmitted.id, transmitted.columns, transmitted.rows)
+          : kittyPlaceholderGrid(transmitted.id, transmitted.columns, transmitted.rows);
+      return grid.split('\n');
+    } catch {
+      return null;
+    }
+  })();
 
   const content = (
     <Box flexDirection="column">
       <Text>
         {labelNode}
-        {placeholderGrid !== null ? (
+        {placeholderLines !== null ? (
           <Text dimColor>{enlarged ? ' (click to shrink)' : ' (click to enlarge)'}</Text>
         ) : null}
         {imageDescription ? <Text dimColor> {imageDescription}</Text> : null}
       </Text>
-      {placeholderGrid !== null ? (
+      {placeholderLines !== null && transmitted !== null ? (
         <Box
           marginTop={0}
-          width={dims.columns}
-          height={dims.rows}
+          width={transmitted.columns}
+          height={transmitted.rows}
           onClick={event => {
             event.stopImmediatePropagation();
             setEnlarged(prev => !prev);
           }}
         >
-          <Text>{placeholderGrid}</Text>
+          <RawAnsi lines={placeholderLines} width={transmitted.columns} />
         </Box>
       ) : null}
     </Box>

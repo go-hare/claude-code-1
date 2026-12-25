@@ -25,6 +25,14 @@ import {
   SecureHttpsProxyAgent,
 } from '../proxyConnectAgent.js'
 
+function safeDecodeURIComponent(value: string): string {
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    return value
+  }
+}
+
 /**
  * Official 2.1.347 (#522): Parse an HTTP(S) OTLP endpoint URL, supporting
  * IPv6 bracketed hosts (`http://[::1]:4318`) and embedded `user:password@`
@@ -45,8 +53,8 @@ export function parseOtlpEndpointAuth(
     }
     let authorization: string | undefined
     if (parsed.username !== '' || parsed.password !== '') {
-      const user = decodeURIComponent(parsed.username)
-      const pass = decodeURIComponent(parsed.password)
+      const user = safeDecodeURIComponent(parsed.username)
+      const pass = safeDecodeURIComponent(parsed.password)
       authorization = `Basic ${Buffer.from(`${user}:${pass}`, 'utf8').toString('base64')}`
       parsed.username = ''
       parsed.password = ''

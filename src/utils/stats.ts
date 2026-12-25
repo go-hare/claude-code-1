@@ -1,6 +1,10 @@
 import { open } from 'fs/promises'
 import { basename, join, sep } from 'path'
 import type { ModelUsage } from 'src/entrypoints/agentSdkTypes.js'
+import {
+  deduplicateResponseUsageEntries,
+  type ResponseUsageEntryLike,
+} from '../cost-tracker.js'
 import type { Entry, TranscriptMessage } from '../types/logs.js'
 import { logForDebugging } from './debug.js'
 import { errorMessage, isENOENT } from './errors.js'
@@ -20,6 +24,40 @@ import {
   toDateString,
   withStatsCacheLock,
 } from './statsCache.js'
+
+export type DeduplicatedUsageTotals = {
+  responseCount: number
+  inputTokens: number
+  outputTokens: number
+  cacheReadInputTokens: number
+  cacheCreationInputTokens: number
+}
+
+/**
+ * Official 2.1.354 (#90): aggregate `/usage` Stats token totals with response
+ * deduplication by message/request ID so each API response counts once.
+ */
+export function aggregateDeduplicatedUsageStats(
+  entries: readonly ResponseUsageEntryLike[],
+): DeduplicatedUsageTotals {
+  const unique = deduplicateResponseUsageEntries(entries)
+  const totals: DeduplicatedUsageTotals = {
+    responseCount: unique.length,
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheReadInputTokens: 0,
+    cacheCreationInputTokens: 0,
+  }
+  for (const entry of unique) {
+    const u = entry.usage ?? entry.message?.usage
+    if (!u) continue
+    totals.inputTokens += u.input_tokens ?? 0
+    totals.outputTokens += u.output_tokens ?? 0
+    totals.cacheReadInputTokens += u.cache_read_input_tokens ?? 0
+    totals.cacheCreationInputTokens += u.cache_creation_input_tokens ?? 0
+  }
+  return totals
+}
 
 export type DailyActivity = {
   date: string // YYYY-MM-DD format
@@ -307,6 +345,10 @@ async function processSessionFiles(
       }
 
       // Process messages for tool usage and model stats
+      const assistantEntriesByModel = new Map<
+        string,
+        ResponseUsageEntryLike[]
+      >()
       for (const message of mainMessages) {
         await maybeYield()
         if (message.type === 'assistant') {
@@ -322,9 +364,8 @@ async function processSessionFiles(
             }
           }
 
-          // Track model usage if available (skip synthetic messages)
+          // Collect model usage entries for per-response deduplication (#90)
           if (message.message?.usage) {
-            const usage = message.message.usage as Record<string, number>
             const model = (message.message.model as string) || 'unknown'
 
             // Skip synthetic messages - they are internal and shouldn't appear in stats
@@ -332,35 +373,42 @@ async function processSessionFiles(
               continue
             }
 
-            if (!modelUsageAgg[model]) {
-              modelUsageAgg[model] = {
-                inputTokens: 0,
-                outputTokens: 0,
-                cacheReadInputTokens: 0,
-                cacheCreationInputTokens: 0,
-                webSearchRequests: 0,
-                costUSD: 0,
-                contextWindow: 0,
-                maxOutputTokens: 0,
-              }
-            }
-
-            modelUsageAgg[model]!.inputTokens += usage.input_tokens || 0
-            modelUsageAgg[model]!.outputTokens += usage.output_tokens || 0
-            modelUsageAgg[model]!.cacheReadInputTokens +=
-              usage.cache_read_input_tokens || 0
-            modelUsageAgg[model]!.cacheCreationInputTokens +=
-              usage.cache_creation_input_tokens || 0
-
-            // Track daily tokens per model
-            const totalTokens =
-              (usage.input_tokens || 0) + (usage.output_tokens || 0)
-            if (totalTokens > 0) {
-              const dayTokens = dailyModelTokensMap.get(dateKey) || {}
-              dayTokens[model] = (dayTokens[model] || 0) + totalTokens
-              dailyModelTokensMap.set(dateKey, dayTokens)
+            const list = assistantEntriesByModel.get(model)
+            const entryLike = message as unknown as ResponseUsageEntryLike
+            if (list) {
+              list.push(entryLike)
+            } else {
+              assistantEntriesByModel.set(model, [entryLike])
             }
           }
+        }
+      }
+      for (const [model, entries] of assistantEntriesByModel) {
+        const totals = aggregateDeduplicatedUsageStats(entries)
+        if (!modelUsageAgg[model]) {
+          modelUsageAgg[model] = {
+            inputTokens: 0,
+            outputTokens: 0,
+            cacheReadInputTokens: 0,
+            cacheCreationInputTokens: 0,
+            webSearchRequests: 0,
+            costUSD: 0,
+            contextWindow: 0,
+            maxOutputTokens: 0,
+          }
+        }
+        modelUsageAgg[model]!.inputTokens += totals.inputTokens
+        modelUsageAgg[model]!.outputTokens += totals.outputTokens
+        modelUsageAgg[model]!.cacheReadInputTokens +=
+          totals.cacheReadInputTokens
+        modelUsageAgg[model]!.cacheCreationInputTokens +=
+          totals.cacheCreationInputTokens
+
+        const totalTokens = totals.inputTokens + totals.outputTokens
+        if (totalTokens > 0) {
+          const dayTokens = dailyModelTokensMap.get(dateKey) || {}
+          dayTokens[model] = (dayTokens[model] || 0) + totalTokens
+          dailyModelTokensMap.set(dateKey, dayTokens)
         }
       }
     }
